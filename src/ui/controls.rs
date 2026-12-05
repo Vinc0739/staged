@@ -1,0 +1,207 @@
+//! Bedienelemente nach Design System: Höhe 30 (`control-h`), 2-px-Fokusring in
+//! `accent` bei Tastaturfokus, Rahmen in `border-strong`. Reine Bausteine ohne
+//! eigenen Zustand; der Aufrufer hängt Handler und Werte an.
+
+use crate::theme::{Theme, ThemeExt};
+use gpui::{div, prelude::*, px, App, Div, ElementId, FocusHandle, SharedString, Stateful};
+
+/// `control-h` aus den Design-Tokens.
+pub const CONTROL_H: f32 = 30.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonKind {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+/// Fokusring: 2 px `accent`, nur bei Tastaturbedienung sichtbar.
+fn ring<E: StatefulInteractiveElement>(el: E, theme: &Theme) -> E {
+    let accent = theme.accent;
+    el.focus_visible(move |s| s.border_2().border_color(accent))
+}
+
+pub fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    kind: ButtonKind,
+    cx: &App,
+) -> Stateful<Div> {
+    let theme = cx.theme();
+    let (bg, fg, border) = match kind {
+        ButtonKind::Primary => (theme.accent, theme.on_accent, theme.accent),
+        ButtonKind::Secondary => (theme.bg_overlay, theme.fg_default, theme.border_strong),
+        ButtonKind::Danger => (theme.bg_overlay, theme.danger, theme.danger),
+    };
+    let hover = theme.bg_hover;
+    ring(
+        div()
+            .id(id)
+            .tab_stop(true)
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(CONTROL_H))
+            .px_3()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .text_color(fg)
+            .cursor_pointer()
+            .when(kind != ButtonKind::Primary, |d| {
+                d.hover(move |s| s.bg(hover))
+            })
+            .child(label.into()),
+        theme,
+    )
+}
+
+/// Einzeiliges Feld (Rahmen); der Inhalt kommt als Kind. `focus` folgt dem
+/// Fokus, der Ring erscheint auch bei Mausfokus, damit man die Eingabe sieht.
+pub fn field(id: impl Into<ElementId>, focus: &FocusHandle, cx: &App) -> Stateful<Div> {
+    let theme = cx.theme();
+    let accent = theme.accent;
+    div()
+        .id(id)
+        .track_focus(focus)
+        .flex()
+        .items_center()
+        .h(px(CONTROL_H))
+        .px_2()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border_strong)
+        .bg(theme.bg_overlay)
+        .text_color(theme.fg_default)
+        .focus(move |s| s.border_2().border_color(accent))
+}
+
+/// Schalter an/aus (36 x 20 px Schiene, Knopf 14 px).
+pub fn switch(id: impl Into<ElementId>, on: bool, cx: &App) -> Stateful<Div> {
+    let theme = cx.theme();
+    let mut track = div()
+        .id(id)
+        .tab_stop(true)
+        .flex()
+        .items_center()
+        .w(px(36.))
+        .h(px(20.))
+        .px(px(2.))
+        .rounded_full()
+        .border_1()
+        .border_color(if on {
+            theme.accent
+        } else {
+            theme.border_strong
+        })
+        .bg(if on { theme.accent } else { theme.bg_overlay })
+        .cursor_pointer();
+    if on {
+        track = track.justify_end();
+    }
+    ring(
+        track.child(div().size(px(14.)).rounded_full().bg(if on {
+            theme.on_accent
+        } else {
+            theme.fg_muted
+        })),
+        theme,
+    )
+}
+
+/// Segmentierte Auswahl; `selected` ist der Index des aktiven Segments. Jedes
+/// Segment ist ein eigenes Stateful-Element, das der Aufrufer mit `on_click`
+/// versehen kann (Ids `<id>-<index>`).
+pub fn segmented(id: impl Into<SharedString>, labels: &[&str], selected: usize, cx: &App) -> Div {
+    let theme = cx.theme();
+    let id: SharedString = id.into();
+    let last = labels.len().saturating_sub(1);
+    div()
+        .flex()
+        .h(px(CONTROL_H))
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border_strong)
+        .overflow_hidden()
+        .children(labels.iter().enumerate().map(|(ix, label)| {
+            let active = ix == selected;
+            ring(
+                div()
+                    .id(SharedString::from(format!("{id}-{ix}")))
+                    .tab_stop(true)
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .cursor_pointer()
+                    .when(ix != last, |d| {
+                        d.border_r_1().border_color(theme.border_strong)
+                    })
+                    .when(active, |d| {
+                        d.bg(theme.accent_subtle).text_color(theme.accent)
+                    })
+                    .child(SharedString::from(label.to_string())),
+                theme,
+            )
+        }))
+}
+
+/// Kleine Markierung (Tag) wie „Neu“ oder ein Dateityp.
+pub fn tag(label: impl Into<SharedString>, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .flex()
+        .items_center()
+        .h(px(20.))
+        .px_2()
+        .rounded_sm()
+        .border_1()
+        .border_color(theme.border_strong)
+        .bg(theme.bg_hover)
+        .text_color(theme.fg_muted)
+        .child(label.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Context, ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window};
+
+    struct Demo {
+        focus: FocusHandle,
+    }
+
+    impl Render for Demo {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    button("b", "Speichern", ButtonKind::Primary, cx).debug_selector(|| "b".into()),
+                )
+                .child(
+                    field("f", &self.focus, cx)
+                        .child("Text")
+                        .debug_selector(|| "f".into()),
+                )
+                .child(switch("s", true, cx).debug_selector(|| "s".into()))
+                .child(segmented("seg", &["Hell", "Dunkel"], 1, cx))
+                .child(tag("Neu", cx))
+        }
+    }
+
+    #[gpui::test]
+    fn controls_render_with_design_system_height(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::theme::ActiveTheme(Theme::dark())));
+        let window = cx.add_window(|_, cx| Demo {
+            focus: cx.focus_handle(),
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        for id in ["b", "f"] {
+            let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(b.size.height, px(CONTROL_H), "{id}");
+        }
+        assert_eq!(vcx.debug_bounds("s").unwrap().size.height, px(20.));
+    }
+}
