@@ -26,8 +26,8 @@ use crate::ui::palette::{
 use crate::views::hotkeys::{HotkeyEvent, HotkeySheet};
 use crate::views::sidebar::{breadcrumb, SidebarEvent, SidebarOptions, SidebarView};
 use crate::views::statusbar::{
-    take_reported, word_count, Notice, NoticeAction, NoticeActionKind, NoticeQueue, StatusBar,
-    StatusBarEvent, SyncState,
+    char_count, take_reported, word_count, Notice, NoticeAction, NoticeActionKind, NoticeQueue,
+    StatusBar, StatusBarEvent, SyncState,
 };
 use crate::views::trash::{TrashEvent, TrashView};
 use gpui::{
@@ -817,7 +817,7 @@ impl Workspace {
     }
 
     fn refresh_status(&mut self, cx: &mut Context<Self>) {
-        let (words, sync) = match &self.editor {
+        let (counts, sync) = match &self.editor {
             Some(editor) => {
                 let note = editor.read(cx).note().read(cx);
                 let sync = if note.conflict().is_some() {
@@ -827,12 +827,14 @@ impl Workspace {
                 } else {
                     self.sync_base
                 };
-                (Some(word_count(&note.buffer().text())), sync)
+                let text = note.buffer().text();
+                (Some((word_count(&text), char_count(&text))), sync)
             }
             None => (None, self.sync_base),
         };
         self.statusbar.update(cx, |bar, cx| {
-            bar.set_words(words, cx);
+            bar.set_words(counts.map(|c| c.0), cx);
+            bar.set_chars(counts.map(|c| c.1), cx);
             bar.set_sync(sync, cx);
         });
     }
@@ -2765,6 +2767,10 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "ctrl-1");
         cx.simulate_input(w.into(), "vier ");
         assert_eq!(bar.read_with(cx, |b, _| b.words()), Some(4));
+        assert!(
+            bar.read_with(cx, |b, _| b.chars()).is_some_and(|c| c >= 15),
+            "Zeichenzahl läuft live mit"
+        );
         assert_eq!(bar.read_with(cx, |b, _| b.sync()), SyncState::Syncing);
         cx.executor().advance_clock(Duration::from_secs(2));
         cx.run_until_parked();

@@ -970,6 +970,16 @@ mod tests {
     }
 
     #[test]
+    fn line_ending_is_detected_and_text_is_normalized_to_it() {
+        assert_eq!(Buffer::new("a\r\nb\n").eol(), "\r\n");
+        assert_eq!(Buffer::new("a\nb\r\n").eol(), "\n");
+        assert_eq!(Buffer::new("keine").eol(), "\n");
+        let crlf = Buffer::new("a\r\nb");
+        assert_eq!(crlf.normalize_eol("x\ny\r\nz\rw"), "x\r\ny\r\nz\r\nw");
+        assert_eq!(Buffer::new("a\nb").normalize_eol("x\r\ny"), "x\ny");
+    }
+
+    #[test]
     fn lines_and_utf16_offsets() {
         let b = Buffer::new("a😀b\r\nc\n");
         assert_eq!(b.line_count(), 3);

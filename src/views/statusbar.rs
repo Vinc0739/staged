@@ -68,6 +68,18 @@ pub fn word_count(text: &str) -> usize {
         .count()
 }
 
+/// Zeichen ohne Zeilenumbrüche.
+pub fn char_count(text: &str) -> usize {
+    text.chars().filter(|c| !matches!(c, '\n' | '\r')).count()
+}
+
+pub fn char_count_label(n: usize) -> String {
+    match n {
+        1 => "1 Zeichen".to_string(),
+        n => format!("{n} Zeichen"),
+    }
+}
+
 pub fn word_count_label(n: usize) -> String {
     match n {
         1 => "1 Wort".to_string(),
@@ -195,6 +207,7 @@ enum Control {
 pub struct StatusBar {
     sync: SyncState,
     words: Option<usize>,
+    chars: Option<usize>,
     notices: Vec<Notice>,
     selected: usize,
     focus: FocusHandle,
@@ -216,6 +229,7 @@ impl StatusBar {
         StatusBar {
             sync: SyncState::Saved,
             words: None,
+            chars: None,
             notices: Vec::new(),
             selected: 0,
             focus: cx.focus_handle(),
@@ -242,6 +256,18 @@ impl StatusBar {
     pub fn set_words(&mut self, words: Option<usize>, cx: &mut Context<Self>) {
         if self.words != words {
             self.words = words;
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn chars(&self) -> Option<usize> {
+        self.chars
+    }
+
+    pub fn set_chars(&mut self, chars: Option<usize>, cx: &mut Context<Self>) {
+        if self.chars != chars {
+            self.chars = chars;
             cx.notify();
         }
     }
@@ -451,7 +477,12 @@ impl Render for StatusBar {
                 )
         });
 
-        let words: SharedString = self.words.map(word_count_label).unwrap_or_default().into();
+        let words: SharedString = match (self.words, self.chars) {
+            (Some(w), Some(c)) => format!("{} · {}", word_count_label(w), char_count_label(c)),
+            (Some(w), None) => word_count_label(w),
+            _ => String::new(),
+        }
+        .into();
         div()
             .id("statusbar")
             .track_focus(&self.focus)
@@ -515,6 +546,9 @@ mod tests {
         assert_eq!(word_count_label(1), "1 Wort");
         assert_eq!(word_count_label(0), "0 Wörter");
         assert_eq!(word_count_label(12), "12 Wörter");
+        assert_eq!(char_count("ab\r\ncd\n"), 4);
+        assert_eq!(char_count_label(1), "1 Zeichen");
+        assert_eq!(char_count_label(0), "0 Zeichen");
     }
 
     fn setup(cx: &mut gpui::TestAppContext) -> gpui::WindowHandle<StatusBar> {
