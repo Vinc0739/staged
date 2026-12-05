@@ -6,7 +6,7 @@
 use super::storage::{
     self, existing_names, existing_stems, is_hidden_path, join_safe, read_dir_entries, read_meta,
     rename_no_clobber, sanitize_file_name, unique_name, with_front_matter, write_atomic,
-    write_meta, DiskKind, FrontMatter, FsChange, OsTrash, Trash, TrashToken,
+    write_meta, DeletedEntry, DiskKind, FrontMatter, FsChange, OsTrash, Trash,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
@@ -94,7 +94,7 @@ impl SortMode {
 pub struct Deleted {
     pub title: String,
     pub kind: NodeKind,
-    token: TrashToken,
+    entry: DeletedEntry,
 }
 
 pub struct NoteTree {
@@ -547,18 +547,24 @@ impl NoteTree {
     /// Legt `id` in den Papierkorb des Betriebssystems (nie hartes Löschen).
     pub fn delete(&mut self, id: EntryId) -> Result<Deleted> {
         let e = self.movable(id)?.clone();
-        let token = self.trash.put(&e.path)?;
+        let entry = self.trash.put(&e.path)?;
         self.rescan(&[])?;
         Ok(Deleted {
             title: e.title,
             kind: e.kind,
-            token,
+            entry,
         })
     }
 
     /// Macht `delete` rückgängig und gibt den wiederhergestellten Eintrag zurück.
     pub fn undo_delete(&mut self, deleted: &Deleted) -> Result<EntryId> {
-        let path = self.trash.restore(&deleted.token)?;
+        self.restore_deleted(&deleted.entry)
+    }
+
+    /// Holt einen Eintrag aus dem Papierkorb; gefunden wird er über
+    /// Ursprungspfad und Löschzeit, nicht über eine flüchtige Kennung.
+    pub fn restore_deleted(&mut self, entry: &DeletedEntry) -> Result<EntryId> {
+        let path = self.trash.restore(entry)?;
         self.rescan(&[])?;
         self.by_path
             .get(&path)

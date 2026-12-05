@@ -103,6 +103,19 @@ impl Theme {
         }
     }
 
+    /// Mischt `base` zu `amount` (0..=1) in Richtung `toward`, im RGB-Raum.
+    pub fn mix(base: Hsla, toward: Hsla, amount: f32) -> Hsla {
+        let (a, b) = (Rgba::from(base), Rgba::from(toward));
+        let t = amount.clamp(0., 1.);
+        Rgba {
+            r: a.r + (b.r - a.r) * t,
+            g: a.g + (b.g - a.g) * t,
+            b: a.b + (b.b - a.b) * t,
+            a: a.a + (b.a - a.a) * t,
+        }
+        .into()
+    }
+
     pub fn from_mode(mode: ThemeMode, system_dark: bool) -> Theme {
         match mode {
             ThemeMode::Light => Theme::light(),

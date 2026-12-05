@@ -788,8 +788,7 @@ impl SidebarView {
                         .map(|e| e.title.clone())
                         .unwrap_or_default()
                 };
-                let item =
-                    PickItem::new(format!("{}{name}", "  ".repeat(*depth))).icon("git-branch");
+                let item = PickItem::new(format!("{}{name}", "  ".repeat(*depth))).icon("folder");
                 if self.tree.is_within(*t, id) {
                     item.disabled().detail("nicht möglich")
                 } else if Some(*t) == parent {
@@ -960,7 +959,7 @@ impl SidebarView {
                     let item = PickItem::new(e.title.clone());
                     match e.kind {
                         NodeKind::Node => item.icon("file-text"),
-                        NodeKind::Tree => item.icon("git-branch").detail("›"),
+                        NodeKind::Tree => item.icon("folder").detail("›"),
                     }
                 })
                 .collect()
@@ -1062,6 +1061,43 @@ pub fn breadcrumb(sidebar: &Entity<SidebarView>, id: EntryId, cx: &App) -> impl 
 
 // ------------------------------------------------------------------- Rendern
 
+/// Symbolname eines Ordners: offen oder zu, nie das Git-Symbol.
+fn folder_icon_name(expanded: bool) -> &'static str {
+    if expanded {
+        "folder-open"
+    } else {
+        "folder"
+    }
+}
+
+/// Anteil der Statusfarbe im Text einer Zeile mit Git-Zustand.
+const GIT_TINT: f32 = 0.7;
+/// Durchmesser des Status-Kreises am Zeilenende.
+const STATUS_DOT: f32 = 6.;
+
+fn git_status_color(mark: GitMark, theme: &Theme) -> gpui::Hsla {
+    match mark {
+        GitMark::Modified => theme.git_modified,
+        GitMark::Added => theme.git_added,
+        GitMark::Deleted => theme.git_deleted,
+    }
+}
+
+/// Textfarbe einer Zeile mit Git-Zustand: 70 % Richtung Statusfarbe.
+fn git_text_color(mark: GitMark, theme: &Theme) -> gpui::Hsla {
+    Theme::mix(theme.fg_default, git_status_color(mark, theme), GIT_TINT)
+}
+
+/// Der Status-Kreis (6 px, volle Statusfarbe). Neben dem Node-Kreis die einzige
+/// runde Form der App.
+fn status_dot(color: gpui::Hsla) -> gpui::Div {
+    div()
+        .size(px(STATUS_DOT))
+        .flex_none()
+        .bg(color)
+        .rounded_full() // status-dot
+}
+
 /// Der Kreis eines Nodes (9 px). Die einzige runde Form der App.
 fn node_circle(filled: bool, theme: &Theme) -> impl IntoElement {
     let accent = theme.accent;
@@ -1141,7 +1177,13 @@ impl SidebarView {
                     theme.fg_muted
                 }))
             }
-            (_, NodeKind::Tree) => glyph.child(icon("git-branch").color(theme.fg_muted)),
+            (_, NodeKind::Tree) => {
+                glyph.child(icon(folder_icon_name(row.expanded)).color(if is_open {
+                    theme.accent
+                } else {
+                    theme.fg_muted
+                }))
+            }
             (_, NodeKind::Node) => glyph.child(node_circle(is_open, &theme)),
         };
         let title: gpui::AnyElement = match editing {
@@ -1169,6 +1211,7 @@ impl SidebarView {
             None => div()
                 .flex_1()
                 .truncate()
+                .when_some(mark, |d, m| d.text_color(git_text_color(m, &theme)))
                 .child(SharedString::from(entry.title.clone()))
                 .into_any_element(),
         };
@@ -1176,20 +1219,24 @@ impl SidebarView {
             .then(|| self.tree.note_count(id));
         let mono = cx.try_global::<Fonts>().map(|f| f.families.mono.clone());
         let letter = mark.map(|m| {
-            let color = match m {
-                GitMark::Modified => theme.git_modified,
-                GitMark::Added => theme.git_added,
-                GitMark::Deleted => theme.git_deleted,
-            };
             let l = div()
                 .flex_none()
                 .w(px(16.))
-                .text_color(color)
-                .child(m.letter());
+                .text_color(git_status_color(m, &theme))
+                .child(m.letter())
+                .debug_selector({
+                    let t = entry.title.clone();
+                    move || format!("git-letter-{t}")
+                });
             match &mono {
                 Some(f) => l.font_family(f.clone()),
                 None => l,
             }
+        });
+        let dot = mark.map(|m| {
+            let t = entry.title.clone();
+            status_dot(git_status_color(m, &theme))
+                .debug_selector(move || format!("status-dot-{t}"))
         });
         let bounds = self.row_bounds.clone();
         let this = cx.entity().downgrade();
@@ -1220,6 +1267,7 @@ impl SidebarView {
                     .child(n.to_string())
             }))
             .children(letter)
+            .children(dot)
             .children((selected && focused && editing.is_none()).then(|| {
                 // Fokusring: 2 px Akzent, 1 px Abstand zum Zeilenrand.
                 div()
@@ -1431,9 +1479,11 @@ impl Render for SidebarView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assets::Assets;
     use crate::notes::storage::FolderTrash;
     use crate::theme::init_fonts;
     use crate::ui::menu::MenuOptions;
+    use gpui::AssetSource;
     use gpui::{TestAppContext, VisualTestContext};
     use std::fs;
 
@@ -1794,5 +1844,62 @@ mod tests {
             1,
             "Leerraum: nur Neu"
         );
+    }
+
+    /// Alles vor dem Testmodul, also der Code, der gerendert wird.
+    fn production_source() -> &'static str {
+        let src = include_str!("sidebar.rs");
+        src.split("#[cfg(test)]").next().unwrap()
+    }
+
+    #[test]
+    fn folder_rows_use_folder_icon_not_git_icon() {
+        assert_eq!(folder_icon_name(false), "folder");
+        assert_eq!(folder_icon_name(true), "folder-open");
+        assert!(
+            !production_source().contains("git-branch"),
+            "Ordner zeigen nie das Git-Symbol"
+        );
+        for n in ["folder", "folder-open"] {
+            let svg = Assets.load(&format!("icons/{n}.svg")).unwrap();
+            assert!(svg.is_some(), "{n}");
+        }
+    }
+
+    #[test]
+    fn git_state_text_is_tinted_70_percent_toward_status_color() {
+        let t = Theme::dark();
+        for (mark, status) in [
+            (GitMark::Modified, t.git_modified),
+            (GitMark::Added, t.git_added),
+            (GitMark::Deleted, t.git_deleted),
+        ] {
+            let got = gpui::Rgba::from(git_text_color(mark, &t));
+            let (a, b) = (gpui::Rgba::from(t.fg_default), gpui::Rgba::from(status));
+            let want = |x: f32, y: f32| x * 0.3 + y * 0.7;
+            assert!((got.r - want(a.r, b.r)).abs() < 0.01, "{mark:?} r");
+            assert!((got.g - want(a.g, b.g)).abs() < 0.01, "{mark:?} g");
+            assert!((got.b - want(a.b, b.b)).abs() < 0.01, "{mark:?} b");
+        }
+    }
+
+    #[gpui::test]
+    fn git_state_row_has_letter_tinted_text_and_status_dot(cx: &mut TestAppContext) {
+        let f = fixture(cx, SidebarOptions::default());
+        let sb = f.sidebar(cx);
+        let marks = HashMap::from([(f.root.join("Zeta.md"), GitMark::Modified)]);
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        sb.update(&mut vcx, |s, cx| s.set_git_marks(marks, cx));
+        vcx.run_until_parked();
+        let dot = vcx.debug_bounds("status-dot-Zeta").expect("Status-Kreis");
+        assert_eq!(dot.size.width, px(6.));
+        assert_eq!(dot.size.height, px(6.));
+        let row = vcx.debug_bounds("row-Zeta").unwrap();
+        // Am Zeilenende: rechts der Buchstabe-Spalte, nicht weiter als der Rand.
+        assert!(dot.right() <= row.right());
+        assert!(row.right() - dot.right() <= px(12.));
+        assert!(vcx.debug_bounds("git-letter-Zeta").is_some());
+        // Zeilen ohne Git-Zustand haben keinen Kreis.
+        assert!(vcx.debug_bounds("status-dot-Alpha").is_none());
     }
 }

@@ -458,29 +458,193 @@ impl Coalescer {
 
 // -------------------------------------------------------------------- Papierkorb
 
-/// Merker für ein in den Papierkorb gelegtes Element.
+/// Ein in den Papierkorb gelegtes Element, so wie der Papierkorb es selbst
+/// beschreibt (Ursprungspfad und Löschzeit aus seinen Metadaten). Das
+/// Wiederfinden stützt sich auf den Ursprungspfad und die Löschzeit, nicht
+/// auf eine flüchtige Kennung; `id` ist nur ein Hinweis für den Gleichstand.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrashToken {
-    pub original: PathBuf,
-    pub id: String,
+pub struct DeletedEntry {
+    pub original_path: PathBuf,
+    /// Löschzeit in Sekunden seit der Unix-Epoche, `-1` wenn unbekannt.
+    pub deleted_at: i64,
+    pub id: Option<std::ffi::OsString>,
+}
+
+/// Ein Eintrag der Papierkorbliste, unabhängig vom Betriebssystem.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashItemInfo {
+    pub id: std::ffi::OsString,
+    pub original_path: PathBuf,
+    pub deleted_at: i64,
+}
+
+/// Vereinheitlicht einen Pfad für den Vergleich: Elternordner kanonisch (wie
+/// es der Papierkorb beim Ablegen selbst macht), unter Windows ohne das
+/// `\\?\`-Präfix, das `canonicalize` liefert und der Papierkorb nicht.
+pub fn normalize_path(p: &Path) -> PathBuf {
+    let canon = match (p.parent(), p.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => parent
+            .canonicalize()
+            .map(|c| c.join(name))
+            .unwrap_or_else(|_| p.to_path_buf()),
+        _ => p.to_path_buf(),
+    };
+    strip_verbatim(canon)
+}
+
+#[cfg(windows)]
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    p
+}
+
+/// Wählt aus der Papierkorbliste das Element zu `entry`: gleicher Ursprungspfad
+/// (normalisiert); bei mehreren die passende Kennung, sonst die Löschzeit, die
+/// der gemerkten am nächsten liegt (bei Gleichstand die jüngste Kennung).
+pub fn pick_item(items: &[TrashItemInfo], entry: &DeletedEntry) -> Option<usize> {
+    let want = normalize_path(&entry.original_path);
+    let same: Vec<usize> = (0..items.len())
+        .filter(|&i| normalize_path(&items[i].original_path) == want)
+        .collect();
+    if let Some(id) = &entry.id {
+        if let Some(&i) = same.iter().find(|&&i| &items[i].id == id) {
+            return Some(i);
+        }
+    }
+    same.into_iter().max_by_key(|&i| {
+        let t = items[i].deleted_at;
+        let dist = if t < 0 || entry.deleted_at < 0 {
+            0
+        } else {
+            (t - entry.deleted_at).abs()
+        };
+        (std::cmp::Reverse(dist), &items[i].id)
+    })
+}
+
+/// Der erste freie Name neben `original`: `Name 2.md`, `Name 3.md`, ...
+pub fn numbered_free_name(original: &Path) -> PathBuf {
+    let parent = original.parent().unwrap_or(Path::new(""));
+    let stem = original.file_stem().and_then(|s| s.to_str()).unwrap_or("x");
+    let ext = original
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    let mut n = 2;
+    loop {
+        let target = parent.join(format!("{stem} {n}{ext}"));
+        if std::fs::symlink_metadata(&target).is_err() {
+            return target;
+        }
+        n += 1;
+    }
 }
 
 /// Papierkorb. Löschen heißt immer hierher verschieben, nie hartes Löschen.
 pub trait Trash {
-    fn put(&self, path: &Path) -> Result<TrashToken>;
-    /// Stellt das Element wieder her und gibt den Pfad zurück.
-    fn restore(&self, token: &TrashToken) -> Result<PathBuf>;
+    fn put(&self, path: &Path) -> Result<DeletedEntry>;
+    /// Stellt das Element wieder her und gibt den Pfad zurück. Ist der alte
+    /// Name inzwischen belegt, entsteht ein nummerierter Name.
+    fn restore(&self, entry: &DeletedEntry) -> Result<PathBuf>;
 }
 
 /// Papierkorb des Betriebssystems.
 pub struct OsTrash;
 
+#[cfg(any(
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
+))]
+mod os {
+    use super::*;
+
+    pub fn list() -> Result<Vec<(trash::TrashItem, TrashItemInfo)>> {
+        let items = trash::os_limited::list().map_err(|e| anyhow!("Papierkorb: {e}"))?;
+        Ok(items
+            .into_iter()
+            .map(|i| {
+                let info = TrashItemInfo {
+                    id: i.id.clone(),
+                    original_path: i.original_path(),
+                    deleted_at: i.time_deleted,
+                };
+                (i, info)
+            })
+            .collect())
+    }
+
+    pub fn restore(item: trash::TrashItem) -> std::result::Result<(), trash::Error> {
+        trash::os_limited::restore_all([item])
+    }
+}
+
 impl Trash for OsTrash {
-    fn put(&self, path: &Path) -> Result<TrashToken> {
+    fn put(&self, path: &Path) -> Result<DeletedEntry> {
+        let original = normalize_path(path);
+        #[cfg(any(
+            target_os = "windows",
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
+        ))]
+        let before: Vec<std::ffi::OsString> = os::list()
+            .map(|l| l.into_iter().map(|(_, i)| i.id).collect())
+            .unwrap_or_default();
         trash::delete(path).map_err(|e| anyhow!("Papierkorb: {e}"))?;
-        Ok(TrashToken {
-            original: path.to_path_buf(),
-            id: path.to_string_lossy().into_owned(),
+        #[cfg(any(
+            target_os = "windows",
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
+        ))]
+        {
+            // Das neue Element ist das, was vorher nicht in der Liste stand;
+            // seine Metadaten (Pfad, Zeit, Kennung) sind die Wahrheit.
+            let fresh: Vec<TrashItemInfo> = os::list()?
+                .into_iter()
+                .map(|(_, i)| i)
+                .filter(|i| !before.contains(&i.id))
+                .collect();
+            let probe = DeletedEntry {
+                original_path: original.clone(),
+                deleted_at: -1,
+                id: None,
+            };
+            if let Some(i) = pick_item(&fresh, &probe) {
+                return Ok(DeletedEntry {
+                    original_path: fresh[i].original_path.clone(),
+                    deleted_at: fresh[i].deleted_at,
+                    id: Some(fresh[i].id.clone()),
+                });
+            }
+        }
+        Ok(DeletedEntry {
+            original_path: original,
+            deleted_at: now_secs(),
+            id: None,
         })
     }
 
@@ -493,15 +657,33 @@ impl Trash for OsTrash {
             not(target_os = "android")
         )
     ))]
-    fn restore(&self, token: &TrashToken) -> Result<PathBuf> {
-        let items = trash::os_limited::list().map_err(|e| anyhow!("Papierkorb: {e}"))?;
-        let item = items
+    fn restore(&self, entry: &DeletedEntry) -> Result<PathBuf> {
+        let listed = os::list()?;
+        let infos: Vec<TrashItemInfo> = listed.iter().map(|(_, i)| i.clone()).collect();
+        let idx = pick_item(&infos, entry).ok_or_else(|| anyhow!("nicht mehr im Papierkorb"))?;
+        let item = listed
             .into_iter()
-            .filter(|i| i.original_path() == token.original)
-            .max_by_key(|i| i.time_deleted)
+            .nth(idx)
+            .map(|(item, _)| item)
             .ok_or_else(|| anyhow!("nicht mehr im Papierkorb"))?;
-        trash::os_limited::restore_all([item]).map_err(|e| anyhow!("Wiederherstellen: {e}"))?;
-        Ok(token.original.clone())
+        let target = item.original_path();
+        if std::fs::symlink_metadata(&target).is_err() {
+            os::restore(item).map_err(|e| anyhow!("Wiederherstellen: {e}"))?;
+            return Ok(target);
+        }
+        // Der alte Name ist belegt: den Bewohner kurz beiseite legen, das
+        // Element zurückholen, es auf den nummerierten Namen setzen und den
+        // Bewohner zurückstellen. Nichts wird überschrieben.
+        let free = numbered_free_name(&target);
+        let parent = target.parent().ok_or_else(|| anyhow!("kein Ordner"))?;
+        let aside = parent.join(format!(".staged-restore-{}", unique_suffix()));
+        std::fs::rename(&target, &aside)?;
+        let result = os::restore(item).map_err(|e| anyhow!("Wiederherstellen: {e}"));
+        let moved = result.and_then(|()| std::fs::rename(&target, &free).map_err(Into::into));
+        let back = std::fs::rename(&aside, &target);
+        moved?;
+        back?;
+        Ok(free)
     }
 
     #[cfg(not(any(
@@ -513,9 +695,23 @@ impl Trash for OsTrash {
             not(target_os = "android")
         )
     )))]
-    fn restore(&self, _token: &TrashToken) -> Result<PathBuf> {
+    fn restore(&self, _entry: &DeletedEntry) -> Result<PathBuf> {
         bail!("Bitte im Papierkorb des Systems wiederherstellen")
     }
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(-1)
+}
+
+fn unique_suffix() -> u128 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
 }
 
 /// Papierkorb in einem eigenen Ordner, für Tests und Umgebungen ohne
@@ -530,46 +726,30 @@ pub struct FolderTrash {
 }
 
 impl Trash for FolderTrash {
-    fn put(&self, path: &Path) -> Result<TrashToken> {
+    fn put(&self, path: &Path) -> Result<DeletedEntry> {
         std::fs::create_dir_all(&self.dir)?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| anyhow!("kein Name"))?;
-        let stamp = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let id = format!("{stamp}-{name}");
+        let id = format!("{}-{name}", unique_suffix());
         std::fs::rename(path, self.dir.join(&id))?;
-        Ok(TrashToken {
-            original: path.to_path_buf(),
-            id,
+        Ok(DeletedEntry {
+            original_path: path.to_path_buf(),
+            deleted_at: now_secs(),
+            id: Some(id.into()),
         })
     }
 
-    fn restore(&self, token: &TrashToken) -> Result<PathBuf> {
-        let from = self.dir.join(&token.id);
-        let parent = token
-            .original
-            .parent()
-            .ok_or_else(|| anyhow!("kein Ordner"))?;
-        let mut target = token.original.clone();
-        let mut n = 2;
-        while std::fs::symlink_metadata(&target).is_ok() {
-            let stem = token
-                .original
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("x");
-            let ext = token
-                .original
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|e| format!(".{e}"))
-                .unwrap_or_default();
-            target = parent.join(format!("{stem} {n}{ext}"));
-            n += 1;
+    fn restore(&self, entry: &DeletedEntry) -> Result<PathBuf> {
+        let id = entry
+            .id
+            .as_ref()
+            .ok_or_else(|| anyhow!("nicht mehr im Papierkorb"))?;
+        let from = self.dir.join(id);
+        let mut target = entry.original_path.clone();
+        if std::fs::symlink_metadata(&target).is_ok() {
+            target = numbered_free_name(&entry.original_path);
         }
         std::fs::rename(&from, &target)?;
         Ok(target)
@@ -851,6 +1031,53 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["Ordner", "gut.md"]);
+    }
+
+    fn info(id: &str, path: &str, at: i64) -> TrashItemInfo {
+        TrashItemInfo {
+            id: id.into(),
+            original_path: PathBuf::from(path),
+            deleted_at: at,
+        }
+    }
+
+    #[test]
+    fn pick_item_prefers_matching_id_then_closest_time() {
+        let items = [
+            info("a", "/n/Notiz.md", 100),
+            info("b", "/n/Notiz.md", 200),
+            info("c", "/n/Anders.md", 150),
+        ];
+        let mut e = DeletedEntry {
+            original_path: "/n/Notiz.md".into(),
+            deleted_at: 100,
+            id: Some("zzz".into()),
+        };
+        // Kennung veraltet: die Löschzeit entscheidet, nicht "die jüngste".
+        assert_eq!(pick_item(&items, &e), Some(0));
+        e.deleted_at = 199;
+        assert_eq!(pick_item(&items, &e), Some(1));
+        e.id = Some("a".into());
+        assert_eq!(pick_item(&items, &e), Some(0));
+        e.original_path = "/n/Fehlt.md".into();
+        assert_eq!(pick_item(&items, &e), None);
+    }
+
+    #[test]
+    fn pick_item_matches_through_symlinked_parent() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("real")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(d.path().join("real"), d.path().join("link")).unwrap();
+            let items = [info("a", d.path().join("real/N.md").to_str().unwrap(), 5)];
+            let e = DeletedEntry {
+                original_path: d.path().join("link/N.md"),
+                deleted_at: 5,
+                id: None,
+            };
+            assert_eq!(pick_item(&items, &e), Some(0));
+        }
     }
 
     #[test]

@@ -185,12 +185,16 @@ mod tests {
         }
     }
 
-    /// Design-System: keine Eckenradien. Einzige Ausnahme ist der 9-px-Kreis
-    /// eines Nodes im Baum (`radius-none` gilt überall sonst): genau eine Zeile in
-    /// `views/sidebar.rs`, die mit `// node-circle` markiert ist.
+    /// Design-System: keine Eckenradien. Ausnahmen sind der 9-px-Kreis eines
+    /// Nodes im Baum und der 6-px-Status-Kreis einer Git-Zeile (`radius-none`
+    /// gilt überall sonst): je genau eine Zeile in `views/sidebar.rs`, markiert
+    /// mit `// node-circle` bzw. `// status-dot`.
     #[test]
     fn corners_stay_square_in_all_sources() {
-        const ALLOWED: &[(&str, &str)] = &[("views/sidebar.rs", "// node-circle")];
+        const ALLOWED: &[(&str, &str)] = &[
+            ("views/sidebar.rs", "// node-circle"),
+            ("views/sidebar.rs", "// status-dot"),
+        ];
         // Alles, was Ecken rundet: Tailwind-artige Helfer und die Rohfelder.
         let needles = [
             concat!("rounded", "_"),
@@ -225,7 +229,10 @@ mod tests {
             }
         }
         assert!(hits.is_empty(), "Eckenradius verboten: {hits:?}");
-        assert_eq!(allowed_uses, 1, "genau ein Kreis (Node) darf rund sein");
+        assert_eq!(
+            allowed_uses, 2,
+            "genau zwei Kreise dürfen rund sein: Node und Git-Status"
+        );
     }
 
     #[gpui::test]
