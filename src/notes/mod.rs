@@ -3,4 +3,5 @@
 
 pub mod outline;
 pub mod storage;
+pub mod trash;
 pub mod tree;

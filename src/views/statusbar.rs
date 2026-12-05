@@ -84,6 +84,8 @@ pub enum NoticeActionKind {
     RetrySave(PathBuf),
     /// Notiz noch einmal öffnen.
     RetryOpen(PathBuf),
+    /// Den Papierkorb öffnen.
+    ShowTrash,
     /// Den Notizordner noch einmal laden.
     RetryRoot(PathBuf),
     /// Datei oder Ordner im Dateimanager zeigen.

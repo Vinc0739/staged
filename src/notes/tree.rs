@@ -8,6 +8,7 @@ use super::storage::{
     rename_no_clobber, sanitize_file_name, unique_name, with_front_matter, write_atomic,
     write_meta, DeletedEntry, DiskKind, FrontMatter, FsChange, OsTrash, Trash,
 };
+use super::trash::InternalTrash;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -129,7 +130,7 @@ impl NoteTree {
             bail!("{} ist kein Ordner", root.display());
         }
         let mut tree = NoteTree {
-            root,
+            root: root.clone(),
             root_id: EntryId(0),
             entries: HashMap::new(),
             parents: HashMap::new(),
@@ -137,7 +138,7 @@ impl NoteTree {
             modified: HashMap::new(),
             next_id: 1,
             sort: SortMode::Name,
-            trash: Box::new(OsTrash),
+            trash: Box::new(InternalTrash::new(root.clone())),
             #[cfg(test)]
             rescans: 0,
         };
@@ -171,6 +172,22 @@ impl NoteTree {
             reason = "nur Tests und Umgebungen ohne Systempapierkorb ersetzen ihn"
         )
     )]
+    /// Wählt den Papierkorb: der interne im Notizordner (Standard) oder der
+    /// des Betriebssystems (`files.delete_mode`).
+    pub fn set_system_trash(&mut self, system: bool) {
+        self.trash = if system {
+            Box::new(OsTrash)
+        } else {
+            Box::new(InternalTrash::new(self.root.clone()))
+        };
+    }
+
+    /// Liest den Baum von der Platte neu ein (nach Änderungen am Papierkorb).
+    pub fn refresh(&mut self) -> Result<bool> {
+        self.rescan(&[])
+    }
+
+    #[cfg(test)]
     pub fn with_trash(mut self, trash: Box<dyn Trash>) -> Self {
         self.trash = trash;
         self

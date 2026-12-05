@@ -4,13 +4,15 @@
 
 use crate::action_table::ACTIONS;
 use crate::actions::{
-    FocusEditor, FocusNextRegion, FocusPrevRegion, FocusSidebar, GoBack, GoForward, NewNote,
-    NewTree, OpenPalette, OpenSettings, QuickOpen, ShowHotkeys, SyncNow, ToggleSidebar,
+    EmptyTrash, FocusEditor, FocusNextRegion, FocusPrevRegion, FocusSidebar, GoBack, GoForward,
+    NewNote, NewTree, OpenPalette, OpenSettings, QuickOpen, RestoreFromTrash, ShowHotkeys,
+    ShowTrash, SyncNow, ToggleSidebar,
 };
 use crate::editor::buffer::Selection;
 use crate::editor::view::{
     editor_bindings, notes_moved, notify_disk_changed, EditorOptions, EditorView, NoteBuffer,
 };
+use crate::notes::trash::InternalTrash;
 use crate::notes::tree::{EntryId, NodeKind};
 use crate::settings::repo_sync::{watch, Watcher};
 use crate::settings::{SettingsNotice, SettingsStore, Source};
@@ -27,6 +29,7 @@ use crate::views::statusbar::{
     take_reported, word_count, Notice, NoticeAction, NoticeActionKind, NoticeQueue, StatusBar,
     StatusBarEvent, SyncState,
 };
+use crate::views::trash::{TrashEvent, TrashView};
 use gpui::{
     div, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight,
     Global, MouseButton, MouseMoveEvent, MouseUpEvent, Subscription, Task, Window, WindowBounds,
@@ -414,6 +417,7 @@ pub struct Workspace {
     settings_request: Option<Option<String>>,
     hotkeys: Option<Entity<HotkeySheet>>,
     palette: Option<Entity<Palette>>,
+    trash_view: Option<Entity<TrashView>>,
     shown_conflicts: std::collections::HashSet<String>,
     watching_settings: bool,
     window_save: Option<Task<()>>,
@@ -492,6 +496,7 @@ impl Workspace {
             settings_request: None,
             hotkeys: None,
             palette: None,
+            trash_view: None,
             shown_conflicts: Default::default(),
             watching_settings: false,
             window_save: None,
@@ -547,6 +552,7 @@ impl Workspace {
                 self.history = NavHistory::default();
                 self.refresh_status(cx);
                 self.attach_sidebar(sidebar, window, cx);
+                self.purge_old_trash(cx);
             }
             Err(err) => self.say(
                 Notice::new(
@@ -896,6 +902,7 @@ impl Workspace {
                     );
                 }
             }
+            NoticeActionKind::ShowTrash => self.open_trash(false, window, cx),
             NoticeActionKind::RetryRoot(root) => self.open_root(root, window, cx),
             NoticeActionKind::RevealPath(path) => cx.reveal_path(path),
             NoticeActionKind::OpenSetting(key) => self.open_settings_at(key.clone(), cx),
@@ -1310,6 +1317,123 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Löscht Einträge des internen Papierkorbs, die älter als
+    /// `files.trash_retention_days` sind (0 = nie); eine offene Notiz bleibt.
+    fn purge_old_trash(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let days = cx
+            .try_global::<AppSettings>()
+            .map_or(30, |s| s.0.get_i64("files.trash_retention_days").max(0))
+            as u32;
+        let protect: Vec<PathBuf> = self
+            .editor
+            .iter()
+            .map(|e| e.read(cx).note().read(cx).path().to_path_buf())
+            .collect();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        if let Err(e) = InternalTrash::new(root).purge_expired(days, now, &protect) {
+            self.say(
+                Notice::new(
+                    format!("Der Papierkorb konnte nicht aufgeräumt werden ({e:#})."),
+                    vec![NoticeAction::new(
+                        "Papierkorb öffnen",
+                        NoticeActionKind::ShowTrash,
+                    )],
+                ),
+                cx,
+            );
+        }
+    }
+
+    /// Zeigt den Papierkorb; mit `ask_empty` steht „Papierkorb leeren“ zur
+    /// Bestätigung bereit.
+    fn open_trash(&mut self, ask_empty: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            self.say(
+                Notice::info("Es ist kein Notizordner geöffnet.", vec![]),
+                cx,
+            );
+            return;
+        };
+        let restore = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        let view = TrashView::open(&self.overlay, root, ask_empty, restore, window, cx);
+        cx.subscribe_in(&view, window, |this, _, ev: &TrashEvent, _, cx| {
+            this.refresh_tree(cx);
+            match ev {
+                TrashEvent::Restored { title, path } => this.say(
+                    Notice::info(
+                        format!("„{title}“ wurde wiederhergestellt."),
+                        vec![NoticeAction::new(
+                            "Öffnen",
+                            NoticeActionKind::RetryOpen(path.clone()),
+                        )],
+                    ),
+                    cx,
+                ),
+                TrashEvent::Changed => {}
+                TrashEvent::Failed(text) => this.say(
+                    Notice::new(
+                        text.clone(),
+                        vec![NoticeAction::new(
+                            "Papierkorb öffnen",
+                            NoticeActionKind::ShowTrash,
+                        )],
+                    ),
+                    cx,
+                ),
+            }
+        })
+        .detach();
+        self.trash_view = Some(view);
+    }
+
+    fn refresh_tree(&mut self, cx: &mut Context<Self>) {
+        if let Some(sb) = self.sidebar.clone() {
+            sb.update(cx, |sb, cx| sb.refresh(cx));
+        }
+    }
+
+    /// Holt den zuletzt gelöschten Eintrag zurück (ohne die Ansicht zu öffnen).
+    fn restore_last_trashed(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let trash = InternalTrash::new(root);
+        let Some(last) = trash.list().into_iter().next() else {
+            self.say(Notice::info("Der Papierkorb ist leer.", vec![]), cx);
+            return;
+        };
+        match trash.restore_item(&last.dir_name) {
+            Ok(path) => {
+                self.refresh_tree(cx);
+                self.say(
+                    Notice::info(
+                        format!("„{}“ wurde wiederhergestellt.", last.meta.title),
+                        vec![NoticeAction::new(
+                            "Öffnen",
+                            NoticeActionKind::RetryOpen(path),
+                        )],
+                    ),
+                    cx,
+                );
+            }
+            Err(e) => self.say(
+                Notice::new(
+                    format!("Wiederherstellen nicht möglich ({e:#})."),
+                    vec![NoticeAction::new(
+                        "Papierkorb öffnen",
+                        NoticeActionKind::ShowTrash,
+                    )],
+                ),
+                cx,
+            ),
+        }
+    }
+
     /// „Jetzt sichern“: schreibt die offene Notiz sofort. Das Sichern ins
     /// Repository kommt mit Task 13.
     fn sync_now(&mut self, cx: &mut Context<Self>) {
@@ -1423,6 +1547,15 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go_history(true, cx)))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_history(false, cx)))
             .on_action(cx.listener(|this, _: &SyncNow, _, cx| this.sync_now(cx)))
+            .on_action(
+                cx.listener(|this, _: &ShowTrash, window, cx| this.open_trash(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &EmptyTrash, window, cx| this.open_trash(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &RestoreFromTrash, _, cx| this.restore_last_trashed(cx)),
+            )
             .on_action(cx.listener(|this, _: &NewNote, window, cx| {
                 this.new_entry(NodeKind::Node, window, cx)
             }))
@@ -1948,6 +2081,14 @@ mod tests {
         ("ImportDocument", "Dokumente kommen mit Task 16"),
         ("ToggleChanges", "Änderungsansicht kommt mit Task 13"),
         (
+            "RestoreFromTrash",
+            "per Befehlspalette (Strg K); Test trash_actions_are_reachable_from_the_palette",
+        ),
+        (
+            "EmptyTrash",
+            "per Befehlspalette (Strg K); Test trash_actions_are_reachable_from_the_palette",
+        ),
+        (
             "ShowContextMenu",
             "gehört der fokussierten Zeile; Tests in sidebar.rs",
         ),
@@ -2027,7 +2168,7 @@ mod tests {
                         "sofort geschrieben, ohne Wartezeit"
                     );
                 }
-                "OpenPalette" | "ShowHotkeys" | "QuickOpen" => {
+                "OpenPalette" | "ShowHotkeys" | "QuickOpen" | "ShowTrash" => {
                     press(cx, id);
                     assert_eq!(overlays(cx), 1, "{id}");
                     cx.simulate_keystrokes(w.into(), "escape");
@@ -2063,7 +2204,7 @@ mod tests {
             }
             covered.push(id);
         }
-        assert!(covered.len() >= 14, "{covered:?}");
+        assert!(covered.len() >= 15, "{covered:?}");
         for (id, why) in NOT_IN_WORKSPACE {
             assert!(!why.is_empty());
             assert!(crate::action_table::find(id).is_some(), "{id}");
@@ -2284,6 +2425,124 @@ mod tests {
             .read_with(cx, |s, _| s.history().current().unwrap().cursor)
             .unwrap();
         assert_eq!(cursor, 10, "der Verlaufseintrag behält seinen Cursor");
+    }
+
+    fn trash_fixture(
+        cx: &mut TestAppContext,
+        retention: Option<i64>,
+    ) -> (tempfile::TempDir, PathBuf, tempfile::TempDir) {
+        init(cx);
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        std::fs::write(root.join("Eins.md"), "Hallo").unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let ret = retention.map_or(String::new(), |r| {
+            format!("[files]\ntrash_retention_days = {r}\n")
+        });
+        settings_store(
+            cfg.path(),
+            &format!("[tree]\nconfirm_delete = false\n{ret}"),
+        );
+        install_settings(cx, cfg.path());
+        (d, root, cfg)
+    }
+
+    #[gpui::test]
+    fn delete_uses_the_internal_trash_and_ctrl_z_undoes_it(cx: &mut TestAppContext) {
+        let (_d, root, _cfg) = trash_fixture(cx, None);
+        let w = open_window(cx, &root);
+        open_note(cx, w, "Eins");
+        cx.simulate_keystrokes(w.into(), "ctrl-0 delete");
+        assert!(!root.join("Eins.md").exists());
+        assert_eq!(
+            InternalTrash::new(root.clone()).list().len(),
+            1,
+            "liegt im internen Papierkorb"
+        );
+        let sb = sidebar_of(cx, w);
+        assert!(sb.read_with(cx, |s, _| s.tree().children(s.tree().root_id()).is_empty()));
+        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        assert_eq!(
+            std::fs::read_to_string(root.join("Eins.md")).unwrap(),
+            "Hallo"
+        );
+        assert!(InternalTrash::new(root.clone()).list().is_empty());
+    }
+
+    #[gpui::test]
+    fn trash_actions_are_reachable_from_the_palette(cx: &mut TestAppContext) {
+        let (_d, root, _cfg) = trash_fixture(cx, None);
+        let w = open_window(cx, &root);
+        open_note(cx, w, "Eins");
+        cx.simulate_keystrokes(w.into(), "ctrl-0 delete");
+        let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
+        // Zuletzt Gelöschtes wiederherstellen.
+        cx.simulate_keystrokes(w.into(), "ctrl-k z u l e t z t enter");
+        assert!(root.join("Eins.md").exists(), "wiederhergestellt");
+        let sb = sidebar_of(cx, w);
+        assert_eq!(
+            sb.read_with(cx, |s, _| s.tree().children(s.tree().root_id()).len()),
+            1
+        );
+        // Papierkorb leeren: Rückfrage, erst Eingabe löscht endgültig.
+        cx.simulate_keystrokes(w.into(), "ctrl-0 delete");
+        cx.simulate_keystrokes(w.into(), "ctrl-k l e e r e n enter");
+        let view = w
+            .read_with(cx, |s, _| s.trash_view.clone().unwrap())
+            .unwrap();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.confirm().cloned()),
+            Some(crate::views::trash::Confirm::All)
+        );
+        assert_eq!(InternalTrash::new(root.clone()).list().len(), 1, "noch da");
+        cx.simulate_keystrokes(w.into(), "enter");
+        assert!(InternalTrash::new(root.clone()).list().is_empty());
+        cx.simulate_keystrokes(w.into(), "escape");
+        assert_eq!(overlay.read_with(cx, |o, _| o.len()), 0);
+    }
+
+    fn age_all(root: &Path, days: i64) {
+        let t = InternalTrash::new(root.to_path_buf());
+        for l in t.list() {
+            let mut m = l.meta.clone();
+            m.deleted_at -= days * 86_400;
+            std::fs::write(
+                t.dir().join(&l.dir_name).join("meta.toml"),
+                toml::to_string(&m).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn startup_purges_old_trash_by_retention_setting(cx: &mut TestAppContext) {
+        let (_d, root, _cfg) = trash_fixture(cx, None);
+        let t = InternalTrash::new(root.clone());
+        crate::notes::storage::Trash::put(&t, &root.join("Eins.md")).unwrap();
+        age_all(&root, 40);
+        let _w = open_window(cx, &root);
+        assert!(t.list().is_empty(), "älter als 30 Tage: weg");
+    }
+
+    #[gpui::test]
+    fn retention_zero_keeps_the_trash_forever(cx: &mut TestAppContext) {
+        let (_d, root, _cfg) = trash_fixture(cx, Some(0));
+        let t = InternalTrash::new(root.clone());
+        crate::notes::storage::Trash::put(&t, &root.join("Eins.md")).unwrap();
+        age_all(&root, 4000);
+        let _w = open_window(cx, &root);
+        assert_eq!(t.list().len(), 1);
+    }
+
+    #[test]
+    fn delete_mode_setting_selects_the_system_trash() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s.toml");
+        let (mut store, _) = SettingsStore::load(path, None);
+        assert!(!SidebarOptions::from_settings(&store).system_trash);
+        store.set("files.delete_mode", "system".into()).unwrap();
+        assert!(SidebarOptions::from_settings(&store).system_trash);
+        assert_eq!(store.get_i64("files.trash_retention_days"), 30);
     }
 
     #[gpui::test]

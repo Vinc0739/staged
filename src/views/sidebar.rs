@@ -4,7 +4,7 @@
 
 use crate::actions::{
     Delete, Duplicate, FocusSidebar, MoveDown, MoveEntry, MoveUp, NewNote, NewTree, PickIcon,
-    Rename, RevealInFiles, ShowContextMenu, ShowProperties,
+    Rename, RevealInFiles, ShowContextMenu, ShowProperties, ShowTrash,
 };
 use crate::icons::{icon, ICON_MD, ICON_SM};
 use crate::notes::outline::{mark_for, Effect, GitMark, LineEdit, Nav, Outline, Row};
@@ -70,6 +70,8 @@ pub struct SidebarOptions {
     pub show_counts: bool,
     pub confirm_delete: bool,
     pub sort: SortMode,
+    /// Papierkorb des Betriebssystems statt des internen (`files.delete_mode`).
+    pub system_trash: bool,
 }
 
 impl Default for SidebarOptions {
@@ -78,6 +80,7 @@ impl Default for SidebarOptions {
             show_counts: true,
             confirm_delete: true,
             sort: SortMode::Name,
+            system_trash: false,
         }
     }
 }
@@ -92,6 +95,7 @@ impl SidebarOptions {
             show_counts: store.get_bool("tree.show_counts"),
             confirm_delete: store.get_bool("tree.confirm_delete"),
             sort: SortMode::from_setting(store.get_str("tree.sort")),
+            system_trash: store.get_str("files.delete_mode") == "system",
         }
     }
 }
@@ -188,8 +192,9 @@ fn menu_items(
         icon: Some("plus"),
         items: new_items,
     };
+    let trash = action("ShowTrash", "Papierkorb", "trash");
     if target == tree.root_id() {
-        return vec![new];
+        return vec![new, MenuItem::Separator, trash];
     }
     let siblings = tree.siblings(target);
     let pos = siblings.iter().position(|s| *s == target).unwrap_or(0);
@@ -224,6 +229,7 @@ fn menu_items(
         action("ShowProperties", "Eigenschaften", "list-bullets"),
         MenuItem::Separator,
         action("Delete", "Löschen", "trash"),
+        trash,
     ]
 }
 
@@ -264,6 +270,7 @@ impl SidebarView {
     ) -> anyhow::Result<Entity<Self>> {
         let mut tree = NoteTree::load(root)?;
         tree.set_sort(options.sort)?;
+        tree.set_system_trash(options.system_trash);
         Ok(cx.new(|cx| {
             let mut view = Self::from_tree(tree, options, overlay, cx);
             view.start_watching(cx);
@@ -356,12 +363,22 @@ impl SidebarView {
         dead_code,
         reason = "die Einstellungs-UI schaltet Optionen erst später live um"
     )]
+    /// Liest den Baum neu ein (nach Änderungen am Papierkorb).
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = self.tree.refresh() {
+            self.fail(format!("Ordner nicht lesbar: {e}"), None, cx);
+        }
+        self.outline.prune(&self.tree);
+        cx.notify();
+    }
+
     pub fn set_options(&mut self, options: SidebarOptions, cx: &mut Context<Self>) {
         if options.sort != self.options.sort {
             if let Err(e) = self.tree.set_sort(options.sort) {
                 self.fail(format!("Sortieren nicht möglich: {e}"), None, cx);
             }
         }
+        self.tree.set_system_trash(options.system_trash);
         self.options = options;
         cx.notify();
     }
@@ -1463,7 +1480,29 @@ impl Render for SidebarView {
                     .border_color(theme.border_default)
                     .child(div().flex_1().text_color(theme.fg_muted).child("Notizen"))
                     .child(new_note)
-                    .child(new_tree),
+                    .child(new_tree)
+                    .child(
+                        div()
+                            .id("show-trash")
+                            .tab_stop(true)
+                            .h(px(ROW_H))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover({
+                                let hover = theme.bg_hover;
+                                move |s| s.bg(hover)
+                            })
+                            .focus_visible({
+                                let accent = theme.accent;
+                                move |s| s.border_2().border_color(accent)
+                            })
+                            .child(icon("trash").color(theme.fg_muted))
+                            .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
+                                window.dispatch_action(Box::new(ShowTrash), cx)
+                            })),
+                    ),
             )
             .child(
                 div()
@@ -1846,7 +1885,8 @@ mod tests {
                 "Duplizieren",
                 "Im Dateimanager zeigen",
                 "Eigenschaften",
-                "Löschen"
+                "Löschen",
+                "Papierkorb"
             ]
         );
         let MenuItem::Submenu { items: mv, .. } = &items[4] else {
@@ -1856,8 +1896,8 @@ mod tests {
         assert!(matches!(&mv[1], MenuItem::Action { disabled: None, .. }));
         assert_eq!(
             menu_items(&t, t.root_id(), &|_| None, false).len(),
-            1,
-            "Leerraum: nur Neu"
+            3,
+            "Leerraum: Neu, Trenner, Papierkorb"
         );
     }
 

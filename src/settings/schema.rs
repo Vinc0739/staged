@@ -118,6 +118,7 @@ const TREE_SORT: &[(&str, &str)] = &[
     ("modified", "Geändert"),
     ("manual", "Manuell"),
 ];
+const DELETE_MODE: &[(&str, &str)] = &[("internal", "Intern"), ("system", "System")];
 const GIT_MODE: &[(&str, &str)] = &[("auto", "Automatisch"), ("manual", "Manuell")];
 const GIT_CONFLICT: &[(&str, &str)] = &[
     ("keep_both", "Beide behalten"),
@@ -208,6 +209,8 @@ fn build_registry() -> Vec<SettingDef> {
         def("tree.sort", BAU, "Sortierung", "Reihenfolge der Einträge im Baum.", Choice(TREE_SORT), s("name"), Syncable, &["sortieren", "sort", "reihenfolge"]),
         def("tree.show_counts", BAU, "Anzahl anzeigen", "Zahl der enthaltenen Notizen bei Ordnern zeigen.", Bool, Value::Boolean(true), Syncable, &["zähler", "count", "anzahl"]),
         def("files.root", BAU, "Notizordner", "Ordner auf diesem Gerät, in dem die Notizen liegen.", Path, s(""), DeviceOnly, &["ordner", "pfad", "path", "root", "verzeichnis"]),
+        def("files.delete_mode", BAU, "Löschen", "Intern: gelöschte Einträge liegen im Papierkorb von Staged im Notizordner (unter .staged/trash), gleich auf allen Systemen. System: der Papierkorb des Betriebssystems.", Choice(DELETE_MODE), s("internal"), DeviceOnly, &["papierkorb", "trash", "löschen", "delete"]),
+        def("files.trash_retention_days", BAU, "Papierkorb behalten", "Tage, nach denen Einträge im internen Papierkorb endgültig gelöscht werden. 0 behält sie für immer.", Int { min: 0, max: 3650 }, Value::Integer(30), DeviceOnly, &["papierkorb", "trash", "aufbewahren", "tage", "leeren"]),
         def("tree.confirm_delete", BAU, "Vor dem Löschen nachfragen", "Löschen von Notizen bestätigen lassen.", Bool, Value::Boolean(true), Syncable, &["löschen", "delete", "bestätigen"]),
         // Git und Sichern
         def("git.mode", GIT, "Sicherungsmodus", "Änderungen automatisch oder von Hand sichern.", Choice(GIT_MODE), s("auto"), Syncable, &["git", "sync", "sichern", "automatisch"]),

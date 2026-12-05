@@ -109,6 +109,12 @@ Staged liest die Notizen aus dem Ordner der Einstellung `files.root`. Ist sie le
 - [ ] Canvas- und Draw-Seiten
 - [ ] Erste Releases für macOS, Linux und Windows
 
+## Papierkorb
+
+Gelöschte Notizen und Ordner liegen im Papierkorb von Staged unter `<Notizordner>/.staged/trash/<Zeit>-<Name>/` (mit einer kleinen `meta.toml`: ursprünglicher Pfad, Löschzeit, Art, Titel, Icon). Das ist ein einfaches Verschieben auf demselben Datenträger und funktioniert auf Linux, macOS und Windows gleich. Wiederherstellen legt den Eintrag an den alten Ort zurück (fehlende Ordner werden neu angelegt, ein belegter Name bekommt eine Nummer, nichts wird überschrieben). Die Ansicht „Papierkorb“ öffnest du mit `Strg Umschalt T`, über die Seitenleiste oder die Befehlspalette; endgültiges Löschen fragt immer nach. Die Einstellung `files.trash_retention_days` (Standard 30, `0` = nie) räumt beim Start auf, `files.delete_mode` wählt zwischen „Intern“ und dem Papierkorb des Betriebssystems („System“).
+
+`.staged/trash/` ist versteckt (nicht im Baum) und gehört in die Ignorierliste der Git-Sicherung (`notes::trash::REPO_IGNORE`); `.staged/settings.toml` bleibt davon unberührt.
+
 ## Design System
 
 Komponenten, Beispielseiten, Tokens und Richtlinien findest du im [Staged Design System](https://claude.ai/artifact/CZdWdpncJh15k2ofdrqa5C).
