@@ -47,6 +47,18 @@ const VIEW: &str = "Ansicht";
 const DOC: &str = "Dokument";
 const GIT: &str = "Sichern";
 const MENU: &str = "Menü";
+const EDIT: &str = "Bearbeiten";
+
+/// Tasten je Betriebssystem (`ctrl` heißt auf dem Mac Cmd).
+macro_rules! per_os {
+    ($mac:expr, $other:expr) => {
+        if cfg!(target_os = "macos") {
+            $mac
+        } else {
+            $other
+        }
+    };
+}
 
 action_table! {
     ("OpenPalette", "Befehlspalette öffnen", NAV, &["ctrl-k"], None, true, &["befehle", "palette", "suche"]),
@@ -69,8 +81,8 @@ action_table! {
     ("FocusSidebar", "Seitenleiste fokussieren", NAV, &["ctrl-0"], None, true, &["fokus", "baum", "sidebar"]),
     ("FocusEditor", "Editor fokussieren", NAV, &["ctrl-1"], None, true, &["fokus", "text", "schreiben"]),
     ("ShowContextMenu", "Kontextmenü öffnen", NAV, &["shift-f10"], None, true, &["menü", "rechtsklick", "kontext"]),
-    ("GoBack", "Zurück", NAV, &["alt-left"], None, true, &["verlauf", "zurück", "back"]),
-    ("GoForward", "Vor", NAV, &["alt-right"], None, true, &["verlauf", "vor", "forward"]),
+    ("GoBack", "Zurück", NAV, per_os!(&["ctrl-["], &["alt-left"]), None, true, &["verlauf", "zurück", "back"]),
+    ("GoForward", "Vor", NAV, per_os!(&["ctrl-]"], &["alt-right"]), None, true, &["verlauf", "vor", "forward"]),
     ("SyncNow", "Jetzt sichern", GIT, &["ctrl-shift-s"], None, true, &["git", "sync", "speichern", "hochladen"]),
     ("ToggleChanges", "Änderungen ein- oder ausblenden", GIT, &[], None, true, &["git", "diff", "änderungen"]),
     ("Rename", "Umbenennen", NOTE, &["f2"], Some("Tree"), true, &["namen", "ändern", "rename"]),
@@ -82,6 +94,32 @@ action_table! {
     ("PickIcon", "Icon wählen…", NOTE, &[], Some("Tree"), true, &["symbol", "emoji", "icon"]),
     ("RevealInFiles", "Im Dateimanager zeigen", NOTE, &[], Some("Tree"), true, &["finder", "explorer", "ordner öffnen"]),
     ("ShowProperties", "Eigenschaften", NOTE, &[], Some("Tree"), true, &["info", "pfad", "details"]),
+    ("editor::Undo", "Rückgängig", EDIT, &["ctrl-z"], Some("Editor"), true, &["undo","zurück","widerrufen"]),
+    ("editor::Redo", "Wiederholen", EDIT, per_os!(&["ctrl-shift-z"], &["ctrl-y"]), Some("Editor"), true, &["redo","wiederherstellen"]),
+    ("editor::Cut", "Ausschneiden", EDIT, &["ctrl-x"], Some("Editor"), true, &["cut","kopieren","verschieben"]),
+    ("editor::Copy", "Kopieren", EDIT, &["ctrl-c"], Some("Editor"), true, &["copy","zwischenablage"]),
+    ("editor::Paste", "Einfügen", EDIT, &["ctrl-v"], Some("Editor"), true, &["paste","zwischenablage"]),
+    ("editor::SelectAll", "Alles auswählen", EDIT, &["ctrl-a"], Some("Editor"), true, &["markieren","alles"]),
+    ("editor::Indent", "Einrücken", EDIT, &["tab"], Some("Editor"), true, &["tab","einrückung","liste"]),
+    ("editor::Outdent", "Ausrücken", EDIT, &["shift-tab"], Some("Editor"), true, &["tab","einrückung","liste"]),
+    ("editor::DeleteWordLeft", "Wort davor löschen", EDIT, &["ctrl-backspace"], Some("Editor"), false, &["löschen","wort"]),
+    ("editor::DeleteWordRight", "Wort danach löschen", EDIT, &["ctrl-delete"], Some("Editor"), false, &["löschen","wort"]),
+    ("editor::MoveWordLeft", "Ein Wort zurück", EDIT, per_os!(&["alt-left"], &["ctrl-left"]), Some("Editor"), false, &["wort","cursor"]),
+    ("editor::MoveWordRight", "Ein Wort vor", EDIT, per_os!(&["alt-right"], &["ctrl-right"]), Some("Editor"), false, &["wort","cursor"]),
+    ("editor::MoveHome", "Zeilenanfang", EDIT, per_os!(&["ctrl-left"], &["home"]), Some("Editor"), false, &["zeile","anfang","pos1"]),
+    ("editor::MoveEnd", "Zeilenende", EDIT, per_os!(&["ctrl-right"], &["end"]), Some("Editor"), false, &["zeile","ende"]),
+    ("editor::MoveDocStart", "Textanfang", EDIT, per_os!(&["ctrl-up"], &["ctrl-home"]), Some("Editor"), false, &["anfang","dokument"]),
+    ("editor::MoveDocEnd", "Textende", EDIT, per_os!(&["ctrl-down"], &["ctrl-end"]), Some("Editor"), false, &["ende","dokument"]),
+    ("editor::MovePageUp", "Eine Seite hoch", EDIT, &["pageup"], Some("Editor"), false, &["bild","seite"]),
+    ("editor::MovePageDown", "Eine Seite runter", EDIT, &["pagedown"], Some("Editor"), false, &["bild","seite"]),
+    ("editor::SelectWordLeft", "Wort zurück auswählen", EDIT, per_os!(&["alt-shift-left"], &["ctrl-shift-left"]), Some("Editor"), false, &["markieren","wort"]),
+    ("editor::SelectWordRight", "Wort vor auswählen", EDIT, per_os!(&["alt-shift-right"], &["ctrl-shift-right"]), Some("Editor"), false, &["markieren","wort"]),
+    ("editor::SelectHome", "Bis Zeilenanfang auswählen", EDIT, per_os!(&["ctrl-shift-left"], &["shift-home"]), Some("Editor"), false, &["markieren","zeile"]),
+    ("editor::SelectEnd", "Bis Zeilenende auswählen", EDIT, per_os!(&["ctrl-shift-right"], &["shift-end"]), Some("Editor"), false, &["markieren","zeile"]),
+    ("editor::SelectDocStart", "Bis Textanfang auswählen", EDIT, per_os!(&["ctrl-shift-up"], &["ctrl-shift-home"]), Some("Editor"), false, &["markieren","anfang"]),
+    ("editor::SelectDocEnd", "Bis Textende auswählen", EDIT, per_os!(&["ctrl-shift-down"], &["ctrl-shift-end"]), Some("Editor"), false, &["markieren","ende"]),
+    ("editor::SelectPageUp", "Eine Seite hoch auswählen", EDIT, &["shift-pageup"], Some("Editor"), false, &["markieren","seite"]),
+    ("editor::SelectPageDown", "Eine Seite runter auswählen", EDIT, &["shift-pagedown"], Some("Editor"), false, &["markieren","seite"]),
     ("menu::SelectNext", "Nächster Menüeintrag", MENU, &["down"], Some("Menu"), false, &["menü", "runter"]),
     ("menu::SelectPrev", "Vorheriger Menüeintrag", MENU, &["up"], Some("Menu"), false, &["menü", "hoch"]),
     ("menu::Open", "Untermenü öffnen", MENU, &["right"], Some("Menu"), false, &["menü", "untermenü"]),
@@ -157,7 +195,11 @@ mod tests {
     fn every_action_is_reachable_via_palette_or_flagged() {
         for a in ACTIONS {
             if !a.in_palette {
-                assert!(a.id.starts_with("menu::"), "{} nicht in der Palette", a.id);
+                assert!(
+                    a.id.starts_with("menu::") || a.id.starts_with("editor::"),
+                    "{} nicht in der Palette",
+                    a.id
+                );
             } else {
                 assert!(!a.label.is_empty() && !a.category.is_empty());
             }

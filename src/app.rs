@@ -1,5 +1,7 @@
 use crate::actions::{FocusEditor, FocusSidebar, NewNote, NewTree, OpenPalette, ToggleSidebar};
-use crate::editor::view::{editor_bindings, notify_disk_changed, EditorOptions, EditorView};
+use crate::editor::view::{
+    editor_bindings, notes_moved, notify_disk_changed, EditorOptions, EditorView,
+};
 use crate::notes::tree::{EntryId, NodeKind};
 use crate::theme::{init_fonts, register_fonts, set_theme, Fonts, Theme, ThemeExt, ThemeMode};
 use crate::ui::context_menu::ContextMenuEnv;
@@ -110,6 +112,7 @@ impl Staged {
                         this.editor = None;
                     }
                     SidebarEvent::FilesChanged(paths) => notify_disk_changed(paths, cx),
+                    SidebarEvent::PathsMoved(moves) => notes_moved(moves, cx),
                 }
                 cx.notify();
             },
@@ -398,6 +401,42 @@ mod tests {
             .unwrap();
         let text = editor.read_with(cx, |e, cx| e.note().read(cx).buffer().text());
         assert_eq!(text, "Extern");
+    }
+
+    #[gpui::test]
+    fn renaming_the_open_note_in_the_tree_redirects_the_editor(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::theme::ActiveTheme(Theme::dark()));
+            init_fonts(cx);
+            let (bindings, _) = crate::keymap::build_keymap(&|_| None, cx);
+            cx.bind_keys(bindings);
+            cx.bind_keys(editor_bindings());
+        });
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_path_buf();
+        std::fs::write(root.join("Eins.md"), "Hallo").unwrap();
+        let r = root.clone();
+        let window = cx.add_window(move |window, cx| Staged::with_root(&r, window, cx));
+        let sidebar = window
+            .read_with(cx, |s, _| s.sidebar.clone().unwrap())
+            .unwrap();
+        let id = sidebar.read_with(cx, |s, _| s.tree().children(s.tree().root_id())[0]);
+        sidebar.update(cx, |s, cx| s.reveal_and_open(id, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "ctrl-0 f2");
+        cx.simulate_input(window.into(), "Neu");
+        cx.simulate_keystrokes(window.into(), "enter ctrl-1");
+        cx.simulate_input(window.into(), "x");
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(root.join("Neu.md")).unwrap(),
+            "xHallo"
+        );
+        assert!(
+            !root.join("Eins.md").exists(),
+            "die alte Datei kommt nicht zurück"
+        );
     }
 
     #[gpui::test]

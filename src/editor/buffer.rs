@@ -237,15 +237,26 @@ impl Buffer {
         self.selection = caret;
     }
 
+    /// Beginnt eine Undo-Gruppe, die alle Änderungen bis `end_group` aufnimmt
+    /// (Transaktionen, IME-Eingabe samt Bestätigung).
+    pub fn begin_group(&mut self) {
+        self.seal();
+        self.txn = Some(false);
+    }
+
+    /// Schließt die mit `begin_group` begonnene Gruppe.
+    pub fn end_group(&mut self) {
+        self.txn = None;
+        self.open = false;
+    }
+
     /// Fasst mehrere Änderungen zu einer Undo-Gruppe zusammen; `f` liefert
     /// die Auswahl, die danach (und nach Redo) gilt.
     pub fn transaction(&mut self, f: impl FnOnce(&mut Buffer) -> Option<Selection>) {
-        self.seal();
-        self.txn = Some(false);
+        self.begin_group();
         let sel = f(self);
         let started = self.txn == Some(true);
-        self.txn = None;
-        self.open = false;
+        self.end_group();
         if let (true, Some(sel)) = (started, sel) {
             let sel = Selection {
                 anchor: self.floor(sel.anchor),
@@ -256,6 +267,14 @@ impl Buffer {
                 g.after = sel;
             }
         }
+    }
+
+    /// Vergisst Undo und Redo, etwa nach einem stillen Neuladen von der
+    /// Platte: Strg+Z soll keinen alten Text zurückholen.
+    pub fn clear_history(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.open = false;
     }
 
     /// Ersetzt den ganzen Text als eine Undo-Gruppe; die Auswahl bleibt, so
@@ -513,6 +532,8 @@ pub enum SaveOutcome {
     Unchanged,
     /// Die Datei hat sich geändert; es wurde nichts überschrieben.
     Conflict,
+    /// Die Datei oder ihr Ordner ist weg; es wurde nichts geschrieben.
+    Deleted,
 }
 
 /// Ergebnis von `Document::check_disk`.
@@ -522,6 +543,17 @@ pub enum DiskState {
     /// Ungespeichert war nichts: der neue Dateistand ist im Puffer.
     Reloaded,
     Conflict,
+    /// Die Datei ist weg, der Puffer hat ungespeicherten Text.
+    Deleted,
+}
+
+/// Wie eine verschwundene Datei behandelt wird.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeletedChoice {
+    /// Die Notiz am alten Pfad neu anlegen (Ordner bei Bedarf auch).
+    SaveAsNew,
+    /// Den ungespeicherten Text verwerfen.
+    Discard,
 }
 
 /// Wie ein Konflikt zwischen Puffer und Datei aufgelöst wird.
@@ -544,6 +576,29 @@ pub struct Document {
     saved_revision: u64,
     /// Der fremde Stand, solange ein Konflikt offen ist.
     conflict: Option<String>,
+    /// Die Datei (oder ihr Ordner) ist verschwunden, während Text offen ist.
+    deleted: bool,
+}
+
+/// `YYYYMMDD-HHMMSS` (UTC) für Sicherungskopien.
+pub fn format_timestamp(secs: u64) -> String {
+    let days = secs / 86_400;
+    let rest = secs % 86_400;
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
 }
 
 /// Zerlegt eine Datei in (Front-Matter samt Trenner, Text).
@@ -564,7 +619,19 @@ impl Document {
             buffer,
             disk_body: body,
             conflict: None,
+            deleted: false,
         })
+    }
+
+    /// Die Notiz wurde umbenannt oder verschoben: ab jetzt gilt der neue Pfad.
+    pub fn set_path(&mut self, path: &Path) {
+        self.path = path.to_path_buf();
+        self.deleted = false;
+    }
+
+    /// Ob die Datei verschwunden ist und ungespeicherter Text wartet.
+    pub fn is_deleted(&self) -> bool {
+        self.deleted
     }
 
     pub fn path(&self) -> &Path {
@@ -592,6 +659,7 @@ impl Document {
         let text = self.buffer.text();
         let prefix = match read_note(&self.path) {
             Ok((prefix, body)) => {
+                self.deleted = false;
                 if body == text {
                     self.disk_body = body;
                     self.mark_saved();
@@ -603,8 +671,12 @@ impl Document {
                 }
                 prefix
             }
-            // Gelöscht oder verschoben: der Text wird nicht verworfen.
-            Err(_) if !self.path.exists() => String::new(),
+            // Gelöscht oder verschoben: nie still neu anlegen, der Nutzer
+            // entscheidet (`resolve_deleted`).
+            Err(_) if !self.path.exists() => {
+                self.deleted = true;
+                return Ok(SaveOutcome::Deleted);
+            }
             Err(e) => return Err(e),
         };
         write_atomic(&self.path, format!("{prefix}{text}").as_bytes())?;
@@ -618,8 +690,13 @@ impl Document {
     /// Front-Matter-Änderungen sind kein Ereignis.
     pub fn check_disk(&mut self) -> Result<DiskState> {
         let Ok((_, body)) = read_note(&self.path) else {
+            if !self.path.exists() && self.is_dirty() {
+                self.deleted = true;
+                return Ok(DiskState::Deleted);
+            }
             return Ok(DiskState::Unchanged);
         };
+        self.deleted = false;
         if body == self.disk_body && self.conflict.is_none() {
             return Ok(DiskState::Unchanged);
         }
@@ -637,10 +714,81 @@ impl Document {
             return Ok(DiskState::Conflict);
         }
         self.buffer.replace_all(&body);
+        // Der Neustand kommt von außen: Strg+Z holt keinen alten Text zurück.
+        self.buffer.clear_history();
         self.disk_body = body;
         self.conflict = None;
         self.mark_saved();
         Ok(DiskState::Reloaded)
+    }
+
+    /// Entscheidung des Nutzers, wenn die Datei verschwunden ist.
+    pub fn resolve_deleted(&mut self, choice: DeletedChoice) -> Result<()> {
+        match choice {
+            DeletedChoice::SaveAsNew => {
+                let text = self.buffer.text();
+                if let Some(dir) = self.path.parent() {
+                    std::fs::create_dir_all(dir).with_context(|| format!("{}", dir.display()))?;
+                }
+                write_atomic(&self.path, text.as_bytes())?;
+                self.disk_body = text;
+                self.deleted = false;
+                self.mark_saved();
+            }
+            DeletedChoice::Discard => self.mark_saved(),
+        }
+        Ok(())
+    }
+
+    /// Schreibt den Pufferinhalt als Nachbardatei `<name>.konflikt-<zeit>.md`
+    /// (sichtbar im Baum), ohne die eigentliche Datei anzufassen.
+    pub fn recovery_save(&self) -> Result<PathBuf> {
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("kein Ordner"))?;
+        let stem = self
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Notiz");
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let stamp = format_timestamp(secs);
+        let text = self.buffer.text();
+        for n in 0.. {
+            let name = if n == 0 {
+                format!("{stem}.konflikt-{stamp}.md")
+            } else {
+                format!("{stem}.konflikt-{stamp}-{n}.md")
+            };
+            let target = dir.join(name);
+            if !target.exists() {
+                write_atomic(&target, text.as_bytes())?;
+                return Ok(target);
+            }
+        }
+        unreachable!("die Schleife endet erst mit einer freien Datei")
+    }
+
+    /// Sichert ungespeicherten Text vor dem Schließen oder Beenden: normal
+    /// speichern; bei Konflikt oder verschwundener Datei eine Kopie daneben
+    /// (`Some(Pfad)`), nie das Original überschreiben oder neu anlegen.
+    pub fn flush_for_release(&mut self) -> Result<Option<PathBuf>> {
+        if !self.is_dirty() {
+            return Ok(None);
+        }
+        match self.save()? {
+            SaveOutcome::Saved | SaveOutcome::Unchanged => Ok(None),
+            SaveOutcome::Conflict | SaveOutcome::Deleted => {
+                let copy = self.recovery_save()?;
+                // Der Text ist gesichert: ein zweites Sichern (Beenden, dann
+                // Freigeben) soll keine zweite Kopie schreiben.
+                self.mark_saved();
+                Ok(Some(copy))
+            }
+        }
     }
 
     /// Löst einen offenen Konflikt. Danach ist der Puffer ggf. ungespeichert
@@ -933,12 +1081,8 @@ mod tests {
         assert_eq!(doc.check_disk().unwrap(), DiskState::Reloaded);
         assert_eq!(doc.buffer.text(), "zwei");
         assert!(!doc.is_dirty());
-        doc.buffer.undo();
-        assert_eq!(
-            doc.buffer.text(),
-            "eins!",
-            "Neuladen ist rückgängig machbar"
-        );
+        assert!(!doc.buffer.undo(), "Strg+Z holt keinen alten Text zurück");
+        assert_eq!(doc.buffer.text(), "zwei");
     }
 
     #[test]
@@ -995,13 +1139,135 @@ mod tests {
     }
 
     #[test]
-    fn saving_after_the_file_vanished_recreates_it() {
+    fn a_vanished_file_is_never_silently_recreated() {
         let d = tempfile::tempdir().unwrap();
         let p = note(&d, "a");
         let mut doc = Document::open(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
         doc.buffer.insert(1, "b");
-        assert_eq!(doc.save().unwrap(), SaveOutcome::Saved);
+        assert_eq!(doc.save().unwrap(), SaveOutcome::Deleted);
+        assert!(!p.exists(), "nichts wird neu angelegt");
+        assert!(doc.is_deleted());
+        assert_eq!(doc.save().unwrap(), SaveOutcome::Deleted);
+        assert!(!p.exists());
+        // Bewusst „Als neue Notiz speichern“.
+        doc.resolve_deleted(DeletedChoice::SaveAsNew).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "ab");
+        assert!(!doc.is_deleted() && !doc.is_dirty());
+    }
+
+    #[test]
+    fn a_missing_folder_counts_as_deleted_and_discard_drops_the_text() {
+        let d = tempfile::tempdir().unwrap();
+        let sub = d.path().join("ordner");
+        std::fs::create_dir(&sub).unwrap();
+        let p = sub.join("n.md");
+        std::fs::write(&p, "a").unwrap();
+        let mut doc = Document::open(&p).unwrap();
+        std::fs::remove_dir_all(&sub).unwrap();
+        doc.buffer.insert(1, "b");
+        assert_eq!(doc.check_disk().unwrap(), DiskState::Deleted);
+        assert_eq!(doc.save().unwrap(), SaveOutcome::Deleted);
+        assert!(!sub.exists());
+        doc.resolve_deleted(DeletedChoice::Discard).unwrap();
+        assert!(!doc.is_dirty() && !sub.exists());
+        assert_eq!(doc.flush_for_release().unwrap(), None);
+    }
+
+    #[test]
+    fn a_file_that_comes_back_ends_the_deleted_state() {
+        let d = tempfile::tempdir().unwrap();
+        let p = note(&d, "a");
+        let mut doc = Document::open(&p).unwrap();
+        doc.buffer.insert(1, "b");
+        let saved = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(doc.check_disk().unwrap(), DiskState::Deleted);
+        std::fs::write(&p, saved).unwrap();
+        assert_eq!(doc.check_disk().unwrap(), DiskState::Unchanged);
+        assert!(!doc.is_deleted());
+        assert_eq!(doc.save().unwrap(), SaveOutcome::Saved);
+    }
+
+    #[test]
+    fn set_path_follows_a_rename() {
+        let d = tempfile::tempdir().unwrap();
+        let p = note(&d, "a");
+        let mut doc = Document::open(&p).unwrap();
+        let q = d.path().join("neu.md");
+        std::fs::rename(&p, &q).unwrap();
+        doc.set_path(&q);
+        doc.buffer.insert(1, "b");
+        assert_eq!(doc.save().unwrap(), SaveOutcome::Saved);
+        assert_eq!(std::fs::read_to_string(&q).unwrap(), "ab");
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn timestamps_are_utc_civil_time() {
+        assert_eq!(format_timestamp(0), "19700101-000000");
+        assert_eq!(format_timestamp(1_000_000_000), "20010909-014640");
+        assert_eq!(format_timestamp(1_709_164_800 + 86_399), "20240229-235959");
+    }
+
+    #[test]
+    fn release_in_conflict_keeps_my_text_next_to_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let p = note(&d, "basis");
+        let mut doc = Document::open(&p).unwrap();
+        doc.buffer.insert(5, " mein");
+        std::fs::write(&p, "basis dein").unwrap();
+        assert_eq!(doc.check_disk().unwrap(), DiskState::Conflict);
+        let copy = doc.flush_for_release().unwrap().expect("Kopie");
+        assert_eq!(copy.parent(), p.parent());
+        let name = copy.file_name().unwrap().to_str().unwrap().to_string();
+        assert!(
+            name.starts_with("n.konflikt-") && name.ends_with(".md"),
+            "{name}"
+        );
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "basis mein");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "basis dein");
+        // Eine zweite Kopie im selben Moment überschreibt die erste nicht.
+        let again = doc.recovery_save().unwrap();
+        assert!(again.exists() && copy.exists());
+    }
+
+    #[test]
+    fn release_of_a_deleted_dirty_note_writes_a_copy_not_the_original() {
+        let d = tempfile::tempdir().unwrap();
+        let p = note(&d, "a");
+        let mut doc = Document::open(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        doc.buffer.insert(1, "b");
+        let copy = doc.flush_for_release().unwrap().expect("Kopie");
+        assert!(!p.exists());
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "ab");
+    }
+
+    #[test]
+    fn release_fails_loudly_when_even_the_copy_cannot_be_written() {
+        let d = tempfile::tempdir().unwrap();
+        let sub = d.path().join("o");
+        std::fs::create_dir(&sub).unwrap();
+        let p = sub.join("n.md");
+        std::fs::write(&p, "a").unwrap();
+        let mut doc = Document::open(&p).unwrap();
+        std::fs::remove_dir_all(&sub).unwrap();
+        doc.buffer.insert(1, "b");
+        assert!(doc.flush_for_release().is_err());
+    }
+
+    #[test]
+    fn composition_group_makes_marked_edits_one_undo_step() {
+        let mut b = Buffer::new("a");
+        b.set_selection(sel(1, 1));
+        b.begin_group();
+        b.replace(1..1, "k");
+        b.replace(1..2, "ke");
+        b.replace(1..3, "ké");
+        b.end_group();
+        b.undo();
+        assert_eq!(b.text(), "a");
+        assert!(!b.undo());
     }
 }

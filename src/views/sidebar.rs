@@ -104,6 +104,8 @@ pub enum SidebarEvent {
     Closed,
     /// Der Watcher hat Änderungen an diesen Pfaden gemeldet (auch an Inhalten).
     FilesChanged(Vec<PathBuf>),
+    /// Einträge wurden hier umbenannt oder verschoben: `(alt, neu)`.
+    PathsMoved(Vec<(PathBuf, PathBuf)>),
 }
 
 struct Editing {
@@ -542,6 +544,28 @@ impl SidebarView {
         cx.notify();
     }
 
+    /// Führt eine Baumänderung aus und meldet geänderte Pfade, damit offene
+    /// Notizen der Datei folgen.
+    fn tracking_moves<R>(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut NoteTree) -> R,
+    ) -> R {
+        let before = self.tree.all_paths();
+        let out = f(&mut self.tree);
+        let moves: Vec<(PathBuf, PathBuf)> = before
+            .into_iter()
+            .filter_map(|(id, old)| {
+                let new = self.tree.get(id)?.path.clone();
+                (new != old).then_some((old, new))
+            })
+            .collect();
+        if !moves.is_empty() {
+            cx.emit(SidebarEvent::PathsMoved(moves));
+        }
+        out
+    }
+
     fn commit_edit(&mut self, cx: &mut Context<Self>) {
         let Some(Editing { id, edit, creating }) = self.editing.take() else {
             return;
@@ -549,7 +573,7 @@ impl SidebarView {
         let text = edit.text().trim().to_string();
         let unchanged = self.tree.get(id).is_none_or(|e| e.title == text);
         if !text.is_empty() && !unchanged {
-            if let Err(e) = self.tree.rename(id, &text) {
+            if let Err(e) = self.tracking_moves(cx, |t| t.rename(id, &text)) {
                 self.say(format!("Umbenennen nicht möglich: {e}"), None, cx);
             }
         }
@@ -733,7 +757,7 @@ impl SidebarView {
             };
             return self.say(text, None, cx);
         }
-        if let Err(e) = self.tree.move_to(id, parent, target as usize) {
+        if let Err(e) = self.tracking_moves(cx, |t| t.move_to(id, parent, target as usize)) {
             self.say(format!("Verschieben nicht möglich: {e}"), None, cx);
         }
         self.scroll_to_selected();
@@ -788,7 +812,7 @@ impl SidebarView {
             move |ix, _, cx| {
                 this.update(cx, |this, cx| {
                     let target = ids[ix];
-                    match this.tree.move_to(id, target, usize::MAX) {
+                    match this.tracking_moves(cx, |t| t.move_to(id, target, usize::MAX)) {
                         Ok(()) => {
                             this.outline.set_expanded(target, true);
                             this.outline.reveal(&this.tree, id);
@@ -1653,7 +1677,11 @@ mod tests {
         assert!(f.root.join("Alpha/plan.md").exists());
         assert!(!f.root.join("Alpha/Neue Notiz.md").exists());
         assert!(f.titles(cx).contains(&"  plan".to_string()));
-        assert!(matches!(f.events.borrow()[..], [SidebarEvent::Open(_)]));
+        // Der Standardname wurde zu „plan“: der Pfad wird gemeldet, dann öffnet sich die Notiz.
+        assert!(matches!(
+            f.events.borrow()[..],
+            [SidebarEvent::PathsMoved(_), SidebarEvent::Open(_)]
+        ));
     }
 
     #[gpui::test]

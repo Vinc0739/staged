@@ -202,6 +202,15 @@ impl NoteTree {
         self.parents.get(&id).copied()
     }
 
+    /// Alle Einträge mit ihrem Pfad, um nach Umbenennen und Verschieben zu
+    /// erkennen, welche Pfade sich geändert haben.
+    pub fn all_paths(&self) -> Vec<(EntryId, PathBuf)> {
+        self.entries
+            .values()
+            .map(|e| (e.id, e.path.clone()))
+            .collect()
+    }
+
     #[allow(
         dead_code,
         reason = "Schnellsuche und Palette öffnen Notizen per Pfad (spätere Tasks)"

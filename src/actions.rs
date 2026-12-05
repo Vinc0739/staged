@@ -50,6 +50,43 @@ pub mod menu {
     actions!(menu, [SelectNext, SelectPrev, Open, Close, Confirm]);
 }
 
+/// Befehle des Texteditors (Namensraum `editor`, Kontext `Editor`).
+pub mod editor {
+    use gpui::actions;
+
+    actions!(
+        editor,
+        [
+            Undo,
+            Redo,
+            Cut,
+            Copy,
+            Paste,
+            SelectAll,
+            Indent,
+            Outdent,
+            DeleteWordLeft,
+            DeleteWordRight,
+            MoveWordLeft,
+            MoveWordRight,
+            MoveHome,
+            MoveEnd,
+            MoveDocStart,
+            MoveDocEnd,
+            MovePageUp,
+            MovePageDown,
+            SelectWordLeft,
+            SelectWordRight,
+            SelectHome,
+            SelectEnd,
+            SelectDocStart,
+            SelectDocEnd,
+            SelectPageUp,
+            SelectPageDown,
+        ]
+    );
+}
+
 /// Erzeugt die GPUI-Action zu einer Id aus `ACTIONS`.
 macro_rules! constructors {
     ($( ($id:literal, $ty:path) ),* $(,)?) => {
@@ -96,6 +133,32 @@ constructors! {
     ("PickIcon", PickIcon),
     ("RevealInFiles", RevealInFiles),
     ("ShowProperties", ShowProperties),
+    ("editor::Undo", editor::Undo),
+    ("editor::Redo", editor::Redo),
+    ("editor::Cut", editor::Cut),
+    ("editor::Copy", editor::Copy),
+    ("editor::Paste", editor::Paste),
+    ("editor::SelectAll", editor::SelectAll),
+    ("editor::Indent", editor::Indent),
+    ("editor::Outdent", editor::Outdent),
+    ("editor::DeleteWordLeft", editor::DeleteWordLeft),
+    ("editor::DeleteWordRight", editor::DeleteWordRight),
+    ("editor::MoveWordLeft", editor::MoveWordLeft),
+    ("editor::MoveWordRight", editor::MoveWordRight),
+    ("editor::MoveHome", editor::MoveHome),
+    ("editor::MoveEnd", editor::MoveEnd),
+    ("editor::MoveDocStart", editor::MoveDocStart),
+    ("editor::MoveDocEnd", editor::MoveDocEnd),
+    ("editor::MovePageUp", editor::MovePageUp),
+    ("editor::MovePageDown", editor::MovePageDown),
+    ("editor::SelectWordLeft", editor::SelectWordLeft),
+    ("editor::SelectWordRight", editor::SelectWordRight),
+    ("editor::SelectHome", editor::SelectHome),
+    ("editor::SelectEnd", editor::SelectEnd),
+    ("editor::SelectDocStart", editor::SelectDocStart),
+    ("editor::SelectDocEnd", editor::SelectDocEnd),
+    ("editor::SelectPageUp", editor::SelectPageUp),
+    ("editor::SelectPageDown", editor::SelectPageDown),
     ("menu::SelectNext", menu::SelectNext),
     ("menu::SelectPrev", menu::SelectPrev),
     ("menu::Open", menu::Open),

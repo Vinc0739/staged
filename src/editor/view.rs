@@ -3,7 +3,15 @@
 //! teilen (genau ein Schreiber pro Notiz); `EditorView` hält nur Ansicht,
 //! Fokus und Eingabe.
 
-use crate::editor::buffer::{DiskState, Document, Resolution, SaveOutcome, Selection};
+use crate::actions::editor::{
+    Copy, Cut, DeleteWordLeft, DeleteWordRight, Indent, MoveDocEnd, MoveDocStart, MoveEnd,
+    MoveHome, MovePageDown, MovePageUp, MoveWordLeft, MoveWordRight, Outdent, Paste, Redo,
+    SelectAll, SelectDocEnd, SelectDocStart, SelectEnd, SelectHome, SelectPageDown, SelectPageUp,
+    SelectWordLeft, SelectWordRight, Undo,
+};
+use crate::editor::buffer::{
+    DeletedChoice, DiskState, Document, Resolution, SaveOutcome, Selection,
+};
 use crate::editor::markdown::{
     continue_list, empty_list_marker_len, style_spans, SpanKind, StyledSpan,
 };
@@ -101,12 +109,28 @@ struct OpenNotes(HashMap<PathBuf, WeakEntity<NoteBuffer>>);
 
 impl Global for OpenNotes {}
 
+/// Schlüssel der Registry: der kanonische Pfad, damit verschiedene
+/// Schreibweisen derselben Datei denselben Puffer treffen. Für eine schon
+/// gelöschte Datei zählt der kanonische Ordner mit dem Dateinamen.
+fn canonical_key(path: &Path) -> PathBuf {
+    if let Ok(p) = path.canonicalize() {
+        return p;
+    }
+    match (
+        path.parent().and_then(|d| d.canonicalize().ok()),
+        path.file_name(),
+    ) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
 impl NoteBuffer {
     /// Öffnet die Notiz oder liefert den bereits offenen Puffer.
     pub fn open(path: &Path, autosave: Duration, cx: &mut App) -> Result<Entity<NoteBuffer>> {
         let live = cx
             .try_global::<OpenNotes>()
-            .and_then(|m| m.0.get(path))
+            .and_then(|m| m.0.get(&canonical_key(path)))
             .and_then(|w| w.upgrade());
         if let Some(existing) = live {
             existing.update(cx, |nb, _| nb.autosave = autosave);
@@ -117,12 +141,22 @@ impl NoteBuffer {
             // Ungespeicherter Text geht weder beim Schließen der letzten
             // Ansicht noch beim Beenden der App verloren.
             let release = cx.on_release(|this: &mut NoteBuffer, _| {
-                if this.doc.is_dirty() {
-                    let _ = this.doc.save();
+                // Hier gibt es keine Oberfläche mehr: Fehler und Kopien
+                // gehen ins Protokoll.
+                match this.doc.flush_for_release() {
+                    Ok(Some(copy)) => eprintln!(
+                        "Ungespeicherte Änderungen als Kopie gesichert: {}",
+                        copy.display()
+                    ),
+                    Ok(None) => {}
+                    Err(e) => eprintln!(
+                        "Ungespeicherte Änderungen in {} konnten nicht gesichert werden: {e}",
+                        this.doc.path().display()
+                    ),
                 }
             });
             let quit = cx.on_app_quit(|this: &mut NoteBuffer, cx| {
-                this.save_now(cx);
+                this.flush_for_exit(cx);
                 async {}
             });
             NoteBuffer {
@@ -137,7 +171,7 @@ impl NoteBuffer {
         });
         let map = cx.default_global::<OpenNotes>();
         map.0.retain(|_, w| w.upgrade().is_some());
-        map.0.insert(path.to_path_buf(), entity.downgrade());
+        map.0.insert(canonical_key(path), entity.downgrade());
         Ok(entity)
     }
 
@@ -216,9 +250,49 @@ impl NoteBuffer {
                 });
             }
             Ok(SaveOutcome::Unchanged) => self.error = None,
-            Ok(SaveOutcome::Conflict) => {}
+            Ok(SaveOutcome::Conflict | SaveOutcome::Deleted) => {}
             Err(e) => self.error = Some(e.to_string()),
         }
+        cx.notify();
+    }
+
+    /// Beim Beenden: speichern, oder bei Konflikt und verschwundener Datei
+    /// eine Kopie daneben; ein Fehlschlag bleibt als Meldung stehen.
+    pub fn flush_for_exit(&mut self, cx: &mut Context<Self>) {
+        match self.doc.flush_for_release() {
+            Ok(Some(copy)) => {
+                self.error = Some(format!("Kopie gesichert unter {}", copy.display()));
+            }
+            Ok(None) => {}
+            Err(e) => self.error = Some(e.to_string()),
+        }
+        cx.notify();
+    }
+
+    /// Der Nutzer entscheidet über eine verschwundene Datei.
+    pub fn resolve_deleted(&mut self, choice: DeletedChoice, cx: &mut Context<Self>) {
+        match self.doc.resolve_deleted(choice) {
+            Ok(()) => {
+                self.error = None;
+                if choice == DeletedChoice::SaveAsNew {
+                    self.saves += 1;
+                    cx.emit(EditorEvent::Changed {
+                        path: self.doc.path().to_path_buf(),
+                    });
+                }
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+        cx.notify();
+    }
+
+    /// Ob die Datei verschwunden ist und Text wartet.
+    pub fn is_deleted(&self) -> bool {
+        self.doc.is_deleted()
+    }
+
+    fn follow(&mut self, to: &Path, cx: &mut Context<Self>) {
+        self.doc.set_path(to);
         cx.notify();
     }
 
@@ -226,7 +300,7 @@ impl NoteBuffer {
     pub fn disk_changed(&mut self, cx: &mut Context<Self>) {
         match self.doc.check_disk() {
             Ok(DiskState::Unchanged) => {}
-            Ok(DiskState::Reloaded | DiskState::Conflict) => cx.notify(),
+            Ok(DiskState::Reloaded | DiskState::Conflict | DiskState::Deleted) => cx.notify(),
             Err(e) => {
                 self.error = Some(e.to_string());
                 cx.notify();
@@ -242,6 +316,25 @@ impl NoteBuffer {
     }
 }
 
+/// Notizen wurden umbenannt oder verschoben (`(alt, neu)`): offene Puffer
+/// schreiben ab jetzt in die neue Datei und die Registry folgt.
+pub fn notes_moved(moves: &[(PathBuf, PathBuf)], cx: &mut App) {
+    for (from, to) in moves {
+        let (from_key, to_key) = (canonical_key(from), canonical_key(to));
+        let Some(note) = cx
+            .try_global::<OpenNotes>()
+            .and_then(|m| m.0.get(&from_key))
+            .and_then(|w| w.upgrade())
+        else {
+            continue;
+        };
+        let map = cx.default_global::<OpenNotes>();
+        map.0.remove(&from_key);
+        map.0.insert(to_key, note.downgrade());
+        note.update(cx, |nb, cx| nb.follow(to, cx));
+    }
+}
+
 /// Meldet allen offenen Notizen, dass sich die Dateien `paths` geändert haben.
 pub fn notify_disk_changed(paths: &[PathBuf], cx: &mut App) {
     let open: Vec<_> = cx
@@ -249,7 +342,7 @@ pub fn notify_disk_changed(paths: &[PathBuf], cx: &mut App) {
         .map(|m| {
             paths
                 .iter()
-                .filter_map(|p| m.0.get(p).and_then(|w| w.upgrade()))
+                .filter_map(|p| m.0.get(&canonical_key(p)).and_then(|w| w.upgrade()))
                 .collect()
         })
         .unwrap_or_default();
@@ -261,109 +354,41 @@ pub fn notify_disk_changed(paths: &[PathBuf], cx: &mut App) {
 // ------------------------------------------------------------------- Aktionen
 
 actions!(
-    editor,
+    editor_input,
     [
         Backspace,
         DeleteForward,
-        DeleteWordLeft,
-        DeleteWordRight,
         MoveLeft,
         MoveRight,
         MoveUp,
         MoveDown,
-        MoveWordLeft,
-        MoveWordRight,
-        MoveHome,
-        MoveEnd,
-        MoveDocStart,
-        MoveDocEnd,
-        MovePageUp,
-        MovePageDown,
         SelectLeft,
         SelectRight,
         SelectUp,
         SelectDown,
-        SelectWordLeft,
-        SelectWordRight,
-        SelectHome,
-        SelectEnd,
-        SelectDocStart,
-        SelectDocEnd,
-        SelectPageUp,
-        SelectPageDown,
-        SelectAll,
-        Copy,
-        Cut,
-        Paste,
-        Undo,
-        Redo,
         Enter,
-        Indent,
-        Outdent,
     ]
 );
 
-/// `ctrl-<k>`, auf dem Mac `cmd-<k>`.
-#[cfg(target_os = "macos")]
-macro_rules! sec {
-    ($k:literal) => {
-        concat!("cmd-", $k)
-    };
-}
-#[cfg(not(target_os = "macos"))]
-macro_rules! sec {
-    ($k:literal) => {
-        concat!("ctrl-", $k)
-    };
-}
-
-/// Feste Standardkürzel des Textfelds (Kontext `Editor`). `secondary` ist
-/// `sec!` ist Strg, auf dem Mac Cmd.
+/// Feste Kürzel der reinen Texteingabe (Kontext `Editor`): Pfeile,
+/// Rückschritt, Entf, Enter. Alle anderen Editor-Befehle stehen in der
+/// Aktionstabelle (`editor::*`) und sind umbelegbar.
 pub fn editor_bindings() -> Vec<KeyBinding> {
     let c = Some("Editor");
     vec![
         KeyBinding::new("backspace", Backspace, c),
         KeyBinding::new("shift-backspace", Backspace, c),
         KeyBinding::new("delete", DeleteForward, c),
-        KeyBinding::new(sec!("backspace"), DeleteWordLeft, c),
-        KeyBinding::new(sec!("delete"), DeleteWordRight, c),
         KeyBinding::new("left", MoveLeft, c),
         KeyBinding::new("right", MoveRight, c),
         KeyBinding::new("up", MoveUp, c),
         KeyBinding::new("down", MoveDown, c),
-        KeyBinding::new(sec!("left"), MoveWordLeft, c),
-        KeyBinding::new(sec!("right"), MoveWordRight, c),
-        KeyBinding::new("home", MoveHome, c),
-        KeyBinding::new("end", MoveEnd, c),
-        KeyBinding::new(sec!("home"), MoveDocStart, c),
-        KeyBinding::new(sec!("end"), MoveDocEnd, c),
-        KeyBinding::new("pageup", MovePageUp, c),
-        KeyBinding::new("pagedown", MovePageDown, c),
         KeyBinding::new("shift-left", SelectLeft, c),
         KeyBinding::new("shift-right", SelectRight, c),
         KeyBinding::new("shift-up", SelectUp, c),
         KeyBinding::new("shift-down", SelectDown, c),
-        KeyBinding::new(sec!("shift-left"), SelectWordLeft, c),
-        KeyBinding::new(sec!("shift-right"), SelectWordRight, c),
-        KeyBinding::new("shift-home", SelectHome, c),
-        KeyBinding::new("shift-end", SelectEnd, c),
-        KeyBinding::new(sec!("shift-home"), SelectDocStart, c),
-        KeyBinding::new(sec!("shift-end"), SelectDocEnd, c),
-        KeyBinding::new("shift-pageup", SelectPageUp, c),
-        KeyBinding::new("shift-pagedown", SelectPageDown, c),
-        KeyBinding::new(sec!("a"), SelectAll, c),
-        KeyBinding::new(sec!("c"), Copy, c),
-        KeyBinding::new(sec!("x"), Cut, c),
-        KeyBinding::new(sec!("v"), Paste, c),
-        KeyBinding::new(sec!("insert"), Copy, c),
-        KeyBinding::new("shift-insert", Paste, c),
-        KeyBinding::new(sec!("z"), Undo, c),
-        KeyBinding::new(sec!("y"), Redo, c),
-        KeyBinding::new(sec!("shift-z"), Redo, c),
         KeyBinding::new("enter", Enter, c),
         KeyBinding::new("shift-enter", Enter, c),
-        KeyBinding::new("tab", Indent, c),
-        KeyBinding::new("shift-tab", Outdent, c),
     ]
 }
 
@@ -1078,7 +1103,7 @@ impl EditorView {
         } else {
             Selection::caret(target)
         };
-        self.marked = None;
+        self.end_composition(cx);
         self.set_selection(next, window, cx);
     }
 
@@ -1091,11 +1116,29 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.end_composition(cx);
+        self.replace_raw(range, text, window, cx);
+    }
+
+    /// Ersetzt, ohne eine laufende IME-Eingabe zu beenden.
+    fn replace_raw(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.preferred_x = None;
-        self.marked = None;
         self.edit(cx, |b| b.replace(range, text));
         self.input_changed(window);
         cx.notify();
+    }
+
+    /// Beendet eine IME-Eingabe: Eingabe und Bestätigung sind ein Undo-Schritt.
+    fn end_composition(&mut self, cx: &mut Context<Self>) {
+        if self.marked.take().is_some() {
+            self.edit(cx, |b| b.end_group());
+        }
     }
 
     fn delete_selection_or(
@@ -1216,7 +1259,7 @@ impl EditorView {
     }
 
     fn indent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.note.read(cx).conflict().is_some() {
+        if self.note.read(cx).conflict().is_some() || self.note.read(cx).is_deleted() {
             // Der Tabulator führt aus dem Text zur Konfliktleiste.
             self.banner_focus[0].focus(window, cx);
             return;
@@ -1265,7 +1308,7 @@ impl EditorView {
     }
 
     fn undo(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.marked = None;
+        self.end_composition(cx);
         self.preferred_x = None;
         self.edit(cx, |b| if redo { b.redo() } else { b.undo() });
         self.input_changed(window);
@@ -1285,7 +1328,7 @@ impl EditorView {
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         self.preferred_x = None;
-        self.marked = None;
+        self.end_composition(cx);
         let offset = self.offset_at(ev.position, cx);
         let sel = self.selection(cx);
         let note = self.note.clone();
@@ -1412,7 +1455,8 @@ impl EditorView {
     fn banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let theme = cx.theme().clone();
         let note = self.note.read(cx);
-        if note.conflict().is_none() {
+        let deleted = note.is_deleted();
+        if note.conflict().is_none() && !deleted {
             return note.error().map(|e| {
                 div()
                     .px_4()
@@ -1422,6 +1466,49 @@ impl EditorView {
                     .into_any_element()
             });
         }
+        let bar = div()
+            .id("conflict-banner")
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border_strong)
+            .bg(theme.bg_overlay);
+        if deleted {
+            let choose = |choice: DeletedChoice| {
+                cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
+                    this.note.update(cx, |n, cx| n.resolve_deleted(choice, cx));
+                    this.focus.focus(window, cx);
+                })
+            };
+            return Some(
+                bar.child(
+                    div()
+                        .flex_1()
+                        .child("Die Datei wurde gelöscht oder verschoben."),
+                )
+                .child(
+                    button(
+                        "deleted-save",
+                        "Als neue Notiz speichern",
+                        ButtonKind::Primary,
+                        cx,
+                    )
+                    .track_focus(&self.banner_focus[0])
+                    .debug_selector(|| "deleted-save".into())
+                    .on_click(choose(DeletedChoice::SaveAsNew)),
+                )
+                .child(
+                    button("deleted-discard", "Verwerfen", ButtonKind::Secondary, cx)
+                        .track_focus(&self.banner_focus[1])
+                        .debug_selector(|| "deleted-discard".into())
+                        .on_click(choose(DeletedChoice::Discard)),
+                )
+                .into_any_element(),
+            );
+        }
         let pick = |how: Resolution| {
             cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
                 this.note.update(cx, |n, cx| n.resolve(how, cx));
@@ -1429,40 +1516,30 @@ impl EditorView {
             })
         };
         Some(
-            div()
-                .id("conflict-banner")
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_4()
-                .py_2()
-                .border_b_1()
-                .border_color(theme.border_strong)
-                .bg(theme.bg_overlay)
-                .child(
-                    div()
-                        .flex_1()
-                        .child("Die Datei wurde außerhalb von Staged geändert."),
-                )
-                .child(
-                    button("conflict-mine", "Meine behalten", ButtonKind::Secondary, cx)
-                        .track_focus(&self.banner_focus[0])
-                        .debug_selector(|| "conflict-mine".into())
-                        .on_click(pick(Resolution::KeepMine)),
-                )
-                .child(
-                    button("conflict-reload", "Neu laden", ButtonKind::Secondary, cx)
-                        .track_focus(&self.banner_focus[1])
-                        .debug_selector(|| "conflict-reload".into())
-                        .on_click(pick(Resolution::Reload)),
-                )
-                .child(
-                    button("conflict-both", "Beide behalten", ButtonKind::Primary, cx)
-                        .track_focus(&self.banner_focus[2])
-                        .debug_selector(|| "conflict-both".into())
-                        .on_click(pick(Resolution::KeepBoth)),
-                )
-                .into_any_element(),
+            bar.child(
+                div()
+                    .flex_1()
+                    .child("Die Datei wurde außerhalb von Staged geändert."),
+            )
+            .child(
+                button("conflict-mine", "Meine behalten", ButtonKind::Secondary, cx)
+                    .track_focus(&self.banner_focus[0])
+                    .debug_selector(|| "conflict-mine".into())
+                    .on_click(pick(Resolution::KeepMine)),
+            )
+            .child(
+                button("conflict-reload", "Neu laden", ButtonKind::Secondary, cx)
+                    .track_focus(&self.banner_focus[1])
+                    .debug_selector(|| "conflict-reload".into())
+                    .on_click(pick(Resolution::Reload)),
+            )
+            .child(
+                button("conflict-both", "Beide behalten", ButtonKind::Primary, cx)
+                    .track_focus(&self.banner_focus[2])
+                    .debug_selector(|| "conflict-both".into())
+                    .on_click(pick(Resolution::KeepBoth)),
+            )
+            .into_any_element(),
         )
     }
 }
@@ -1506,7 +1583,7 @@ impl EntityInputHandler for EditorView {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.marked = None;
+        self.end_composition(cx);
         self.input_changed(window);
         cx.notify();
     }
@@ -1525,7 +1602,11 @@ impl EntityInputHandler for EditorView {
                 .or(self.marked.clone())
                 .unwrap_or_else(|| b.selection().range())
         };
-        self.replace_range(r, text, window, cx);
+        let composing = self.marked.take().is_some();
+        self.replace_raw(r, text, window, cx);
+        if composing {
+            self.edit(cx, |b| b.end_group());
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -1544,8 +1625,14 @@ impl EntityInputHandler for EditorView {
                 .unwrap_or_else(|| b.selection().range())
         };
         let start = r.start.min(self.note.read(cx).buffer().len());
-        self.replace_range(r, text, window, cx);
+        if self.marked.is_none() {
+            self.edit(cx, |b| b.begin_group());
+        }
+        self.replace_raw(r, text, window, cx);
         self.marked = (!text.is_empty()).then(|| start..start + text.len());
+        if self.marked.is_none() {
+            self.edit(cx, |b| b.end_group());
+        }
         if let Some(sel) = new_selection {
             let b = self.note.read(cx).buffer();
             let base = b.offset_to_utf16(start);
@@ -1772,6 +1859,9 @@ mod tests {
         cx.update(|cx| {
             cx.set_global(ActiveTheme(Theme::dark()));
             init_fonts(cx);
+            let (bindings, conflicts) = crate::keymap::build_keymap(&|_| None, cx);
+            assert!(conflicts.is_empty(), "{conflicts:?}");
+            cx.bind_keys(bindings);
             cx.bind_keys(editor_bindings());
         });
     }
@@ -1925,7 +2015,7 @@ mod tests {
         assert_eq!(text(&w, cx), "");
         cx.simulate_keystrokes(w.into(), "ctrl-y");
         assert_eq!(text(&w, cx), "hallo");
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-z ctrl-shift-z");
+        cx.simulate_keystrokes(w.into(), "ctrl-y ctrl-y");
         assert_eq!(text(&w, cx), "hall", "Redo bis zum Ende, dann nichts mehr");
     }
 
@@ -2350,6 +2440,185 @@ mod tests {
         cx.update(|cx| notify_disk_changed(std::slice::from_ref(&p), cx));
         cx.run_until_parked();
         assert_eq!(text(&w, cx), "neu");
+    }
+
+    fn recovery_copies(dir: &Path) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(".konflikt-"))
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn conflicted(
+        cx: &mut TestAppContext,
+    ) -> (tempfile::TempDir, PathBuf, WindowHandle<EditorView>) {
+        let (d, p) = note_file("basis");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "!");
+        std::fs::write(&p, "extern").unwrap();
+        cx.update(|cx| notify_disk_changed(std::slice::from_ref(&p), cx));
+        cx.run_until_parked();
+        let c = w
+            .read_with(cx, |v, cx| v.note.read(cx).conflict().is_some())
+            .unwrap();
+        assert!(c, "Konflikt ist offen");
+        (d, p, w)
+    }
+
+    #[gpui::test]
+    fn releasing_a_note_in_conflict_keeps_my_text_as_a_visible_copy(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p, w) = conflicted(cx);
+        // Das Fenster schließt, der letzte Halter des Puffers verschwindet.
+        cx.update_window(w.into(), |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|_| {});
+        cx.run_until_parked();
+        assert_eq!(disk(&p), "extern", "das Original bleibt");
+        let copies = recovery_copies(d.path());
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(disk(&copies[0]), "!basis");
+    }
+
+    #[gpui::test]
+    fn quitting_with_a_conflict_keeps_my_text_as_a_copy(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p, w) = conflicted(cx);
+        let note = w.read_with(cx, |v, _| v.note.clone()).unwrap();
+        cx.update(|cx| cx.shutdown());
+        cx.run_until_parked();
+        assert_eq!(disk(&p), "extern");
+        let copies = recovery_copies(d.path());
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(disk(&copies[0]), "!basis");
+        assert!(
+            note.read_with(cx, |n, _| n.error().is_some_and(|e| e.contains("konflikt"))),
+            "die Kopie wird gemeldet"
+        );
+    }
+
+    #[gpui::test]
+    fn quitting_reports_when_even_the_copy_fails(cx: &mut TestAppContext) {
+        setup(cx);
+        let d = tempfile::tempdir().unwrap();
+        let sub = d.path().join("o");
+        std::fs::create_dir(&sub).unwrap();
+        let p = sub.join("n.md");
+        std::fs::write(&p, "a").unwrap();
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "!");
+        std::fs::remove_dir_all(&sub).unwrap();
+        let note = w.read_with(cx, |v, _| v.note.clone()).unwrap();
+        cx.update(|cx| cx.shutdown());
+        cx.run_until_parked();
+        assert!(note.read_with(cx, |n, _| n.error().is_some()));
+        assert!(!sub.exists(), "nichts wird neu angelegt");
+    }
+
+    #[gpui::test]
+    fn deleting_a_dirty_note_offers_save_as_new_and_never_recreates_it(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "b");
+        std::fs::remove_file(&p).unwrap();
+        cx.update(|cx| notify_disk_changed(std::slice::from_ref(&p), cx));
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert!(!p.exists(), "Autosave legt die Datei nicht neu an");
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        for id in ["deleted-save", "deleted-discard"] {
+            assert!(vcx.debug_bounds(id).is_some(), "{id} fehlt");
+        }
+        let note = w.read_with(&vcx, |v, _| v.note.clone()).unwrap();
+        note.update(&mut vcx, |n, cx| {
+            n.resolve_deleted(DeletedChoice::SaveAsNew, cx)
+        });
+        assert_eq!(disk(&p), "ba");
+        assert!(!note.read_with(&vcx, |n, _| n.is_deleted()));
+    }
+
+    #[gpui::test]
+    fn a_rename_is_followed_so_typing_goes_to_the_new_file(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p) = note_file("a");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let q = d.path().join("neu.md");
+        std::fs::rename(&p, &q).unwrap();
+        cx.update(|cx| notes_moved(&[(p.clone(), q.clone())], cx));
+        cx.update(|cx| notify_disk_changed(std::slice::from_ref(&p), cx));
+        cx.simulate_input(w.into(), "x");
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(disk(&q), "xa");
+        assert!(!p.exists(), "die alte Datei kommt nicht zurück");
+        let again = cx.update(|cx| NoteBuffer::open(&q, Duration::from_secs(1), cx).unwrap());
+        let note = w.read_with(cx, |v, _| v.note.clone()).unwrap();
+        assert_eq!(again, note, "die Registry folgt dem neuen Pfad");
+    }
+
+    #[gpui::test]
+    fn different_spellings_of_a_path_share_one_buffer(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p) = note_file("a");
+        std::fs::create_dir(d.path().join("x")).unwrap();
+        let q = d.path().join("x").join("..").join("n.md");
+        let (a, b) = cx.update(|cx| {
+            (
+                NoteBuffer::open(&p, Duration::from_secs(1), cx).unwrap(),
+                NoteBuffer::open(&q, Duration::from_secs(1), cx).unwrap(),
+            )
+        });
+        assert_eq!(a, b);
+    }
+
+    #[gpui::test]
+    fn an_ime_composition_and_its_commit_are_one_undo_step(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "a");
+        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        assert_eq!(text(&w, cx), "");
+        cx.simulate_input(w.into(), "a");
+        w.update(cx, |v, window, cx| {
+            v.replace_and_mark_text_in_range(None, "k", None, window, cx);
+            v.replace_and_mark_text_in_range(None, "ke", None, window, cx);
+            v.replace_and_mark_text_in_range(None, "ké", None, window, cx);
+            v.replace_text_in_range(None, "ké", window, cx);
+        })
+        .unwrap();
+        assert_eq!(text(&w, cx), "aké");
+        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        assert_eq!(text(&w, cx), "a", "Eingabe und Bestätigung zusammen");
+        cx.simulate_keystrokes(w.into(), "ctrl-y");
+        assert_eq!(text(&w, cx), "aké");
+    }
+
+    #[gpui::test]
+    fn registered_editor_commands_work_through_the_action_registry(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "eins zwei", cx);
+        for id in ["editor::SelectAll", "editor::Copy", "editor::MoveDocStart"] {
+            let action = crate::actions::action_by_id(id).unwrap();
+            w.update(cx, |_, window, cx| window.dispatch_action(action, cx))
+                .unwrap();
+        }
+        assert_eq!(selection(&w, cx), Selection::caret(0));
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("eins zwei")
+        );
     }
 
     #[gpui::test]

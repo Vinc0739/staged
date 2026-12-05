@@ -163,7 +163,8 @@ fn canonical_keys(strokes: &[Stroke]) -> String {
 /// Tasten ohne Modifikator feuern nie beim Tippen: Kontext `!Editing`.
 /// Menüs (eigener Kontext) lenken die Tasten selbst und bleiben unberührt.
 fn effective_context(declared: Option<&str>, first: &Stroke) -> Option<String> {
-    if !first.is_bare() || declared == Some("Menu") {
+    // Menüs und der Editor lenken ihre Tasten selbst: dort ist Tippen der Zweck.
+    if !first.is_bare() || matches!(declared, Some("Menu" | "Editor")) {
         return declared.map(str::to_string);
     }
     match declared {
@@ -437,6 +438,38 @@ mod tests {
         assert_eq!(ctx("Rename").as_deref(), Some("Tree"));
         assert_eq!(ctx("menu::Confirm").as_deref(), Some("Menu"));
         assert_eq!(ctx("OpenPalette"), None);
+    }
+
+    #[test]
+    fn editor_commands_are_rebindable_conflict_free_and_fire_while_editing() {
+        let (b, c) = resolve_keymap(&|_| None);
+        assert!(c.is_empty(), "{c:?}");
+        let get = |id: &str| b.iter().find(|x| x.action.id == id).unwrap();
+        for id in [
+            "editor::Undo",
+            "editor::Redo",
+            "editor::Cut",
+            "editor::Copy",
+            "editor::Paste",
+            "editor::SelectAll",
+            "editor::Indent",
+            "editor::Outdent",
+            "editor::MoveWordLeft",
+        ] {
+            assert_eq!(get(id).context.as_deref(), Some("Editor"), "{id}");
+        }
+        assert_eq!(get("editor::Indent").keys, "tab", "kein !Editing");
+        let (b, _) = resolve_keymap(&|a| (a == "editor::Undo").then(|| "ctrl-u".into()));
+        assert_eq!(
+            b.iter()
+                .find(|x| x.action.id == "editor::Undo")
+                .unwrap()
+                .keys,
+            "ctrl-u"
+        );
+        // Ein globales Kürzel auf Strg+Z kollidiert mit dem Editor.
+        let (_, c) = resolve_keymap(&|a| (a == "NewNote").then(|| "ctrl-z".into()));
+        assert_eq!(c.len(), 1);
     }
 
     #[test]
