@@ -4,7 +4,7 @@ use crate::theme::{init_fonts, register_fonts, set_theme, Fonts, Theme, ThemeExt
 use crate::ui::context_menu::ContextMenuEnv;
 use crate::ui::menu::MenuOptions;
 use crate::ui::overlay::OverlayStack;
-use crate::ui::palette::{registry_items, take_prefill, Palette};
+use crate::ui::palette::{registry_items, take_prefill_for, Palette};
 use gpui::{
     div, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, FontWeight, Window,
     WindowBounds, WindowOptions,
@@ -50,7 +50,7 @@ impl Staged {
     /// Öffnet die Palette aus jedem Kontext; `Esc` gibt den Fokus an die
     /// Stelle zurück, an der der Nutzer war.
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prefill = take_prefill(cx).unwrap_or_default();
+        let prefill = take_prefill_for(&self.overlay, cx);
         let restore = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let items = registry_items(&|_| None, cfg!(target_os = "macos"));
         Palette::open(&self.overlay, items, &prefill, restore, window, cx);

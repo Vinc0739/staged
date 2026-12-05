@@ -149,7 +149,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actions::{menu, ShowContextMenu};
+    use crate::actions::menu;
     use crate::ui::palette::test_support::*;
     use gpui::{point, px};
 
@@ -198,7 +198,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn shift_f10_opens_context_menu_on_focused_tree_row(cx: &mut gpui::TestAppContext) {
+    fn shift_f10_opens_context_menu_on_focused_row(cx: &mut gpui::TestAppContext) {
         let (window, host) = setup(cx);
         let row = host.read_with(cx, |h, _| h.row.clone());
         window.update(cx, |_, w, cx| w.focus(&row, cx)).unwrap();
@@ -211,7 +211,48 @@ mod tests {
         // Menü-Taste tut dasselbe.
         cx.simulate_keystrokes(window.into(), "menu");
         assert_eq!(stack_len(cx, &host), 1);
-        let _ = ShowContextMenu;
+    }
+
+    fn prefill(cx: &mut gpui::TestAppContext) -> Option<String> {
+        cx.read(|cx| cx.global::<crate::ui::palette::PalettePrefill>().0.clone())
+    }
+
+    #[gpui::test]
+    fn innermost_provider_wins_for_right_click_and_keyboard(cx: &mut gpui::TestAppContext) {
+        let (window, host) = setup(cx);
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let right = |x: f32, y: f32| gpui::MouseDownEvent {
+            position: point(px(x), px(y)),
+            modifiers: Default::default(),
+            button: gpui::MouseButton::Right,
+            click_count: 1,
+            first_mouse: false,
+        };
+        // Zeile (innen): y 30..60. Außen: bis y 130.
+        vcx.simulate_event(right(20., 45.));
+        assert_eq!(stack_len(&mut vcx, &host), 1);
+        assert_eq!(prefill(&mut vcx).as_deref(), Some("Einkaufsliste"));
+        vcx.simulate_keystrokes("escape");
+        vcx.simulate_event(right(20., 100.));
+        assert_eq!(stack_len(&mut vcx, &host), 1);
+        assert_eq!(prefill(&mut vcx).as_deref(), Some("Ordner"));
+        vcx.simulate_keystrokes("escape");
+        // Tastatur: Fokus in der inneren Zeile.
+        let row = host.read_with(&vcx, |h, _| h.row.clone());
+        vcx.update(|w, cx| w.focus(&row, cx));
+        vcx.simulate_keystrokes("shift-f10");
+        assert_eq!(stack_len(&mut vcx, &host), 1, "genau ein Menü");
+        assert_eq!(prefill(&mut vcx).as_deref(), Some("Einkaufsliste"));
+    }
+
+    #[gpui::test]
+    fn ctrl_k_with_open_context_menu_drops_the_menu_prefill(cx: &mut gpui::TestAppContext) {
+        let (window, host) = setup(cx);
+        let row = host.read_with(cx, |h, _| h.row.clone());
+        window.update(cx, |_, w, cx| w.focus(&row, cx)).unwrap();
+        cx.simulate_keystrokes(window.into(), "shift-f10 ctrl-k");
+        let palette = host.read_with(cx, |h, _| h.palette.clone()).unwrap();
+        assert_eq!(palette.read_with(cx, |p, _| p.query().to_string()), "");
     }
 
     #[gpui::test]
@@ -230,7 +271,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn context_menu_always_ends_with_search_commands_entry(cx: &mut gpui::TestAppContext) {
+    fn search_commands_entry_opens_palette_prefilled_and_cancel_clears_prefill(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let (window, host) = setup(cx);
         let row = host.read_with(cx, |h, _| h.row.clone());
         window.update(cx, |_, w, cx| w.focus(&row, cx)).unwrap();

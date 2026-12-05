@@ -43,7 +43,6 @@ pub fn button(
             .justify_center()
             .h(px(CONTROL_H))
             .px_3()
-            .rounded_md()
             .border_1()
             .border_color(border)
             .bg(bg)
@@ -69,7 +68,6 @@ pub fn field(id: impl Into<ElementId>, focus: &FocusHandle, cx: &App) -> Statefu
         .items_center()
         .h(px(CONTROL_H))
         .px_2()
-        .rounded_md()
         .border_1()
         .border_color(theme.border_strong)
         .bg(theme.bg_overlay)
@@ -88,7 +86,6 @@ pub fn switch(id: impl Into<ElementId>, on: bool, cx: &App) -> Stateful<Div> {
         .w(px(36.))
         .h(px(20.))
         .px(px(2.))
-        .rounded_full()
         .border_1()
         .border_color(if on {
             theme.accent
@@ -101,11 +98,11 @@ pub fn switch(id: impl Into<ElementId>, on: bool, cx: &App) -> Stateful<Div> {
         track = track.justify_end();
     }
     ring(
-        track.child(div().size(px(14.)).rounded_full().bg(if on {
-            theme.on_accent
-        } else {
-            theme.fg_muted
-        })),
+        track.child(
+            div()
+                .size(px(14.))
+                .bg(if on { theme.on_accent } else { theme.fg_muted }),
+        ),
         theme,
     )
 }
@@ -120,7 +117,6 @@ pub fn segmented(id: impl Into<SharedString>, labels: &[&str], selected: usize, 
     div()
         .flex()
         .h(px(CONTROL_H))
-        .rounded_md()
         .border_1()
         .border_color(theme.border_strong)
         .overflow_hidden()
@@ -154,7 +150,6 @@ pub fn tag(label: impl Into<SharedString>, cx: &App) -> Div {
         .items_center()
         .h(px(20.))
         .px_2()
-        .rounded_sm()
         .border_1()
         .border_color(theme.border_strong)
         .bg(theme.bg_hover)
@@ -188,6 +183,33 @@ mod tests {
                 .child(segmented("seg", &["Hell", "Dunkel"], 1, cx))
                 .child(tag("Neu", cx))
         }
+    }
+
+    /// Design-System: keine Eckenradien. Nur der Baumknoten (später) darf rund
+    /// sein; die Ausnahmeliste ist bewusst leer.
+    #[test]
+    fn no_border_radius_anywhere_in_the_sources() {
+        const ALLOWED: &[&str] = &[];
+        let needle = concat!("rounded", "_");
+        let mut stack = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut hits = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for (n, line) in text.lines().enumerate() {
+                        let name = path.to_string_lossy().to_string();
+                        if line.contains(needle) && !ALLOWED.iter().any(|a| name.ends_with(a)) {
+                            hits.push(format!("{name}:{}", n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(hits.is_empty(), "Eckenradius verboten: {hits:?}");
     }
 
     #[gpui::test]

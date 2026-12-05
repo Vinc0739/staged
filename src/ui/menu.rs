@@ -835,8 +835,7 @@ impl MenuView {
                                 .absolute()
                                 .inset(px(1.))
                                 .border_2()
-                                .border_color(theme.accent)
-                                .rounded_sm(),
+                                .border_color(theme.accent),
                         );
                     }
                     if is_sub {

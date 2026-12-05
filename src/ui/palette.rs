@@ -11,7 +11,7 @@ use fuzzy_matcher::FuzzyMatcher;
 use gpui::{
     div, point, prelude::*, px, size, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
     Focusable, FontWeight, Global, HighlightStyle, Hsla, KeyDownEvent, MouseMoveEvent, Render,
-    StyledText, WeakEntity, Window,
+    ScrollEvent, StyledText, WeakEntity, Window,
 };
 use std::ops::Range;
 
@@ -30,6 +30,8 @@ pub struct PaletteItem {
     pub label: String,
     pub detail: String,
     pub keys: Option<String>,
+    /// Grund, warum der Eintrag gerade nicht ausführbar ist.
+    pub disabled: Option<String>,
 }
 
 /// Zerlegt die Eingabe in Filter und Suchtext: `>` Befehle, `@` Einstellungen,
@@ -152,6 +154,18 @@ pub fn take_prefill(cx: &mut App) -> Option<String> {
     cx.global_mut::<PalettePrefill>().0.take()
 }
 
+/// Vorbelegung für eine jetzt zu öffnende Palette. Steht noch ein Overlay
+/// (etwa ein Kontextmenü) offen, kam der Aufruf per Kürzel und die Vorbelegung
+/// des Menüs gilt nicht.
+pub fn take_prefill_for(overlay: &Entity<OverlayStack>, cx: &mut App) -> String {
+    let prefill = take_prefill(cx);
+    if overlay.read(cx).is_empty() {
+        prefill.unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
 /// Alle Befehle und Einstellungen aus den Registern. Notizen und Überschriften
 /// ergänzt der Host.
 pub fn registry_items(overrides: &Overrides, mac: bool) -> Vec<PaletteItem> {
@@ -168,6 +182,7 @@ pub fn registry_items(overrides: &Overrides, mac: bool) -> Vec<PaletteItem> {
                 .iter()
                 .find(|b| b.action.id == a.id)
                 .map(|b| crate::keymap::format_keys(&b.keys, mac)),
+            disabled: None,
         })
         .collect();
     items.extend(crate::settings::REGISTRY.iter().map(|d| PaletteItem {
@@ -176,6 +191,7 @@ pub fn registry_items(overrides: &Overrides, mac: bool) -> Vec<PaletteItem> {
         label: d.label.to_string(),
         detail: format!("{} {}", d.category, d.keywords.join(" ")),
         keys: None,
+        disabled: None,
     }));
     items
 }
@@ -205,7 +221,7 @@ pub struct Palette {
     query: String,
     results: Vec<(usize, Vec<usize>)>,
     selected: usize,
-    first_visible: usize,
+    pub(crate) first_visible: usize,
     focus: FocusHandle,
     overlay: WeakEntity<OverlayStack>,
 }
@@ -274,8 +290,22 @@ impl Palette {
 
     fn refresh(&mut self) {
         self.results = rank(&self.query, &self.items, &self.recent);
-        self.selected = 0;
+        self.selected = self.first_enabled().unwrap_or(0);
         self.first_visible = 0;
+    }
+
+    fn is_enabled(&self, pos: usize) -> bool {
+        self.results
+            .get(pos)
+            .is_some_and(|(ix, _)| self.items[*ix].disabled.is_none())
+    }
+
+    fn first_enabled(&self) -> Option<usize> {
+        (0..self.results.len()).find(|p| self.is_enabled(*p))
+    }
+
+    fn last_enabled(&self) -> Option<usize> {
+        (0..self.results.len()).rev().find(|p| self.is_enabled(*p))
     }
 
     fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
@@ -297,13 +327,46 @@ impl Palette {
         cx.notify();
     }
 
+    /// Einen Eintrag weiter (umlaufend), gesperrte werden übersprungen.
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let n = self.results.len();
+        let n = self.results.len() as isize;
+        let mut pos = self.selected as isize;
+        for _ in 0..n {
+            pos = (pos + delta).rem_euclid(n);
+            if self.is_enabled(pos as usize) {
+                self.select(pos as usize, cx);
+                return;
+            }
+        }
+    }
+
+    /// Seitenweise ohne Umlauf: bleibt am Anfang bzw. Ende stehen.
+    fn page(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let n = self.results.len() as isize;
         if n == 0 {
             return;
         }
-        let next = (self.selected as isize + delta).rem_euclid(n as isize);
-        self.select(next as usize, cx);
+        let target = (self.selected as isize + delta).clamp(0, n - 1);
+        let dir = if delta < 0 { -1 } else { 1 };
+        let mut pos = target;
+        while (0..n).contains(&pos) && !self.is_enabled(pos as usize) {
+            pos += dir;
+        }
+        if !(0..n).contains(&pos) {
+            pos = target;
+            while (0..n).contains(&pos) && !self.is_enabled(pos as usize) {
+                pos -= dir;
+            }
+        }
+        if (0..n).contains(&pos) {
+            self.select(pos as usize, cx);
+        }
+    }
+
+    fn scroll_by(&mut self, rows: isize, cx: &mut Context<Self>) {
+        let max = self.results.len().saturating_sub(VISIBLE_ROWS) as isize;
+        self.first_visible = (self.first_visible as isize + rows).clamp(0, max) as usize;
+        cx.notify();
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -315,6 +378,9 @@ impl Palette {
     /// Führt den gewählten Eintrag aus: erst schließen (Fokus zurück), dann
     /// die Action im Kontext des Öffners auslösen bzw. dem Host melden.
     fn run(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_enabled(ix) {
+            return;
+        }
         let Some((item_ix, _)) = self.results.get(ix) else {
             return;
         };
@@ -338,7 +404,20 @@ impl Palette {
 
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let m = ev.keystroke.modifiers;
-        if m.control || m.alt || m.platform {
+        // Strg/Cmd-Kombinationen sind Befehle; Alt/AltGr erzeugen Text (@, #).
+        let command = m.platform || (m.control && !m.alt);
+        let typed = ev
+            .keystroke
+            .key_char
+            .as_ref()
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
+        if let (false, Some(text)) = (command, typed) {
+            let q = format!("{}{}", self.query, text);
+            self.set_query(q, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if command || m.alt {
             return;
         }
         match ev.keystroke.key.as_str() {
@@ -355,21 +434,19 @@ impl Palette {
                 let q = format!("{} ", self.query);
                 self.set_query(q, cx);
             }
-            "pagedown" => self.step(VISIBLE_ROWS as isize, cx),
-            "pageup" => self.step(-(VISIBLE_ROWS as isize), cx),
-            _ => {
-                let typed = ev
-                    .keystroke
-                    .key_char
-                    .as_ref()
-                    .filter(|s| !s.chars().any(char::is_control));
-                if let Some(text) = typed {
-                    let q = format!("{}{}", self.query, text);
-                    self.set_query(q, cx);
-                } else {
-                    return;
+            "pagedown" => self.page(VISIBLE_ROWS as isize, cx),
+            "pageup" => self.page(-(VISIBLE_ROWS as isize), cx),
+            "home" => {
+                if let Some(p) = self.first_enabled() {
+                    self.select(p, cx);
                 }
             }
+            "end" => {
+                if let Some(p) = self.last_enabled() {
+                    self.select(p, cx);
+                }
+            }
+            _ => return,
         }
         cx.stop_propagation();
     }
@@ -413,7 +490,7 @@ impl Render for Palette {
             Some(f) => (f.scale.ui, f.scale.ui_small, Some(f.families.mono.clone())),
             None => (px(14.), px(12.), None),
         };
-        let (kind, text) = split_prefix(&self.query);
+        let (kind, _) = split_prefix(&self.query);
         let filter_name = FILTERS
             .iter()
             .find(|(p, _)| match kind {
@@ -437,6 +514,8 @@ impl Render for Palette {
             .map(|(pos, (item_ix, hits))| {
                 let item = &self.items[*item_ix];
                 let selected = pos == self.selected;
+                let disabled = item.disabled.clone();
+                let enabled = disabled.is_none();
                 let label = StyledText::new(item.label.clone()).with_highlights(highlights(
                     &item.label,
                     hits,
@@ -457,8 +536,9 @@ impl Render for Palette {
                     .h(px(ROW_H))
                     .px_3()
                     .when(selected, |d| d.bg(theme.bg_hover))
+                    .when(!enabled, |d| d.text_color(theme.fg_disabled))
                     .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
-                        if this.selected != pos {
+                        if this.selected != pos && this.is_enabled(pos) {
                             this.select(pos, cx);
                         }
                     }))
@@ -471,17 +551,17 @@ impl Render for Palette {
                             .flex_none()
                             .text_size(small)
                             .text_color(theme.fg_muted)
-                            .child(match item.kind {
-                                PaletteKind::Action => "Befehl",
-                                PaletteKind::Setting => "Einstellung",
-                                PaletteKind::Note => "Notiz",
-                                PaletteKind::Heading => "Überschrift",
+                            .child(match (&disabled, item.kind) {
+                                (Some(reason), _) => reason.clone(),
+                                (None, PaletteKind::Action) => "Befehl".into(),
+                                (None, PaletteKind::Setting) => "Einstellung".into(),
+                                (None, PaletteKind::Note) => "Notiz".into(),
+                                (None, PaletteKind::Heading) => "Überschrift".into(),
                             }),
                     )
                     .children(keys)
             })
             .collect::<Vec<_>>();
-        let _ = text;
         div()
             .id("palette")
             .track_focus(&self.focus)
@@ -524,24 +604,36 @@ impl Render for Palette {
                             .text_color(theme.fg_muted)
                             .border_1()
                             .border_color(theme.border_strong)
-                            .rounded_sm()
                             .child(filter_name),
                     ),
             )
-            .child(div().flex_1().flex().flex_col().children(rows).when(
-                self.results.is_empty(),
-                |d| {
-                    d.child(
-                        div()
-                            .h(px(ROW_H))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .text_color(theme.fg_muted)
-                            .child("Keine Treffer"),
-                    )
-                },
-            ))
+            .child(
+                div()
+                    .id("palette-list")
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                        let dy = ev.delta.pixel_delta(px(ROW_H)).y / px(ROW_H);
+                        let rows = (dy.abs().round().max(1.) as isize) * -(dy.signum() as isize);
+                        if dy != 0. {
+                            this.scroll_by(rows, cx);
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .children(rows)
+                    .when(self.results.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .h(px(ROW_H))
+                                .px_3()
+                                .flex()
+                                .items_center()
+                                .text_color(theme.fg_muted)
+                                .child("Keine Treffer"),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .h(px(FOOTER_H))
@@ -586,8 +678,8 @@ pub mod test_support {
             vec![MenuItem::from_action("Rename", &|_| None, false).unwrap()]
         }
 
-        fn target_name(&self, _target: &dyn Any) -> Option<String> {
-            Some("Einkaufsliste".into())
+        fn target_name(&self, target: &dyn Any) -> Option<String> {
+            target.downcast_ref::<String>().cloned()
         }
     }
 
@@ -597,15 +689,21 @@ pub mod test_support {
             let row = with_context_menu(
                 div().w(px(200.)).h(px(30.)).child("Einkaufsliste"),
                 "row",
-                me,
+                me.clone(),
                 || Box::new("Einkaufsliste".to_string()),
             )
             .track_focus(&self.row);
+            let outer = with_context_menu(
+                div().w(px(300.)).h(px(100.)).child(row),
+                "outer",
+                me,
+                || Box::new("Ordner".to_string()),
+            );
             div()
                 .size_full()
                 .key_context("Dialog")
                 .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
-                    let prefill = take_prefill(cx).unwrap_or_default();
+                    let prefill = take_prefill_for(&this.stack, cx);
                     let restore = window.focused(cx).unwrap_or_else(|| this.dialog.clone());
                     let stack = this.stack.clone();
                     let p = Palette::open(
@@ -630,7 +728,7 @@ pub mod test_support {
                         .w(px(100.))
                         .h(px(30.)),
                 )
-                .child(row)
+                .child(outer)
                 .child(self.stack.clone())
         }
     }
@@ -698,6 +796,7 @@ mod tests {
             label: label.into(),
             detail: String::new(),
             keys: None,
+            disabled: None,
         }
     }
 
@@ -769,6 +868,20 @@ mod tests {
     }
 
     #[test]
+    fn umlauts_rank_case_insensitively_with_correct_positions() {
+        let items = vec![
+            item("a", PaletteKind::Action, "Schrift ändern"),
+            item("b", PaletteKind::Action, "Änderungen anzeigen"),
+            item("c", PaletteKind::Action, "Überschrift"),
+        ];
+        let r = rank("än", &items, &[]);
+        assert_eq!(items[r[0].0].id, "b");
+        assert_eq!(r[0].1, vec![0, 1]);
+        let r = rank("ÜBER", &items, &[]);
+        assert_eq!(items[r[0].0].id, "c");
+    }
+
+    #[test]
     fn match_positions_point_at_label_characters() {
         let items = vec![item("a", PaletteKind::Action, "Neue Notiz")];
         let r = rank("nn", &items, &[]);
@@ -812,7 +925,7 @@ mod tests {
     mod view {
         use super::super::test_support::*;
         use super::super::*;
-        use crate::actions::{menu, NewNote, OpenPalette};
+        use crate::actions::{menu, OpenPalette};
 
         #[gpui::test]
         fn ctrl_k_opens_palette_from_inside_settings_dialog(cx: &mut gpui::TestAppContext) {
@@ -879,8 +992,143 @@ mod tests {
             assert_eq!(stack_len(cx, &host), 0);
         }
 
+        fn open_items(
+            window: HostWindow,
+            cx: &mut gpui::TestAppContext,
+            host: &gpui::Entity<Host>,
+            items: Vec<PaletteItem>,
+        ) -> gpui::Entity<Palette> {
+            let stack = host.read_with(cx, |h, _| h.stack.clone());
+            let p = window
+                .update(cx, |h, w, cx| {
+                    Palette::open(&stack, items, "", h.dialog.clone(), w, cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+            p
+        }
+
+        fn mk(id: &str, label: &str, disabled: Option<&str>) -> PaletteItem {
+            PaletteItem {
+                id: id.into(),
+                kind: PaletteKind::Action,
+                label: label.into(),
+                detail: String::new(),
+                keys: None,
+                disabled: disabled.map(str::to_string),
+            }
+        }
+
         #[gpui::test]
-        fn ctrl_k_inside_open_palette_closes_it_and_escape_closes(cx: &mut gpui::TestAppContext) {
+        fn alt_modified_typing_reaches_the_query_but_ctrl_combos_do_not(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (window, host) = setup(cx);
+            let p = open_items(window, cx, &host, vec![mk("NewNote", "Neue Notiz", None)]);
+            // AltGr+Q liefert auf deutschen Layouts „@“.
+            let altgr = |key: &str, ch: &str| gpui::Keystroke {
+                modifiers: gpui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+                key: key.into(),
+                key_char: Some(ch.into()),
+            };
+            cx.dispatch_keystroke(window.into(), altgr("q", "@"));
+            assert_eq!(p.read_with(cx, |p, _| p.query().to_string()), "@");
+            cx.dispatch_keystroke(window.into(), altgr("3", "#"));
+            assert_eq!(p.read_with(cx, |p, _| p.query().to_string()), "@#");
+            cx.simulate_keystrokes(window.into(), "ctrl-a");
+            assert_eq!(p.read_with(cx, |p, _| p.query().to_string()), "@#");
+        }
+
+        #[gpui::test]
+        fn disabled_items_are_skipped_and_never_run(cx: &mut gpui::TestAppContext) {
+            let (window, host) = setup(cx);
+            let items = vec![
+                mk("Rename", "Aaa gesperrt", Some("Nichts ausgewählt")),
+                mk("NewNote", "Aab", None),
+                mk("Delete", "Aac gesperrt", Some("Nichts ausgewählt")),
+                mk("NewTree", "Aad", None),
+            ];
+            let p = open_items(window, cx, &host, items);
+            let sel = |cx: &mut gpui::TestAppContext| {
+                p.read_with(cx, |p, _| p.selected_id().map(str::to_string))
+            };
+            assert_eq!(
+                sel(cx).as_deref(),
+                Some("NewNote"),
+                "erster aktiver Eintrag"
+            );
+            cx.simulate_keystrokes(window.into(), "down");
+            assert_eq!(sel(cx).as_deref(), Some("NewTree"));
+            cx.simulate_keystrokes(window.into(), "down");
+            assert_eq!(
+                sel(cx).as_deref(),
+                Some("NewNote"),
+                "Umlauf überspringt gesperrte"
+            );
+            cx.simulate_keystrokes(window.into(), "up");
+            assert_eq!(sel(cx).as_deref(), Some("NewTree"));
+            cx.simulate_keystrokes(window.into(), "home");
+            assert_eq!(sel(cx).as_deref(), Some("NewNote"));
+            cx.simulate_keystrokes(window.into(), "end");
+            assert_eq!(sel(cx).as_deref(), Some("NewTree"));
+            cx.simulate_keystrokes(window.into(), "pageup");
+            assert_eq!(
+                sel(cx).as_deref(),
+                Some("NewNote"),
+                "Seite klemmt am Anfang"
+            );
+            cx.simulate_keystrokes(window.into(), "pagedown pagedown");
+            assert_eq!(sel(cx).as_deref(), Some("NewTree"), "Seite klemmt am Ende");
+
+            // Nur gesperrte Einträge: Eingabe führt nichts aus, Palette bleibt offen.
+            cx.simulate_keystrokes(window.into(), "escape");
+            open_items(
+                window,
+                cx,
+                &host,
+                vec![mk("NewNote", "Neue Notiz", Some("Gesperrt"))],
+            );
+            cx.simulate_keystrokes(window.into(), "enter");
+            cx.run_until_parked();
+            assert_eq!(stack_len(cx, &host), 1);
+            assert_eq!(host.read_with(cx, |h, _| h.ran.get()), 0);
+        }
+
+        #[gpui::test]
+        fn scroll_wheel_moves_the_visible_window(cx: &mut gpui::TestAppContext) {
+            let (window, host) = setup(cx);
+            let items: Vec<_> = (0..30)
+                .map(|i| mk("NewNote", &format!("Eintrag {i:02}"), None))
+                .collect();
+            let p = open_items(window, cx, &host, items);
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            let at = gpui::point(gpui::px(900.), gpui::px(200.));
+            vcx.simulate_mouse_move(at, None, Default::default());
+            vcx.simulate_event(gpui::ScrollEvent {
+                position: at,
+                delta: gpui::ScrollDelta::Lines(gpui::point(0., -3.)),
+                modifiers: Default::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: Default::default(),
+            });
+            assert_eq!(p.read_with(&vcx, |p, _| p.first_visible), 3);
+            vcx.simulate_event(gpui::ScrollEvent {
+                position: at,
+                delta: gpui::ScrollDelta::Lines(gpui::point(0., 100.)),
+                modifiers: Default::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: Default::default(),
+            });
+            assert_eq!(p.read_with(&vcx, |p, _| p.first_visible), 0);
+        }
+
+        #[gpui::test]
+        fn ctrl_k_inside_open_palette_closes_it_and_menu_close_does_too(
+            cx: &mut gpui::TestAppContext,
+        ) {
             let (window, host) = setup(cx);
             cx.dispatch_action(window.into(), OpenPalette);
             cx.simulate_keystrokes(window.into(), "ctrl-k");
@@ -888,7 +1136,6 @@ mod tests {
             cx.dispatch_action(window.into(), OpenPalette);
             cx.dispatch_action(window.into(), menu::Close);
             assert_eq!(stack_len(cx, &host), 0);
-            let _ = NewNote;
         }
     }
 }
