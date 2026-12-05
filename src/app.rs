@@ -414,6 +414,8 @@ pub struct Workspace {
     settings_request: Option<Option<String>>,
     hotkeys: Option<Entity<HotkeySheet>>,
     palette: Option<Entity<Palette>>,
+    shown_conflicts: std::collections::HashSet<String>,
+    watching_settings: bool,
     window_save: Option<Task<()>>,
     settings_watcher: Option<Watcher>,
     _settings_poll: Option<Task<()>>,
@@ -423,26 +425,6 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    /// Aktionen, die der Arbeitsbereich selbst behandelt; jede hat ein
-    /// Standardkürzel (Test: Tastaturweg).
-    #[cfg(test)]
-    pub const HANDLED_ACTIONS: &'static [&'static str] = &[
-        "OpenPalette",
-        "ShowHotkeys",
-        "OpenSettings",
-        "QuickOpen",
-        "NewNote",
-        "NewTree",
-        "ToggleSidebar",
-        "FocusSidebar",
-        "FocusEditor",
-        "FocusNextRegion",
-        "FocusPrevRegion",
-        "GoBack",
-        "GoForward",
-        "SyncNow",
-    ];
-
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -510,6 +492,8 @@ impl Workspace {
             settings_request: None,
             hotkeys: None,
             palette: None,
+            shown_conflicts: Default::default(),
+            watching_settings: false,
             window_save: None,
             settings_watcher: None,
             _settings_poll: None,
@@ -517,9 +501,7 @@ impl Workspace {
             _note_sub: None,
             _subs: subs,
         };
-        for notice in conflicts {
-            ws.say(notice, cx);
-        }
+        ws.say_conflicts(conflicts, cx);
         ws.drain_reported(cx);
         ws
     }
@@ -652,6 +634,20 @@ impl Workspace {
             .update(cx, |bar, cx| bar.push_notice(notice, cx));
     }
 
+    /// Zeigt Kürzel-Konflikte nur, wenn sie neu sind: eine weggeklickte
+    /// Meldung kommt bei jedem Neuladen nicht wieder, bis sich der Konflikt
+    /// ändert.
+    fn say_conflicts(&mut self, conflicts: Vec<Notice>, cx: &mut Context<Self>) {
+        let now: std::collections::HashSet<String> =
+            conflicts.iter().map(|n| n.text.clone()).collect();
+        for notice in conflicts {
+            if !self.shown_conflicts.contains(&notice.text) {
+                self.say(notice, cx);
+            }
+        }
+        self.shown_conflicts = now;
+    }
+
     fn drain_reported(&mut self, cx: &mut Context<Self>) {
         for notice in take_reported(cx) {
             self.say(notice, cx);
@@ -661,9 +657,11 @@ impl Workspace {
     // ------------------------------------------------------------ Notiz öffnen
 
     fn on_open(&mut self, id: EntryId, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        self.remember_cursor(cx);
+        // Beim Zurück/Vor zeigt der Verlauf schon auf das Ziel; den Cursor der
+        // alten Notiz hat `go_history` vorher gemerkt.
         let restore = self.navigating.take();
         if restore.is_none() {
+            self.remember_cursor(cx);
             self.history.visit(path);
         }
         self.recent.retain(|r| r != path);
@@ -860,7 +858,7 @@ impl Workspace {
         }
     }
 
-    fn run_notice_action(
+    pub(crate) fn run_notice_action(
         &mut self,
         kind: &NoticeActionKind,
         window: &mut Window,
@@ -868,6 +866,9 @@ impl Workspace {
     ) {
         match kind {
             NoticeActionKind::RetrySave(path) => {
+                // Scheitert der neue Versuch mit demselben Fehler, soll die
+                // Meldung wieder erscheinen.
+                self.last_save_error = None;
                 match NoteBuffer::open(path, self.editor_options.autosave, cx) {
                     Ok(note) => note.update(cx, |n, cx| n.save_now(cx)),
                     Err(err) => self.say(
@@ -929,7 +930,7 @@ impl Workspace {
                 )]
             })
             .unwrap_or_default();
-        self.say(Notice::new(text, actions), cx);
+        self.say(Notice::info(text, actions), cx);
     }
 
     /// Schreibt eine Einstellung; ein Fehler wird zur Meldung.
@@ -937,13 +938,20 @@ impl Workspace {
         if cx.try_global::<AppSettings>().is_none() {
             return;
         }
-        let (result, notices, file) = cx.update_global::<AppSettings, _>(|s, _| {
+        let (result, notices, file, written) = cx.update_global::<AppSettings, _>(|s, _| {
             (
                 s.0.set(key, value),
                 s.0.take_notices(),
                 s.0.user_path().to_path_buf(),
+                s.0.take_written(),
             )
         });
+        // Eigene Schreibvorgänge lösen kein Neuladen aus.
+        if let Some(watcher) = &self.settings_watcher {
+            for (path, bytes) in &written {
+                watcher.acknowledge_content(path, bytes);
+            }
+        }
         if let Err(e) = result {
             self.say(
                 Notice::new(
@@ -989,9 +997,8 @@ impl Workspace {
             mac: cfg!(target_os = "macos"),
             overrides: overrides_fn(snap.overrides.clone()),
         });
-        for notice in install_keymap(&snap.overrides, cx) {
-            self.say(notice, cx);
-        }
+        let conflicts = install_keymap(&snap.overrides, cx);
+        self.say_conflicts(conflicts, cx);
         let dark = matches!(
             cx.window_appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
@@ -1005,18 +1012,60 @@ impl Workspace {
         if let Some(sidebar) = &self.sidebar {
             sidebar.update(cx, |sb, cx| sb.set_options(snap.sidebar, cx));
         }
-        self.sidebar_width = snap.sidebar_width;
+        if !self.resizing {
+            self.sidebar_width = snap.sidebar_width;
+        }
         if snap.files_root != self.files_root_setting {
             self.files_root_setting = snap.files_root.clone();
             if let Some(root) = resolve_notes_root(&snap.files_root, &|k| std::env::var(k).ok()) {
-                self.open_root(&root, window, cx);
+                self.switch_root(&root, window, cx);
             }
         }
         cx.notify();
     }
 
+    /// Wechselt den Notizordner: offene Änderungen werden zuerst gesichert,
+    /// die Repo-Schicht der Einstellungen zeigt auf den neuen Ordner.
+    fn switch_root(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let was_dirty = self
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.read(cx).note().read(cx).is_dirty());
+        self.sync_now(cx);
+        let still_dirty = self
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.read(cx).note().read(cx).is_dirty());
+        let text = match (was_dirty, still_dirty) {
+            (_, true) => format!(
+                "Notizordner gewechselt: {}. Ungespeicherte Änderungen werden als Kopie neben der Notiz gesichert.",
+                root.display()
+            ),
+            (true, false) => format!(
+                "Notizordner gewechselt: {}. Ungespeicherte Änderungen wurden gesichert.",
+                root.display()
+            ),
+            (false, false) => format!("Notizordner gewechselt: {}.", root.display()),
+        };
+        self.open_root(root, window, cx);
+        if cx.try_global::<AppSettings>().is_some() {
+            let repo = root.join(".staged").join("settings.toml");
+            let (notices, file) = cx.update_global::<AppSettings, _>(|s, _| {
+                (s.0.set_repo_path(Some(repo)), s.0.user_path().to_path_buf())
+            });
+            for n in notices {
+                self.say(settings_notice(&n, &file), cx);
+            }
+            if self.watching_settings {
+                self.start_settings_watch(window, cx);
+            }
+        }
+        self.say(Notice::info(text, vec![]), cx);
+    }
+
     /// Beobachtet die Einstellungsdateien; Änderungen von außen laden neu.
     pub fn start_settings_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.watching_settings = true;
         let Some(store) = cx.try_global::<AppSettings>().map(|s| &s.0) else {
             return;
         };
@@ -1889,64 +1938,352 @@ mod tests {
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1, "neues Kürzel");
     }
 
+    /// Aktionen ohne Tastaturweg im Arbeitsbereich, mit Grund. Alles andere
+    /// ohne Tastenkontext muss unten per Standardkürzel etwas bewirken.
+    const NOT_IN_WORKSPACE: &[(&str, &str)] = &[
+        ("SplitRight", "Splitview kommt mit Task 15"),
+        ("SplitDown", "Splitview kommt mit Task 15"),
+        ("FocusNextPane", "Splitview kommt mit Task 15"),
+        ("ClosePane", "Splitview kommt mit Task 15"),
+        ("ImportDocument", "Dokumente kommen mit Task 16"),
+        ("ToggleChanges", "Änderungsansicht kommt mit Task 13"),
+        (
+            "ShowContextMenu",
+            "gehört der fokussierten Zeile; Tests in sidebar.rs",
+        ),
+    ];
+
+    fn workspace_actions() -> Vec<&'static crate::action_table::ActionInfo> {
+        ACTIONS
+            .iter()
+            .filter(|a| a.context.is_none() && !a.id.contains("::"))
+            .filter(|a| !NOT_IN_WORKSPACE.iter().any(|(id, _)| *id == a.id))
+            .collect()
+    }
+
     #[gpui::test]
     fn every_workspace_action_has_a_keyboard_path_without_mouse(cx: &mut TestAppContext) {
         init(cx);
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("Notizen");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Eins.md"), "Eins").unwrap();
+        std::fs::write(root.join("Zwei.md"), "Zwei").unwrap();
         let cfg = tempfile::tempdir().unwrap();
         install_settings(cx, cfg.path());
         let w = open_window(cx, &root);
         let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
-        // Notiz anlegen, benennen, tippen.
-        cx.simulate_keystrokes(w.into(), "ctrl-0 ctrl-n");
-        cx.simulate_input(w.into(), "Plan");
-        cx.simulate_keystrokes(w.into(), "enter ctrl-1");
-        cx.simulate_input(w.into(), "eins zwei drei");
-        assert!(root.join("Plan.md").exists());
-        // Umbenennen.
+        let press = |cx: &mut TestAppContext, id: &str| {
+            let keys = crate::action_table::find(id).unwrap().default_keys;
+            assert!(!keys.is_empty(), "{id} ohne Kürzel");
+            cx.simulate_keystrokes(w.into(), keys[0]);
+        };
+        let overlays = |cx: &mut TestAppContext| overlay.read_with(cx, |o, _| o.len());
+        open_note(cx, w, "Eins");
+        open_note(cx, w, "Zwei");
+        let mut covered = Vec::new();
+        let mut nav: Option<PathBuf> = None;
+        for action in workspace_actions() {
+            let id = action.id;
+            match id {
+                "FocusSidebar" => {
+                    press(cx, id);
+                    assert_eq!(focused_region(cx, w), Some(Region::Sidebar));
+                }
+                "FocusEditor" => {
+                    press(cx, id);
+                    assert_eq!(focused_region(cx, w), Some(Region::Editor));
+                }
+                "FocusNextRegion" => {
+                    press(cx, id);
+                    assert_eq!(focused_region(cx, w), Some(Region::StatusBar));
+                }
+                "FocusPrevRegion" => {
+                    press(cx, id);
+                    assert_eq!(focused_region(cx, w), Some(Region::Editor));
+                }
+                "GoBack" => {
+                    let before = note_path(cx, w);
+                    let other = if before.ends_with("Eins.md") { "Zwei" } else { "Eins" };
+                    open_note(cx, w, other);
+                    let there = note_path(cx, w);
+                    press(cx, id);
+                    assert_eq!(note_path(cx, w), before);
+                    nav = Some(there);
+                }
+                "GoForward" => {
+                    press(cx, id);
+                    assert_eq!(Some(note_path(cx, w)), nav.take());
+                }
+                "SyncNow" => {
+                    let file = note_path(cx, w);
+                    let before = std::fs::read_to_string(&file).unwrap();
+                    cx.simulate_keystrokes(w.into(), "ctrl-1");
+                    cx.simulate_input(w.into(), "z");
+                    press(cx, id);
+                    assert_eq!(
+                        std::fs::read_to_string(&file).unwrap(),
+                        format!("z{before}"),
+                        "sofort geschrieben, ohne Wartezeit"
+                    );
+                }
+                "OpenPalette" | "ShowHotkeys" | "QuickOpen" => {
+                    press(cx, id);
+                    assert_eq!(overlays(cx), 1, "{id}");
+                    cx.simulate_keystrokes(w.into(), "escape");
+                    assert_eq!(overlays(cx), 0, "{id}");
+                }
+                "OpenSettings" => {
+                    w.update(cx, |s, _, _| s.settings_request = None).unwrap();
+                    press(cx, id);
+                    assert_eq!(
+                        w.read_with(cx, |s, _| s.settings_request().cloned()).unwrap(),
+                        Some(None)
+                    );
+                }
+                "ToggleSidebar" => {
+                    press(cx, id);
+                    assert!(!w.read_with(cx, |s, _| s.sidebar_visible()).unwrap());
+                    press(cx, id);
+                    assert!(w.read_with(cx, |s, _| s.sidebar_visible()).unwrap());
+                }
+                "NewNote" => {
+                    press(cx, "FocusSidebar");
+                    press(cx, id);
+                    cx.simulate_keystrokes(w.into(), "x enter");
+                    assert!(root.join("x.md").exists());
+                }
+                "NewTree" => {
+                    press(cx, "FocusSidebar");
+                    press(cx, id);
+                    cx.simulate_keystrokes(w.into(), "o enter");
+                    assert!(root.join("o").is_dir());
+                }
+                other => panic!("{other}: Tastaturweg ohne Test; Aktion prüfen oder in NOT_IN_WORKSPACE begründen"),
+            }
+            covered.push(id);
+        }
+        assert!(covered.len() >= 14, "{covered:?}");
+        for (id, why) in NOT_IN_WORKSPACE {
+            assert!(!why.is_empty());
+            assert!(crate::action_table::find(id).is_some(), "{id}");
+        }
+    }
+
+    #[gpui::test]
+    fn tree_and_statusbar_work_by_keyboard_with_real_outcomes(cx: &mut TestAppContext) {
+        init(cx);
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("Notizen");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Eins.md"), "Hallo").unwrap();
+        let w = open_window(cx, &root);
+        open_note(cx, w, "Eins");
+        // Umbenennen per F2 im Baum.
         cx.simulate_keystrokes(w.into(), "ctrl-0 f2");
         cx.simulate_input(w.into(), "Neu");
         cx.simulate_keystrokes(w.into(), "enter");
-        cx.executor().advance_clock(Duration::from_secs(2));
-        cx.run_until_parked();
-        assert!(root.join("Neu.md").exists());
-        // Palette, Hotkey-Übersicht, Einstellungen, Seitenleiste.
-        cx.simulate_keystrokes(w.into(), "ctrl-k");
-        assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
-        cx.simulate_keystrokes(w.into(), "escape ctrl-/");
-        assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
-        cx.simulate_keystrokes(w.into(), "ctrl-/");
+        assert!(root.join("Neu.md").exists() && !root.join("Eins.md").exists());
+        // Statusleiste: Enter löst „Jetzt sichern“ aus, Esc kehrt zurück.
+        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_input(w.into(), "q");
         assert_eq!(
-            overlay.read_with(cx, |o, _| o.len()),
-            0,
-            "zweites Strg / schließt"
+            std::fs::read_to_string(root.join("Neu.md")).unwrap(),
+            "Hallo"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-,");
-        assert_eq!(
-            w.read_with(cx, |s, _| s.settings_request().cloned())
-                .unwrap(),
-            Some(None)
-        );
-        cx.simulate_keystrokes(w.into(), "ctrl-b");
-        assert!(!w.read_with(cx, |s, _| s.sidebar_visible()).unwrap());
-        cx.simulate_keystrokes(w.into(), "ctrl-b f6 f6 f6");
-        // Statusleiste: Eingabe löst „Jetzt sichern“ aus.
-        cx.simulate_keystrokes(w.into(), "ctrl-0 f6 f6");
+        cx.simulate_keystrokes(w.into(), "f6");
         assert_eq!(focused_region(cx, w), Some(Region::StatusBar));
-        cx.simulate_keystrokes(w.into(), "enter escape");
-        assert!(
-            w.read_with(cx, |s, cx| s.statusbar.read(cx).notices().is_empty())
-                .unwrap(),
-            "erstes Esc schließt die Meldung"
+        cx.simulate_keystrokes(w.into(), "enter");
+        assert_eq!(
+            std::fs::read_to_string(root.join("Neu.md")).unwrap(),
+            "qHallo"
         );
+        let bar = w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        bar.update(cx, |b, cx| b.push_notice(Notice::new("Test", vec![]), cx));
+        cx.simulate_keystrokes(w.into(), "escape");
+        assert!(bar.read_with(cx, |b, _| b.notices().is_empty()));
+        assert_eq!(focused_region(cx, w), Some(Region::StatusBar));
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(focused_region(cx, w), Some(Region::Editor));
-        // Jede Aktion, die der Arbeitsbereich selbst behandelt, hat ein Kürzel.
-        for id in Workspace::HANDLED_ACTIONS {
-            let info = crate::action_table::find(id).unwrap();
-            assert!(!info.default_keys.is_empty(), "{id} ohne Kürzel");
-        }
+        cx.simulate_keystrokes(w.into(), "shift-f6");
+        assert_eq!(focused_region(cx, w), Some(Region::Sidebar));
+    }
+
+    #[gpui::test]
+    fn a_save_that_fails_again_shows_its_notice_again(cx: &mut TestAppContext) {
+        init(cx);
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
+        let w = open_window(cx, d.path());
+        open_note(cx, w, "Eins");
+        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_input(w.into(), "x");
+        let path = d.path().join("Eins.md");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        let bar = w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        let first = bar.read_with(cx, |b, _| b.notices().to_vec());
+        assert_eq!(first.len(), 1);
+        // Weggeklickt, Versuch scheitert erneut: die Meldung kommt wieder.
+        bar.update(cx, |b, cx| b.dismiss(0, cx));
+        w.update(cx, |s, window, cx| {
+            s.run_notice_action(&first[0].actions[0].kind, window, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let again = bar.read_with(cx, |b, _| b.notices().to_vec());
+        assert_eq!(again.len(), 1, "Meldung erscheint bei jedem Fehlschlag");
+        assert_eq!(again[0].text, first[0].text);
+    }
+
+    #[gpui::test]
+    fn flush_errors_and_backup_copies_on_release_become_notices(cx: &mut TestAppContext) {
+        init(cx);
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("Eins.md");
+        std::fs::write(&p, "Hallo").unwrap();
+        let note = cx
+            .update(|cx| NoteBuffer::open(&p, Duration::from_secs(60), cx))
+            .unwrap();
+        note.update(cx, |n, cx| {
+            n.edit(cx, |b| b.insert(0, "lokal "));
+        });
+        // Fremde Änderung: Konflikt, also kann das Original nicht überschrieben werden.
+        std::fs::write(&p, "extern").unwrap();
+        note.update(cx, |n, cx| n.disk_changed(cx));
+        assert!(note.read_with(cx, |n, _| n.conflict().is_some()));
+        drop(note);
+        cx.update(|_| ());
+        cx.run_until_parked();
+        let reported = cx.update(crate::views::statusbar::take_reported);
+        assert!(
+            reported.iter().any(|n| n.text.contains("Kopie gesichert")),
+            "{reported:?}"
+        );
+        assert!(reported.iter().all(|n| !n.actions.is_empty()));
+    }
+
+    #[gpui::test]
+    fn own_settings_writes_are_acknowledged_and_drained(cx: &mut TestAppContext) {
+        init(cx);
+        let d = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        w.update(cx, |s, _, cx| s.set_sidebar_width(300., true, cx))
+            .unwrap();
+        let left = cx.update(|cx| cx.update_global::<AppSettings, _>(|s, _| s.0.take_written()));
+        assert!(left.is_empty(), "persist hat die Schreibvorgänge abgeholt");
+    }
+
+    #[gpui::test]
+    fn dismissed_key_conflicts_stay_dismissed_across_reloads(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::theme::ActiveTheme(Theme::dark()));
+            init_fonts(cx);
+        });
+        let cfg = tempfile::tempdir().unwrap();
+        settings_store(cfg.path(), "[keymap]\nNewNote = \"ctrl-k\"\n");
+        install_settings(cx, cfg.path());
+        let w = cx.add_window(Workspace::new);
+        let bar = w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        let conflicts = |cx: &mut TestAppContext| {
+            bar.read_with(cx, |b, _| {
+                b.notices()
+                    .iter()
+                    .filter(|n| n.text.contains("mehrfach"))
+                    .count()
+            })
+        };
+        assert_eq!(conflicts(cx), 1);
+        bar.update(cx, |b, cx| b.dismiss(0, cx));
+        w.update(cx, |s, window, cx| s.reload_settings(window, cx))
+            .unwrap();
+        assert_eq!(conflicts(cx), 0, "weggeklickt bleibt weg");
+        // Der Konflikt verschwindet und kehrt später zurück: dann wieder melden.
+        settings_store(cfg.path(), "");
+        w.update(cx, |s, window, cx| s.reload_settings(window, cx))
+            .unwrap();
+        settings_store(cfg.path(), "[keymap]\nNewNote = \"ctrl-k\"\n");
+        w.update(cx, |s, window, cx| s.reload_settings(window, cx))
+            .unwrap();
+        assert_eq!(conflicts(cx), 1);
+    }
+
+    #[gpui::test]
+    fn reload_does_not_reset_the_sidebar_width_during_a_drag(cx: &mut TestAppContext) {
+        init(cx);
+        let d = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        w.update(cx, |s, _, cx| {
+            s.resizing = true;
+            s.set_sidebar_width(400., false, cx);
+        })
+        .unwrap();
+        w.update(cx, |s, window, cx| s.reload_settings(window, cx))
+            .unwrap();
+        assert_eq!(w.read_with(cx, |s, _| s.sidebar_width()).unwrap(), 400.);
+    }
+
+    #[gpui::test]
+    fn changing_the_root_with_a_dirty_note_loses_nothing(cx: &mut TestAppContext) {
+        init(cx);
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("Eins.md"), "Hallo").unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        settings_store(
+            cfg.path(),
+            &format!("[files]\nroot = {:?}\n", a.path().display().to_string()),
+        );
+        install_settings(cx, cfg.path());
+        let w = cx.add_window(Workspace::start);
+        open_note(cx, w, "Eins");
+        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_input(w.into(), "neu ");
+        settings_store(
+            cfg.path(),
+            &format!("[files]\nroot = {:?}\n", b.path().display().to_string()),
+        );
+        w.update(cx, |s, window, cx| s.reload_settings(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(a.path().join("Eins.md")).unwrap(),
+            "neu Hallo"
+        );
+        let bar = w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        assert!(bar.read_with(cx, |b, _| b.notices().iter().any(|n| {
+            n.text.contains("Notizordner gewechselt") && n.text.contains("gesichert")
+        })));
+        let repo = cx.update(|cx| {
+            cx.global::<AppSettings>()
+                .0
+                .repo_path()
+                .map(Path::to_path_buf)
+        });
+        assert_eq!(repo, Some(b.path().join(".staged").join("settings.toml")));
+    }
+
+    #[gpui::test]
+    fn going_back_keeps_the_cursor_of_the_note_you_return_to(cx: &mut TestAppContext) {
+        init(cx);
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Eins.md"), "Hallo Welt").unwrap();
+        std::fs::write(d.path().join("Zwei.md"), "Zwei").unwrap();
+        let w = open_window(cx, d.path());
+        open_note(cx, w, "Eins");
+        cx.simulate_keystrokes(w.into(), "ctrl-1 end");
+        open_note(cx, w, "Zwei");
+        cx.simulate_keystrokes(w.into(), "alt-left alt-right alt-left");
+        let cursor = w
+            .read_with(cx, |s, _| s.history().current().unwrap().cursor)
+            .unwrap();
+        assert_eq!(cursor, 10, "der Verlaufseintrag behält seinen Cursor");
     }
 
     #[gpui::test]

@@ -104,6 +104,9 @@ pub struct SettingsStore {
     /// Beim letzten Lesen gemeldete Hinweise, damit gleiche nicht erneut erscheinen.
     reported: std::collections::HashSet<SettingsNotice>,
     changes: Vec<String>,
+    /// Was `set`/`reset` zuletzt geschrieben haben, damit der Datei-Watcher
+    /// eigene Schreibvorgänge erkennt (`take_written`).
+    written: Vec<(PathBuf, Vec<u8>)>,
 }
 
 /// Ergebnis des Lesens einer Datei: Werte, Notices, ob die Datei lesbar war.
@@ -126,6 +129,7 @@ impl SettingsStore {
             pending: Vec::new(),
             reported: Default::default(),
             changes: Vec::new(),
+            written: Vec::new(),
         };
         let notices = store.reload_layers();
         (store, notices)
@@ -281,9 +285,11 @@ impl SettingsStore {
         let def = find(key).ok_or_else(|| SetError::UnknownKey(key.to_string()))?;
         let (value, clamped) = validate(def, &v)?;
         let layer = self.target(def);
-        edit_file(self.path_for(layer), |table| {
+        let bytes = edit_file(self.path_for(layer), |table| {
             table.insert(key, to_edit_value(&value));
         })?;
+        self.written
+            .push((self.path_for(layer).to_path_buf(), bytes));
         match layer {
             Source::Repo => self.repo.insert(key.to_string(), value),
             _ => self.user.insert(key.to_string(), value),
@@ -312,7 +318,9 @@ impl SettingsStore {
             match edit_file(self.path_for(layer), |table| {
                 table.remove(key);
             }) {
-                Ok(()) => {
+                Ok(bytes) => {
+                    self.written
+                        .push((self.path_for(layer).to_path_buf(), bytes));
                     match layer {
                         Source::Repo => self.repo.remove(key),
                         _ => self.user.remove(key),
@@ -346,6 +354,19 @@ impl SettingsStore {
         let notices = self.reload_layers();
         self.pending.extend(notices);
         Ok(())
+    }
+
+    /// Die seit dem letzten Aufruf geschriebenen Dateiinhalte (Pfad, Bytes).
+    pub fn take_written(&mut self) -> Vec<(PathBuf, Vec<u8>)> {
+        std::mem::take(&mut self.written)
+    }
+
+    /// Richtet die Repo-Schicht auf eine neue Datei (anderer Notizordner) und
+    /// liest neu.
+    pub fn set_repo_path(&mut self, path: Option<PathBuf>) -> Vec<SettingsNotice> {
+        self.repo_path = path;
+        self.repo.clear();
+        self.reload_layers()
     }
 
     pub fn user_path(&self) -> &Path {
@@ -526,7 +547,7 @@ impl DocTable<'_> {
 
 /// Liest die Datei als `toml_edit`-Dokument, wendet `f` an und schreibt
 /// atomar zurück. Eine kaputte Datei wird nie überschrieben.
-fn edit_file(path: &Path, f: impl FnOnce(&mut DocTable<'_>)) -> Result<(), SetError> {
+fn edit_file(path: &Path, f: impl FnOnce(&mut DocTable<'_>)) -> Result<Vec<u8>, SetError> {
     edit_file_with_header(path, None, f)
 }
 
@@ -536,7 +557,7 @@ pub(super) fn edit_file_with_header(
     path: &Path,
     header: Option<&str>,
     f: impl FnOnce(&mut DocTable<'_>),
-) -> Result<(), SetError> {
+) -> Result<Vec<u8>, SetError> {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -550,7 +571,8 @@ pub(super) fn edit_file_with_header(
     if let (Some(h), true) = (header, text.trim().is_empty()) {
         out = format!("{h}\n{out}");
     }
-    write_atomic(path, out.as_bytes()).map_err(|e| SetError::Io(e.to_string()))
+    write_atomic(path, out.as_bytes()).map_err(|e| SetError::Io(e.to_string()))?;
+    Ok(out.into_bytes())
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

@@ -140,20 +140,11 @@ impl NoteBuffer {
         let entity = cx.new(|cx| {
             // Ungespeicherter Text geht weder beim Schließen der letzten
             // Ansicht noch beim Beenden der App verloren.
-            let release = cx.on_release(|this: &mut NoteBuffer, _| {
-                // Hier gibt es keine Oberfläche mehr: Fehler und Kopien
-                // gehen ins Protokoll.
-                match this.doc.flush_for_release() {
-                    Ok(Some(copy)) => eprintln!(
-                        "Ungespeicherte Änderungen als Kopie gesichert: {}",
-                        copy.display()
-                    ),
-                    Ok(None) => {}
-                    Err(e) => eprintln!(
-                        "Ungespeicherte Änderungen in {} konnten nicht gesichert werden: {e}",
-                        this.doc.path().display()
-                    ),
-                }
+            let release = cx.on_release(|this: &mut NoteBuffer, app| {
+                // Hier gibt es keine Oberfläche mehr: der Arbeitsbereich
+                // zeigt die Meldung, sobald er sie abholt.
+                let result = this.doc.flush_for_release();
+                report_flush(this.doc.path(), result, app);
             });
             let quit = cx.on_app_quit(|this: &mut NoteBuffer, cx| {
                 this.flush_for_exit(cx);
@@ -259,7 +250,13 @@ impl NoteBuffer {
     /// Beim Beenden: speichern, oder bei Konflikt und verschwundener Datei
     /// eine Kopie daneben; ein Fehlschlag bleibt als Meldung stehen.
     pub fn flush_for_exit(&mut self, cx: &mut Context<Self>) {
-        match self.doc.flush_for_release() {
+        let result = self.doc.flush_for_release();
+        let shown = match &result {
+            Ok(copy) => Ok(copy.clone()),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        };
+        report_flush(self.doc.path(), shown, cx);
+        match result {
             Ok(Some(copy)) => {
                 self.error = Some(format!("Kopie gesichert unter {}", copy.display()));
             }
@@ -313,6 +310,42 @@ impl NoteBuffer {
         self.doc.resolve(how);
         self.save_now(cx);
         cx.notify();
+    }
+}
+
+/// Meldet das Ergebnis des Sicherns beim Freigeben oder Beenden: eine Kopie
+/// oder ein Fehler erscheint als Meldung am unteren Rand, nie nur im Log.
+fn report_flush(path: &Path, result: Result<Option<PathBuf>>, cx: &mut App) {
+    use crate::views::statusbar::{report, Notice, NoticeAction, NoticeActionKind};
+    let dir = path.parent().unwrap_or(path).to_path_buf();
+    match result {
+        Ok(Some(copy)) => report(
+            Notice::info(
+                format!(
+                    "Ungespeicherte Änderungen wurden als Kopie gesichert: {}",
+                    copy.display()
+                ),
+                vec![NoticeAction::new(
+                    "Ordner öffnen",
+                    NoticeActionKind::RevealPath(copy.parent().unwrap_or(&dir).to_path_buf()),
+                )],
+            ),
+            cx,
+        ),
+        Ok(None) => {}
+        Err(e) => report(
+            Notice::new(
+                format!(
+                    "Ungespeicherte Änderungen in {} konnten nicht gesichert werden ({e}).",
+                    path.display()
+                ),
+                vec![NoticeAction::new(
+                    "Ordner öffnen",
+                    NoticeActionKind::RevealPath(dir),
+                )],
+            ),
+            cx,
+        ),
     }
 }
 

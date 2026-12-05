@@ -48,13 +48,14 @@ impl SyncState {
         }
     }
 
-    /// Id der Action, die ein Klick (oder `Eingabe`) auslöst. Während des
-    /// Sicherns gibt es nichts zu tun.
+    /// Id der Action, die ein Klick (oder `Eingabe`) auslöst; während des
+    /// Sicherns schreibt sie sofort.
     pub fn click_action(self) -> Option<&'static str> {
         match self {
-            SyncState::Saved | SyncState::Unsynced(_) | SyncState::Offline => Some("SyncNow"),
+            SyncState::Saved | SyncState::Syncing | SyncState::Unsynced(_) | SyncState::Offline => {
+                Some("SyncNow")
+            }
             SyncState::Conflict => Some("FocusEditor"),
-            SyncState::Syncing => None,
         }
     }
 }
@@ -106,18 +107,36 @@ impl NoticeAction {
     }
 }
 
+/// Wie wichtig eine Meldung ist. Hinweise weichen Fehlern, nie umgekehrt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeLevel {
+    Info,
+    Error,
+}
+
 /// Eine Meldung am unteren Rand: Text und Handlungen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
     pub text: String,
     pub actions: Vec<NoticeAction>,
+    pub level: NoticeLevel,
 }
 
 impl Notice {
+    /// Eine Fehlermeldung.
     pub fn new(text: impl Into<String>, actions: Vec<NoticeAction>) -> Self {
         Notice {
             text: text.into(),
             actions,
+            level: NoticeLevel::Error,
+        }
+    }
+
+    /// Ein Hinweis, der Fehlern weicht, wenn der Platz knapp wird.
+    pub fn info(text: impl Into<String>, actions: Vec<NoticeAction>) -> Self {
+        Notice {
+            level: NoticeLevel::Info,
+            ..Notice::new(text, actions)
         }
     }
 }
@@ -238,8 +257,16 @@ impl StatusBar {
         }
         self.notices.push(notice);
         while self.notices.len() > MAX_NOTICES {
-            self.notices.remove(0);
+            // Zuerst fällt der älteste Hinweis heraus, erst dann der älteste
+            // Fehler: ein Fehler verschwindet nie wegen eines Hinweises.
+            let victim = self
+                .notices
+                .iter()
+                .position(|n| n.level == NoticeLevel::Info)
+                .unwrap_or(0);
+            self.notices.remove(victim);
         }
+        self.clamp_selection();
         cx.notify();
     }
 
@@ -464,9 +491,10 @@ mod tests {
         assert_eq!(SyncState::Unsynced(3).click_action(), Some("SyncNow"));
         assert_eq!(SyncState::Offline.click_action(), Some("SyncNow"));
         assert_eq!(SyncState::Conflict.click_action(), Some("FocusEditor"));
-        assert_eq!(SyncState::Syncing.click_action(), None);
+        assert_eq!(SyncState::Syncing.click_action(), Some("SyncNow"));
         for s in [
             SyncState::Saved,
+            SyncState::Syncing,
             SyncState::Unsynced(1),
             SyncState::Offline,
             SyncState::Conflict,
@@ -521,6 +549,28 @@ mod tests {
             }
             assert_eq!(b.notices().len(), MAX_NOTICES);
             assert_eq!(b.notices()[2].text, "Fehler 4");
+        });
+    }
+
+    #[gpui::test]
+    fn errors_are_never_evicted_by_infos(cx: &mut gpui::TestAppContext) {
+        let window = setup(cx);
+        let bar = window.root(cx).unwrap();
+        let texts =
+            |b: &StatusBar| -> Vec<String> { b.notices().iter().map(|n| n.text.clone()).collect() };
+        bar.update(cx, |b, cx| {
+            b.push_notice(Notice::info("Hinweis", vec![]), cx);
+            b.push_notice(Notice::new("Fehler 0", vec![]), cx);
+            b.push_notice(Notice::new("Fehler 1", vec![]), cx);
+            // Voll: ein neuer Fehler verdrängt den Hinweis, nicht einen Fehler.
+            b.push_notice(Notice::new("Fehler 2", vec![]), cx);
+            assert_eq!(texts(b), ["Fehler 0", "Fehler 1", "Fehler 2"]);
+            // Ein Hinweis findet bei lauter Fehlern keinen Platz.
+            b.push_notice(Notice::info("Hinweis 2", vec![]), cx);
+            assert_eq!(texts(b), ["Fehler 0", "Fehler 1", "Fehler 2"]);
+            // Nur Fehler untereinander: der älteste weicht.
+            b.push_notice(Notice::new("Fehler 3", vec![]), cx);
+            assert_eq!(texts(b), ["Fehler 1", "Fehler 2", "Fehler 3"]);
         });
     }
 

@@ -139,11 +139,14 @@ pub fn disable(store: &mut SettingsStore, keep_copy: bool) {
 
 type Hashes = HashMap<PathBuf, Option<u64>>;
 
-fn hash_file(path: &Path) -> Option<u64> {
-    let bytes = std::fs::read(path).ok()?;
+fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
     bytes.hash(&mut h);
-    Some(h.finish())
+    h.finish()
+}
+
+fn hash_file(path: &Path) -> Option<u64> {
+    std::fs::read(path).ok().map(|b| hash_bytes(&b))
 }
 
 /// Beobachtet Dateien. Meldet eine Änderung erst nach 150 ms Ruhe und nur,
@@ -163,6 +166,19 @@ impl Watcher {
         if let Ok(mut known) = self.known.lock() {
             if let Some(slot) = known.get_mut(path) {
                 *slot = hash;
+            }
+        }
+    }
+}
+
+impl Watcher {
+    /// Wie `acknowledge_own_write`, aber mit den geschriebenen Bytes statt dem
+    /// Stand der Platte, damit ein Schreibvorgang von außen dazwischen nicht
+    /// als eigener durchgeht.
+    pub fn acknowledge_content(&self, path: &Path, bytes: &[u8]) {
+        if let Ok(mut known) = self.known.lock() {
+            if let Some(slot) = known.get_mut(path) {
+                *slot = Some(hash_bytes(bytes));
             }
         }
     }

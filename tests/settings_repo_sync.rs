@@ -231,3 +231,22 @@ fn rewriting_identical_content_does_not_trigger_reload() {
     sleep(Duration::from_millis(600));
     assert_eq!(n.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn acknowledging_the_written_bytes_suppresses_the_reload_even_if_disk_moved_on() {
+    let (f, mut store) = fixture("", Some("[appearance]\ntheme = \"light\"\n"));
+    let (n, cb) = counter();
+    let w = watch(vec![f.user.clone()], cb);
+    sleep(Duration::from_millis(200));
+    store.set("appearance.theme", "dark".into()).unwrap();
+    for (path, bytes) in store.take_written() {
+        w.acknowledge_content(&path, &bytes);
+    }
+    assert!(store.take_written().is_empty());
+    sleep(Duration::from_millis(800));
+    assert_eq!(n.load(Ordering::SeqCst), 0, "eigener Schreibvorgang");
+    // Ein Schreibvorgang von außen mit anderem Inhalt wird gemeldet.
+    fs::write(&f.user, "[appearance]\ntheme = \"system\"\n").unwrap();
+    sleep(Duration::from_millis(800));
+    assert_eq!(n.load(Ordering::SeqCst), 1);
+}
