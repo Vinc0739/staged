@@ -72,6 +72,8 @@ pub struct Buffer {
     /// Während einer Transaktion: ob sie schon eine Gruppe begonnen hat.
     txn: Option<bool>,
     revision: u64,
+    /// Zeilenumbruch der Datei (`\n` oder `\r\n`), damit neue Zeilen zu ihr passen.
+    eol: &'static str,
 }
 
 impl Buffer {
@@ -84,6 +86,22 @@ impl Buffer {
             open: false,
             txn: None,
             revision: 0,
+            eol: detect_eol(text),
+        }
+    }
+
+    /// Zeilenumbruch, den neue Zeilen verwenden: der erste der Datei.
+    pub fn eol(&self) -> &'static str {
+        self.eol
+    }
+
+    /// Wandelt jeden Zeilenumbruch in `text` in den der Datei um.
+    pub fn normalize_eol(&self, text: &str) -> String {
+        let lf = text.replace("\r\n", "\n").replace('\r', "\n");
+        if self.eol == "\n" {
+            lf
+        } else {
+            lf.replace('\n', self.eol)
         }
     }
 
@@ -491,6 +509,13 @@ impl Buffer {
         let max = self.rope.char_to_utf16_cu(self.rope.len_chars());
         self.rope
             .char_to_byte(self.rope.utf16_cu_to_char(offset.min(max)))
+    }
+}
+
+fn detect_eol(text: &str) -> &'static str {
+    match text.find('\n') {
+        Some(i) if text[..i].ends_with('\r') => "\r\n",
+        _ => "\n",
     }
 }
 

@@ -24,6 +24,7 @@ pdfium-render = "0.8"
 zip = "2"
 quick-xml = "0.37"
 trash = "5"
+regex = "1"
 
 [dev-dependencies]
 serde_json = "1"

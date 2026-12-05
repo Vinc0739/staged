@@ -5211,6 +5211,7 @@ dependencies = [
  "pdfium-render",
  "pulldown-cmark",
  "quick-xml 0.37.5",
+ "regex",
  "ropey",
  "rust-embed",
  "serde",

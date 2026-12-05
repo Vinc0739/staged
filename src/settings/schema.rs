@@ -111,6 +111,11 @@ const ACCENT: &[(&str, &str)] = &[
     ("red", "Rot"),
 ];
 const MOTION: &[(&str, &str)] = &[("system", "System"), ("on", "An"), ("off", "Aus")];
+const CURSOR_STYLE: &[(&str, &str)] = &[
+    ("bar", "Strich"),
+    ("block", "Block"),
+    ("underline", "Unterstrich"),
+];
 const SEPARATOR: &[(&str, &str)] = &[(";", "Semikolon (;)"), (",", "Komma (,)")];
 const MENU_SIZE: &[(&str, &str)] = &[("small", "Klein"), ("normal", "Normal"), ("large", "Groß")];
 const TREE_SORT: &[(&str, &str)] = &[
@@ -189,6 +194,8 @@ fn build_registry() -> Vec<SettingDef> {
         // Editor
         def("editor.autosave_ms", EDI, "Automatisch speichern nach", "Pause nach dem Tippen in Millisekunden, bevor gespeichert wird.", Int { min: 200, max: 5000 }, Value::Integer(800), Syncable, &["autosave", "speichern"]),
         def("editor.wrap", EDI, "Zeilenumbruch", "Lange Zeilen am Rand umbrechen.", Bool, Value::Boolean(true), Syncable, &["umbruch", "wrap"]),
+        def("editor.cursor_blink", EDI, "Blinkender Cursor", "Der Textcursor blinkt, solange nichts markiert ist.", Bool, Value::Boolean(true), Syncable, &["cursor", "blinken", "caret"]),
+        def("editor.cursor_style", EDI, "Cursor-Form", "Strich, Block oder Unterstrich.", Choice(CURSOR_STYLE), s("bar"), Syncable, &["cursor", "block", "strich", "unterstrich", "caret"]),
         def("editor.tab_width", EDI, "Tabulatorbreite", "Anzahl der Leerzeichen pro Einrückung.", Int { min: 2, max: 8 }, Value::Integer(4), Syncable, &["tab", "einrückung", "indent"]),
         def("editor.list_continue", EDI, "Listen fortsetzen", "Beim Zeilenumbruch in einer Liste den nächsten Punkt anlegen.", Bool, Value::Boolean(true), Syncable, &["liste", "list", "aufzählung"]),
         def("editor.spellcheck", EDI, "Rechtschreibprüfung", "Fehlerhafte Wörter markieren.", Bool, Value::Boolean(true), Syncable, &["rechtschreibung", "spell", "korrektur"]),
