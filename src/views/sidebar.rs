@@ -106,6 +106,8 @@ pub enum SidebarEvent {
     FilesChanged(Vec<PathBuf>),
     /// Einträge wurden hier umbenannt oder verschoben: `(alt, neu)`.
     PathsMoved(Vec<(PathBuf, PathBuf)>),
+    /// Eine Dateioperation ist fehlgeschlagen (Text für die Meldung).
+    Failed(String),
 }
 
 struct Editing {
@@ -357,7 +359,7 @@ impl SidebarView {
     pub fn set_options(&mut self, options: SidebarOptions, cx: &mut Context<Self>) {
         if options.sort != self.options.sort {
             if let Err(e) = self.tree.set_sort(options.sort) {
-                self.say(format!("Sortieren nicht möglich: {e}"), None, cx);
+                self.fail(format!("Sortieren nicht möglich: {e}"), None, cx);
             }
         }
         self.options = options;
@@ -377,7 +379,7 @@ impl SidebarView {
                 cx.notify();
             }
             Ok(false) => {}
-            Err(e) => self.say(format!("Ordner nicht lesbar: {e}"), None, cx),
+            Err(e) => self.fail(format!("Ordner nicht lesbar: {e}"), None, cx),
         }
     }
 
@@ -397,6 +399,19 @@ impl SidebarView {
     }
 
     // ------------------------------------------------------------- Hinweise
+
+    /// Wie `say`, meldet den Fehler aber zusätzlich dem Arbeitsbereich, der
+    /// ihn am unteren Rand mit einer Handlung zeigt.
+    fn fail(
+        &mut self,
+        text: impl Into<SharedString>,
+        undo: Option<Deleted>,
+        cx: &mut Context<Self>,
+    ) {
+        let text: SharedString = text.into();
+        cx.emit(SidebarEvent::Failed(text.to_string()));
+        self.say(text, undo, cx);
+    }
 
     fn say(
         &mut self,
@@ -539,7 +554,7 @@ impl SidebarView {
                     creating: true,
                 });
             }
-            Err(e) => self.say(format!("Anlegen nicht möglich: {e}"), None, cx),
+            Err(e) => self.fail(format!("Anlegen nicht möglich: {e}"), None, cx),
         }
         cx.notify();
     }
@@ -574,7 +589,7 @@ impl SidebarView {
         let unchanged = self.tree.get(id).is_none_or(|e| e.title == text);
         if !text.is_empty() && !unchanged {
             if let Err(e) = self.tracking_moves(cx, |t| t.rename(id, &text)) {
-                self.say(format!("Umbenennen nicht möglich: {e}"), None, cx);
+                self.fail(format!("Umbenennen nicht möglich: {e}"), None, cx);
             }
         }
         if creating && self.tree.get(id).is_some_and(|e| e.kind == NodeKind::Node) {
@@ -719,7 +734,7 @@ impl SidebarView {
                     cx.emit(SidebarEvent::Closed);
                 }
             }
-            Err(e) => self.say(format!("Löschen nicht möglich: {e}"), None, cx),
+            Err(e) => self.fail(format!("Löschen nicht möglich: {e}"), None, cx),
         }
         cx.notify();
     }
@@ -732,7 +747,7 @@ impl SidebarView {
                 self.notice = None;
                 self.scroll_to_selected();
             }
-            Err(e) => self.say(format!("Wiederherstellen nicht möglich: {e}"), None, cx),
+            Err(e) => self.fail(format!("Wiederherstellen nicht möglich: {e}"), None, cx),
         }
         cx.notify();
     }
@@ -758,7 +773,7 @@ impl SidebarView {
             return self.say(text, None, cx);
         }
         if let Err(e) = self.tracking_moves(cx, |t| t.move_to(id, parent, target as usize)) {
-            self.say(format!("Verschieben nicht möglich: {e}"), None, cx);
+            self.fail(format!("Verschieben nicht möglich: {e}"), None, cx);
         }
         self.scroll_to_selected();
         cx.notify();
@@ -817,7 +832,7 @@ impl SidebarView {
                             this.outline.reveal(&this.tree, id);
                             this.scroll_to_selected();
                         }
-                        Err(e) => this.say(format!("Verschieben nicht möglich: {e}"), None, cx),
+                        Err(e) => this.fail(format!("Verschieben nicht möglich: {e}"), None, cx),
                     }
                     cx.notify();
                 })
@@ -856,7 +871,7 @@ impl SidebarView {
                     .map(|i| IconChoice::Phosphor(ICON_CHOICES[i].0.to_string()));
                 this.update(cx, |this, cx| {
                     if let Err(e) = this.tree.set_icon(id, icon) {
-                        this.say(format!("Icon nicht änderbar: {e}"), None, cx);
+                        this.fail(format!("Icon nicht änderbar: {e}"), None, cx);
                     }
                     cx.notify();
                 })
@@ -907,7 +922,7 @@ impl SidebarView {
                 self.outline.select(copy);
                 self.scroll_to_selected();
             }
-            Err(e) => self.say(format!("Duplizieren nicht möglich: {e}"), None, cx),
+            Err(e) => self.fail(format!("Duplizieren nicht möglich: {e}"), None, cx),
         }
         cx.notify();
     }

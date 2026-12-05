@@ -348,6 +348,10 @@ impl SettingsStore {
         Ok(())
     }
 
+    pub fn user_path(&self) -> &Path {
+        &self.user_path
+    }
+
     pub fn repo_path(&self) -> Option<&Path> {
         self.repo_path.as_deref()
     }
