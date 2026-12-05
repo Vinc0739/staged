@@ -16,11 +16,13 @@
 - Kein Border-Radius, nirgends. Einzige runde Form: der 9-px-Kreis eines Nodes im Baum (`radius-none` = 0).
 - Genau ein Akzent (`accent`). Keine Schatten außer `shadow-popover` auf Menüs, Pickern, Dialogen.
 - Dunkles Theme neutral grau: `bg-canvas` #121212, `bg-sidebar` #181818, `fg-default` #e6e6e6, `border-default` #333333. Komponenten lesen nur das `Theme`-Struct, nie feste Farben.
-- Übergänge höchstens 100 ms, keine Bewegung außer Aufklappen; bei „Bewegung reduzieren“ (System oder Einstellung) entfallen sie ganz.
+- Bewegung (Änderung 2026-12-05 nach Feedback von Vinc): Dinge ploppen nie sofort auf oder verschwinden. Einblenden/Ausblenden 120–200 ms (Menüs, Paletten, Dialoge, Meldungen), Aufklappen 160 ms, ease-out, nie federnd, nie länger als 200 ms; bei „Bewegung reduzieren“ (System oder Einstellung) entfallen alle Animationen ganz. Alle Animationen laufen über das Modul `motion` (Task 20).
 - Fokusring 2 px `accent` mit 1 px Abstand auf jedem per Tastatur erreichten Element.
 - Schrift: vier Familien `ui`, `editor`, `display`, `mono`, alle in den Einstellungen änderbar; Standard Geist Mono, `display` Geist Pixel nur Gewicht 400 und nie unter 21 px; Stapel enden auf Systemschriften. `body` 15 px, `ui` 13 px, Schriftgröße 12 bis 18 px.
 - Maße: Raster 4 px, `row-h` 28, `control-h` 30, `sidebar-w` 272, `page-w` 720.
-- Git-Zustände tragen immer Buchstaben (M, A, D) oder Wort, nie nur Farbe. In der UI kommen die Wörter Commit, Push, Branch nicht vor (Ausnahme: Modus „Manuell“ und das Änderungs-Panel).
+- Git-Zustände tragen immer Buchstaben (M, A, D) oder Wort, nie nur Farbe; zusätzlich färbt sich der Eintragstext leicht in der Statusfarbe und ein kleiner Status-Kreis (Durchmesser 6 px, quadratische Kreisform nur hier und beim Node-Kreis erlaubt) sitzt am Zeilenende. Ordner zeigen immer ein Ordner-Symbol, nie das Git-Symbol.
+- Titelleiste ist Teil der App: transparent, mit Logo, Menü-Dropdowns (Datei, Bearbeiten, Ansicht, Git, Hilfe) und eigenen Fensterknöpfen (Minimieren, Maximieren, Schließen); Fenster lässt sich an der Leiste ziehen und per Doppelklick maximieren (Task 19).
+- Eigene Branches bestimmt der Nutzer selbst; die UI sagt „Branch“. Automatische Sicherungen schreiben immer eine einheitliche, aussagekräftige Commit-Nachricht (Task 21). Verlauf zeigt eigene und automatische Sicherungen mit Diff-Ansicht. Zusammenführen kommt später (Task 22, nicht Teil dieser Umsetzung). Git-Vokabular (Änderung 2026-12-05 nach Feedback von Vinc): Die UI nutzt echte Git-Begriffe und Git-Verhalten, damit sich Git-Nutzer zuhause fühlen: Commit, Push, Pull, Fetch, Branch, Merge (später), Diff, History, Stage, Checkout, Stash-ähnliche Abläufe wo sinnvoll; Tooltips und Einstellungen erklären sie kurz auf Deutsch. Der Standard „Automatisch“ bleibt, ersetzt aber nie die Git-Begriffe: Statusleiste und Verlauf sagen ehrlich „Commit“, „Push“, „Branch“.
 - Git-Konzept: Login mit GitHub oder GitLab, Nutzer wählt den Repo-Namen (Vorschlag „notizen“, Standard privat), „Automatisch“ sichern ist Standard, Konflikt-Standard „Beide behalten“, manuelle Repo-Änderungen werden geholt und bleiben jederzeit erlaubt.
 - Tokens und Passwörter liegen nur im Schlüsselbund des Betriebssystems, nie in Einstellungsdateien.
 - Einstellungen: jede Änderung wirkt sofort ohne „Übernehmen“, Zurücksetzen pro Zeile, Standard heißt „Standard“.
@@ -84,7 +86,7 @@ src/git/sync.rs                  SyncPlan (rein) + git-CLI-Ausführung
 docs/design/                     Design-System-Kopie (nur lesen)
 ```
 
-Reihenfolge: Phase A (Task 1–4) Fundament, Phase B (Task 5–8) Tastatur, Menüs, Palette, Phase C (Task 9–12) Inhalt und Einstellungen, Phase D (Task 13–17) Git, Tabellen, Splitview, Dokumente (PDF/PowerPoint), Feinschliff. Task 15 und 16 hängen von Task 11 und 9 ab und laufen vor Task 17. Jeder Task endet mit lauffähigem, getestetem Stand.
+Reihenfolge: Phase A (Task 1–4) Fundament, Phase B (Task 5–8) Tastatur, Menüs, Palette, Phase C (Task 9–12) Inhalt und Einstellungen, Phase D (Task 13–17) Git, Tabellen, Splitview, Dokumente (PDF/PowerPoint), Feinschliff. Task 15 und 16 hängen von Task 11 und 9 ab und laufen vor Task 17. Nachträge nach Feedback (2026-12-05): Task 18 (Papierkorb-Fix, Ordner-Symbol, Git-Statusfarbe) läuft direkt nach Task 10; Task 19 (Titelleiste) und Task 20 (Bewegung) laufen direkt nach Task 11; Task 21 (Versionen, Verlauf, Diff, Commit-Nachrichten) läuft direkt nach Task 13; Task 22 (Zusammenführen) ist ausdrücklich später und wird nicht umgesetzt. Jeder Task endet mit lauffähigem, getestetem Stand.
 
 ---
 
@@ -710,6 +712,85 @@ fn contrast_of_fg_muted_on_bg_surfaces_meets_4_5() { /* hell und dunkel */ }
 - [ ] **Step 3: Implement** Behebungen, die die Tests aufdecken; Barrierefreiheit (Rollen, Beschriftungen, soweit GPUI es zulässt), Release-Workflow baut Linux, macOS, Windows Artefakte.
 - [ ] **Step 4: Run** `cargo fmt --check && cargo clippy -- -D warnings && cargo test` Expected: alles PASS.
 - [ ] **Step 5: Commit** `git commit -m "chore: ux path tests, accessibility, release workflow"`
+
+---
+
+### Task 18: Papierkorb-Wiederherstellung, Ordner-Symbol, Git-Statusfarbe
+
+**Files:**
+- Modify: `src/notes/storage.rs`, `src/views/sidebar.rs`, `src/theme.rs`, `assets/icons/` (Ordner-Symbol `folder`)
+- Test: `tests/storage.rs`, `src/views/sidebar.rs`
+
+**Interfaces:**
+- Consumes: Task 9 (`NoteTree`, Papierkorb über `trash`), Task 2 (Icons, Theme).
+- Produces: `NoteTree::restore_deleted(&DeletedEntry) -> Result<EntryId>` findet den Eintrag im Papierkorb anhand des ursprünglichen Pfads (Elternordner + Name + Löschzeit, mit Toleranz), nicht anhand einer flüchtigen ID; `DeletedEntry { original_path, deleted_at }` wird beim Löschen aus den Papierkorb-Metadaten des Betriebssystems gelesen. Ordner-Knoten zeigen `icon("folder")` (offen/zu), Notizen ihr Seitensymbol; `git-branch` erscheint nirgends an Ordnern. Sidebar-Zeile mit Git-Zustand: Text in `git_modified/added/deleted` mit 70 % Mischung zur Textfarbe, Buchstabe M/A/D und ein 6-px-Kreis in voller Statusfarbe am Zeilenende.
+
+- [ ] **Step 1: Failing Tests.** `delete_then_restore_roundtrip` (echter Papierkorb in temporärem `XDG_DATA_HOME`: löschen, wiederherstellen, Datei liegt mit gleichem Inhalt am alten Ort, kein „nicht mehr im Papierkorb“); `restore_works_for_folder_with_children`; `restore_when_name_taken_gets_numbered_name_not_overwrite`; `restore_after_second_delete_of_same_name_picks_the_right_one`; `folder_rows_use_folder_icon_not_git_icon`; `git_state_row_has_letter_tinted_text_and_status_dot`.
+- [ ] **Step 2: Run** Expected: FAIL (der Fehler „nicht mehr im Papierkorb“ muss zuerst reproduziert werden; Ursache ermitteln, nicht raten).
+- [ ] **Step 3: Implement** Ursache beheben (Vermutung: Abgleich des Papierkorb-Eintrags schlägt fehl, weil Name/Zeit/Pfad nach dem Löschen nicht übereinstimmen), Symbole und Statusdarstellung umsetzen.
+- [ ] **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "fix: trash restore, folder icon, git status tint"`
+
+---
+
+### Task 19: Eigene Titelleiste mit Menüleiste
+
+**Files:**
+- Create: `src/views/titlebar.rs`
+- Modify: `src/app.rs`, `src/main.rs`, `src/action_table.rs` (fehlende Aktionen für Menüeinträge)
+- Test: `src/views/titlebar.rs`
+
+**Interfaces:**
+- Consumes: Task 7 (`Menu`), Task 5 (Registry), Task 2 (Logo/Icons).
+- Produces: `TitleBar` (Höhe 36 px, transparent über `bg_sidebar`/`bg_canvas`, keine System-Titelleiste: Fenster mit `titlebar: None`/clientseitigen Dekorationen); links Logo (S-Pfad) und Menüleiste „Datei, Bearbeiten, Ansicht, Git, Hilfe“ als Dropdowns, die dieselben Menüs und Einträge aus der Registry nutzen (Beschriftung und Kürzel kommen aus `ACTIONS`); Mitte: Titel der Seite; rechts eigene Knöpfe Minimieren, Maximieren/Wiederherstellen, Schließen (Rechtecke, Schließen mit `git_deleted`-nahem Hover nur als Hintergrund, kein Radius). Ziehen an freier Fläche bewegt das Fenster, Doppelklick maximiert/stellt wieder her; Fensterränder sind zum Größenändern greifbar. Auf macOS bleiben die nativen Ampel-Knöpfe, die Leiste lässt dafür links Platz. Menüleiste per `F10`/`Alt` und Pfeiltasten komplett per Tastatur bedienbar; ein offenes Menü wechselt beim Überfahren der Nachbar-Titel.
+
+- [ ] **Step 1: Failing Tests.** `menu_titles_open_dropdowns_from_registry`; `f10_focuses_menubar_and_arrows_switch_menus`; `window_buttons_dispatch_minimize_maximize_close`; `double_click_toggles_maximize`; `titlebar_has_no_rounded_corners` (Guard-Test deckt es ab); `every_dropdown_entry_is_a_registered_action`.
+- [ ] **Step 2: Run** Expected: FAIL. **Step 3: Implement.** **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: custom title bar with menu bar and window controls"`
+
+---
+
+### Task 20: Bewegung statt Aufploppen
+
+**Files:**
+- Create: `src/ui/motion.rs`
+- Modify: `src/ui/overlay.rs`, `src/ui/menu.rs`, `src/ui/palette.rs`, `src/views/sidebar.rs`, Meldungen (Task 11), Dialoge
+- Test: `src/ui/motion.rs`
+
+**Interfaces:**
+- Produces: `pub struct Motion { pub reduced: bool }` aus Einstellung `appearance.reduce_motion` (System/An/Aus) und System; `pub enum Curve { EaseOut }`; `pub fn duration(kind: MotionKind, m: &Motion) -> Duration` (`FadeIn` 140 ms, `FadeOut` 100 ms, `Expand` 160 ms, `Slide` 180 ms; bei `reduced` immer 0); Hilfen `fade_in(element)`, `fade_out_then(remove)`, `expand(height)`. Überall angewendet: Menüs, Untermenüs, Palette, Dialoge und Picker blenden mit leichter Verschiebung (4 px) ein; Meldungen gleiten ein und aus; Baum klappt auf und zu; Löschen/Verschieben im Baum blendet die Zeile aus, statt sie zu entfernen. Schließen wartet die Ausblend-Dauer ab, ohne den Fokus-Rückgang zu verzögern.
+
+- [ ] **Step 1: Failing Tests.** `all_durations_are_at_most_200ms`; `reduced_motion_yields_zero_durations`; `overlay_closes_after_fade_out_but_focus_returns_immediately`; `menu_open_uses_fade_in_unless_reduced`; `tree_row_removal_fades_before_it_disappears`; `reduce_motion_setting_overrides_system`.
+- [ ] **Step 2: Run** Expected: FAIL. **Step 3: Implement.** **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: motion for overlays, tree and notices"`
+
+---
+
+### Task 21: Branches, einheitliche Commit-Nachrichten, History und Diff
+
+**Files:**
+- Create: `src/git/branches.rs`, `src/git/history.rs`, `src/git/message.rs`, `src/views/history.rs`, `src/views/diff.rs`
+- Modify: `src/git/sync.rs` (Sync auf gewähltem Branch), `src/settings/schema.rs` (`git.branch`), `src/action_table.rs`, `src/views/statusbar.rs`
+- Test: Module und `tests/git_history.rs` (echtes Temp-Repo)
+
+**Interfaces:**
+- Consumes: Task 13 (`plan_sync`, `run`), Task 11 (Statusleiste).
+- Produces:
+  - `pub fn auto_commit_message(changes: &[FileChange], words_delta: i64, at: DateTime) -> String` (rein, deterministisch). Format: erste Zeile `Staged: <N> Notizen geändert (+<a> neu, ~<m> geändert, −<d> gelöscht) · <±W> Wörter`, Leerzeile, je Datei eine Zeile `M Studium/Mathe.md`, Leerzeile, Trailer `Staged-Auto: true`. Manuelle Sicherungen des Nutzers tragen `Staged-Auto: false`; die Beschreibung des Nutzers steht in der ersten Zeile.
+  - `pub fn list_branches(repo) -> Vec<Branch>`, `create_branch(repo, name, from)`, `switch_branch(repo, name)` (verweigert bei ungesicherten Änderungen nicht, sichert zuerst automatisch), `rename_branch`, `delete_branch` (nur wenn nicht aktiv); Namensprüfung (`slug_branch_name`, Umlaute, Leerzeichen). UI-Wort „Branch“. Aktiver Branch steht in der Statusleiste mit Wechsel-Menü, Aktionen `NewBranch`, `SwitchBranch`, `DeleteBranch`, `RenameBranch` (Palette, Menü Git, Kürzel).
+  - `pub fn history(repo, limit, path: Option<&Path>) -> Vec<HistoryEntry { id, short_id, at, author, auto: bool, summary, files: Vec<FileChange> }` über `git log` mit festem Format; Einträge zeigen Kurz-Hash, Autor, Zeit, Branch-Namen und sind „Automatisch“ oder „Von mir“ markiert (Wort, nicht nur Farbe), filterbar; Aktionen Commit (manuell, mit Nachricht), Pull, Push, Fetch, Revert/Datei wiederherstellen auf dem Verlauf.
+  - `pub fn diff(repo, id, path) -> Vec<Hunk>`; `DiffView` zeigt Zeilen mit `+`/`−`-Zeichen und Farbe, Dateikopf mit M/A/D, Wechsel zwischen Einspaltig und Nebeneinander, vollständig per Tastatur (`n`/`p` nächste/vorherige Änderung, `Esc` zurück); „Diese Version der Datei wiederherstellen“ legt eine neue Sicherung an, überschreibt nie still.
+  - `HistoryView` (Aktion `ShowHistory`, Kürzel, Menü, Palette): Liste links, Diff rechts; auch pro Notiz über deren Kontextmenü.
+
+- [ ] **Step 1: Failing Tests.** `auto_message_has_counts_files_and_trailer`; `auto_message_is_deterministic_and_single_line_summary_under_72_chars` (bei vielen Dateien „… und 12 weitere“); `branch_names_are_slugged`; `create_switch_branch_in_temp_repo_keeps_both_trees`; `switch_with_uncommitted_changes_saves_first_and_loses_nothing`; `delete_active_branch_is_refused`; `history_marks_auto_and_manual_commits`; `diff_parses_added_removed_modified_and_renamed`; `restore_file_version_creates_new_commit`; `diff_view_keyboard_next_prev_hunk`; `sync_runs_on_selected_branch`.
+- [ ] **Step 2: Run** Expected: FAIL. **Step 3: Implement** (git-CLI mit festem `--format`, kein Parsen von lokalisierter Ausgabe: `LC_ALL=C`). **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: versions, uniform auto messages, history and diff"`
+
+---
+
+### Task 22: Merge von Branches (später)
+
+Ausdrücklich später und nicht Teil dieser Umsetzung. Gedacht: Branches zusammenführen mit verständlicher Konfliktlösung pro Datei auf Basis von Task 21 (Diff-Ansicht, „Beide behalten“ als Standard). Wird vor Beginn in einem eigenen Plan ausgearbeitet.
 
 ---
 
