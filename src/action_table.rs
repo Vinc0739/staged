@@ -48,6 +48,7 @@ const DOC: &str = "Dokument";
 const GIT: &str = "Sichern";
 const MENU: &str = "Menü";
 const EDIT: &str = "Bearbeiten";
+const INSERT: &str = "Einfügen";
 
 /// Tasten je Betriebssystem (`ctrl` heißt auf dem Mac Cmd).
 macro_rules! per_os {
@@ -144,6 +145,20 @@ action_table! {
     ("editor::Replace", "Ersetzen", EDIT, &["ctrl-h"], Some("Editor"), true, &["replace","suchen","text"]),
     ("editor::FindNext", "Nächster Treffer", EDIT, &["f3"], Some("Editor"), true, &["suchen","weiter","treffer"]),
     ("editor::FindPrev", "Vorheriger Treffer", EDIT, &["shift-f3"], Some("Editor"), true, &["suchen","zurück","treffer"]),
+    ("editor::InsertText", "Absatz einfügen", INSERT, &[], Some("Editor"), true, &["absatz","text","normal"]),
+    ("editor::InsertBulletList", "Aufzählung einfügen", INSERT, &[], Some("Editor"), true, &["liste","punkte","bullet"]),
+    ("editor::InsertNumberedList", "Nummerierung einfügen", INSERT, &[], Some("Editor"), true, &["liste","zahlen","numbered"]),
+    ("editor::InsertTaskList", "Aufgabenliste einfügen", INSERT, &[], Some("Editor"), true, &["todo","checkbox","aufgabe"]),
+    ("editor::InsertQuote", "Zitat einfügen", INSERT, &[], Some("Editor"), true, &["zitat","quote","blockquote"]),
+    ("editor::InsertCodeBlock", "Code-Block einfügen", INSERT, &[], Some("Editor"), true, &["code","programm","codeblock"]),
+    ("editor::InsertDivider", "Trennlinie einfügen", INSERT, &[], Some("Editor"), true, &["linie","strich","hr"]),
+    ("editor::InsertTable", "Tabelle einfügen", INSERT, &[], Some("Editor"), true, &["tabelle","table","raster"]),
+    ("editor::InsertImage", "Bild oder Datei einfügen", INSERT, &[], Some("Editor"), true, &["bild","datei","foto","image"]),
+    ("editor::InsertDocumentLink", "Dokument verlinken", INSERT, &[], Some("Editor"), true, &["pdf","ppt","powerpoint","dokument"]),
+    ("editor::InsertPageLink", "Seite verlinken", INSERT, &[], Some("Editor"), true, &["notiz","seite","link"]),
+    ("editor::InsertIcon", "Icon einfügen…", INSERT, &[], Some("Editor"), true, &["symbol","phosphor","icon"]),
+    ("editor::InsertEmoji", "Emoji einfügen…", INSERT, &[], Some("Editor"), true, &["smiley","gesicht","emoji"]),
+    ("editor::InsertDateTime", "Datum und Uhrzeit einfügen", INSERT, &[], Some("Editor"), true, &["datum","uhrzeit","zeit","heute"]),
     ("menu::SelectNext", "Nächster Menüeintrag", MENU, &["down"], Some("Menu"), false, &["menü", "runter"]),
     ("menu::SelectPrev", "Vorheriger Menüeintrag", MENU, &["up"], Some("Menu"), false, &["menü", "hoch"]),
     ("menu::Open", "Untermenü öffnen", MENU, &["right"], Some("Menu"), false, &["menü", "untermenü"]),

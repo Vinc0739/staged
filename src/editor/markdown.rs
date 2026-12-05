@@ -342,6 +342,150 @@ fn link_end(b: &[u8], i: usize) -> Option<usize> {
     Some(end + 1)
 }
 
+// ------------------------------------------------------------ Icons im Text
+
+/// Ein Icon im Text: `:ph-<name>:`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IconRef {
+    /// Byte-Bereich der ganzen Syntax im untersuchten Text.
+    pub range: Range<usize>,
+    /// Phosphor-Name ohne `ph-`.
+    pub name: String,
+}
+
+const ICON_OPEN: &str = ":ph-";
+
+/// Ob `c` in einem Icon-Namen vorkommen darf (Kleinbuchstaben, Ziffern, `-`).
+fn is_icon_name_char(c: u8) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'
+}
+
+/// Alle Icons in einer Zeile. `exists` entscheidet, ob der Name bekannt ist;
+/// unbekannte Namen bleiben Text. Inline-Code (`` `…` ``) enthält keine Icons.
+pub fn icons_in_line(line: &str, exists: &dyn Fn(&str) -> bool) -> Vec<IconRef> {
+    let mut out = Vec::new();
+    if !line.contains(ICON_OPEN) {
+        return out;
+    }
+    let b = line.as_bytes();
+    let mut i = 0;
+    let mut in_code = false;
+    while i < b.len() {
+        if b[i] == b'`' {
+            in_code = !in_code;
+            i += 1;
+            continue;
+        }
+        if !in_code && line[i..].starts_with(ICON_OPEN) {
+            let name_start = i + ICON_OPEN.len();
+            let len = b[name_start..]
+                .iter()
+                .take_while(|c| is_icon_name_char(**c))
+                .count();
+            let end = name_start + len;
+            if len > 0 && b.get(end) == Some(&b':') && exists(&line[name_start..end]) {
+                out.push(IconRef {
+                    range: i..end + 1,
+                    name: line[name_start..end].to_string(),
+                });
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Die Syntax zu einem Icon-Namen.
+pub fn icon_syntax(name: &str) -> String {
+    format!("{ICON_OPEN}{name}:")
+}
+
+/// Platzhalter, der beim Setzen anstelle eines Icons steht (EM SPACE): ein
+/// Zeichen von etwa Schriftbreite, das die View mit dem Icon überzeichnet.
+pub const ICON_SLOT: &str = "\u{2003}";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IconSlot {
+    /// Bereich der Syntax in der Zeile.
+    pub src: Range<usize>,
+    /// Anfang des Platzhalters im gesetzten Text.
+    pub shaped: usize,
+    pub name: String,
+}
+
+/// Abbildung zwischen Zeilentext und gesetztem Text, in dem jedes Icon ein
+/// einzelnes Platzhalterzeichen ist.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IconSlots {
+    pub slots: Vec<IconSlot>,
+}
+
+impl IconSlots {
+    pub fn from_line(line: &str, exists: &dyn Fn(&str) -> bool) -> IconSlots {
+        let mut shaped = 0;
+        let mut delta = 0;
+        let slots = icons_in_line(line, exists)
+            .into_iter()
+            .map(|i| {
+                shaped = i.range.start - delta;
+                delta += i.range.len() - ICON_SLOT.len();
+                IconSlot {
+                    src: i.range,
+                    shaped,
+                    name: i.name,
+                }
+            })
+            .collect();
+        IconSlots { slots }
+    }
+
+    /// Der Zeilentext mit Platzhaltern anstelle der Icons.
+    pub fn shaped_text(&self, line: &str) -> String {
+        let mut out = String::new();
+        let mut at = 0;
+        for s in &self.slots {
+            out.push_str(&line[at..s.src.start]);
+            out.push_str(ICON_SLOT);
+            at = s.src.end;
+        }
+        out.push_str(&line[at..]);
+        out
+    }
+
+    /// Versatz im Zeilentext → Versatz im gesetzten Text (innerhalb eines
+    /// Icons: dessen Anfang).
+    pub fn to_shaped(&self, local: usize) -> usize {
+        let mut delta = 0;
+        for s in &self.slots {
+            if local >= s.src.end {
+                delta += s.src.len() - ICON_SLOT.len();
+            } else if local > s.src.start {
+                return s.shaped;
+            } else {
+                break;
+            }
+        }
+        local - delta
+    }
+
+    /// Versatz im gesetzten Text → Versatz im Zeilentext.
+    pub fn to_source(&self, shaped: usize) -> usize {
+        let mut delta = 0;
+        for s in &self.slots {
+            if shaped >= s.shaped + ICON_SLOT.len() {
+                delta += s.src.len() - ICON_SLOT.len();
+            } else if shaped > s.shaped {
+                return s.src.start;
+            } else {
+                break;
+            }
+        }
+        shaped + delta
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,5 +603,55 @@ mod tests {
         assert_eq!(empty_list_marker_len("  3. "), Some(5));
         assert_eq!(empty_list_marker_len("- a"), None);
         assert_eq!(empty_list_marker_len("text"), None);
+    }
+
+    #[test]
+    fn icon_syntax_is_found_only_for_known_names() {
+        let known = |n: &str| n == "star" || n == "git-branch";
+        let got = icons_in_line("a :ph-star: b :ph-nope: :ph-git-branch:", &known);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].range, 2..11);
+        assert_eq!(got[0].name, "star");
+        assert_eq!(got[1].name, "git-branch");
+        assert!(icons_in_line(":ph-:", &known).is_empty());
+        assert!(icons_in_line("ph-star", &known).is_empty());
+        assert!(icons_in_line(":ph-Star:", &|_| true).is_empty());
+    }
+
+    #[test]
+    fn icons_inside_inline_code_stay_text() {
+        let all = |_: &str| true;
+        assert!(icons_in_line("`:ph-star:`", &all).is_empty());
+        assert_eq!(icons_in_line("`x` :ph-star:", &all).len(), 1);
+    }
+
+    #[test]
+    fn icon_syntax_round_trips() {
+        let s = icon_syntax("star");
+        assert_eq!(s, ":ph-star:");
+        assert_eq!(icons_in_line(&s, &|_| true)[0].range, 0..s.len());
+    }
+
+    #[test]
+    fn icon_slots_map_offsets_both_ways() {
+        let line = "a :ph-star: b :ph-star:!";
+        let slots = IconSlots::from_line(line, &|_| true);
+        assert_eq!(slots.slots.len(), 2);
+        let shaped = slots.shaped_text(line);
+        assert_eq!(shaped, "a \u{2003} b \u{2003}!");
+        // Vor, auf und hinter dem ersten Icon.
+        assert_eq!(slots.to_shaped(2), 2);
+        assert_eq!(slots.to_shaped(5), 2, "mitten im Icon: Anfang");
+        assert_eq!(slots.to_shaped(11), 5);
+        assert_eq!(slots.to_shaped(line.len()), shaped.len());
+        assert_eq!(slots.to_source(2), 2);
+        assert_eq!(slots.to_source(5), 11);
+        assert_eq!(slots.to_source(shaped.len()), line.len());
+        for off in [0, 2, 11, 12, 13, 14, 23, 24] {
+            assert_eq!(slots.to_source(slots.to_shaped(off)), off, "{off}");
+        }
+        assert!(IconSlots::from_line("kein icon", &|_| true)
+            .slots
+            .is_empty());
     }
 }

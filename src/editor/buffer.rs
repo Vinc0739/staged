@@ -60,6 +60,16 @@ struct Group {
     kind: Kind,
 }
 
+/// Das Icon (`:ph-name:`) in `line`, dessen Bereich `hit` erfüllt: der Cursor
+/// überspringt es wie ein einzelnes Zeichen.
+fn icon_at(line: &str, hit: impl Fn(&Range<usize>) -> bool) -> Option<Range<usize>> {
+    let line = line.trim_end_matches(['\n', '\r']);
+    crate::editor::markdown::icons_in_line(line, &crate::assets::icon_exists)
+        .into_iter()
+        .map(|i| i.range)
+        .find(|r| hit(r))
+}
+
 /// Textpuffer mit Auswahl und Undo. Zusammenhängendes Tippen oder Löschen
 /// bildet eine Undo-Gruppe, bis `seal` (Pause, Cursorbewegung) sie schließt.
 pub struct Buffer {
@@ -405,6 +415,9 @@ impl Buffer {
         let start = self.line_start(line);
         let text = self.slice(start..self.line_range(start).end);
         let local = offset - start;
+        if let Some(icon) = icon_at(&text, |r| r.start < local && local <= r.end) {
+            return start + icon.start;
+        }
         text.grapheme_indices(true)
             .map(|(i, _)| i)
             .rfind(|i| *i < local)
@@ -425,6 +438,9 @@ impl Buffer {
         };
         let text = self.slice(start..end);
         let local = offset - start;
+        if let Some(icon) = icon_at(&text, |r| r.start <= local && local < r.end) {
+            return start + icon.end;
+        }
         text.grapheme_indices(true)
             .map(|(i, _)| i)
             .find(|i| *i > local)
@@ -855,6 +871,25 @@ impl Document {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_cursor_skips_an_icon_as_one_character() {
+        let b = Buffer::new("a :ph-star: b :ph-nope: c");
+        assert_eq!(b.next_grapheme(2), 11, "über das ganze Icon");
+        assert_eq!(b.prev_grapheme(11), 2);
+        assert_eq!(b.next_grapheme(1), 2);
+        assert_eq!(b.prev_grapheme(12), 11);
+        // Unbekannte Namen bleiben Text.
+        assert_eq!(b.next_grapheme(14), 15);
+        assert_eq!(b.prev_grapheme(23), 22);
+    }
+
+    #[test]
+    fn backspace_range_and_selection_cover_the_whole_icon() {
+        let b = Buffer::new(":ph-star:x");
+        assert_eq!(b.prev_grapheme(9)..9, 0..9);
+        assert_eq!(b.next_grapheme(0), 9);
+    }
+
     use super::*;
 
     fn sel(a: usize, h: usize) -> Selection {
