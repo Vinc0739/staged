@@ -12,41 +12,37 @@
 Eine schnelle, tastaturgesteuerte Notiz-App für den Desktop mit eingebauter Git-Synchronisierung.<br>
 Geschrieben in Rust mit [GPUI](https://www.gpui.rs).
 
-[![Lizenz: Apache 2.0](https://img.shields.io/badge/Lizenz-Apache%202.0-blue.svg)](LICENSE)
-![Status: Frühe Entwicklung](https://img.shields.io/badge/Status-fr%C3%BChe%20Entwicklung-orange.svg)
-![Rust](https://img.shields.io/badge/Rust-stable-informational.svg?logo=rust)
-![Plattformen](https://img.shields.io/badge/Plattformen-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-lightgrey.svg)
+<img height="30" src="https://ziadoua.github.io/m3-Markdown-Badges/badges/Rust/rust2.svg" alt="Rust"> <img height="30" src="https://ziadoua.github.io/m3-Markdown-Badges/badges/Git/git2.svg" alt="Git"> <img height="30" src="https://ziadoua.github.io/m3-Markdown-Badges/badges/Markdown/markdown2.svg" alt="Markdown"> <img height="30" src="https://ziadoua.github.io/m3-Markdown-Badges/badges/Apache/apache2.svg" alt="Apache"> <img height="30" src="https://ziadoua.github.io/m3-Markdown-Badges/badges/macOS/macos2.svg" alt="macOS"> <img height="30" src="https://ziadoua.github.io/m3-Markdown-Badges/badges/Linux/linux2.svg" alt="Linux"> <img height="30" src="https://ziadoua.github.io/m3-Markdown-Badges/badges/Windows/windows2.svg" alt="Windows">
 
-[Konzept](#konzept) · [Funktionen](#funktionen) · [Installation](#installation) · [Roadmap](#roadmap) · [Mitwirken](#mitwirken)
+[Konzept](#konzept) · [Funktionen](#funktionen) · [Tastatur](#tastatur) · [Bauen](#bauen) · [Roadmap](#roadmap) · [Mitwirken](#mitwirken)
 
 </div>
 
 > [!NOTE]
-> Staged befindet sich in früher Entwicklung. Das Design steht, die App selbst ist erst ein Gerüst. Es gibt noch keine Releases.
-
-<!-- TODO: Screenshot der App (hell und dunkel) in assets/screenshot-*.png ablegen und hier einbinden -->
+> Staged befindet sich in früher Entwicklung. Das Design steht, die App ist noch ein Gerüst. Es gibt noch keine Releases.
 
 ## Konzept
 
-Notizen sind Text und Text gehört in die Versionsverwaltung. Staged speichert jede Notiz als Markdown-Datei in einem Git-Repository und zeigt dir zu jeder Notiz, was sich geändert hat, was gesichert ist und was noch aussteht. Du musst Git nicht kennen, kannst es aber jederzeit selbst benutzen.
+Notizen sind Text, und Text gehört in die Versionsverwaltung. Staged speichert jede Notiz als Markdown-Datei in einem Git-Repository. Die Oberfläche spricht echte Git-Begriffe: Branch, Commit, History und Diff.
 
-- **Dateien bleiben deine.** Reines Markdown in einem normalen Repository, lesbar mit jedem Editor, nichts ist eingesperrt.
-- **Ein durchgehender Text.** Kein Block-System: Tabellen, Formeln, Code und Listen sind Elemente im Fließtext.
-- **Git ohne Hürden.** Anmelden mit GitHub oder GitLab, einen Repository-Namen wählen, fertig. Konto und Repository bleiben in den Einstellungen unter deiner Kontrolle, manuelle Änderungen am Repository sind erlaubt.
+- **Deine Dateien.** Reines Markdown in einem normalen Repository, mit jedem Editor lesbar.
+- **Ein durchgehender Text.** Tabellen, Formeln, Code und Listen sind Elemente im Fließtext, kein Block-System.
+- **Git ohne Hürden.** Mit GitHub oder GitLab anmelden, Repository-Namen wählen, fertig. Konto und Repository bleiben in den Einstellungen unter deiner Kontrolle, manuelle Änderungen am Repository sind erlaubt.
 - **Tastatur zuerst.** Alles ist ohne Maus erreichbar.
 
 ## Funktionen
 
 | Bereich | Was Staged kann |
 | --- | --- |
-| **Editor** | Markdown als durchgehender Text, Formeln (LaTeX), Python-Codeblöcke, einstellbarer Zeilenabstand |
-| **Tabellen** | Excel-ähnliche Tabellen mit Formeln (`=SUMME(B2:B9)`), Zellbezügen, Auswahl, Füllen und Rückgängig |
-| **Seitentypen** | Standard (Markdown), Canvas (verbundene Karten frei anordnen), Draw (Diagramme) |
-| **Git** | Automatisches Speichern und Synchronisieren, Notizstatus, Verlauf, Änderungen vergleichen, manueller Modus |
-| **Tastatur** | Befehlspalette (`Strg K`), Hotkey-Übersicht (`Strg /`), Kontextmenü an jedem Objekt, vollständige Navigation |
-| **Gestaltung** | Geist Mono, dunkel neutral grau, keine Rundungen, helles und dunkles Thema |
+| **Editor** | Markdown als Fließtext, Formeln (LaTeX), Python-Codeblöcke, einstellbarer Zeilenabstand |
+| **Tabellen** | Excel-ähnlich mit Formeln (`=SUMME(B2:B9)`), Zellbezügen, Auswahl, Füllen und Rückgängig |
+| **Knoten** | Seiten, Canvas (Karten frei anordnen), Draw (Diagramme), PDF und PowerPoint als gerenderte Knoten mit kopierbarem Text |
+| **Git** | Branches, Commits, History und Diff, Notizstatus, automatisches Synchronisieren oder manueller Modus |
+| **Fenster** | Eigene Titelleiste, Splitview, ein-/ausblendbare Seitenleiste |
+| **Menüs** | Rechtsklick-Kontextmenü an jedem Objekt |
+| **Gestaltung** | Geist Mono, neutral grau, keine Rundungen, helles und dunkles Thema |
 
-### Tastatur in Kürze
+## Tastatur
 
 | Aktion | Taste |
 | --- | --- |
@@ -59,15 +55,9 @@ Notizen sind Text und Text gehört in die Versionsverwaltung. Staged speichert j
 
 Die vollständige Liste steht im [Design System](https://claude.ai/artifact/CZdWdpncJh15k2ofdrqa5C) im Kapitel „Tastatur und Hotkeys“.
 
-## Installation
+## Bauen
 
-Es gibt noch keine fertigen Pakete. Bis dahin baust du Staged selbst.
-
-**Voraussetzungen**
-
-- Rust (stable) über [rustup](https://rustup.rs)
-- Die Systemabhängigkeiten von GPUI, siehe die [Zed-Dokumentation zum Bauen](https://zed.dev/docs/development)
-- Git
+Es gibt noch keine fertigen Pakete. Du brauchst [Rust](https://rustup.rs) (stable), Git und die [Systemabhängigkeiten von GPUI](https://zed.dev/docs/development).
 
 ```sh
 git clone https://github.com/Vinc0739/staged.git
@@ -76,36 +66,30 @@ cargo run --release
 ```
 
 > [!WARNING]
-> Das Gerüst wurde noch nicht auf allen Plattformen gebaut. GPUI wird direkt aus dem Zed-Repository bezogen und seine API ändert sich häufig. Bei Build-Fehlern hilft ein Blick auf die aktuelle GPUI-Version, später legen wir `gpui` in `Cargo.toml` auf einen festen Commit fest.
+> GPUI wird direkt aus dem Zed-Repository bezogen und ändert seine API häufig. Bei Build-Fehlern hilft ein Blick auf die aktuelle GPUI-Version. Später wird `gpui` in `Cargo.toml` auf einen festen Commit gelegt.
 
 ## Roadmap
 
 - [x] Name, Logo und Design System
-- [x] Design: Editor, Tabellen mit Formeln, Kontextmenüs, Hotkeys, Git-Integration
-- [ ] Fenster, Seitenleiste als Baum und Eigenschaften
+- [x] Design: Editor, Tabellen, Kontextmenüs, Hotkeys, Git
+- [ ] Fenster mit eigener Titelleiste, Seitenleiste als Baum, Splitview
 - [ ] Markdown-Editor mit eingefügten Elementen
-- [ ] Tabellen-Element mit Formel-Engine
-- [ ] Git: Anmeldung mit GitHub und GitLab, Repository wählen, automatisches Synchronisieren
-- [ ] Notizstatus, Verlauf und Vergleich
+- [ ] Tabellen mit Formel-Engine
+- [ ] Git: Anmeldung mit GitHub und GitLab, Repository wählen, Branches, Commits, History, Diff
+- [ ] PDF- und PowerPoint-Knoten
 - [ ] Befehlspalette, Kontextmenüs, Hotkeys
 - [ ] Canvas- und Draw-Seiten
 - [ ] Erste Releases für macOS, Linux und Windows
 
-## Design System
-
-Komponenten, Beispielseiten, Tokens und Richtlinien findest du im [Staged Design System](https://claude.ai/artifact/CZdWdpncJh15k2ofdrqa5C).
-
 ## Mitwirken
 
-Beiträge sind willkommen, auch Ideen und Fehlerberichte.
+Beiträge, Ideen und Fehlerberichte sind willkommen.
 
 1. Eröffne zuerst ein Issue, wenn du etwas Größeres vorhast.
 2. Forke das Repository und arbeite in einem Branch (`feature/mein-thema`).
-3. Halte dich an das Design System und führe vor dem Pull Request `cargo fmt` und `cargo clippy` aus.
+3. Halte dich an das [Design System](https://claude.ai/artifact/CZdWdpncJh15k2ofdrqa5C) und führe vor dem Pull Request `cargo fmt` und `cargo clippy` aus.
 4. Beschreibe im Pull Request, was sich ändert und warum.
-
-Mit deinem Beitrag stimmst du zu, dass er unter der Apache-Lizenz 2.0 veröffentlicht wird.
 
 ## Lizenz
 
-Staged steht unter der [Apache-Lizenz 2.0](LICENSE).
+[Apache-Lizenz 2.0](LICENSE). Mit deinem Beitrag stimmst du zu, dass er unter dieser Lizenz veröffentlicht wird.
