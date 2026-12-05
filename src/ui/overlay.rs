@@ -9,7 +9,7 @@ use crate::theme::ThemeExt;
 use gpui::{
     anchored, deferred, div, point, px, AnyView, Bounds, Context, FocusHandle, InteractiveElement,
     IntoElement, ParentElement, Pixels, Point, Render, Size, StatefulInteractiveElement, Styled,
-    Window,
+    WeakFocusHandle, Window,
 };
 
 /// Bevorzugte Seite des Ankers, auf der das Overlay erscheint.
@@ -157,7 +157,10 @@ pub fn place_at_point(
 struct Entry {
     view: AnyView,
     placement: Option<Placement>,
-    restore_focus: FocusHandle,
+    /// Schwach: gibt der Besitzer den Handle frei, greift der Fallback.
+    restore_focus: WeakFocusHandle,
+    /// Fokussierbarer Rahmen, damit `Esc` immer beim Stack ankommt.
+    panel_focus: FocusHandle,
 }
 
 /// Offene Overlays, das oberste zuletzt. `Esc` (`menu::Close`) und ein Klick
@@ -166,6 +169,8 @@ struct Entry {
 #[derive(Default)]
 pub struct OverlayStack {
     entries: Vec<Entry>,
+    /// Letzter Fallback der Fokus-Rückgabe (Fenster-Wurzel).
+    root_focus: Option<FocusHandle>,
 }
 
 impl OverlayStack {
@@ -173,19 +178,22 @@ impl OverlayStack {
         Self::default()
     }
 
-    /// Öffnet ein Overlay an seiner natürlichen Layout-Position.
+    /// Fokusziel, wenn weder `restore_focus` noch ein tieferes Overlay taugt.
+    pub fn set_root_focus(&mut self, root_focus: FocusHandle) {
+        self.root_focus = Some(root_focus);
+    }
+
+    /// Öffnet ein Overlay an seiner natürlichen Layout-Position. Der Fokus
+    /// geht auf den Overlay-Rahmen; Inhalt, der selbst Fokus will, setzt ihn
+    /// danach.
     pub fn push(
         &mut self,
         view: impl Into<AnyView>,
         restore_focus: FocusHandle,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.entries.push(Entry {
-            view: view.into(),
-            placement: None,
-            restore_focus,
-        });
-        cx.notify();
+        self.push_entry(view.into(), None, restore_focus, window, cx);
     }
 
     /// Öffnet ein Overlay an einer mit `place`/`place_at_point` berechneten Stelle.
@@ -194,23 +202,47 @@ impl OverlayStack {
         view: impl Into<AnyView>,
         placement: Placement,
         restore_focus: FocusHandle,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.push_entry(view.into(), Some(placement), restore_focus, window, cx);
+    }
+
+    fn push_entry(
+        &mut self,
+        view: AnyView,
+        placement: Option<Placement>,
+        restore_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel_focus = cx.focus_handle();
+        window.focus(&panel_focus, cx);
         self.entries.push(Entry {
-            view: view.into(),
-            placement: Some(placement),
-            restore_focus,
+            view,
+            placement,
+            restore_focus: restore_focus.downgrade(),
+            panel_focus,
         });
         cx.notify();
     }
 
-    /// Schließt das oberste Overlay und gibt den Fokus zurück. `false`, wenn
-    /// nichts offen war.
+    /// Schließt das oberste Overlay und gibt den Fokus zurück: an
+    /// `restore_focus`, sonst an das nächsttiefere Overlay, sonst an den
+    /// Wurzel-Fokus. `false`, wenn nichts offen war.
     pub fn pop(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(entry) = self.entries.pop() else {
             return false;
         };
-        entry.restore_focus.focus(window, cx);
+        let target = entry
+            .restore_focus
+            .upgrade()
+            .or_else(|| self.entries.last().map(|e| e.panel_focus.clone()))
+            .or_else(|| self.root_focus.clone());
+        match target {
+            Some(handle) => handle.focus(window, cx),
+            None => window.blur(cx),
+        }
         cx.notify();
         true
     }
@@ -232,6 +264,7 @@ impl Render for OverlayStack {
             let mut panel = div()
                 .id(("overlay", ix))
                 .key_context("Menu")
+                .track_focus(&entry.panel_focus)
                 .bg(theme.bg_overlay)
                 .border_1()
                 .border_color(theme.border_default)
@@ -341,6 +374,71 @@ mod tests {
     }
 
     #[test]
+    fn side_above_is_preferred_and_flips_down_without_room() {
+        let window = win(800., 600.);
+        let anchor = Bounds::new(point(px(100.), px(300.)), size(px(80.), px(20.)));
+        let p = place(anchor, size(px(200.), px(100.)), window, Side::Above, px(M));
+        assert!(!p.flipped_y);
+        assert_eq!(p.origin.y + p.size.height, anchor.top());
+        let low = Bounds::new(point(px(100.), px(40.)), size(px(80.), px(20.)));
+        let p = place(low, size(px(200.), px(100.)), window, Side::Above, px(M));
+        assert!(p.flipped_y);
+        assert_eq!(p.origin.y, low.bottom());
+    }
+
+    #[test]
+    fn side_left_is_preferred_and_flips_right_without_room() {
+        let window = win(800., 600.);
+        let anchor = Bounds::new(point(px(400.), px(100.)), size(px(100.), px(28.)));
+        let p = place(anchor, size(px(200.), px(100.)), window, Side::Left, px(M));
+        assert!(!p.flipped_x);
+        assert_eq!(p.origin.x + p.size.width, anchor.left());
+        let near = Bounds::new(point(px(20.), px(100.)), size(px(100.), px(28.)));
+        let p = place(near, size(px(200.), px(100.)), window, Side::Left, px(M));
+        assert!(p.flipped_x);
+        assert_eq!(p.origin.x, near.right());
+    }
+
+    #[test]
+    fn tie_keeps_preferred_side() {
+        // Anker mittig: oben und unten gleich viel Platz, beides zu wenig.
+        let window = win(800., 300.);
+        let anchor = Bounds::new(point(px(100.), px(140.)), size(px(80.), px(20.)));
+        let p = place(anchor, size(px(200.), px(250.)), window, Side::Below, px(M));
+        assert!(!p.flipped_y);
+        let p = place(anchor, size(px(200.), px(250.)), window, Side::Above, px(M));
+        assert!(!p.flipped_y);
+        assert!(inside(&p, window, M));
+    }
+
+    #[test]
+    fn zero_size_desired_sits_at_anchor_edge() {
+        let window = win(800., 600.);
+        let anchor = Bounds::new(point(px(100.), px(100.)), size(px(80.), px(20.)));
+        let p = place(anchor, size(px(0.), px(0.)), window, Side::Below, px(M));
+        assert_eq!(p.size, size(px(0.), px(0.)));
+        assert!(!p.scrolls && !p.flipped_y);
+        assert_eq!(p.origin, point(anchor.left(), anchor.bottom()));
+    }
+
+    #[test]
+    fn anchor_outside_window_still_yields_placement_inside() {
+        let window = win(800., 600.);
+        for (x, y) in [
+            (-500., -500.),
+            (2000., 2000.),
+            (-500., 2000.),
+            (2000., -500.),
+        ] {
+            let anchor = Bounds::new(point(px(x), px(y)), size(px(80.), px(20.)));
+            for side in [Side::Below, Side::Above, Side::Right, Side::Left] {
+                let p = place(anchor, size(px(200.), px(150.)), window, side, px(M));
+                assert!(inside(&p, window, M), "{x},{y} {side:?}: {p:?}");
+            }
+        }
+    }
+
+    #[test]
     fn point_menu_never_leaves_window_even_in_corner() {
         let window = win(800., 600.);
         for (x, y) in [(0., 0.), (800., 0.), (0., 600.), (800., 600.), (799., 599.)] {
@@ -396,13 +494,16 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
                 .size_full()
-                .child(div().track_focus(&self.base).size_full())
+                .child(div().track_focus(&self.base).w(px(10.)).h(px(10.)))
                 .child(self.stack.clone())
         }
     }
 
-    #[gpui::test]
-    fn esc_closes_only_topmost_and_restores_focus(cx: &mut gpui::TestAppContext) {
+    type HostWindow = gpui::WindowHandle<Host>;
+
+    fn setup(
+        cx: &mut gpui::TestAppContext,
+    ) -> (HostWindow, FocusHandle, gpui::Entity<OverlayStack>) {
         cx.update(|cx| cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark())));
         let window = cx.add_window(|window, cx| {
             let base = cx.focus_handle();
@@ -415,38 +516,140 @@ mod tests {
         let (base, stack) = window
             .read_with(cx, |host, _| (host.base.clone(), host.stack.clone()))
             .unwrap();
+        (window, base, stack)
+    }
+
+    fn content(cx: &mut gpui::App) -> (gpui::Entity<Content>, FocusHandle) {
+        let view = cx.new(|cx| Content {
+            focus: cx.focus_handle(),
+        });
+        let focus = view.read(cx).focus.clone();
+        (view, focus)
+    }
+
+    fn placement_at(x: f32, y: f32) -> Placement {
+        Placement {
+            origin: point(px(x), px(y)),
+            size: size(px(100.), px(100.)),
+            flipped_x: false,
+            flipped_y: false,
+            scrolls: false,
+        }
+    }
+
+    fn focused_in(window: HostWindow, cx: &mut gpui::TestAppContext, h: &FocusHandle) -> bool {
+        window.update(cx, |_, w, _| h.is_focused(w)).unwrap()
+    }
+
+    #[gpui::test]
+    fn esc_closes_only_topmost_and_restores_focus(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
         let (first, second) = window
             .update(cx, |_, window, cx| {
-                let first = cx.new(|cx| Content {
-                    focus: cx.focus_handle(),
-                });
-                let second = cx.new(|cx| Content {
-                    focus: cx.focus_handle(),
-                });
-                let first_focus = first.read(cx).focus.clone();
-                let second_focus = second.read(cx).focus.clone();
-                stack.update(cx, |s, cx| s.push(first, base.clone(), cx));
+                let (first, first_focus) = content(cx);
+                let (second, second_focus) = content(cx);
+                stack.update(cx, |s, cx| s.push(first, base.clone(), window, cx));
                 first_focus.focus(window, cx);
-                stack.update(cx, |s, cx| s.push(second, first_focus.clone(), cx));
+                stack.update(cx, |s, cx| s.push(second, first_focus.clone(), window, cx));
                 second_focus.focus(window, cx);
                 (first_focus, second_focus)
             })
             .unwrap();
         cx.run_until_parked();
-        window
-            .update(cx, |_, window, _| assert!(second.is_focused(window)))
-            .unwrap();
+        assert!(focused_in(window, cx, &second));
 
         cx.dispatch_action(window.into(), menu::Close);
         assert_eq!(stack.read_with(cx, |s, _| s.len()), 1);
-        window
-            .update(cx, |_, window, _| assert!(first.is_focused(window)))
-            .unwrap();
+        assert!(focused_in(window, cx, &first));
 
         cx.dispatch_action(window.into(), menu::Close);
         assert_eq!(stack.read_with(cx, |s, _| s.len()), 0);
+        assert!(focused_in(window, cx, &base));
+    }
+
+    #[gpui::test]
+    fn esc_works_when_content_never_takes_focus(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
         window
-            .update(cx, |_, window, _| assert!(base.is_focused(window)))
+            .update(cx, |_, window, cx| {
+                let (view, _) = content(cx);
+                stack.update(cx, |s, cx| s.push(view, base.clone(), window, cx));
+            })
             .unwrap();
+        cx.run_until_parked();
+        cx.dispatch_action(window.into(), menu::Close);
+        assert!(stack.read_with(cx, |s, _| s.is_empty()));
+        assert!(focused_in(window, cx, &base));
+    }
+
+    #[gpui::test]
+    fn click_outside_closes_only_topmost_and_restores_focus(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        let first_focus = window
+            .update(cx, |_, window, cx| {
+                let (first, first_focus) = content(cx);
+                let (second, _) = content(cx);
+                stack.update(cx, |s, cx| {
+                    s.push_placed(first, placement_at(300., 300.), base.clone(), window, cx);
+                    s.push_placed(
+                        second,
+                        placement_at(500., 300.),
+                        first_focus.clone(),
+                        window,
+                        cx,
+                    );
+                });
+                first_focus
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(stack.read_with(cx, |s, _| s.len()), 2);
+
+        gpui::VisualTestContext::from_window(window.into(), cx)
+            .simulate_click(point(px(700.), px(700.)), Default::default());
+        assert_eq!(stack.read_with(cx, |s, _| s.len()), 1);
+        assert!(focused_in(window, cx, &first_focus));
+
+        gpui::VisualTestContext::from_window(window.into(), cx)
+            .simulate_click(point(px(700.), px(700.)), Default::default());
+        assert_eq!(stack.read_with(cx, |s, _| s.len()), 0);
+        assert!(focused_in(window, cx, &base));
+    }
+
+    #[gpui::test]
+    fn dropped_restore_target_falls_back_to_lower_overlay_then_root(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        window
+            .update(cx, |_, window, cx| {
+                stack.update(cx, |s, _| s.set_root_focus(base.clone()));
+                let (first, _) = content(cx);
+                let (second, _) = content(cx);
+                stack.update(cx, |s, cx| s.push(first, base.clone(), window, cx));
+                // Besitzer des Fokusziels verschwindet, bevor das Overlay schließt.
+                let gone = cx.focus_handle();
+                stack.update(cx, |s, cx| s.push(second, gone.clone(), window, cx));
+                drop(gone);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let lower_panel = stack.read_with(cx, |s, _| s.entries[0].panel_focus.clone());
+        cx.dispatch_action(window.into(), menu::Close);
+        assert!(focused_in(window, cx, &lower_panel));
+
+        cx.dispatch_action(window.into(), menu::Close);
+        assert!(focused_in(window, cx, &base));
+    }
+
+    #[gpui::test]
+    fn pop_on_empty_stack_is_a_noop(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        let popped = window
+            .update(cx, |_, window, cx| {
+                stack.update(cx, |s, cx| s.pop(window, cx))
+            })
+            .unwrap();
+        assert!(!popped);
+        assert!(focused_in(window, cx, &base));
     }
 }
