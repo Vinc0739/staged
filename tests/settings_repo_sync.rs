@@ -1,6 +1,8 @@
 //! Repo-Schicht an/aus und Datei-Watcher ohne GPUI.
 #![allow(dead_code, reason = "das Modul wird hier nur teilweise genutzt")]
 
+#[path = "../src/action_table.rs"]
+mod action_table;
 #[path = "../src/settings/mod.rs"]
 mod settings;
 

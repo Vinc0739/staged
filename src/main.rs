@@ -1,6 +1,21 @@
+#[allow(
+    dead_code,
+    reason = "die App bindet die Aktionstabelle erst mit Palette und Hotkey-Übersicht an"
+)]
+mod action_table;
+#[allow(
+    dead_code,
+    reason = "die App bindet die Actions erst mit Palette und Hotkey-Übersicht an"
+)]
+mod actions;
 mod app;
 mod assets;
 mod icons;
+#[allow(
+    dead_code,
+    reason = "die App bindet die Keymap erst mit Palette und Hotkey-Übersicht an"
+)]
+mod keymap;
 #[allow(
     dead_code,
     reason = "die App bindet Einstellungen erst mit der Einstellungs-UI an"

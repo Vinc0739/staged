@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 
 use toml::Value;
 
+use crate::action_table::{ACTIONS, KEYMAP_KEYS};
 use crate::settings::store::SetError;
 
 /// Art eines Werts samt Wertebereich.
@@ -171,7 +172,7 @@ fn build_registry() -> Vec<SettingDef> {
     let font = |key, label, help, default| {
         def(key, DAR, label, help, Font, s(default), Syncable, &["schrift", "font", "schriftart"])
     };
-    vec![
+    let mut defs = vec![
         // Darstellung
         def("appearance.theme", DAR, "Farbschema", "Hell, dunkel oder dem System folgen.", Choice(THEME), s("system"), Syncable, &["theme", "hell", "dunkel", "dark", "light", "farben"]),
         font("appearance.font_ui", "Schrift der Oberfläche", "Schrift für Menüs, Leisten und Dialoge.", "Geist Mono"),
@@ -220,5 +221,37 @@ fn build_registry() -> Vec<SettingDef> {
         def("window.width", FEN, "Fensterbreite", "Zuletzt gemerkte Breite des Fensters.", Int { min: 320, max: 16384 }, Value::Integer(1280), DeviceOnly, &["fenster", "window", "breite"]),
         def("window.height", FEN, "Fensterhöhe", "Zuletzt gemerkte Höhe des Fensters.", Int { min: 240, max: 16384 }, Value::Integer(800), DeviceOnly, &["fenster", "window", "höhe"]),
         def("window.maximized", FEN, "Fenster maximiert", "Ob das Fenster maximiert startet.", Bool, Value::Boolean(false), DeviceOnly, &["maximiert", "maximized", "vollbild"]),
-    ]
+    ];
+    // Pro Action ein Tastenkürzel; Schlüssel und Namen sind statisch (action_table).
+    defs.extend(ACTIONS.iter().zip(KEYMAP_KEYS).map(|(a, key)| {
+        def(key, TAS, a.label, "Tastenkürzel für diese Aktion; leer lässt sie ohne Kürzel.", Keybinding(a.id), s(a.default_keys.first().copied().unwrap_or("")), Syncable, a.keywords)
+    }));
+    defs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_has_a_keybinding_entry_per_action() {
+        for a in ACTIONS {
+            let key = format!("keymap.{}", a.id);
+            let d = find(&key).unwrap_or_else(|| panic!("fehlt: {key}"));
+            assert_eq!(d.kind, Kind::Keybinding(a.id));
+            assert_eq!(d.category, "Tastatur");
+            assert_eq!(d.label, a.label);
+            assert_eq!(d.scope, Scope::Syncable);
+            assert_eq!(d.default, s(a.default_keys.first().copied().unwrap_or("")));
+        }
+    }
+
+    #[test]
+    fn registry_keys_stay_unique() {
+        let mut keys: Vec<_> = REGISTRY.iter().map(|d| d.key).collect();
+        keys.sort_unstable();
+        let n = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), n);
+    }
 }
