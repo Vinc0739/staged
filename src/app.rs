@@ -25,9 +25,16 @@ pub struct Staged {
     _sidebar_events: Option<Subscription>,
 }
 
-/// Standardordner der Notizen: `STAGED_NOTES_DIR`, sonst `Notizen` im
-/// Home-Verzeichnis (bis die Einstellung `files.root` gesetzt ist).
-pub fn default_notes_root(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+/// Ordner der Notizen: die Einstellung `files.root` (`configured`, leer =
+/// Standard), sonst `STAGED_NOTES_DIR`, sonst `Notizen` im Home-Verzeichnis.
+/// Der Ordner wird nur bestimmt, nicht angelegt.
+pub fn resolve_notes_root(
+    configured: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    if !configured.trim().is_empty() {
+        return Some(PathBuf::from(configured.trim()));
+    }
     if let Some(dir) = env("STAGED_NOTES_DIR").filter(|d| !d.trim().is_empty()) {
         return Some(PathBuf::from(dir));
     }
@@ -69,10 +76,6 @@ impl Staged {
     /// Wie `new`, mit dem Notizbaum unter `root` in der Seitenleiste.
     pub fn with_root(root: &Path, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut staged = Self::new(window, cx);
-        if let Err(err) = std::fs::create_dir_all(root) {
-            eprintln!("Notizordner {} nicht anlegbar: {err}", root.display());
-            return staged;
-        }
         let overlay = staged.overlay.clone();
         match SidebarView::open_root(root, SidebarOptions::default(), overlay, cx) {
             Ok(sidebar) => staged.attach_sidebar(sidebar, cx),
@@ -217,7 +220,7 @@ pub fn open_main_window(cx: &mut App) {
             }),
             ..Default::default()
         },
-        |window, cx| match default_notes_root(&|k| std::env::var(k).ok()) {
+        |window, cx| match resolve_notes_root("", &|k| std::env::var(k).ok()) {
             Some(root) => cx.new(|cx| Staged::with_root(&root, window, cx)),
             None => cx.new(|cx| Staged::new(window, cx)),
         },
@@ -241,10 +244,40 @@ mod tests {
             }
         };
         let both = env(&[("STAGED_NOTES_DIR", "/x/n"), ("HOME", "/h")]);
-        assert_eq!(default_notes_root(&both), Some(PathBuf::from("/x/n")));
+        assert_eq!(resolve_notes_root("", &both), Some(PathBuf::from("/x/n")));
         let home = env(&[("STAGED_NOTES_DIR", " "), ("HOME", "/h")]);
-        assert_eq!(default_notes_root(&home), Some(PathBuf::from("/h/Notizen")));
-        assert_eq!(default_notes_root(&env(&[])), None);
+        assert_eq!(
+            resolve_notes_root("", &home),
+            Some(PathBuf::from("/h/Notizen"))
+        );
+        assert_eq!(resolve_notes_root("", &env(&[])), None);
+        assert_eq!(
+            resolve_notes_root(" /conf ", &both),
+            Some(PathBuf::from("/conf")),
+            "files.root gewinnt"
+        );
+    }
+
+    #[gpui::test]
+    fn startup_with_a_missing_notes_root_does_not_touch_the_disk(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::theme::ActiveTheme(Theme::dark()));
+            init_fonts(cx);
+            let (bindings, _) = crate::keymap::build_keymap(&|_| None, cx);
+            cx.bind_keys(bindings);
+        });
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("Notizen");
+        let r = root.clone();
+        let window = cx.add_window(move |window, cx| Staged::with_root(&r, window, cx));
+        assert!(!root.exists(), "Start legt nichts an");
+        let sidebar = window
+            .read_with(cx, |s, _| s.sidebar.clone().expect("Seitenleiste"))
+            .unwrap();
+        assert!(sidebar.read_with(cx, |s, _| s.tree().children(s.tree().root_id()).is_empty()));
+        // Erst die erste Aktion des Nutzers legt den Ordner an.
+        cx.simulate_keystrokes(window.into(), "ctrl-0 ctrl-n p enter");
+        assert!(root.join("p.md").exists());
     }
 
     #[gpui::test]

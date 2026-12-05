@@ -8,7 +8,7 @@ use crate::actions::{
 };
 use crate::icons::{icon, ICON_MD, ICON_SM};
 use crate::notes::outline::{mark_for, Effect, GitMark, LineEdit, Nav, Outline, Row};
-use crate::notes::storage::{watch_root, FsChange, Watcher};
+use crate::notes::storage::{watch_root, Coalescer, FsChange, Watcher};
 use crate::notes::tree::{Deleted, EntryId, IconChoice, NodeKind, NoteTree, SortMode};
 use crate::settings::store::SettingsStore;
 use crate::theme::{Fonts, Theme, ThemeExt};
@@ -37,7 +37,11 @@ const NODE_CIRCLE: f32 = 9.;
 /// Wie lange der Hinweis „Rückgängig“ steht.
 const NOTICE_TTL: Duration = Duration::from_secs(10);
 /// Wie oft der Watcher-Kanal geleert wird.
-const WATCH_POLL: Duration = Duration::from_millis(200);
+const WATCH_POLL: Duration = Duration::from_millis(50);
+/// Ruhe, nach der gesammelte Dateimeldungen verarbeitet werden.
+const WATCH_QUIET: Duration = Duration::from_millis(150);
+/// Spätestens nach dieser Zeit wird auch bei Dauerfeuer verarbeitet.
+const WATCH_MAX_WAIT: Duration = Duration::from_secs(1);
 
 /// Icons zur Auswahl: Phosphor-Name und deutscher Name.
 pub const ICON_CHOICES: &[(&str, &str)] = &[
@@ -128,6 +132,8 @@ pub struct SidebarView {
     scroll: ScrollHandle,
     row_bounds: Rc<RefCell<HashMap<EntryId, Bounds<Pixels>>>>,
     _watcher: Option<Watcher>,
+    /// Beobachten ist gewünscht (nicht in Tests); der Watcher startet, sobald der Ordner existiert.
+    watch_wanted: bool,
 }
 
 impl EventEmitter<SidebarEvent> for SidebarView {}
@@ -181,7 +187,7 @@ fn menu_items(
     }
     let siblings = tree.siblings(target);
     let pos = siblings.iter().position(|s| *s == target).unwrap_or(0);
-    let up = action("MoveUp", "Nach oben", "caret-down");
+    let up = action("MoveUp", "Nach oben", "caret-up");
     let up = if pos == 0 {
         up.disabled("Schon ganz oben")
     } else {
@@ -207,7 +213,7 @@ fn menu_items(
                 action("MoveEntry", "Verschieben nach…", "folder-simple"),
             ],
         },
-        action("Duplicate", "Duplizieren", "file-text"),
+        action("Duplicate", "Duplizieren", "copy"),
         action("RevealInFiles", "Im Dateimanager zeigen", "folder-simple"),
         action("ShowProperties", "Eigenschaften", "list-bullets"),
         MenuItem::Separator,
@@ -282,10 +288,15 @@ impl SidebarView {
             scroll: ScrollHandle::new(),
             row_bounds: Rc::default(),
             _watcher: None,
+            watch_wanted: false,
         }
     }
 
     fn start_watching(&mut self, cx: &mut Context<Self>) {
+        self.watch_wanted = true;
+        if self._watcher.is_some() || !self.tree.root_exists() {
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel::<Vec<FsChange>>();
         let Ok(watcher) = watch_root(self.tree.root().to_path_buf(), move |c| {
             let _ = tx.send(c);
@@ -293,15 +304,20 @@ impl SidebarView {
             return;
         };
         self._watcher = Some(watcher);
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(WATCH_POLL).await;
-            let batch: Vec<FsChange> = rx.try_iter().flatten().collect();
-            if !batch.is_empty()
-                && this
-                    .update(cx, |this, cx| this.apply_fs_changes(&batch, cx))
-                    .is_err()
-            {
-                break;
+        cx.spawn(async move |this, cx| {
+            let mut pending = Coalescer::new(WATCH_QUIET, WATCH_MAX_WAIT);
+            loop {
+                cx.background_executor().timer(WATCH_POLL).await;
+                let now = Instant::now();
+                pending.push(rx.try_iter().flatten().collect(), now);
+                if let Some(batch) = pending.take_ready(now) {
+                    if this
+                        .update(cx, |this, cx| this.apply_fs_changes(&batch, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
             }
         })
         .detach();
@@ -499,6 +515,10 @@ impl SidebarView {
                 self.outline.select(id);
                 self.scroll_to_selected();
                 window.focus(&self.focus, cx);
+                if self.watch_wanted && self._watcher.is_none() {
+                    // Der Ordner entsteht erst beim ersten Anlegen.
+                    self.start_watching(cx);
+                }
                 let title = self
                     .tree
                     .get(id)
@@ -979,16 +999,20 @@ pub fn breadcrumb(sidebar: &Entity<SidebarView>, id: EntryId, cx: &App) -> impl 
             div()
                 .id(("crumb", pid.raw()))
                 .relative()
+                // Fokusring: 2 px Akzent, 1 px Abstand; der Rand ist immer da
+                // (durchsichtig), damit nichts springt.
                 .tab_stop(true)
-                .px_1()
-                .h(px(24.))
+                .border_2()
+                .border_color(gpui::transparent_black())
+                .p(px(1.))
+                .h(px(28.))
                 .flex()
                 .items_center()
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
-                .focus_visible(move |s| s.border_2().border_color(accent))
+                .focus_visible(move |s| s.border_color(accent))
                 .when(ix == last, |d| d.text_color(theme.fg_default))
-                .child(title)
+                .child(div().px_1().child(title))
                 .child(
                     canvas(move |b, _, _| measure.set(b), |_, _, _, _| {})
                         .absolute()

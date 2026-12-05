@@ -4,7 +4,7 @@
 //! Weg (`apply_changes`). Ids bleiben über Umbenennen und Verschieben stabil.
 
 use super::storage::{
-    self, existing_stems, is_hidden_path, join_safe, read_dir_entries, read_meta,
+    self, existing_names, existing_stems, is_hidden_path, join_safe, read_dir_entries, read_meta,
     rename_no_clobber, sanitize_file_name, unique_name, with_front_matter, write_atomic,
     write_meta, DiskKind, FrontMatter, FsChange, OsTrash, Trash, TrashToken,
 };
@@ -107,15 +107,25 @@ pub struct NoteTree {
     next_id: u64,
     sort: SortMode,
     trash: Box<dyn Trash>,
+    /// Zahl der vollständigen Neueinlesevorgänge (Test: Watcher-Pfad).
+    #[cfg(test)]
+    rescans: usize,
 }
 
 impl NoteTree {
-    /// Liest den Baum unterhalb von `root`. Der Ordner muss existieren.
+    /// Liest den Baum unterhalb von `root`. Fehlt der Ordner, ist der Baum leer
+    /// und die Platte bleibt unberührt; der Ordner entsteht erst beim ersten
+    /// Anlegen (`create`).
     pub fn load(root: &Path) -> Result<NoteTree> {
-        let root = root
-            .canonicalize()
-            .with_context(|| format!("Notizordner {}", root.display()))?;
-        if !root.is_dir() {
+        let root = match root.canonicalize() {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::path::absolute(root)
+                .with_context(|| format!("Notizordner {}", root.display()))?,
+            Err(e) => {
+                return Err(e).with_context(|| format!("Notizordner {}", root.display()));
+            }
+        };
+        if root.exists() && !root.is_dir() {
             bail!("{} ist kein Ordner", root.display());
         }
         let mut tree = NoteTree {
@@ -128,9 +138,29 @@ impl NoteTree {
             next_id: 1,
             sort: SortMode::Name,
             trash: Box::new(OsTrash),
+            #[cfg(test)]
+            rescans: 0,
         };
         tree.rescan(&[])?;
         Ok(tree)
+    }
+
+    /// Ob der Notizordner auf der Platte existiert.
+    pub fn root_exists(&self) -> bool {
+        self.root.is_dir()
+    }
+
+    /// Legt den Notizordner an, falls er fehlt (nur auf Nutzeraktion).
+    fn ensure_root(&mut self) -> Result<()> {
+        if self.root.is_dir() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&self.root)
+            .with_context(|| format!("Notizordner {}", self.root.display()))?;
+        let real = self.root.canonicalize()?;
+        let old = std::mem::replace(&mut self.root, real.clone());
+        self.rescan(&[(&old, &real)])?;
+        Ok(())
     }
 
     /// Ersetzt den Papierkorb (Tests, Umgebungen ohne Systempapierkorb).
@@ -246,6 +276,10 @@ impl NoteTree {
     /// Liest alles neu ein. Ids bleiben für gleiche Pfade (nach `remap`
     /// verschobener Pfade) erhalten. Gibt zurück, ob sich etwas geändert hat.
     fn rescan(&mut self, remap: &[(&Path, &Path)]) -> Result<bool> {
+        #[cfg(test)]
+        {
+            self.rescans += 1;
+        }
         let before = self.entries.clone();
         let mut old: HashMap<PathBuf, EntryId> = HashMap::new();
         for (p, id) in &self.by_path {
@@ -298,11 +332,41 @@ impl NoteTree {
     /// Wendet vom Watcher gemeldete Änderungen an. `true`, wenn sich der Baum
     /// verändert hat; reine Zugriffe oder versteckte Pfade ändern nichts.
     pub fn apply_changes(&mut self, changes: &[FsChange]) -> Result<bool> {
-        if changes
+        let relevant: Vec<&FsChange> = changes
             .iter()
-            .all(|c| !c.path.starts_with(&self.root) || is_hidden_path(&self.root, &c.path))
-        {
+            .filter(|c| c.path.starts_with(&self.root) && !is_hidden_path(&self.root, &c.path))
+            .collect();
+        if relevant.is_empty() {
             return Ok(false);
+        }
+        // Reine Inhaltsänderungen vorhandener Notizen: nur Titel und Icon dieser
+        // Dateien neu lesen; der Baum wird erst neu eingelesen, wenn sich etwas
+        // an Titel/Icon ändert oder die Sortierung vom Änderungsdatum abhängt.
+        let content_only = relevant.iter().all(|c| {
+            c.kind == storage::FsChangeKind::Modified
+                && self
+                    .by_path
+                    .get(&c.path)
+                    .and_then(|id| self.entries.get(id))
+                    .is_some_and(|e| e.kind == NodeKind::Node)
+                && c.path.is_file()
+        });
+        if content_only && self.sort == SortMode::Name {
+            let unchanged = relevant.iter().all(|c| {
+                let Some(e) = self
+                    .by_path
+                    .get(&c.path)
+                    .and_then(|id| self.entries.get(id))
+                else {
+                    return false;
+                };
+                storage::read_note_meta(&c.path).is_some_and(|(title, icon)| {
+                    e.title == title && e.icon == icon.as_deref().and_then(IconChoice::decode)
+                })
+            });
+            if unchanged {
+                return Ok(false);
+            }
         }
         self.rescan(&[])
     }
@@ -312,6 +376,9 @@ impl NoteTree {
     /// Legt eine Notiz oder einen Ordner an. Ein leerer Titel wird zu
     /// „Neue Notiz“ bzw. „Neuer Ordner“; Kollisionen bekommen eine Nummer.
     pub fn create(&mut self, parent: EntryId, kind: NodeKind, title: &str) -> Result<EntryId> {
+        if parent == self.root_id {
+            self.ensure_root()?;
+        }
         let dir = self.dir_of(parent)?;
         let title = title.trim();
         let title = if title.is_empty() {
@@ -378,12 +445,17 @@ impl NoteTree {
         let dir = e.path.parent().ok_or_else(|| anyhow!("kein Ordner"))?;
         let cur_stem = stem_of(&e.path, e.kind);
         let wanted = sanitize_file_name(title);
-        let name = if wanted.to_lowercase() == cur_stem.to_lowercase() && wanted == cur_stem {
+        let name = if wanted == cur_stem {
             cur_stem.clone()
         } else {
-            let others: Vec<String> = existing_stems(dir)
+            // Nur die eigene Datei zählt nicht als Kollision, und zwar nach
+            // exaktem Namen: ein Geschwister, das sich nur in der Schreibweise
+            // unterscheidet (`A.md` neben `a.md`), bleibt in der Liste.
+            let own = file_name_of(&e.path);
+            let others: Vec<String> = existing_names(dir)
                 .into_iter()
-                .filter(|s| !(s.to_lowercase() == cur_stem.to_lowercase()))
+                .filter(|n| *n != own)
+                .map(|n| n.strip_suffix(".md").map(String::from).unwrap_or(n))
                 .collect();
             let others: Vec<&str> = others.iter().map(String::as_str).collect();
             unique_name(&wanted, &others)
@@ -985,5 +1057,113 @@ mod tests {
         assert_eq!(t.breadcrumb(n), [a, b, n]);
         assert_eq!(t.siblings(n), [m, n]);
         assert!(t.breadcrumb(root).is_empty());
+    }
+
+    #[test]
+    fn rename_never_overwrites_a_sibling_that_differs_only_in_case() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        fs::write(root.join("a.md"), "klein").unwrap();
+        fs::write(root.join("A.md"), "gross").unwrap();
+        let mut t = NoteTree::load(root).unwrap();
+        if !root.join("a.md").exists() || !root.join("A.md").exists() {
+            return;
+        }
+        let a = t.find(&t.root().join("a.md")).unwrap();
+        t.rename(a, "A").unwrap();
+        assert_eq!(fs::read_to_string(root.join("A.md")).unwrap(), "gross");
+        let moved = fs::read_to_string(root.join("A 2.md")).unwrap();
+        assert!(
+            moved.ends_with("klein") && moved.contains("title: \"A\""),
+            "{moved}"
+        );
+        assert!(!root.join("a.md").exists());
+    }
+
+    #[test]
+    fn case_only_rename_of_the_only_file_is_allowed() {
+        let (_d, mut t) = setup();
+        let n = t.create(t.root_id(), NodeKind::Node, "notiz").unwrap();
+        fs::write(&t.get(n).unwrap().path, "inhalt").unwrap();
+        t.rename(n, "Notiz").unwrap();
+        let p = t.get(n).unwrap().path.clone();
+        assert!(p.ends_with("Notiz.md"), "{p:?}");
+        assert_eq!(fs::read_to_string(p).unwrap(), "inhalt");
+        let f = t.create(t.root_id(), NodeKind::Tree, "ordner").unwrap();
+        t.rename(f, "Ordner").unwrap();
+        assert!(t.get(f).unwrap().path.ends_with("Ordner"));
+    }
+
+    #[test]
+    fn rename_and_move_onto_an_existing_directory_never_clobber_it() {
+        let (_d, mut t) = setup();
+        let root = t.root_id();
+        let dir = t.create(root, NodeKind::Tree, "Ziel").unwrap();
+        let inner = t.create(dir, NodeKind::Node, "Drin").unwrap();
+        fs::write(&t.get(inner).unwrap().path, "bleibt").unwrap();
+        let node = t.create(root, NodeKind::Node, "Quelle").unwrap();
+        let tree2 = t.create(root, NodeKind::Tree, "Quelle2").unwrap();
+        // Titel „Ziel“ kollidiert mit dem Ordner: Nummer statt Überschreiben
+        t.rename(node, "Ziel").unwrap();
+        t.rename(tree2, "Ziel").unwrap();
+        assert!(t.get(node).unwrap().path.ends_with("Ziel 2.md"));
+        assert!(t.get(tree2).unwrap().path.ends_with("Ziel 3"));
+        assert_eq!(
+            fs::read_to_string(&t.get(inner).unwrap().path).unwrap(),
+            "bleibt"
+        );
+        // Verschieben in einen Ordner, der schon einen gleichnamigen Ordner hat
+        let other = t.create(root, NodeKind::Tree, "Anderer").unwrap();
+        let clash = t.create(other, NodeKind::Tree, "Ziel").unwrap();
+        let third = t.create(root, NodeKind::Tree, "Dritter").unwrap();
+        let moved = t.create(third, NodeKind::Tree, "Ziel").unwrap();
+        t.move_to(moved, other, 0).unwrap();
+        assert!(t.get(clash).unwrap().path.ends_with("Anderer/Ziel"));
+        assert!(t.get(moved).unwrap().path.ends_with("Anderer/Ziel 2"));
+        assert_eq!(t.get(moved).unwrap().title, "Ziel");
+    }
+
+    #[test]
+    fn missing_root_gives_an_empty_tree_and_is_created_on_first_create() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("nicht/da");
+        let mut t = NoteTree::load(&root).unwrap();
+        assert!(t.children(t.root_id()).is_empty());
+        assert!(
+            !root.exists() && !t.root_exists(),
+            "Laden fasst die Platte nicht an"
+        );
+        assert!(!d.path().join("nicht").exists());
+        let rid = t.root_id();
+        let n = t.create(rid, NodeKind::Node, "Erste").unwrap();
+        assert!(root.join("Erste.md").exists());
+        assert_eq!(t.root_id(), rid, "Wurzel-Id bleibt");
+        assert_eq!(t.get(n).unwrap().title, "Erste");
+    }
+
+    #[test]
+    fn content_only_modifications_do_not_rescan_unless_title_or_icon_change() {
+        let (_d, mut t) = setup();
+        let n = t.create(t.root_id(), NodeKind::Node, "Notiz").unwrap();
+        let path = t.get(n).unwrap().path.clone();
+        let modified = FsChange {
+            path: path.clone(),
+            kind: storage::FsChangeKind::Modified,
+        };
+        let before = t.rescans;
+        fs::write(&path, "nur Text geändert").unwrap();
+        assert!(!t.apply_changes(std::slice::from_ref(&modified)).unwrap());
+        assert_eq!(t.rescans, before, "kein Neueinlesen");
+        fs::write(&path, "---\ntitle: \"Neuer Titel\"\n---\nText").unwrap();
+        assert!(t.apply_changes(std::slice::from_ref(&modified)).unwrap());
+        assert_eq!(t.rescans, before + 1);
+        assert_eq!(t.get(n).unwrap().title, "Neuer Titel");
+        // eine unbekannte Datei (neu) braucht dagegen ein Neueinlesen
+        let new = FsChange {
+            path: t.root().join("Neu.md"),
+            kind: storage::FsChangeKind::Modified,
+        };
+        fs::write(t.root().join("Neu.md"), "x").unwrap();
+        assert!(t.apply_changes(&[new]).unwrap());
     }
 }

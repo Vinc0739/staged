@@ -349,20 +349,111 @@ pub fn existing_stems(dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Benennt um, ohne ein vorhandenes Ziel zu überschreiben (`rename`
-/// überschreibt unter Unix still). Ein reiner Groß-/Kleinschreibungswechsel
-/// derselben Datei ist erlaubt.
-pub fn rename_no_clobber(from: &Path, to: &Path) -> Result<()> {
-    if let Ok(target) = std::fs::symlink_metadata(to) {
-        let same_file = from.file_name().zip(to.file_name()).is_some_and(|(a, b)| {
-            a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-        }) && from.parent() == to.parent();
-        let _ = target;
-        if !same_file {
-            bail!("{} existiert bereits", to.display());
+/// Alle Namen im Ordner (auch versteckte), unverändert.
+pub fn existing_names(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Ob beide Pfade dieselbe Datei auf der Platte sind (Gerät und Inode), nie
+/// nach dem Namen: auf einem Dateisystem mit Groß-/Kleinschreibung sind `a.md`
+/// und `A.md` zwei verschiedene Dateien.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+            _ => false,
         }
     }
+    #[cfg(not(unix))]
+    {
+        match (a.canonicalize(), b.canonicalize()) {
+            (Ok(x), Ok(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+/// Benennt um, ohne ein vorhandenes Ziel zu überschreiben (`rename`
+/// überschreibt unter Unix still, Verzeichnisse ersetzt es, wenn sie leer
+/// sind). Ein Ziel, das dieselbe Datei ist (reiner Groß-/Kleinschreibungswechsel
+/// auf einem Dateisystem ohne Unterscheidung), ist erlaubt.
+pub fn rename_no_clobber(from: &Path, to: &Path) -> Result<()> {
+    if std::fs::symlink_metadata(to).is_ok() && !same_file(from, to) {
+        bail!("{} existiert bereits", to.display());
+    }
     std::fs::rename(from, to).with_context(|| format!("{} → {}", from.display(), to.display()))
+}
+
+/// Titel und Icon einer Notiz aus ihren ersten Bytes. `None`, wenn die Datei
+/// nicht lesbar oder kein gültiges UTF-8 ist.
+pub fn read_note_meta(path: &Path) -> Option<(String, Option<String>)> {
+    use std::io::Read;
+    let mut buf = vec![0u8; 4096];
+    let n = std::fs::File::open(path).ok()?.read(&mut buf).ok()?;
+    buf.truncate(n);
+    if !utf8_prefix_ok(&buf) {
+        return None;
+    }
+    let (fm, _) = parse_front_matter(&String::from_utf8_lossy(&buf));
+    let stem = path.file_stem()?.to_str()?.to_string();
+    Some((fm.title.unwrap_or(stem), fm.icon))
+}
+
+/// Fasst Watcher-Meldungen zusammen: erst wenn `quiet` lang nichts Neues kam
+/// (oder `max_wait` seit der ersten Meldung vergangen ist), wird der Stapel
+/// ausgeliefert. Mehrere Meldungen zum selben Pfad werden eine.
+pub struct Coalescer {
+    quiet: std::time::Duration,
+    max_wait: std::time::Duration,
+    pending: Vec<FsChange>,
+    first: Option<std::time::Instant>,
+    last: Option<std::time::Instant>,
+}
+
+impl Coalescer {
+    pub fn new(quiet: std::time::Duration, max_wait: std::time::Duration) -> Self {
+        Coalescer {
+            quiet,
+            max_wait,
+            pending: Vec::new(),
+            first: None,
+            last: None,
+        }
+    }
+
+    pub fn push(&mut self, changes: Vec<FsChange>, now: std::time::Instant) {
+        if changes.is_empty() {
+            return;
+        }
+        for c in changes {
+            match self.pending.iter_mut().find(|p| p.path == c.path) {
+                // Neu angelegt und danach verändert bleibt „neu“.
+                Some(p) if p.kind == FsChangeKind::Created && c.kind == FsChangeKind::Modified => {}
+                Some(p) => p.kind = c.kind,
+                None => self.pending.push(c),
+            }
+        }
+        self.first.get_or_insert(now);
+        self.last = Some(now);
+    }
+
+    /// Der fällige Stapel, sonst `None`.
+    pub fn take_ready(&mut self, now: std::time::Instant) -> Option<Vec<FsChange>> {
+        let (first, last) = self.first.zip(self.last)?;
+        if now.duration_since(last) < self.quiet && now.duration_since(first) < self.max_wait {
+            return None;
+        }
+        self.first = None;
+        self.last = None;
+        Some(std::mem::take(&mut self.pending))
+    }
 }
 
 // -------------------------------------------------------------------- Papierkorb
@@ -648,6 +739,85 @@ mod tests {
         assert!(!d.path().join(TREE_META).exists());
         std::fs::write(d.path().join(TREE_META), "kaputt = [").unwrap();
         assert_eq!(read_meta(d.path()), TreeMeta::default());
+    }
+
+    #[test]
+    fn rename_no_clobber_refuses_existing_directory_and_other_case_sibling() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        std::fs::create_dir(p.join("Ziel")).unwrap();
+        std::fs::write(p.join("Ziel/x.md"), "x").unwrap();
+        std::fs::write(p.join("n.md"), "n").unwrap();
+        std::fs::create_dir(p.join("Quelle")).unwrap();
+        std::fs::write(p.join("a.md"), "klein").unwrap();
+        std::fs::write(p.join("A.md"), "gross").unwrap();
+        // Datei auf Verzeichnis, Verzeichnis auf Verzeichnis
+        assert!(rename_no_clobber(&p.join("n.md"), &p.join("Ziel")).is_err());
+        assert!(rename_no_clobber(&p.join("Quelle"), &p.join("Ziel")).is_err());
+        assert!(p.join("Ziel/x.md").exists() && p.join("n.md").exists());
+        // anderes Schreibweisen-Geschwister (unter Linux eine eigene Datei)
+        if std::fs::read_to_string(p.join("a.md")).unwrap() == "klein" {
+            assert!(rename_no_clobber(&p.join("a.md"), &p.join("A.md")).is_err());
+            assert_eq!(std::fs::read_to_string(p.join("A.md")).unwrap(), "gross");
+        }
+    }
+
+    #[test]
+    fn rename_no_clobber_allows_case_only_rename_of_the_same_file() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.md"), "x").unwrap();
+        rename_no_clobber(&d.path().join("a.md"), &d.path().join("A.md")).unwrap();
+        let names = existing_names(d.path());
+        assert_eq!(names, ["A.md"]);
+    }
+
+    #[test]
+    fn coalescer_waits_for_quiet_merges_paths_and_caps_the_wait() {
+        use std::time::{Duration, Instant};
+        let ms = Duration::from_millis;
+        let ch = |p: &str, kind| FsChange {
+            path: PathBuf::from(p),
+            kind,
+        };
+        let t0 = Instant::now();
+        let mut c = Coalescer::new(ms(150), ms(1000));
+        assert!(c.take_ready(t0).is_none());
+        c.push(vec![ch("/a", FsChangeKind::Created)], t0);
+        c.push(
+            vec![
+                ch("/a", FsChangeKind::Modified),
+                ch("/b", FsChangeKind::Modified),
+            ],
+            t0 + ms(100),
+        );
+        assert!(c.take_ready(t0 + ms(200)).is_none(), "noch nicht ruhig");
+        let batch = c.take_ready(t0 + ms(260)).unwrap();
+        assert_eq!(batch.len(), 2, "ein Eintrag je Pfad");
+        assert_eq!(batch[0].kind, FsChangeKind::Created);
+        assert!(
+            c.take_ready(t0 + ms(400)).is_none(),
+            "leer nach Auslieferung"
+        );
+        // Dauerfeuer: nach max_wait wird trotzdem ausgeliefert
+        for i in 0..12 {
+            c.push(
+                vec![ch("/c", FsChangeKind::Modified)],
+                t0 + ms(1000 + i * 100),
+            );
+        }
+        assert!(c.take_ready(t0 + ms(1000 + 11 * 100 + 10)).is_some());
+    }
+
+    #[test]
+    fn read_note_meta_reads_front_matter_and_rejects_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("n.md");
+        std::fs::write(&p, "---\ntitle: \"T\"\nicon: \"star\"\n---\nx").unwrap();
+        assert_eq!(read_note_meta(&p), Some(("T".into(), Some("star".into()))));
+        std::fs::write(&p, "ohne").unwrap();
+        assert_eq!(read_note_meta(&p), Some(("n".into(), None)));
+        std::fs::write(&p, [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(read_note_meta(&p), None);
     }
 
     #[test]

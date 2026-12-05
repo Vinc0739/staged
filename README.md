@@ -92,6 +92,10 @@ sudo apt-get install -y gcc g++ clang cmake pkg-config libasound2-dev libfontcon
 
 Vor dem Pull Request: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (das macht auch die CI).
 
+### Notizordner
+
+Staged liest die Notizen aus dem Ordner der Einstellung `files.root`. Ist sie leer, gilt die Umgebungsvariable `STAGED_NOTES_DIR` und sonst `~/Notizen`. Der Ordner wird erst angelegt, wenn du die erste Notiz oder den ersten Ordner erstellst; vorher bleibt die Platte unberührt.
+
 ## Roadmap
 
 - [x] Name, Logo und Design System

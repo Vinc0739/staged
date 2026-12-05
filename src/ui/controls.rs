@@ -189,9 +189,14 @@ mod tests {
     /// eines Nodes im Baum (`radius-none` gilt überall sonst): genau eine Zeile in
     /// `views/sidebar.rs`, die mit `// node-circle` markiert ist.
     #[test]
-    fn no_border_radius_anywhere_in_the_sources() {
+    fn corners_stay_square_in_all_sources() {
         const ALLOWED: &[(&str, &str)] = &[("views/sidebar.rs", "// node-circle")];
-        let needle = concat!("rounded", "_");
+        // Alles, was Ecken rundet: Tailwind-artige Helfer und die Rohfelder.
+        let needles = [
+            concat!("rounded", "_"),
+            concat!("corner", "_radii"),
+            concat!("border", "_radius"),
+        ];
         let mut stack = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
         let mut hits = Vec::new();
         let mut allowed_uses = 0;
@@ -204,7 +209,7 @@ mod tests {
                     let text = std::fs::read_to_string(&path).unwrap();
                     for (n, line) in text.lines().enumerate() {
                         let name = path.to_string_lossy().to_string();
-                        if !line.contains(needle) {
+                        if !needles.iter().any(|n| line.contains(n)) {
                             continue;
                         }
                         if ALLOWED
