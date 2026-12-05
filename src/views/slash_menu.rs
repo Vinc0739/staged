@@ -4,9 +4,10 @@
 
 use crate::icons::{icon, ICON_MD};
 use crate::theme::Theme;
+use crate::ui::overlay::{place, Placement, Side};
 use gpui::{
-    anchored, deferred, div, point, prelude::*, px, App, MouseButton, Pixels, Point, ScrollHandle,
-    SharedString, Window,
+    anchored, deferred, div, prelude::*, px, size, App, Bounds, MouseButton, Pixels, ScrollHandle,
+    SharedString, Size, Window,
 };
 use std::rc::Rc;
 
@@ -16,6 +17,37 @@ const MAX_ROWS: f32 = 8.;
 
 /// Wird mit dem Index der gewählten Zeile aufgerufen.
 pub type OnPick = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// Wird ohne Index aufgerufen (Schließen).
+pub type OnClose = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Was das Menü zurückmeldet: Wahl, Hover und Schließen (Klick daneben).
+pub struct SlashHandlers {
+    pub on_pick: OnPick,
+    pub on_hover: OnPick,
+    pub on_close: OnClose,
+}
+
+/// Abstand zum Fensterrand.
+const MARGIN: f32 = 8.;
+
+/// Wo das Menü für `rows` Zeilen zum Cursor `caret` im Fenster `viewport`
+/// liegt: unter der Zeile, bei Platzmangel darüber, auf den freien Platz
+/// gekürzt (`scrolls`) und waagerecht im Fenster gehalten.
+pub fn slash_placement(caret: Bounds<Pixels>, rows: usize, viewport: Size<Pixels>) -> Placement {
+    let height = ROW_H * (rows.max(1) as f32).min(MAX_ROWS) + 8.;
+    let anchor = Bounds::new(
+        caret.origin,
+        size(caret.size.width, caret.size.height + px(2.)),
+    );
+    place(
+        anchor,
+        size(px(MENU_W), px(height)),
+        Bounds::new(gpui::point(px(0.), px(0.)), viewport),
+        Side::Below,
+        px(MARGIN),
+    )
+}
 
 /// Eine Zeile des Menüs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,12 +61,17 @@ pub struct SlashRow {
 pub fn slash_menu(
     rows: &[SlashRow],
     selected: usize,
-    at: Point<Pixels>,
+    placement: Placement,
     theme: &Theme,
     ui_size: Pixels,
     scroll: &ScrollHandle,
-    on_pick: OnPick,
+    handlers: SlashHandlers,
 ) -> impl IntoElement {
+    let SlashHandlers {
+        on_pick,
+        on_hover,
+        on_close,
+    } = handlers;
     let theme = theme.clone();
     let body = if rows.is_empty() {
         vec![div()
@@ -51,6 +88,7 @@ pub fn slash_menu(
             .enumerate()
             .map(|(ix, row)| {
                 let on_pick = on_pick.clone();
+                let on_hover = on_hover.clone();
                 div()
                     .id(("slash-row", ix))
                     .flex()
@@ -64,6 +102,7 @@ pub fn slash_menu(
                     .when(ix == selected, |d| d.bg(theme.bg_hover))
                     .child(icon(row.icon).size(ICON_MD).color(theme.fg_muted))
                     .child(div().flex_1().truncate().child(row.label.clone()))
+                    .on_mouse_move(move |_, window, cx| on_hover(ix, window, cx))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();
                         on_pick(ix, window, cx)
@@ -72,29 +111,69 @@ pub fn slash_menu(
             })
             .collect()
     };
-    let height = px(ROW_H * (rows.len().max(1) as f32).min(MAX_ROWS) + 8.);
     deferred(
-        anchored()
-            .position(point(at.x, at.y))
-            .snap_to_window_with_margin(px(8.))
-            .child(
-                div()
-                    .id("slash-menu")
-                    .w(px(MENU_W))
-                    .h(height)
-                    .py(px(4.))
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .track_scroll(scroll)
-                    .bg(theme.bg_overlay)
-                    .border_1()
-                    .border_color(theme.border_default)
-                    .shadow(theme.popover_shadow())
-                    .text_size(ui_size)
-                    .text_color(theme.fg_default)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .children(body),
-            ),
+        anchored().position(placement.origin).child(
+            div()
+                .id("slash-menu")
+                .w(placement.size.width)
+                .h(placement.size.height)
+                .py(px(4.))
+                .flex()
+                .flex_col()
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .bg(theme.bg_overlay)
+                .border_1()
+                .border_color(theme.border_default)
+                .shadow(theme.popover_shadow())
+                .text_size(ui_size)
+                .text_color(theme.fg_default)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(move |_, window, cx| on_close(window, cx))
+                .children(body),
+        ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::point;
+
+    fn caret(x: f32, y: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(2.), px(24.)))
+    }
+
+    #[test]
+    fn menu_sits_below_the_caret_when_there_is_room() {
+        let p = slash_placement(caret(100., 100.), 17, size(px(1000.), px(800.)));
+        assert!(p.origin.y > px(100.) && !p.flipped_y);
+        assert_eq!(p.size.height, px(ROW_H * 8. + 8.), "höchstens acht Zeilen");
+    }
+
+    #[test]
+    fn menu_flips_above_when_below_is_too_tight() {
+        let p = slash_placement(caret(100., 700.), 17, size(px(1000.), px(800.)));
+        assert!(p.flipped_y);
+        assert!(p.origin.y + p.size.height <= px(700.), "{p:?}");
+    }
+
+    #[test]
+    fn menu_is_clamped_horizontally_and_shrinks_in_a_tiny_window() {
+        let p = slash_placement(caret(990., 100.), 17, size(px(1000.), px(800.)));
+        assert!(p.origin.x + p.size.width <= px(1000. - MARGIN));
+        let tiny = size(px(200.), px(120.));
+        let p = slash_placement(caret(150., 60.), 17, tiny);
+        assert!(p.size.width <= px(200. - 2. * MARGIN), "{p:?}");
+        assert!(p.size.height <= px(120. - 2. * MARGIN), "{p:?}");
+        assert!(p.origin.x >= px(MARGIN) && p.origin.y >= px(MARGIN));
+        assert!(p.scrolls, "zu wenig Platz: scrollt innen");
+    }
+
+    #[test]
+    fn few_rows_make_a_short_menu() {
+        let p = slash_placement(caret(10., 10.), 2, size(px(1000.), px(800.)));
+        assert_eq!(p.size.height, px(ROW_H * 2. + 8.));
+        assert!(!p.scrolls);
+    }
 }

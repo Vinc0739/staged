@@ -281,6 +281,10 @@ pub fn filter(query: &str, commands: &[SlashCommand]) -> Vec<usize> {
     if query.is_empty() {
         return (0..commands.len()).collect();
     }
+    // Ohne Buchstaben (`1/2`, `/2024`) ist es kein Befehl.
+    if !query.chars().any(char::is_alphabetic) {
+        return Vec::new();
+    }
     let matcher = SkimMatcherV2::default();
     let mut scored: Vec<(i64, usize)> = commands
         .iter()
@@ -348,6 +352,8 @@ mod tests {
         assert_eq!(labels("pdf")[0], "Dokument verlinken");
         assert_eq!(labels("table")[0], "Tabelle");
         assert!(labels("qqqq").is_empty());
+        assert!(labels("2").is_empty(), "Ziffern allein sind kein Befehl");
+        assert_eq!(labels("h1")[0], "Überschrift 1");
     }
 
     #[test]

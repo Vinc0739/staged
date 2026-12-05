@@ -60,16 +60,6 @@ struct Group {
     kind: Kind,
 }
 
-/// Das Icon (`:ph-name:`) in `line`, dessen Bereich `hit` erfüllt: der Cursor
-/// überspringt es wie ein einzelnes Zeichen.
-fn icon_at(line: &str, hit: impl Fn(&Range<usize>) -> bool) -> Option<Range<usize>> {
-    let line = line.trim_end_matches(['\n', '\r']);
-    crate::editor::markdown::icons_in_line(line, &crate::assets::icon_exists)
-        .into_iter()
-        .map(|i| i.range)
-        .find(|r| hit(r))
-}
-
 /// Textpuffer mit Auswahl und Undo. Zusammenhängendes Tippen oder Löschen
 /// bildet eine Undo-Gruppe, bis `seal` (Pause, Cursorbewegung) sie schließt.
 pub struct Buffer {
@@ -415,7 +405,7 @@ impl Buffer {
         let start = self.line_start(line);
         let text = self.slice(start..self.line_range(start).end);
         let local = offset - start;
-        if let Some(icon) = icon_at(&text, |r| r.start < local && local <= r.end) {
+        if let Some(icon) = self.icon_at(line, &text, |r| r.start < local && local <= r.end) {
             return start + icon.start;
         }
         text.grapheme_indices(true)
@@ -438,13 +428,54 @@ impl Buffer {
         };
         let text = self.slice(start..end);
         let local = offset - start;
-        if let Some(icon) = icon_at(&text, |r| r.start <= local && local < r.end) {
+        if let Some(icon) = self.icon_at(line, &text, |r| r.start <= local && local < r.end) {
             return start + icon.end;
         }
         text.grapheme_indices(true)
             .map(|(i, _)| i)
             .find(|i| *i > local)
             .map_or(end, |i| start + i)
+    }
+
+    /// Das Icon (`:ph-name:`) in Zeile `line` (Text `text`), dessen Bereich
+    /// `hit` erfüllt: der Cursor überspringt es wie ein einzelnes Zeichen.
+    /// In Code-Blöcken gibt es keine Icons.
+    fn icon_at(
+        &self,
+        line: usize,
+        text: &str,
+        hit: impl Fn(&Range<usize>) -> bool,
+    ) -> Option<Range<usize>> {
+        let text = text.trim_end_matches(['\n', '\r']);
+        if !text.contains(":ph-") {
+            return None;
+        }
+        let mut fence = crate::editor::markdown::FenceTracker::default();
+        let mut fenced = false;
+        for l in 0..=line {
+            fenced = fence.feed(&self.line_text(l));
+        }
+        if fenced {
+            return None;
+        }
+        crate::editor::markdown::icons_in_line(text, &crate::assets::icon_exists)
+            .into_iter()
+            .map(|i| i.range)
+            .find(|r| hit(r))
+    }
+
+    /// Rückt `offset` aus dem Inneren einer Icon-Syntax an deren Ende
+    /// (`to_end`) oder Anfang.
+    fn snap_icon(&self, offset: usize, to_end: bool) -> usize {
+        let line = self.line_of(offset);
+        let start = self.line_start(line);
+        let local = offset.saturating_sub(start);
+        let text = self.line_text(line);
+        match self.icon_at(line, &text, |r| r.start < local && local < r.end) {
+            Some(r) if to_end => start + r.end,
+            Some(r) => start + r.start,
+            None => offset,
+        }
     }
 
     fn char_class(c: char) -> u8 {
@@ -472,7 +503,7 @@ impl Buffer {
         while c < end && Self::char_class(self.rope.char(c)) == 0 {
             c += 1;
         }
-        self.rope.char_to_byte(c)
+        self.snap_icon(self.rope.char_to_byte(c), true)
     }
 
     /// Anfang des Wortes vor dem Cursor (Strg+Links).
@@ -487,7 +518,7 @@ impl Buffer {
                 c -= 1;
             }
         }
-        self.rope.char_to_byte(c)
+        self.snap_icon(self.rope.char_to_byte(c), false)
     }
 
     /// Wort (oder Leerraum-/Zeichenfolge) um `offset` für den Doppelklick.
@@ -507,7 +538,15 @@ impl Buffer {
         while b < total && Self::char_class(self.rope.char(b)) == class {
             b += 1;
         }
-        self.rope.char_to_byte(a)..self.rope.char_to_byte(b)
+        let (a, b) = (self.rope.char_to_byte(a), self.rope.char_to_byte(b));
+        // Ein Doppelklick auf ein Icon wählt es ganz; Wortgrenzen liegen nie darin.
+        let line = self.line_of(offset);
+        let (ls, text) = (self.line_start(line), self.line_text(line));
+        let local = self.floor(offset).saturating_sub(ls);
+        if let Some(r) = self.icon_at(line, &text, |r| r.start <= local && local < r.end) {
+            return ls + r.start..ls + r.end;
+        }
+        self.snap_icon(a, false)..self.snap_icon(b, true)
     }
 
     /// Ganze Zeile samt Zeilenumbruch für den Dreifachklick.
@@ -1347,5 +1386,26 @@ mod tests {
         b.undo();
         assert_eq!(b.text(), "a");
         assert!(!b.undo());
+    }
+
+    #[test]
+    fn icons_in_code_blocks_are_plain_text_for_the_cursor() {
+        let b = Buffer::new("```\n:ph-star:\n```\n:ph-star:");
+        assert_eq!(b.next_grapheme(4), 5, "im Code-Block ein Zeichen");
+        assert_eq!(b.prev_grapheme(13), 12);
+        assert_eq!(b.next_grapheme(18), 27, "außerhalb ein Icon");
+    }
+
+    #[test]
+    fn word_motions_and_double_click_never_land_inside_an_icon() {
+        let b = Buffer::new("ab :ph-star: cd");
+        // Wortgrenzen liegen vor und hinter der Syntax, nie darin.
+        for o in 0..=b.len() {
+            for r in [b.next_word(o), b.prev_word(o)] {
+                assert!(!(3 < r && r < 12), "{o} -> {r}");
+            }
+        }
+        assert_eq!(b.word_range(6), 3..12, "Doppelklick auf das Icon");
+        assert_eq!(b.word_range(1), 0..2);
     }
 }

@@ -99,6 +99,34 @@ fn closes_fence(line: &str, ch: u8, open_len: usize) -> bool {
         .is_some_and(|(c, len, end)| c == ch && len >= open_len && line[end..].trim().is_empty())
 }
 
+/// Verfolgt Zeile für Zeile, ob man in einem Code-Block steht. Eine Quelle
+/// für Gestaltung (Icons im Fluss) und Puffer (Cursor-Sprung über Icons).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FenceTracker {
+    open: Option<(u8, usize)>,
+}
+
+impl FenceTracker {
+    /// Nächste Zeile (ohne Zeilenumbruch); `true`, wenn sie im Code-Block
+    /// liegt oder ihn öffnet/schließt.
+    pub fn feed(&mut self, line: &str) -> bool {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some((ch, len)) = self.open {
+            if closes_fence(line, ch, len) {
+                self.open = None;
+            }
+            return true;
+        }
+        match opens_fence(line) {
+            Some(f) => {
+                self.open = Some(f);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 fn style_line(line: &str, base: usize, out: &mut Vec<StyledSpan>) {
     let indent = line.bytes().take_while(|b| *b == b' ').count();
     let rest = &line[indent..];
@@ -653,5 +681,18 @@ mod tests {
         assert!(IconSlots::from_line("kein icon", &|_| true)
             .slots
             .is_empty());
+    }
+
+    #[test]
+    fn fence_tracker_marks_code_block_lines() {
+        let mut t = FenceTracker::default();
+        let got: Vec<bool> = ["a", "```rust", ":ph-star:", "```", "b"]
+            .iter()
+            .map(|l| t.feed(l))
+            .collect();
+        assert_eq!(got, [false, true, true, true, false]);
+        let mut t = FenceTracker::default();
+        assert!(t.feed("~~~"));
+        assert!(t.feed("offen bis zum Ende"));
     }
 }

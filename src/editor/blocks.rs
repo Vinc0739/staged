@@ -44,7 +44,7 @@ pub enum Block {
     },
 }
 
-/// Datum und Uhrzeit (UTC), für den Eintrag „Datum/Uhrzeit“.
+/// Datum und Uhrzeit (Ortszeit, von der View eingesetzt), für den Eintrag „Datum/Uhrzeit“.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
     pub year: u64,
@@ -55,26 +55,6 @@ pub struct Stamp {
 }
 
 impl Stamp {
-    /// Aus Sekunden seit der Unix-Epoche.
-    pub fn from_unix(secs: u64) -> Stamp {
-        let days = secs / 86_400;
-        let rest = secs % 86_400;
-        let z = days + 719_468;
-        let era = z / 146_097;
-        let doe = z % 146_097;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let month = if mp < 10 { mp + 3 } else { mp - 9 };
-        Stamp {
-            year: yoe + era * 400 + u64::from(month <= 2),
-            month,
-            day: doy - (153 * mp + 2) / 5 + 1,
-            hour: rest / 3600,
-            minute: rest % 3600 / 60,
-        }
-    }
-
     /// `05.12.2026 14:30`.
     pub fn german(&self) -> String {
         format!(
@@ -361,8 +341,6 @@ mod tests {
     #[test]
     fn date_time_is_german_format() {
         assert_eq!(run("/jetzt", 0..6, Block::DateTime).0, "05.12.2026 14:30");
-        assert_eq!(Stamp::from_unix(0).german(), "01.01.1970 00:00");
-        assert_eq!(Stamp::from_unix(1_796_481_000).german(), "05.12.2026 14:30");
     }
 
     #[test]

@@ -5203,6 +5203,7 @@ name = "staged"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "fuzzy-matcher",
  "gpui",
  "gpui_platform",

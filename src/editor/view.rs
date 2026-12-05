@@ -31,7 +31,9 @@ use crate::ui::menu::{MenuAnchor, MenuItem};
 use crate::ui::picker::{ListPicker, PickItem};
 use crate::views::find_bar::{FindBar, FindEvent};
 use crate::views::sidebar::ICON_CHOICES;
-use crate::views::slash_menu::{slash_menu, OnPick, SlashRow};
+use crate::views::slash_menu::{
+    slash_menu, slash_placement, OnClose, OnPick, SlashHandlers, SlashRow,
+};
 use anyhow::Result;
 use gpui::{
     actions, div, fill, point, prelude::*, px, relative, size, App, AvailableSpace, Bounds,
@@ -584,6 +586,7 @@ fn build_flow(
     let mut next = 0;
     let mut active: Vec<&StyledSpan> = Vec::new();
     let mut widest = px(0.);
+    let mut fence = crate::editor::markdown::FenceTracker::default();
     for raw in text.split('\n') {
         let content = raw.strip_suffix('\r').unwrap_or(raw);
         let end = start + content.len();
@@ -613,7 +616,12 @@ fn build_flow(
             _ => st.body,
         };
         let line_height = size * st.line_spacing;
-        let slots = IconSlots::from_line(content, &crate::assets::icon_exists);
+        // Im Code-Block bleibt `:ph-name:` Text (dieselbe Regel wie im Puffer).
+        let slots = if fence.feed(content) {
+            IconSlots::default()
+        } else {
+            IconSlots::from_line(content, &crate::assets::icon_exists)
+        };
         let mut icon_colors: Vec<Hsla> = Vec::new();
         let wrapped = if content.is_empty() {
             None
@@ -1328,6 +1336,9 @@ impl EditorView {
     fn focus_changed(&mut self, focused: bool, cx: &mut Context<Self>) {
         if self.focused != focused {
             self.focused = focused;
+            if !focused && self.slash.take().is_some() {
+                cx.notify();
+            }
             self.restart_blink(cx);
         }
     }
@@ -1717,6 +1728,8 @@ impl EditorView {
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
+        // Ein Klick in den Text beendet das Menü, auch wenn der Cursor am Befehl bleibt.
+        self.slash = None;
         self.preferred_x = None;
         self.end_composition(cx);
         self.last_mouse = ev.position;
@@ -2161,6 +2174,7 @@ impl EditorView {
 
     /// Öffnet die Suchleiste (oder holt sie in den Vordergrund).
     fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.slash = None;
         if self.find.is_none() {
             let sel = self.selection(cx);
             self.find_origin = sel;
@@ -2239,6 +2253,19 @@ impl EditorView {
 
 // ------------------------------------------------------- Slash und Einfügen
 
+/// Aktuelle Ortszeit als `Stamp`.
+fn local_stamp() -> Stamp {
+    use chrono::{Datelike, Timelike};
+    let now = chrono::Local::now();
+    Stamp {
+        year: now.year().max(0) as u64,
+        month: u64::from(now.month()),
+        day: u64::from(now.day()),
+        hour: u64::from(now.hour()),
+        minute: u64::from(now.minute()),
+    }
+}
+
 impl EditorView {
     /// Ob das Slash-Menü offen ist.
     #[cfg(test)]
@@ -2255,8 +2282,15 @@ impl EditorView {
             let head = sel.head;
             let start = head.saturating_sub(1);
             let before = b.slice(b.line_start(b.line_of(head))..head);
+            // Gerade Zahl Backticks davor: nicht in Inline-Code.
+            let in_inline_code = before[..before.len().saturating_sub(1)]
+                .matches('`')
+                .count()
+                % 2
+                == 1;
             let ok = sel.is_empty()
                 && head > 0
+                && !in_inline_code
                 && slash::trigger_start(&before) == Some(before.len() - 1);
             (start, ok)
         };
@@ -2302,8 +2336,10 @@ impl EditorView {
             self.slash = None;
             return;
         };
+        // Ein Leerzeichen gleich nach dem `/` (`a / b`), ein weiterer `/`
+        // (`/usr/bin`) oder fehlende Treffer (`1 /2`) beenden das Menü.
         let hits = slash::filter(&query, &slash::all_commands()).len();
-        if hits == 0 && query.ends_with(char::is_whitespace) {
+        if query.starts_with(char::is_whitespace) || query.contains('/') || hits == 0 {
             self.slash = None;
             return;
         }
@@ -2387,6 +2423,18 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.insert_block_at(block, range, local_stamp(), window, cx);
+    }
+
+    /// Wie `insert_block`, mit vorgegebener Uhrzeit (Tests).
+    fn insert_block_at(
+        &mut self,
+        block: &InsertBlock,
+        range: Range<usize>,
+        now: Stamp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match block {
             InsertBlock::Icon => self.open_icon_picker(range, window, cx),
             InsertBlock::Emoji => {
@@ -2397,10 +2445,6 @@ impl EditorView {
                 window.show_character_palette();
             }
             _ => {
-                let secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                let now = Stamp::from_unix(secs);
                 let outcome = self.with_buffer(cx, |b, _| blocks::insert(b, range, block, &now));
                 if let Some(o) = outcome {
                     self.apply_outcome(o, window, cx);
@@ -2471,7 +2515,12 @@ impl EditorView {
     }
 
     /// Das Menü als Element, wenn es offen ist.
-    fn slash_element(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn slash_element(
+        &mut self,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
         let st = self.slash.as_ref()?;
         let selected = st.selected;
         let at = self.caret_bounds(cx)?;
@@ -2483,21 +2532,50 @@ impl EditorView {
                 icon: c.icon,
             })
             .collect();
+        let placement = slash_placement(at, rows.len(), window.viewport_size());
         let weak = cx.weak_entity();
-        let on_pick: OnPick = Rc::new(move |ix, window, cx| {
-            weak.update(cx, |this, cx| this.slash_pick(ix, window, cx))
+        let pick: OnPick = {
+            let weak = weak.clone();
+            Rc::new(move |ix, window, cx| {
+                weak.update(cx, |this, cx| this.slash_pick(ix, window, cx))
+                    .ok();
+            })
+        };
+        let hover: OnPick = {
+            let weak = weak.clone();
+            Rc::new(move |ix, _, cx| {
+                weak.update(cx, |this, cx| {
+                    if let Some(st) = this.slash.as_mut() {
+                        if st.selected != ix {
+                            st.selected = ix;
+                            cx.notify();
+                        }
+                    }
+                })
                 .ok();
+            })
+        };
+        let close: OnClose = Rc::new(move |_, cx| {
+            weak.update(cx, |this, cx| {
+                this.slash = None;
+                cx.notify();
+            })
+            .ok();
         });
         let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
         Some(
             slash_menu(
                 &rows,
                 selected,
-                point(at.origin.x, at.origin.y + at.size.height + px(2.)),
+                placement,
                 theme,
                 ui_size,
                 &self.slash_scroll,
-                on_pick,
+                SlashHandlers {
+                    on_pick: pick,
+                    on_hover: hover,
+                    on_close: close,
+                },
             )
             .into_any_element(),
         )
@@ -2832,7 +2910,7 @@ impl Render for EditorView {
             highlight_color: theme.accent,
             drop_caret: self.drop_at,
         };
-        let slash = self.slash_element(&theme, cx);
+        let slash = self.slash_element(&theme, window, cx);
         let banner = self.banner(cx);
         let find_bar = self.find.clone();
         // Scrollleiste: nur beim Scrollen sichtbar.
@@ -2845,7 +2923,6 @@ impl Render for EditorView {
             .then(|| scroll_thumb(viewport, max_offset, self.scroll.offset().y));
         let thumb_color = theme.border_strong;
         let weak = cx.weak_entity();
-        let _ = window;
         let editor = div()
             .id("editor")
             .key_context("Editor Editing")
@@ -4847,13 +4924,8 @@ mod tests {
             !slash_open(&w, cx),
             "Rückschritt über den Schrägstrich schließt"
         );
-        // Ohne Treffer schließt ein Leerzeichen; Pfeil nach links verlässt ebenfalls.
+        // Ohne Treffer schließt das Menü sofort.
         cx.simulate_input(w.into(), "/qqq");
-        assert!(
-            slash_open(&w, cx),
-            "ohne Treffer bleibt es bis zum Leerzeichen"
-        );
-        cx.simulate_input(w.into(), " ");
         assert!(!slash_open(&w, cx));
         cx.simulate_input(w.into(), " /x");
         cx.simulate_keystrokes(w.into(), "left left");
@@ -4903,29 +4975,38 @@ mod tests {
         assert_eq!(text(&w, cx), "```\n\n```");
     }
 
+    fn index_of(id: &str) -> usize {
+        slash::all_commands()
+            .iter()
+            .position(|c| c.id == id)
+            .unwrap()
+    }
+
     #[gpui::test]
     fn slash_menu_fully_keyboard_operable(cx: &mut TestAppContext) {
         setup(cx);
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
+        // Pfeil runter bis „Überschrift 2“ (Reihenfolge der Registry egal).
         cx.simulate_input(w.into(), "/");
-        cx.simulate_keystrokes(w.into(), "down down enter");
-        assert_eq!(text(&w, cx), "## ", "dritter Eintrag: Überschrift 2");
+        let downs = vec!["down"; index_of("h2")].join(" ");
+        cx.simulate_keystrokes(w.into(), &format!("{downs} enter"));
+        assert_eq!(text(&w, cx), "## ");
         cx.simulate_keystrokes(w.into(), "enter");
         assert_eq!(
             text(&w, cx),
             "## \n",
             "ohne Menü ist Enter ein normaler Umbruch"
         );
-        // Hoch vom ersten Eintrag springt ans Ende; Umschalt+Tab geht zurück.
+        // Hoch vom ersten Eintrag springt zum letzten.
         cx.simulate_input(w.into(), "/");
+        let last = slash::all_commands().len() - 1;
         cx.simulate_keystrokes(w.into(), "up enter");
+        let expect_last = slash::all_commands()[last].id;
+        assert_eq!(expect_last, "datetime", "Reihenfolge: Datum zuletzt");
         let t = text(&w, cx);
         let stamp = t.strip_prefix("## \n").unwrap();
-        assert!(
-            stamp.len() == 16 && stamp.contains('.') && stamp.contains(':'),
-            "letzter Eintrag ist Datum/Uhrzeit: {t:?}"
-        );
+        assert!(stamp.len() == 16 && stamp.contains(':'), "{t:?}");
         // Esc schließt, ohne etwas einzufügen.
         let (_d2, p2) = note_file("");
         let w2 = open_view(cx, &p2, EditorOptions::default());
@@ -4933,15 +5014,126 @@ mod tests {
         cx.simulate_keystrokes(w2.into(), "escape");
         assert!(!slash_open(&w2, cx));
         assert_eq!(text(&w2, cx), "/ab");
-        // Pfeile bewegen den Text wieder, wenn das Menü zu ist.
         cx.simulate_keystrokes(w2.into(), "left");
         assert_eq!(selection(&w2, cx), Selection::caret(2));
-        // Shift+Tab geht im Menü zurück.
+        // Shift+Tab geht im Menü einen Eintrag zurück.
         let (_d3, p3) = note_file("");
         let w3 = open_view(cx, &p3, EditorOptions::default());
         cx.simulate_input(w3.into(), "/");
         cx.simulate_keystrokes(w3.into(), "down shift-tab tab");
-        assert_eq!(text(&w3, cx), "", "zurück auf „Text“: Präfix leer");
+        assert_eq!(text(&w3, cx), "", "zurück auf den ersten Eintrag „Text“");
+    }
+
+    #[gpui::test]
+    fn slash_is_not_triggered_by_ordinary_slashes(cx: &mut TestAppContext) {
+        setup(cx);
+        for (typed, note) in [
+            ("1/2", "Bruch"),
+            ("1 /2", "Leerzeichen davor, aber keine Treffer"),
+            ("a / b", "Leerzeichen nach dem Schrägstrich"),
+            ("/usr/bin", "Pfad"),
+            ("`/", "Inline-Code"),
+            ("x `a /", "Inline-Code nach Text"),
+        ] {
+            let (_d, p) = note_file("");
+            let w = open_view(cx, &p, EditorOptions::default());
+            cx.simulate_input(w.into(), typed);
+            assert!(!slash_open(&w, cx), "{note}: {typed}");
+            cx.simulate_keystrokes(w.into(), "enter");
+            if !typed.contains('`') {
+                // (Backticks schließen sich selbst und stehen dann hinter dem Umbruch.)
+                assert_eq!(
+                    text(&w, cx),
+                    format!("{typed}\n"),
+                    "{note}: Enter ist ein Umbruch"
+                );
+            }
+        }
+        // Im Code-Block.
+        let (_d, p) = note_file("```\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.simulate_input(w.into(), "/");
+        assert!(!slash_open(&w, cx), "Code-Block");
+        // Ein normaler Fall bleibt ein Menü: Befehl, dann Text dahinter.
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "/t");
+        assert!(slash_open(&w, cx));
+    }
+
+    #[gpui::test]
+    fn slash_menu_closes_on_blur_mouse_down_find_and_caret_moves(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "/ta");
+        assert!(slash_open(&w, cx));
+        w.update(cx, |v, window, cx| v.open_find(false, window, cx))
+            .unwrap();
+        assert!(!slash_open(&w, cx), "Suchleiste");
+        w.update(cx, |v, window, cx| v.close_find(window, cx))
+            .unwrap();
+        cx.simulate_keystrokes(w.into(), "enter");
+        cx.simulate_input(w.into(), "/b");
+        assert!(slash_open(&w, cx));
+        w.update(cx, |_, window, cx| window.blur(cx)).unwrap();
+        cx.run_until_parked();
+        assert!(!slash_open(&w, cx), "Fokusverlust");
+        w.update(cx, |v, window, cx| window.focus(&v.focus.clone(), cx))
+            .unwrap();
+        cx.simulate_keystrokes(w.into(), "enter");
+        cx.simulate_input(w.into(), "/");
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        assert!(slash_open(&w, &mut vcx));
+        mouse(
+            &mut vcx,
+            "down",
+            point(px(60.), px(40.)),
+            1,
+            Default::default(),
+        );
+        assert!(!slash_open(&w, &mut vcx), "Mausklick");
+    }
+
+    #[gpui::test]
+    fn datetime_uses_the_injected_local_components(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "/");
+        w.update(cx, |v, window, cx| {
+            let b = InsertBlock::DateTime;
+            let at = v.selection(cx).head - 1;
+            v.slash = None;
+            let now = Stamp {
+                year: 2026,
+                month: 12,
+                day: 5,
+                hour: 9,
+                minute: 7,
+            };
+            v.insert_block_at(&b, at..at + 1, now, window, cx);
+        })
+        .unwrap();
+        assert_eq!(text(&w, cx), "05.12.2026 09:07");
+    }
+
+    #[gpui::test]
+    fn icons_in_code_blocks_render_as_text_and_backspace_deletes_one_character(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        let (_d, p) = note_file("```\n:ph-star:\n```");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let n = w
+            .read_with(cx, |v, _| {
+                v.flow.as_ref().unwrap().lines[1].slots.slots.len()
+            })
+            .unwrap();
+        assert_eq!(n, 0, "im Code-Block kein Icon");
+        cx.simulate_keystrokes(w.into(), "ctrl-home down end backspace");
+        assert_eq!(text(&w, cx), "```\n:ph-star\n```", "nur ein Zeichen");
     }
 
     #[gpui::test]
@@ -4959,8 +5151,8 @@ mod tests {
         .unwrap();
         assert_eq!(text(&w, cx), "/@é");
         assert!(
-            slash_open(&w, cx),
-            "das Menü bleibt offen und filtert weiter"
+            !slash_open(&w, cx),
+            "ohne Treffer zu, der Text bleibt unberührt"
         );
         // Umschalt+7 liefert „/“ als Text; der Tastencode spielt keine Rolle.
         let (_d2, p2) = note_file("");
