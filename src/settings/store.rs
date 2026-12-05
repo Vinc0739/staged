@@ -1,0 +1,749 @@
+//! Schichten-Speicher: Standard < Nutzerdatei < Repo-Datei.
+//!
+//! Gelesen wird mit `toml`, geschrieben mit `toml_edit`, damit Kommentare und
+//! unbekannte Schlüssel erhalten bleiben. Geschrieben wird atomar
+//! (temporäre Datei, dann `rename`). `reload()` schreibt nie, deshalb kann
+//! ein Datei-Watcher keine Schreibschleife auslösen.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use toml::Value;
+
+use crate::settings::schema::{find, validate, Scope, SettingDef};
+
+/// Woher der wirksame Wert eines Schlüssels stammt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Default,
+    User,
+    Repo,
+}
+
+/// Ob die Repo-Schicht aktiv ist (`git.settings_in_repo`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepoSyncMode {
+    Off,
+    On,
+}
+
+/// Hinweis an die Nutzerin, nie ein Absturzgrund.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsNotice {
+    InvalidFile {
+        path: PathBuf,
+        line: Option<usize>,
+        message: String,
+    },
+    ClampedValue {
+        key: String,
+    },
+    UnknownKeysKept(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetError {
+    UnknownKey(String),
+    WrongType {
+        key: String,
+        expected: &'static str,
+    },
+    InvalidChoice {
+        key: String,
+        value: String,
+    },
+    /// Die Zieldatei ist kein gültiges TOML; sie wird nicht überschrieben.
+    FileInvalid(PathBuf),
+    Io(String),
+}
+
+impl std::fmt::Display for SetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SetError::UnknownKey(k) => write!(f, "Unbekannte Einstellung: {k}"),
+            SetError::WrongType { key, expected } => {
+                write!(f, "{key}: erwartet {expected}")
+            }
+            SetError::InvalidChoice { key, value } => {
+                write!(
+                    f,
+                    "{key}: \u{201e}{value}\u{201c} ist keine gültige Auswahl"
+                )
+            }
+            SetError::FileInvalid(p) => {
+                write!(
+                    f,
+                    "{} ist kein gültiges TOML und wurde nicht verändert",
+                    p.display()
+                )
+            }
+            SetError::Io(m) => write!(f, "Schreiben fehlgeschlagen: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for SetError {}
+
+type Layer = BTreeMap<String, Value>;
+
+pub struct SettingsStore {
+    user_path: PathBuf,
+    repo_path: Option<PathBuf>,
+    user: Layer,
+    repo: Layer,
+    pending: Vec<SettingsNotice>,
+    changes: Vec<String>,
+}
+
+/// Ergebnis des Lesens einer Datei: Werte, Notices, ob die Datei lesbar war.
+struct Parsed {
+    values: Layer,
+    notices: Vec<SettingsNotice>,
+    ok: bool,
+}
+
+impl SettingsStore {
+    pub fn load(
+        user_path: PathBuf,
+        repo_path: Option<PathBuf>,
+    ) -> (SettingsStore, Vec<SettingsNotice>) {
+        let mut store = SettingsStore {
+            user_path,
+            repo_path,
+            user: Layer::new(),
+            repo: Layer::new(),
+            pending: Vec::new(),
+            changes: Vec::new(),
+        };
+        let notices = store.reload_layers();
+        (store, notices)
+    }
+
+    /// Liest beide Dateien neu. Kaputte Dateien lassen die letzten gültigen
+    /// Werte stehen. Die geänderten Schlüssel stehen danach in
+    /// `last_reload_changes()`.
+    pub fn reload(&mut self) -> Vec<SettingsNotice> {
+        let before = self.effective_snapshot();
+        let notices = self.reload_layers();
+        let after = self.effective_snapshot();
+        self.changes = after
+            .into_iter()
+            .filter(|(k, v)| before.get(k) != Some(v))
+            .map(|(k, _)| k)
+            .collect();
+        notices
+    }
+
+    pub fn last_reload_changes(&self) -> &[String] {
+        &self.changes
+    }
+
+    /// Hinweise aus `set`/`reset`/`set_repo_sync` (z. B. geklemmte Werte).
+    pub fn take_notices(&mut self) -> Vec<SettingsNotice> {
+        std::mem::take(&mut self.pending)
+    }
+
+    fn effective_snapshot(&self) -> BTreeMap<String, Value> {
+        crate::settings::schema::REGISTRY
+            .iter()
+            .map(|d| (d.key.to_string(), self.get(d.key).clone()))
+            .collect()
+    }
+
+    fn reload_layers(&mut self) -> Vec<SettingsNotice> {
+        let mut notices = Vec::new();
+        let user = read_layer(&self.user_path, false);
+        if user.ok {
+            self.user = user.values;
+        }
+        notices.extend(user.notices);
+        if self.repo_active() {
+            if let Some(path) = self.repo_path.clone() {
+                let repo = read_layer(&path, true);
+                if repo.ok {
+                    self.repo = repo.values;
+                }
+                notices.extend(repo.notices);
+            }
+        } else {
+            self.repo.clear();
+        }
+        notices
+    }
+
+    fn repo_active(&self) -> bool {
+        self.repo_path.is_some() && self.get_bool("git.settings_in_repo")
+    }
+
+    fn def(key: &str) -> &'static SettingDef {
+        find(key).unwrap_or_else(|| panic!("unbekannter Einstellungsschlüssel: {key}"))
+    }
+
+    /// Wirksamer Wert. Panikt bei unbekanntem Schlüssel (Programmierfehler).
+    pub fn get(&self, key: &str) -> &Value {
+        let def = Self::def(key);
+        if def.scope == Scope::Syncable && self.repo_active() {
+            if let Some(v) = self.repo.get(key) {
+                return v;
+            }
+        }
+        self.user.get(key).unwrap_or(&def.default)
+    }
+
+    pub fn get_bool(&self, key: &str) -> bool {
+        match self.get(key) {
+            Value::Boolean(b) => *b,
+            _ => matches!(Self::def(key).default, Value::Boolean(true)),
+        }
+    }
+
+    pub fn get_i64(&self, key: &str) -> i64 {
+        match self.get(key) {
+            Value::Integer(i) => *i,
+            _ => match Self::def(key).default {
+                Value::Integer(i) => i,
+                _ => 0,
+            },
+        }
+    }
+
+    pub fn get_f64(&self, key: &str) -> f64 {
+        match self.get(key) {
+            Value::Float(f) => *f,
+            Value::Integer(i) => *i as f64,
+            _ => match Self::def(key).default {
+                Value::Float(f) => f,
+                _ => 0.0,
+            },
+        }
+    }
+
+    pub fn get_str(&self, key: &str) -> &str {
+        match self.get(key) {
+            Value::String(s) => s,
+            _ => "",
+        }
+    }
+
+    pub fn source(&self, key: &str) -> Source {
+        let def = Self::def(key);
+        if def.scope == Scope::Syncable && self.repo_active() && self.repo.contains_key(key) {
+            Source::Repo
+        } else if self.user.contains_key(key) {
+            Source::User
+        } else {
+            Source::Default
+        }
+    }
+
+    /// Welche Schicht ein Schreibzugriff auf `def` trifft.
+    fn target(&self, def: &SettingDef) -> Source {
+        if def.scope == Scope::Syncable && self.repo_active() {
+            Source::Repo
+        } else {
+            Source::User
+        }
+    }
+
+    fn path_for(&self, layer: Source) -> &Path {
+        match (layer, &self.repo_path) {
+            (Source::Repo, Some(p)) => p,
+            _ => &self.user_path,
+        }
+    }
+
+    pub fn set(&mut self, key: &str, v: Value) -> Result<(), SetError> {
+        let def = find(key).ok_or_else(|| SetError::UnknownKey(key.to_string()))?;
+        let (value, clamped) = validate(def, &v)?;
+        let layer = self.target(def);
+        edit_file(self.path_for(layer), |table| {
+            table.insert(key, to_edit_value(&value));
+        })?;
+        match layer {
+            Source::Repo => self.repo.insert(key.to_string(), value),
+            _ => self.user.insert(key.to_string(), value),
+        };
+        if clamped {
+            self.pending.push(SettingsNotice::ClampedValue {
+                key: key.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Entfernt den Schlüssel aus allen Schichten; es gilt wieder der Standard.
+    pub fn reset(&mut self, key: &str) {
+        if find(key).is_none() {
+            return;
+        }
+        for layer in [Source::User, Source::Repo] {
+            let has = match layer {
+                Source::Repo => self.repo.contains_key(key),
+                _ => self.user.contains_key(key),
+            };
+            if !has {
+                continue;
+            }
+            match edit_file(self.path_for(layer), |table| {
+                table.remove(key);
+            }) {
+                Ok(()) => {
+                    match layer {
+                        Source::Repo => self.repo.remove(key),
+                        _ => self.user.remove(key),
+                    };
+                }
+                Err(e) => self.pending.push(SettingsNotice::InvalidFile {
+                    path: self.path_for(layer).to_path_buf(),
+                    line: None,
+                    message: e.to_string(),
+                }),
+            }
+        }
+    }
+
+    pub fn set_repo_sync(&mut self, mode: RepoSyncMode) {
+        let on = mode == RepoSyncMode::On;
+        if let Err(e) = self.set("git.settings_in_repo", Value::Boolean(on)) {
+            self.pending.push(SettingsNotice::InvalidFile {
+                path: self.user_path.clone(),
+                line: None,
+                message: e.to_string(),
+            });
+            return;
+        }
+        let notices = self.reload_layers();
+        self.pending.extend(notices);
+    }
+}
+
+fn line_of(text: &str, offset: usize) -> usize {
+    text[..offset.min(text.len())]
+        .bytes()
+        .filter(|b| *b == b'\n')
+        .count()
+        + 1
+}
+
+/// Liest eine Einstellungsdatei. Fehlt sie, ist sie leer (ok). Ist sie kaputt,
+/// ist `ok` falsch und der Aufrufer behält seine letzten Werte.
+fn read_layer(path: &Path, repo: bool) -> Parsed {
+    let mut out = Parsed {
+        values: Layer::new(),
+        notices: Vec::new(),
+        ok: true,
+    };
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return out,
+        Err(e) => {
+            out.ok = false;
+            out.notices.push(SettingsNotice::InvalidFile {
+                path: path.to_path_buf(),
+                line: None,
+                message: e.to_string(),
+            });
+            return out;
+        }
+    };
+    let table: toml::Table = match text.parse() {
+        Ok(t) => t,
+        Err(e) => {
+            out.ok = false;
+            out.notices.push(SettingsNotice::InvalidFile {
+                path: path.to_path_buf(),
+                line: e.span().map(|s| line_of(&text, s.start)),
+                message: e.message().to_string(),
+            });
+            return out;
+        }
+    };
+    let mut flat = Vec::new();
+    flatten("", &table, &mut flat);
+    let mut unknown = Vec::new();
+    for (key, value) in flat {
+        let Some(def) = find(&key) else {
+            unknown.push(key);
+            continue;
+        };
+        if repo && def.scope == Scope::DeviceOnly {
+            continue;
+        }
+        match validate(def, &value) {
+            Ok((v, clamped)) => {
+                if clamped {
+                    out.notices
+                        .push(SettingsNotice::ClampedValue { key: key.clone() });
+                }
+                out.values.insert(key, v);
+            }
+            Err(e) => out.notices.push(SettingsNotice::InvalidFile {
+                path: path.to_path_buf(),
+                line: None,
+                message: e.to_string(),
+            }),
+        }
+    }
+    if !unknown.is_empty() {
+        out.notices.push(SettingsNotice::UnknownKeysKept(unknown));
+    }
+    out
+}
+
+fn flatten(prefix: &str, table: &toml::Table, out: &mut Vec<(String, Value)>) {
+    for (k, v) in table {
+        let key = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        match v {
+            Value::Table(t) => flatten(&key, t, out),
+            other => out.push((key, other.clone())),
+        }
+    }
+}
+
+fn to_edit_value(v: &Value) -> toml_edit::Item {
+    match v {
+        Value::Boolean(b) => toml_edit::value(*b),
+        Value::Integer(i) => toml_edit::value(*i),
+        Value::Float(f) => toml_edit::value(*f),
+        Value::String(s) => toml_edit::value(s.as_str()),
+        // Das Schema erzeugt nur die obigen Arten.
+        other => toml_edit::value(other.to_string()),
+    }
+}
+
+/// Schreibabschnitt: `[tabelle]` + Schlüssel. Hilfsstruktur für `edit_file`.
+struct DocTable<'a> {
+    doc: &'a mut toml_edit::DocumentMut,
+}
+
+impl DocTable<'_> {
+    fn insert(&mut self, key: &str, item: toml_edit::Item) {
+        let (table, name) = key.split_once('.').unwrap_or(("", key));
+        let target: &mut toml_edit::Table = if table.is_empty() {
+            self.doc.as_table_mut()
+        } else {
+            let entry = self
+                .doc
+                .as_table_mut()
+                .entry(table)
+                .or_insert_with(toml_edit::table);
+            match entry.as_table_like_mut() {
+                Some(_) => entry.as_table_mut().expect("Tabelle"),
+                None => {
+                    *entry = toml_edit::table();
+                    entry.as_table_mut().expect("Tabelle")
+                }
+            }
+        };
+        target.insert(name, item);
+    }
+
+    fn remove(&mut self, key: &str) {
+        let (table, name) = key.split_once('.').unwrap_or(("", key));
+        if let Some(t) = self
+            .doc
+            .as_table_mut()
+            .get_mut(table)
+            .and_then(|i| i.as_table_like_mut())
+        {
+            t.remove(name);
+        }
+    }
+}
+
+/// Liest die Datei als `toml_edit`-Dokument, wendet `f` an und schreibt
+/// atomar zurück. Eine kaputte Datei wird nie überschrieben.
+fn edit_file(path: &Path, f: impl FnOnce(&mut DocTable<'_>)) -> Result<(), SetError> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(SetError::Io(e.to_string())),
+    };
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|_| SetError::FileInvalid(path.to_path_buf()))?;
+    f(&mut DocTable { doc: &mut doc });
+    write_atomic(path, doc.to_string().as_bytes()).map_err(|e| SetError::Io(e.to_string()))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".tmp{}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    let result = (|| {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::schema::{validate, REGISTRY};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let p = dir.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, text).unwrap();
+        p
+    }
+
+    fn with_repo(
+        user: &str,
+        repo: &str,
+    ) -> (tempfile::TempDir, SettingsStore, Vec<SettingsNotice>) {
+        let d = tempfile::tempdir().unwrap();
+        let u = write(d.path(), "u/settings.toml", user);
+        let r = write(d.path(), "r/.staged/settings.toml", repo);
+        let (s, n) = SettingsStore::load(u, Some(r));
+        (d, s, n)
+    }
+
+    #[test]
+    fn repo_layer_overrides_user_only_for_syncable_keys() {
+        let (_d, s, _) = with_repo(
+            "[git]\nsettings_in_repo = true\n[appearance]\ntheme = \"dark\"\n[window]\nwidth = 900\n",
+            "[appearance]\ntheme = \"light\"\n[window]\nwidth = 1\n",
+        );
+        assert_eq!(s.get_str("appearance.theme"), "light");
+        assert_eq!(s.get_i64("window.width"), 900);
+    }
+
+    #[test]
+    fn repo_layer_ignored_unless_enabled() {
+        let (_d, s, _) = with_repo("", "[appearance]\ntheme = \"light\"\n");
+        assert_eq!(s.get_str("appearance.theme"), "system");
+        assert_eq!(s.source("appearance.theme"), Source::Default);
+    }
+
+    #[test]
+    fn set_clamps_out_of_range_and_reports() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut s, _) = SettingsStore::load(d.path().join("settings.toml"), None);
+        s.set("appearance.font_size", 40.into()).unwrap();
+        assert_eq!(s.get_i64("appearance.font_size"), 18);
+        assert_eq!(
+            s.take_notices(),
+            vec![SettingsNotice::ClampedValue {
+                key: "appearance.font_size".into()
+            }]
+        );
+        assert!(fs::read_to_string(d.path().join("settings.toml"))
+            .unwrap()
+            .contains("18"));
+    }
+
+    #[test]
+    fn set_rejects_unknown_key_wrong_type_and_bad_choice() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut s, _) = SettingsStore::load(d.path().join("settings.toml"), None);
+        assert!(matches!(
+            s.set("nope.x", 1.into()),
+            Err(SetError::UnknownKey(_))
+        ));
+        assert!(matches!(
+            s.set("editor.wrap", 1.into()),
+            Err(SetError::WrongType { .. })
+        ));
+        assert!(matches!(
+            s.set("appearance.theme", "pink".into()),
+            Err(SetError::InvalidChoice { .. })
+        ));
+        assert_eq!(s.get_str("appearance.theme"), "system");
+    }
+
+    #[test]
+    fn broken_toml_keeps_last_good_values_and_reports_line() {
+        let d = tempfile::tempdir().unwrap();
+        let u = write(d.path(), "settings.toml", "[appearance]\nfont_size = 17\n");
+        let (mut s, n) = SettingsStore::load(u.clone(), None);
+        assert!(n.is_empty());
+        assert_eq!(s.get_i64("appearance.font_size"), 17);
+        fs::write(&u, "[appearance]\nfont_size = 13\ntheme = \n").unwrap();
+        let n = s.reload();
+        assert!(matches!(
+            n.as_slice(),
+            [SettingsNotice::InvalidFile { line: Some(3), .. }]
+        ));
+        assert_eq!(s.get_i64("appearance.font_size"), 17);
+        // Beim Start mit kaputter Datei gilt der Standard.
+        let (s2, n2) = SettingsStore::load(u, None);
+        assert!(matches!(
+            n2.as_slice(),
+            [SettingsNotice::InvalidFile { .. }]
+        ));
+        assert_eq!(s2.get_str("appearance.theme"), "system");
+    }
+
+    #[test]
+    fn invalid_values_in_file_are_reported_and_clamped() {
+        let d = tempfile::tempdir().unwrap();
+        let u = write(
+            d.path(),
+            "settings.toml",
+            "[appearance]\ntheme = \"pink\"\nfont_size = 99\n[editor]\nwrap = 3\n",
+        );
+        let (s, n) = SettingsStore::load(u, None);
+        assert_eq!(s.get_str("appearance.theme"), "system");
+        assert_eq!(s.get_i64("appearance.font_size"), 18);
+        assert!(s.get_bool("editor.wrap"));
+        assert!(n.contains(&SettingsNotice::ClampedValue {
+            key: "appearance.font_size".into()
+        }));
+        assert_eq!(
+            n.iter()
+                .filter(|x| matches!(x, SettingsNotice::InvalidFile { .. }))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn unknown_keys_and_comments_survive_a_write() {
+        let d = tempfile::tempdir().unwrap();
+        let u = write(
+            d.path(),
+            "settings.toml",
+            "# mein Kommentar\nfuture.key = 1\n",
+        );
+        let (mut s, n) = SettingsStore::load(u.clone(), None);
+        assert_eq!(
+            n,
+            vec![SettingsNotice::UnknownKeysKept(vec!["future.key".into()])]
+        );
+        s.set("appearance.theme", "dark".into()).unwrap();
+        let text = fs::read_to_string(&u).unwrap();
+        assert!(text.contains("# mein Kommentar"), "{text}");
+        assert!(text.contains("key = 1"), "{text}");
+        assert!(text.contains("dark"), "{text}");
+        s.reset("appearance.theme");
+        let text = fs::read_to_string(&u).unwrap();
+        assert!(
+            text.contains("# mein Kommentar") && !text.contains("dark"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn set_refuses_to_overwrite_a_broken_file() {
+        let d = tempfile::tempdir().unwrap();
+        let u = write(d.path(), "settings.toml", "theme = \n");
+        let (mut s, _) = SettingsStore::load(u.clone(), None);
+        assert!(matches!(
+            s.set("editor.wrap", false.into()),
+            Err(SetError::FileInvalid(_))
+        ));
+        assert_eq!(fs::read_to_string(&u).unwrap(), "theme = \n");
+        assert!(s.get_bool("editor.wrap"));
+    }
+
+    #[test]
+    fn writes_leave_no_temp_files() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut s, _) = SettingsStore::load(d.path().join("sub/settings.toml"), None);
+        s.set("editor.wrap", false.into()).unwrap();
+        let names: Vec<_> = fs::read_dir(d.path().join("sub"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["settings.toml"]);
+    }
+
+    #[test]
+    fn secrets_are_never_writable() {
+        assert!(REGISTRY
+            .iter()
+            .all(|d| !d.key.contains("token") && !d.key.contains("password")));
+    }
+
+    #[test]
+    fn every_definition_default_passes_its_own_validation() {
+        for d in REGISTRY.iter() {
+            assert!(validate(d, &d.default).is_ok(), "{}", d.key);
+        }
+    }
+
+    #[test]
+    fn reload_after_own_write_reports_no_change() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut s, _) = SettingsStore::load(d.path().join("settings.toml"), None);
+        s.set("appearance.theme", "dark".into()).unwrap();
+        assert!(s.reload().is_empty());
+        assert!(s.last_reload_changes().is_empty());
+        assert_eq!(s.get_str("appearance.theme"), "dark");
+    }
+
+    #[test]
+    fn reload_reports_external_changes() {
+        let d = tempfile::tempdir().unwrap();
+        let u = write(d.path(), "settings.toml", "");
+        let (mut s, _) = SettingsStore::load(u.clone(), None);
+        fs::write(&u, "[appearance]\ntheme = \"dark\"\n").unwrap();
+        s.reload();
+        assert_eq!(s.last_reload_changes(), ["appearance.theme"]);
+        fs::remove_file(&u).unwrap();
+        s.reload();
+        assert_eq!(s.last_reload_changes(), ["appearance.theme"]);
+        assert_eq!(s.get_str("appearance.theme"), "system");
+    }
+
+    #[test]
+    fn source_reports_repo_when_repo_layer_wins() {
+        let (_d, s, _) = with_repo(
+            "[git]\nsettings_in_repo = true\n[editor]\nwrap = false\n",
+            "[appearance]\ntheme = \"light\"\n",
+        );
+        assert_eq!(s.source("appearance.theme"), Source::Repo);
+        assert_eq!(s.source("editor.wrap"), Source::User);
+        assert_eq!(s.source("editor.tab_width"), Source::Default);
+    }
+
+    #[test]
+    fn writes_go_to_the_layer_matching_scope() {
+        let (d, mut s, _) = with_repo("[git]\nsettings_in_repo = true\n", "");
+        s.set("appearance.theme", "dark".into()).unwrap();
+        s.set("window.width", 1000.into()).unwrap();
+        let repo = fs::read_to_string(d.path().join("r/.staged/settings.toml")).unwrap();
+        let user = fs::read_to_string(d.path().join("u/settings.toml")).unwrap();
+        assert!(repo.contains("theme") && !repo.contains("width"), "{repo}");
+        assert!(user.contains("width") && !user.contains("theme"), "{user}");
+        assert_eq!(s.source("appearance.theme"), Source::Repo);
+    }
+
+    #[test]
+    fn set_repo_sync_toggles_the_repo_layer() {
+        let (_d, mut s, _) = with_repo("", "[appearance]\ntheme = \"light\"\n");
+        assert_eq!(s.get_str("appearance.theme"), "system");
+        s.set_repo_sync(RepoSyncMode::On);
+        assert_eq!(s.get_str("appearance.theme"), "light");
+        assert!(s.get_bool("git.settings_in_repo"));
+        s.set_repo_sync(RepoSyncMode::Off);
+        assert_eq!(s.get_str("appearance.theme"), "system");
+    }
+
+    #[test]
+    fn syncable_write_goes_to_user_file_without_repo_layer() {
+        let (d, mut s, _) = with_repo("", "");
+        s.set("appearance.theme", "dark".into()).unwrap();
+        assert!(fs::read_to_string(d.path().join("u/settings.toml"))
+            .unwrap()
+            .contains("dark"));
+    }
+}

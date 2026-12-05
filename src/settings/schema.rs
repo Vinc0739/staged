@@ -1,0 +1,224 @@
+//! Einstellungs-Schema: Definitionen, Register und Validierung.
+
+use std::sync::LazyLock;
+
+use toml::Value;
+
+use crate::settings::store::SetError;
+
+/// Art eines Werts samt Wertebereich.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Bool,
+    /// Paare aus (gespeichertem Wert, Anzeigename).
+    Choice(&'static [(&'static str, &'static str)]),
+    Int {
+        min: i64,
+        max: i64,
+    },
+    Float {
+        min: f64,
+        max: f64,
+    },
+    Font,
+    Text,
+    Path,
+    /// Tastenkürzel für die benannte Action.
+    Keybinding(&'static str),
+}
+
+/// Ob ein Schlüssel in die Repo-Datei wandern darf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Syncable,
+    DeviceOnly,
+}
+
+#[derive(Clone, Debug)]
+pub struct SettingDef {
+    pub key: &'static str,
+    pub category: &'static str,
+    pub label: &'static str,
+    pub help: &'static str,
+    pub kind: Kind,
+    pub default: Value,
+    pub scope: Scope,
+    pub keywords: &'static [&'static str],
+}
+
+/// Sucht die Definition zu einem Schlüssel.
+pub fn find(key: &str) -> Option<&'static SettingDef> {
+    REGISTRY.iter().find(|d| d.key == key)
+}
+
+/// Prüft einen Wert gegen die Definition. Liefert den normalisierten Wert und
+/// ob er dafür in den erlaubten Bereich geklemmt werden musste.
+pub fn validate(def: &SettingDef, value: &Value) -> Result<(Value, bool), SetError> {
+    let wrong_type = |expected: &'static str| SetError::WrongType {
+        key: def.key.to_string(),
+        expected,
+    };
+    match def.kind {
+        Kind::Bool => match value {
+            Value::Boolean(_) => Ok((value.clone(), false)),
+            _ => Err(wrong_type("Wahrheitswert")),
+        },
+        Kind::Choice(options) => match value {
+            Value::String(s) if options.iter().any(|(v, _)| v == s) => Ok((value.clone(), false)),
+            Value::String(s) => Err(SetError::InvalidChoice {
+                key: def.key.to_string(),
+                value: s.clone(),
+            }),
+            _ => Err(wrong_type("Auswahl")),
+        },
+        Kind::Int { min, max } => match value {
+            Value::Integer(i) => {
+                let c = (*i).clamp(min, max);
+                Ok((Value::Integer(c), c != *i))
+            }
+            _ => Err(wrong_type("ganze Zahl")),
+        },
+        Kind::Float { min, max } => {
+            let f = match value {
+                Value::Float(f) => *f,
+                Value::Integer(i) => *i as f64,
+                _ => return Err(wrong_type("Zahl")),
+            };
+            if f.is_nan() {
+                return Err(wrong_type("Zahl"));
+            }
+            let c = f.clamp(min, max);
+            Ok((Value::Float(c), c != f))
+        }
+        Kind::Font => match value {
+            Value::String(s) if !s.trim().is_empty() => Ok((value.clone(), false)),
+            _ => Err(wrong_type("Schriftname")),
+        },
+        Kind::Text | Kind::Path | Kind::Keybinding(_) => match value {
+            Value::String(_) => Ok((value.clone(), false)),
+            _ => Err(wrong_type("Text")),
+        },
+    }
+}
+
+const THEME: &[(&str, &str)] = &[("system", "System"), ("light", "Hell"), ("dark", "Dunkel")];
+const ACCENT: &[(&str, &str)] = &[
+    ("blue", "Blau"),
+    ("green", "Grün"),
+    ("purple", "Violett"),
+    ("orange", "Orange"),
+    ("red", "Rot"),
+];
+const MOTION: &[(&str, &str)] = &[("system", "System"), ("on", "An"), ("off", "Aus")];
+const SEPARATOR: &[(&str, &str)] = &[(";", "Semikolon (;)"), (",", "Komma (,)")];
+const MENU_SIZE: &[(&str, &str)] = &[("small", "Klein"), ("normal", "Normal"), ("large", "Groß")];
+const TREE_SORT: &[(&str, &str)] = &[
+    ("name", "Name"),
+    ("modified", "Geändert"),
+    ("manual", "Manuell"),
+];
+const GIT_MODE: &[(&str, &str)] = &[("auto", "Automatisch"), ("manual", "Manuell")];
+const GIT_CONFLICT: &[(&str, &str)] = &[
+    ("keep_both", "Beide behalten"),
+    ("mine", "Meine"),
+    ("repo", "Repo-Version"),
+    ("ask", "Nachfragen"),
+];
+const VISIBILITY: &[(&str, &str)] = &[("private", "Privat"), ("public", "Öffentlich")];
+
+fn s(v: &str) -> Value {
+    Value::String(v.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn def(
+    key: &'static str,
+    category: &'static str,
+    label: &'static str,
+    help: &'static str,
+    kind: Kind,
+    default: Value,
+    scope: Scope,
+    keywords: &'static [&'static str],
+) -> SettingDef {
+    SettingDef {
+        key,
+        category,
+        label,
+        help,
+        kind,
+        default,
+        scope,
+        keywords,
+    }
+}
+
+/// Die vollständige Liste aller Einstellungen. Geheimnisse (Tokens,
+/// Passwörter) gehören nicht hierher, sie liegen im Schlüsselbund.
+pub static REGISTRY: LazyLock<Vec<SettingDef>> = LazyLock::new(build_registry);
+
+#[rustfmt::skip]
+fn build_registry() -> Vec<SettingDef> {
+    use Kind::*;
+    use Scope::{DeviceOnly, Syncable};
+    const DAR: &str = "Darstellung";
+    const EDI: &str = "Editor";
+    const MEN: &str = "Menüs und Navigation";
+    const TAS: &str = "Tastatur";
+    const BAU: &str = "Baum und Dateien";
+    const GIT: &str = "Git und Sichern";
+    const FEN: &str = "Fenster";
+    let font = |key, label, help, default| {
+        def(key, DAR, label, help, Font, s(default), Syncable, &["schrift", "font", "schriftart"])
+    };
+    vec![
+        // Darstellung
+        def("appearance.theme", DAR, "Farbschema", "Hell, dunkel oder dem System folgen.", Choice(THEME), s("system"), Syncable, &["theme", "hell", "dunkel", "dark", "light", "farben"]),
+        font("appearance.font_ui", "Schrift der Oberfläche", "Schrift für Menüs, Leisten und Dialoge.", "Geist Mono"),
+        font("appearance.font_editor", "Schrift im Editor", "Schrift für den Notiztext.", "Geist Mono"),
+        font("appearance.font_display", "Schrift für Überschriften", "Schrift für große Titel.", "Geist Pixel"),
+        font("appearance.font_mono", "Festbreitenschrift", "Schrift für Code und Tabellen.", "Geist Mono"),
+        def("appearance.font_size", DAR, "Schriftgröße", "Grundgröße des Textes in Punkt.", Int { min: 12, max: 18 }, Value::Integer(15), Syncable, &["größe", "size", "zoom"]),
+        def("appearance.line_spacing", DAR, "Zeilenabstand", "Abstand zwischen den Zeilen als Vielfaches der Schriftgröße.", Float { min: 1.0, max: 2.4 }, Value::Float(1.6), Syncable, &["zeilenhöhe", "line height", "abstand"]),
+        def("appearance.page_width", DAR, "Seitenbreite", "Maximale Breite des Textes in Pixeln.", Int { min: 480, max: 1200 }, Value::Integer(720), Syncable, &["breite", "width", "spalte"]),
+        def("appearance.sidebar_width", DAR, "Breite der Seitenleiste", "Breite des Notizbaums in Pixeln.", Int { min: 200, max: 480 }, Value::Integer(272), Syncable, &["sidebar", "seitenleiste", "baum"]),
+        def("appearance.reduce_motion", DAR, "Weniger Bewegung", "Animationen verringern oder dem System folgen.", Choice(MOTION), s("system"), Syncable, &["animation", "motion", "barrierefreiheit"]),
+        def("appearance.accent", DAR, "Akzentfarbe", "Farbrampe für hervorgehobene Elemente.", Choice(ACCENT), s("blue"), Syncable, &["akzent", "accent", "farbe"]),
+        // Editor
+        def("editor.autosave_ms", EDI, "Automatisch speichern nach", "Pause nach dem Tippen in Millisekunden, bevor gespeichert wird.", Int { min: 200, max: 5000 }, Value::Integer(800), Syncable, &["autosave", "speichern"]),
+        def("editor.wrap", EDI, "Zeilenumbruch", "Lange Zeilen am Rand umbrechen.", Bool, Value::Boolean(true), Syncable, &["umbruch", "wrap"]),
+        def("editor.tab_width", EDI, "Tabulatorbreite", "Anzahl der Leerzeichen pro Einrückung.", Int { min: 2, max: 8 }, Value::Integer(4), Syncable, &["tab", "einrückung", "indent"]),
+        def("editor.list_continue", EDI, "Listen fortsetzen", "Beim Zeilenumbruch in einer Liste den nächsten Punkt anlegen.", Bool, Value::Boolean(true), Syncable, &["liste", "list", "aufzählung"]),
+        def("editor.spellcheck", EDI, "Rechtschreibprüfung", "Fehlerhafte Wörter markieren.", Bool, Value::Boolean(true), Syncable, &["rechtschreibung", "spell", "korrektur"]),
+        def("editor.decimal_comma", EDI, "Dezimalkomma", "In Tabellen das Komma als Dezimaltrenner lesen.", Bool, Value::Boolean(true), Syncable, &["komma", "dezimal", "zahlen", "tabelle"]),
+        def("editor.formula_separator", EDI, "Trenner in Formeln", "Zeichen, das Argumente in Tabellenformeln trennt.", Choice(SEPARATOR), s(";"), Syncable, &["formel", "formula", "semikolon"]),
+        // Menüs und Navigation
+        def("menus.close_on_leave", MEN, "Beim Verlassen schließen", "Menü schließen, sobald die Maus es verlässt.", Bool, Value::Boolean(false), Syncable, &["menü", "maus", "schließen"]),
+        def("menus.leave_grace_ms", MEN, "Gnadenfrist beim Verlassen", "Wartezeit in Millisekunden, bevor ein verlassenes Menü schließt.", Int { min: 0, max: 1500 }, Value::Integer(300), Syncable, &["verzögerung", "delay", "menü"]),
+        def("menus.submenu_open_delay_ms", MEN, "Verzögerung für Untermenüs", "Wartezeit in Millisekunden, bevor ein Untermenü aufklappt.", Int { min: 0, max: 600 }, Value::Integer(120), Syncable, &["untermenü", "submenu", "verzögerung"]),
+        def("menus.safe_triangle", MEN, "Sicherer Weg zum Untermenü", "Untermenü offen halten, wenn die Maus diagonal darauf zufährt.", Bool, Value::Boolean(true), Syncable, &["dreieck", "triangle", "untermenü"]),
+        def("menus.show_shortcuts", MEN, "Kürzel in Menüs zeigen", "Tastenkürzel neben den Einträgen anzeigen.", Bool, Value::Boolean(true), Syncable, &["kürzel", "shortcut", "tastenkürzel"]),
+        def("menus.type_ahead", MEN, "Direkt tippen zum Springen", "Tippen springt zum passenden Menüeintrag.", Bool, Value::Boolean(true), Syncable, &["tippen", "suche", "type ahead"]),
+        def("menus.size", MEN, "Menügröße", "Größe der Einträge in Menüs.", Choice(MENU_SIZE), s("normal"), Syncable, &["größe", "size", "menü"]),
+        // Tastatur
+        def("keys.chord_timeout_ms", TAS, "Zeitfenster für Tastenfolgen", "Wartezeit in Millisekunden zwischen den Teilen einer Tastenfolge.", Int { min: 300, max: 3000 }, Value::Integer(1000), Syncable, &["chord", "folge", "timeout"]),
+        def("keys.vim_motions", TAS, "Vim-Bewegungen", "Bewegen mit h, j, k, l im Editor.", Bool, Value::Boolean(false), Syncable, &["vim", "bewegung", "motions"]),
+        // Baum und Dateien
+        def("tree.sort", BAU, "Sortierung", "Reihenfolge der Einträge im Baum.", Choice(TREE_SORT), s("name"), Syncable, &["sortieren", "sort", "reihenfolge"]),
+        def("tree.show_counts", BAU, "Anzahl anzeigen", "Zahl der enthaltenen Notizen bei Ordnern zeigen.", Bool, Value::Boolean(true), Syncable, &["zähler", "count", "anzahl"]),
+        def("files.root", BAU, "Notizordner", "Ordner auf diesem Gerät, in dem die Notizen liegen.", Path, s(""), DeviceOnly, &["ordner", "pfad", "path", "root", "verzeichnis"]),
+        def("tree.confirm_delete", BAU, "Vor dem Löschen nachfragen", "Löschen von Notizen bestätigen lassen.", Bool, Value::Boolean(true), Syncable, &["löschen", "delete", "bestätigen"]),
+        // Git und Sichern
+        def("git.mode", GIT, "Sicherungsmodus", "Änderungen automatisch oder von Hand sichern.", Choice(GIT_MODE), s("auto"), Syncable, &["git", "sync", "sichern", "automatisch"]),
+        def("git.auto_interval_s", GIT, "Intervall der automatischen Sicherung", "Sekunden zwischen automatischen Sicherungen.", Int { min: 5, max: 600 }, Value::Integer(30), Syncable, &["intervall", "interval", "sekunden", "git"]),
+        def("git.conflict", GIT, "Bei Konflikten", "Wie Änderungen zusammengeführt werden, die sich widersprechen.", Choice(GIT_CONFLICT), s("keep_both"), Syncable, &["konflikt", "conflict", "merge"]),
+        def("git.provider", GIT, "Anbieter", "Dienst, bei dem das Repository liegt.", Text, s(""), DeviceOnly, &["github", "gitlab", "provider", "git"]),
+        def("git.repo_name", GIT, "Repository-Name", "Name des Repositorys beim Anbieter.", Text, s(""), DeviceOnly, &["repo", "repository", "git"]),
+        def("git.remote_visibility", GIT, "Sichtbarkeit", "Ob das Repository privat oder öffentlich angelegt wird.", Choice(VISIBILITY), s("private"), DeviceOnly, &["privat", "öffentlich", "private", "public"]),
+        def("git.settings_in_repo", GIT, "Einstellungen im Repo ablegen", "Einstellungen zusammen mit den Notizen im Repository sichern.", Bool, Value::Boolean(false), DeviceOnly, &["einstellungen", "repo", "sync", "teilen"]),
+        // Fenster
+        def("window.width", FEN, "Fensterbreite", "Zuletzt gemerkte Breite des Fensters.", Int { min: 320, max: 16384 }, Value::Integer(1280), DeviceOnly, &["fenster", "window", "breite"]),
+        def("window.height", FEN, "Fensterhöhe", "Zuletzt gemerkte Höhe des Fensters.", Int { min: 240, max: 16384 }, Value::Integer(800), DeviceOnly, &["fenster", "window", "höhe"]),
+        def("window.maximized", FEN, "Fenster maximiert", "Ob das Fenster maximiert startet.", Bool, Value::Boolean(false), DeviceOnly, &["maximiert", "maximized", "vollbild"]),
+    ]
+}
