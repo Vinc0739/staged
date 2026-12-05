@@ -24,7 +24,7 @@ mod settings;
 mod theme;
 #[allow(
     dead_code,
-    reason = "Menüs und Picker binden den Overlay-Stack erst in Task 7 an"
+    reason = "Menüs und Picker werden erst von den Feature-Tasks eingebunden"
 )]
 mod ui;
 

@@ -8,9 +8,10 @@ use crate::actions::menu;
 use crate::theme::ThemeExt;
 use gpui::{
     anchored, deferred, div, point, px, AnyView, Bounds, Context, FocusHandle, InteractiveElement,
-    IntoElement, ParentElement, Pixels, Point, Render, Size, StatefulInteractiveElement, Styled,
-    WeakFocusHandle, Window,
+    IntoElement, MouseDownEvent, ParentElement, Pixels, Point, Render, Size,
+    StatefulInteractiveElement, Styled, WeakFocusHandle, Window,
 };
+use std::{cell::RefCell, rc::Rc};
 
 /// Bevorzugte Seite des Ankers, auf der das Overlay erscheint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,7 +162,13 @@ struct Entry {
     restore_focus: WeakFocusHandle,
     /// Fokussierbarer Rahmen, damit `Esc` immer beim Stack ankommt.
     panel_focus: FocusHandle,
+    /// Flächen außerhalb des Rahmens (z. B. Untermenüs), die als „innen“ gelten.
+    areas: Option<HitAreas>,
 }
+
+/// Vom Overlay-Inhalt gepflegte Flächen, die zum Overlay gehören, obwohl sie
+/// außerhalb des Rahmens liegen. Ein Klick darauf schließt das Overlay nicht.
+pub type HitAreas = Rc<RefCell<Vec<Bounds<Pixels>>>>;
 
 /// Offene Overlays, das oberste zuletzt. `Esc` (`menu::Close`) und ein Klick
 /// außerhalb schließen nur das oberste; der Fokus geht an dessen
@@ -193,7 +200,7 @@ impl OverlayStack {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.push_entry(view.into(), None, restore_focus, window, cx);
+        self.push_entry(view.into(), None, None, restore_focus, window, cx);
     }
 
     /// Öffnet ein Overlay an einer mit `place`/`place_at_point` berechneten Stelle.
@@ -205,13 +212,41 @@ impl OverlayStack {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.push_entry(view.into(), Some(placement), restore_focus, window, cx);
+        self.push_entry(
+            view.into(),
+            Some(placement),
+            None,
+            restore_focus,
+            window,
+            cx,
+        );
+    }
+
+    /// Wie `push_placed`; Klicks in `areas` zählen als Klicks ins Overlay.
+    pub fn push_placed_with_areas(
+        &mut self,
+        view: impl Into<AnyView>,
+        placement: Placement,
+        areas: HitAreas,
+        restore_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_entry(
+            view.into(),
+            Some(placement),
+            Some(areas),
+            restore_focus,
+            window,
+            cx,
+        );
     }
 
     fn push_entry(
         &mut self,
         view: AnyView,
         placement: Option<Placement>,
+        areas: Option<HitAreas>,
         restore_focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -223,6 +258,7 @@ impl OverlayStack {
             placement,
             restore_focus: restore_focus.downgrade(),
             panel_focus,
+            areas,
         });
         cx.notify();
     }
@@ -278,14 +314,22 @@ impl Render for OverlayStack {
                 }
                 layer = layer.position(p.origin).snap_to_window();
             }
+            let areas = entry.areas.clone();
             if ix == top {
                 panel = panel
                     .on_action(cx.listener(|this, _: &menu::Close, window, cx| {
                         this.pop(window, cx);
                     }))
-                    .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                        this.pop(window, cx);
-                    }));
+                    .on_mouse_down_out(cx.listener(
+                        move |this, ev: &MouseDownEvent, window, cx| {
+                            let inside = areas.as_ref().is_some_and(|a| {
+                                a.borrow().iter().any(|b| b.contains(&ev.position))
+                            });
+                            if !inside {
+                                this.pop(window, cx);
+                            }
+                        },
+                    ));
             }
             deferred(layer.child(panel))
         }))
@@ -651,5 +695,36 @@ mod tests {
             .unwrap();
         assert!(!popped);
         assert!(focused_in(window, cx, &base));
+    }
+
+    #[gpui::test]
+    fn click_in_registered_area_outside_panel_keeps_overlay_open(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        let areas: HitAreas = Rc::new(RefCell::new(vec![Bounds::new(
+            point(px(500.), px(300.)),
+            size(px(100.), px(100.)),
+        )]));
+        window
+            .update(cx, |_, window, cx| {
+                let (view, _) = content(cx);
+                stack.update(cx, |s, cx| {
+                    s.push_placed_with_areas(
+                        view,
+                        placement_at(300., 300.),
+                        areas.clone(),
+                        base.clone(),
+                        window,
+                        cx,
+                    )
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        gpui::VisualTestContext::from_window(window.into(), cx)
+            .simulate_click(point(px(550.), px(350.)), Default::default());
+        assert_eq!(stack.read_with(cx, |s, _| s.len()), 1);
+        gpui::VisualTestContext::from_window(window.into(), cx)
+            .simulate_click(point(px(700.), px(700.)), Default::default());
+        assert_eq!(stack.read_with(cx, |s, _| s.len()), 0);
     }
 }
