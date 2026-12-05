@@ -76,7 +76,21 @@ cargo run --release
 ```
 
 > [!WARNING]
-> Das Gerüst wurde noch nicht auf allen Plattformen gebaut. GPUI wird direkt aus dem Zed-Repository bezogen und seine API ändert sich häufig. Bei Build-Fehlern hilft ein Blick auf die aktuelle GPUI-Version, später legen wir `gpui` in `Cargo.toml` auf einen festen Commit fest.
+> Das Gerüst wurde noch nicht auf allen Plattformen gebaut. GPUI wird direkt aus dem Zed-Repository bezogen und seine API ändert sich häufig. Bei Build-Fehlern hilft ein Blick auf die aktuelle GPUI-Version, `gpui` ist in `Cargo.toml` auf einen festen Commit gepinnt.
+
+## Entwicklung
+
+GPUI ist auf einen festen Zed-Commit gepinnt (siehe `Cargo.toml`); die Toolchain steht in `rust-toolchain.toml` (1.100.0, wie im Zed-Repo). Tests laufen ohne Fenster und GPU: `cargo test`.
+
+Linux-Systempakete (Debian/Ubuntu), so wie sie zum Bauen und Testen gebraucht wurden:
+
+```sh
+sudo apt-get install -y gcc g++ clang cmake pkg-config libasound2-dev libfontconfig-dev \
+  libwayland-dev libxkbcommon-x11-dev libxkbcommon-dev libssl-dev libzstd-dev libvulkan-dev \
+  libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libdrm-dev libgbm-dev libglib2.0-dev libgit2-dev
+```
+
+Vor dem Pull Request: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (das macht auch die CI).
 
 ## Roadmap
 
