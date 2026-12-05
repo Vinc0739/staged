@@ -1081,13 +1081,19 @@ impl gpui::Element for FlowElement {
                 view.update(cx, |v, cx| v.drag_end(ev, window, cx));
             }
         });
+        let view = self.view.clone();
+        window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, _, cx| {
+            if phase == gpui::DispatchPhase::Bubble {
+                view.update(cx, |v, cx| v.shift_wheel(ev, cx));
+            }
+        });
         let flow = flow.clone();
         let (hp, lh) = flow.point_for_offset(self.selection.head);
         let p = origin + hp;
-        self.view.update(cx, |v, _| {
+        self.view.update(cx, |v, cx| {
             v.flow = Some(flow);
             v.text_bounds = bounds;
-            v.focused = focus.is_focused(window);
+            v.focus_changed(focus.is_focused(window), cx);
         });
         self.view.update(cx, |v, _| v.reveal_cursor(p, lh, window));
     }
@@ -1103,6 +1109,8 @@ pub struct EditorView {
     flow: Option<Rc<Flow>>,
     text_bounds: Bounds<Pixels>,
     scroll: ScrollHandle,
+    /// Auswahl vor dem Öffnen der Suche (Esc ohne Treffer stellt sie wieder her).
+    find_origin: Selection,
     /// Ausgangsbereich und Körnung (1 Zeichen, 2 Wort, 3 Zeile) eines Ziehens.
     selecting: Option<(Range<usize>, u8)>,
     preferred_x: Option<Pixels>,
@@ -1145,7 +1153,7 @@ impl Focusable for EditorView {
 impl EditorView {
     pub fn new(note: Entity<NoteBuffer>, options: EditorOptions, cx: &mut Context<Self>) -> Self {
         let sub = cx.observe(&note, |_, _, cx| cx.notify());
-        let mut view = EditorView {
+        EditorView {
             note,
             focus: cx.focus_handle(),
             options,
@@ -1153,6 +1161,7 @@ impl EditorView {
             flow: None,
             text_bounds: Bounds::default(),
             scroll: ScrollHandle::new(),
+            find_origin: Selection::default(),
             selecting: None,
             preferred_x: None,
             reveal: false,
@@ -1171,9 +1180,7 @@ impl EditorView {
             thumb_drag: None,
             find: None,
             find_subs: Vec::new(),
-        };
-        view.restart_blink(cx);
-        view
+        }
     }
 
     /// Öffnet die Notiz in einer neuen Ansicht; weitere Ansichten derselben
@@ -1229,13 +1236,13 @@ impl EditorView {
     fn restart_blink(&mut self, cx: &mut Context<Self>) {
         self.cursor_on = true;
         self.blink = None;
-        if !self.blink_allowed(cx) {
+        if !self.blink_allowed(cx) || !self.focused {
             return;
         }
         self.blink = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(BLINK).await;
             let keep = this.update(cx, |v, cx| {
-                if !v.blink_allowed(cx) {
+                if !v.blink_allowed(cx) || !v.focused {
                     v.cursor_on = true;
                     cx.notify();
                     return false;
@@ -1248,6 +1255,15 @@ impl EditorView {
                 break;
             }
         }));
+    }
+
+    /// Fokuswechsel: im Hintergrund läuft kein Takt, beim Zurückkehren
+    /// beginnt der Cursor als „an“.
+    fn focus_changed(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if self.focused != focused {
+            self.focused = focused;
+            self.restart_blink(cx);
+        }
     }
 
     #[cfg(test)]
@@ -1885,6 +1901,22 @@ impl EditorView {
         true
     }
 
+    /// Umschalt+Mausrad scrollt ohne Umbruch seitwärts statt senkrecht.
+    fn shift_wheel(&mut self, ev: &gpui::ScrollEvent, cx: &mut Context<Self>) {
+        if !ev.modifiers.shift || self.options.wrap || !self.scroll.bounds().contains(&ev.position)
+        {
+            return;
+        }
+        let delta = ev.delta.pixel_delta(px(20.));
+        let max = self.scroll.max_offset().x;
+        let mut offset = self.scroll.offset();
+        offset.x = (offset.x + delta.y + delta.x).clamp(-max, px(0.));
+        self.scroll.set_offset(offset);
+        // Das Standard-Scrollen soll nicht zusätzlich senkrecht laufen.
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     /// Zeigt die Scrollleiste und blendet sie nach kurzer Pause wieder aus.
     fn show_scrollbar(&mut self, cx: &mut Context<Self>) {
         self.scrollbar_visible = true;
@@ -1913,15 +1945,35 @@ impl EditorView {
         // auch den Abstand oberhalb des Textes zeigt.
         let margin = px(24.);
         let mut offset = self.scroll.offset();
+        let mut moved = false;
         if at.y - margin < view.top() {
             offset.y = (offset.y + view.top() - (at.y - margin)).min(px(0.));
+            moved = true;
         } else if at.y + line_height + margin > view.bottom() {
             offset.y -= at.y + line_height + margin - view.bottom();
-        } else {
-            return;
+            moved = true;
         }
-        self.scroll.set_offset(offset);
-        window.refresh();
+        if moved {
+            self.scroll.set_offset(offset);
+        }
+        // Ohne Umbruch scrollt der Cursor auch seitlich ins Bild.
+        let col = self.scroll.bounds();
+        if !self.options.wrap && col.size.width > px(0.) {
+            let pad = px(24.).min(col.size.width * 0.25);
+            let mut h = self.scroll.offset();
+            if at.x - pad < col.left() {
+                h.x = (h.x + col.left() - (at.x - pad)).min(px(0.));
+            } else if at.x + pad > col.right() {
+                h.x -= at.x + pad - col.right();
+            } else if !moved {
+                return;
+            }
+            self.scroll.set_offset(h);
+            moved = true;
+        }
+        if moved {
+            window.refresh();
+        }
     }
 
     fn spans(&mut self, cx: &App) -> (SharedString, Rc<Vec<StyledSpan>>) {
@@ -2046,6 +2098,7 @@ impl EditorView {
     fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.find.is_none() {
             let sel = self.selection(cx);
+            self.find_origin = sel;
             let query = {
                 let b = self.note.read(cx).buffer();
                 let t = b.slice(sel.range());
@@ -2084,13 +2137,23 @@ impl EditorView {
                 if replace {
                     b.show_replace(cx);
                 }
-                b.focus_field_query(window, cx);
+                b.focus_query(window, cx);
             });
         }
         cx.notify();
     }
 
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Ohne Treffer kehrt die Auswahl dorthin zurück, wo sie war; sonst
+        // bleibt der zuletzt gefundene Treffer markiert.
+        let found = self
+            .find
+            .as_ref()
+            .is_some_and(|f| f.read(cx).current().is_some());
+        if !found {
+            let origin = self.find_origin;
+            self.set_selection(origin, window, cx);
+        }
         self.find = None;
         self.find_subs.clear();
         self.focus.focus(window, cx);
@@ -2533,20 +2596,31 @@ impl Render for EditorView {
                     div()
                         .id("editor-scroll")
                         .flex_1()
-                        .overflow_y_scroll()
+                        .when(wrap, |d| d.overflow_y_scroll())
+                        .when(!wrap, |d| d.overflow_scroll().flex().items_start())
                         .track_scroll(&self.scroll)
                         .on_scroll(cx.listener(|this, _, _, cx| this.show_scrollbar(cx)))
                         .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
                         .child(
-                            div().w_full().flex().justify_center().px_6().py_6().child(
-                                div()
-                                    .id("editor-column")
-                                    .w_full()
-                                    .max_w(page)
-                                    .min_h(px(240.))
-                                    .when(!wrap, |d| d.flex().overflow_x_scroll())
-                                    .child(flow),
-                            ),
+                            div()
+                                .flex()
+                                .justify_center()
+                                .px_6()
+                                .py_6()
+                                .when(wrap, |d| d.w_full())
+                                // Ohne Umbruch ist die Zeile so breit wie der Text, damit
+                                // die Scrollfläche mitwächst.
+                                .when(!wrap, |d| d.flex_none().min_w_full())
+                                .child(
+                                    div()
+                                        .id("editor-column")
+                                        .min_h(px(240.))
+                                        .when(wrap, |d| d.w_full().max_w(page))
+                                        // Ohne Umbruch bestimmt der längste Text die Breite;
+                                        // der Rand `auto` zentriert, solange er hineinpasst.
+                                        .when(!wrap, |d| d.flex_none().min_w(page).mx_auto())
+                                        .child(flow),
+                                ),
                         ),
                 )
                 .children(thumb.map(|(top, height)| {
@@ -3884,28 +3958,64 @@ mod tests {
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "zeile", cx);
         cx.update(|cx| {
-            cx.bind_keys([gpui::KeyBinding::new(
-                "ctrl-alt-q",
-                crate::actions::editor::DeleteLine,
-                Some("Editor"),
-            )]);
+            cx.bind_keys([
+                gpui::KeyBinding::new(
+                    "ctrl-alt-q",
+                    crate::actions::editor::DeleteLine,
+                    Some("Editor"),
+                ),
+                gpui::KeyBinding::new(
+                    "ctrl-alt-7",
+                    crate::actions::editor::DuplicateLine,
+                    Some("Editor"),
+                ),
+                gpui::KeyBinding::new(
+                    "ctrl-alt-8",
+                    crate::actions::editor::ToggleBold,
+                    Some("Editor"),
+                ),
+            ]);
         });
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
-        let result = vcx.update(|window, cx| {
-            window.dispatch_event(
-                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
-                    keystroke: gpui::Keystroke {
-                        key_char: Some("@".into()),
-                        ..gpui::Keystroke::parse("ctrl-alt-q").unwrap()
-                    },
-                    is_held: false,
-                    prefer_character_input: true,
-                }),
-                cx,
-            )
-        });
-        assert!(result.propagate, "Zeichen geht an die Texteingabe");
-        assert_eq!(text(&w, &mut vcx), "zeile", "Zeile wurde nicht gelöscht");
+        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        // Windows meldet AltGr als Strg+Alt und bevorzugt die Zeicheneingabe;
+        // die Plattform reicht das Zeichen danach an den Eingabe-Handler.
+        for (keys, ch) in [
+            ("ctrl-alt-q", "@"),
+            ("ctrl-alt-7", "{"),
+            ("ctrl-alt-8", "["),
+        ] {
+            let result = vcx.update(|window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke {
+                            key_char: Some(ch.into()),
+                            ..gpui::Keystroke::parse(keys).unwrap()
+                        },
+                        is_held: false,
+                        prefer_character_input: true,
+                    }),
+                    cx,
+                )
+            });
+            assert!(result.propagate, "{keys}: Zeichen geht an die Texteingabe");
+            assert_eq!(text(&w, &mut vcx), format!("zeile{}", expected_so_far(ch)));
+            w.update(&mut vcx, |v, window, cx| {
+                v.replace_text_in_range(None, ch, window, cx)
+            })
+            .unwrap();
+        }
+        // `{` und `[` schließen sich selbst: Text ist `zeile@{[]}`.
+        assert_eq!(text(&w, &mut vcx), "zeile@{[]}");
+    }
+
+    /// Text, der vor dem jeweiligen AltGr-Zeichen schon stehen muss.
+    fn expected_so_far(ch: &str) -> &'static str {
+        match ch {
+            "@" => "",
+            "{" => "@",
+            _ => "@{}",
+        }
     }
 
     #[gpui::test]
@@ -3922,13 +4032,18 @@ mod tests {
                 let fb = v.find.as_ref().unwrap().read(cx);
                 (
                     fb.match_count(),
-                    fb.counter_label(),
+                    fb.counter_label(cx),
                     v.find_highlights(cx).len(),
                 )
             })
             .unwrap();
         assert_eq!((count, hl), (3, 3));
         assert_eq!(label, "1 von 3");
+        assert_eq!(
+            selection(&w, cx).range(),
+            0..4,
+            "Tippen markiert schon Treffer 1"
+        );
         cx.simulate_keystrokes(w.into(), "f3");
         assert_eq!(selection(&w, cx).range(), 9..13);
         cx.simulate_keystrokes(w.into(), "shift-f3 shift-f3");
@@ -4017,5 +4132,211 @@ mod tests {
         ] {
             assert!(labels.iter().any(|l| l == want), "{want} fehlt: {labels:?}");
         }
+    }
+
+    #[gpui::test]
+    fn find_starts_at_the_caret_goes_on_with_enter_and_escape_restores(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "ab ab ab", cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-home right right right right ctrl-f");
+        cx.simulate_input(w.into(), "ab");
+        assert_eq!(
+            selection(&w, cx).range(),
+            6..8,
+            "erster Treffer ab dem Cursor"
+        );
+        cx.simulate_keystrokes(w.into(), "enter");
+        assert_eq!(selection(&w, cx).range(), 0..2, "weiter mit Umbruch");
+        cx.simulate_keystrokes(w.into(), "enter shift-enter");
+        assert_eq!(selection(&w, cx).range(), 0..2);
+        // Ein Suchwort ohne Treffer: Esc stellt den alten Cursor wieder her.
+        cx.simulate_keystrokes(w.into(), "escape");
+        assert_eq!(selection(&w, cx).range(), 0..2, "mit Treffer bleibt er");
+        cx.simulate_keystrokes(w.into(), "ctrl-end ctrl-f");
+        cx.simulate_input(w.into(), "zzz");
+        cx.simulate_keystrokes(w.into(), "escape");
+        assert_eq!(
+            selection(&w, cx),
+            Selection::caret(8),
+            "ohne Treffer zurück an die alte Stelle"
+        );
+    }
+
+    #[gpui::test]
+    fn find_fields_edit_like_text_fields(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let query = |w: &WindowHandle<EditorView>, cx: &mut TestAppContext| {
+            w.read_with(cx, |v, cx| {
+                v.find.as_ref().unwrap().read(cx).counter_label(cx);
+                let fb = v.find.as_ref().unwrap().read(cx);
+                fb.query_text(cx)
+            })
+            .unwrap()
+        };
+        cx.simulate_keystrokes(w.into(), "ctrl-f");
+        cx.simulate_input(w.into(), "hello wor");
+        cx.simulate_keystrokes(w.into(), "ctrl-backspace");
+        assert_eq!(
+            query(&w, cx),
+            "hello ",
+            "nur das Wort, nicht die ganze Suche"
+        );
+        cx.simulate_keystrokes(w.into(), "left left");
+        cx.simulate_input(w.into(), "X");
+        assert_eq!(query(&w, cx), "hellXo ");
+        cx.simulate_keystrokes(w.into(), "home delete");
+        assert_eq!(query(&w, cx), "ellXo ");
+        cx.simulate_keystrokes(w.into(), "end shift-left shift-left");
+        cx.simulate_input(w.into(), "!");
+        assert_eq!(query(&w, cx), "ellX!");
+        cx.write_to_clipboard(ClipboardItem::new_string("AB\nCD".into()));
+        cx.simulate_keystrokes(w.into(), "home right ctrl-v");
+        assert_eq!(query(&w, cx), "eABllX!", "erste Zeile, am Cursor");
+        cx.simulate_keystrokes(w.into(), "ctrl-a");
+        cx.simulate_input(w.into(), "ü");
+        assert_eq!(query(&w, cx), "ü");
+        cx.simulate_keystrokes(w.into(), "ctrl-left ctrl-right ctrl-a ctrl-x");
+        assert_eq!(query(&w, cx), "");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("ü")
+        );
+    }
+
+    #[gpui::test]
+    fn without_wrap_the_cursor_scrolls_sideways_into_view(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, options(|o| o.wrap = false));
+        put(&w, &"wort ".repeat(80), cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.run_until_parked();
+        let x = w.read_with(cx, |v, _| v.scroll.offset().x).unwrap();
+        assert!(x < px(-200.), "seitlich gescrollt: {x:?}");
+        cx.simulate_input(w.into(), "weiter");
+        cx.run_until_parked();
+        let x2 = w.read_with(cx, |v, _| v.scroll.offset().x).unwrap();
+        assert!(
+            x2 < x,
+            "tippen über den rechten Rand hinaus folgt dem Cursor"
+        );
+        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.run_until_parked();
+        assert_eq!(w.read_with(cx, |v, _| v.scroll.offset().x).unwrap(), px(0.));
+        // Umschalt+Mausrad und waagerechtes Rad scrollen seitwärts.
+        let origin = w.read_with(cx, |v, _| v.scroll.bounds().origin).unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: origin + point(px(20.), px(20.)),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-100.))),
+            modifiers: gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        let x = w.read_with(&vcx, |v, _| v.scroll.offset().x).unwrap();
+        assert!(x <= px(-90.), "Umschalt+Rad: {x:?}");
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: origin + point(px(20.), px(20.)),
+            delta: gpui::ScrollDelta::Pixels(point(px(-100.), px(0.))),
+            modifiers: Default::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        let x2 = w.read_with(&vcx, |v, _| v.scroll.offset().x).unwrap();
+        assert!(x2 < x, "waagerechtes Rad: {x2:?}");
+    }
+
+    #[gpui::test]
+    fn the_blink_timer_stops_without_focus(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("abc");
+        let w = open_view(cx, &p, EditorOptions::default());
+        assert!(w.read_with(cx, |v, _| v.blink.is_some()).unwrap());
+        w.update(cx, |_, window, cx| {
+            let other = cx.focus_handle();
+            window.focus(&other, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        tick(cx, 600);
+        assert!(
+            w.read_with(cx, |v, _| v.blink.is_none()).unwrap(),
+            "kein Takt im Hintergrund"
+        );
+        w.update(cx, |v, window, cx| window.focus(&v.focus, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            w.read_with(cx, |v, _| v.blink.is_some()).unwrap(),
+            "läuft nach der Rückkehr"
+        );
+        assert!(cursor_on(&w, cx));
+    }
+
+    #[gpui::test]
+    fn replace_all_keeps_crlf_multibyte_text_and_leaves_the_caret_behind_the_last_change(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "äx\r\nüx€\r\nx", cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-h");
+        w.update(cx, |v, _, cx| {
+            let fb = v.find.clone().unwrap();
+            fb.update(cx, |fb, cx| {
+                fb.set_regex(true, cx);
+                fb.set_query("x", cx);
+                fb.set_replacement(r"1\n2", cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |v, _, cx| {
+            let fb = v.find.clone().unwrap();
+            fb.update(cx, |fb, cx| fb.replace_all(cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(text(&w, cx), "ä1\r\n2\r\nü1\r\n2€\r\n1\r\n2");
+        assert_eq!(selection(&w, cx), Selection::caret(text(&w, cx).len()));
+        cx.simulate_keystrokes(w.into(), "escape ctrl-z");
+        assert_eq!(text(&w, cx), "äx\r\nüx€\r\nx");
+    }
+
+    #[gpui::test]
+    fn page_up_and_down_move_by_one_viewport(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, &"zeile\n".repeat(300), cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        let (view_h, lh) = w
+            .read_with(cx, |v, _| {
+                (
+                    v.scroll.bounds().size.height,
+                    v.flow.as_ref().unwrap().lines[0].line_height,
+                )
+            })
+            .unwrap();
+        let rows = (view_h / lh) as usize;
+        cx.simulate_keystrokes(w.into(), "pagedown");
+        let line = selection(&w, cx).head / 6;
+        assert!(line.abs_diff(rows) <= 2, "{line} Zeilen statt etwa {rows}");
+        cx.simulate_keystrokes(w.into(), "pagedown pageup");
+        let line2 = selection(&w, cx).head / 6;
+        assert!(
+            line2.abs_diff(line) <= 2,
+            "Seite hoch kehrt zurück: {line2}"
+        );
+        cx.simulate_keystrokes(w.into(), "pageup pageup pageup");
+        assert_eq!(selection(&w, cx).head, 0);
     }
 }

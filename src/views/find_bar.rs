@@ -5,7 +5,8 @@
 use crate::editor::find::{self, FindOptions, Matches};
 use crate::editor::view::NoteBuffer;
 use crate::theme::ThemeExt;
-use crate::ui::controls::{button, field, ButtonKind};
+use crate::ui::controls::{button, ButtonKind};
+use crate::ui::text_field::{TextField, TextFieldEvent};
 use gpui::{
     div, prelude::*, px, App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
     SharedString, Subscription, Task, Window,
@@ -24,39 +25,27 @@ pub enum FindEvent {
     Close,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Field {
-    Query,
-    Replacement,
-}
-
 pub struct FindBar {
     note: Entity<NoteBuffer>,
-    query: String,
-    replacement: String,
+    query_field: Entity<TextField>,
+    replace_field: Entity<TextField>,
     opts: FindOptions,
     replace_mode: bool,
     matches: Matches,
     current: Option<usize>,
     error: Option<String>,
-    focus_query: FocusHandle,
-    focus_replacement: FocusHandle,
-    active: Field,
     generation: u64,
     search: Option<Task<()>>,
     /// Stelle im Text, von der aus der „aktuelle“ Treffer gewählt wird.
     anchor: usize,
-    _sub: Subscription,
+    _subs: Vec<Subscription>,
 }
 
 impl EventEmitter<FindEvent> for FindBar {}
 
 impl Focusable for FindBar {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        match self.active {
-            Field::Query => self.focus_query.clone(),
-            Field::Replacement => self.focus_replacement.clone(),
-        }
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.query_field.read(cx).focus_handle(cx)
     }
 }
 
@@ -68,23 +57,29 @@ impl FindBar {
         anchor: usize,
         cx: &mut Context<Self>,
     ) -> Self {
-        let sub = cx.observe(&note, |this, _, cx| this.refresh(false, cx));
+        let query_field = cx.new(|cx| TextField::new("find-query", "Suchen", cx));
+        let replace_field = cx.new(|cx| TextField::new("find-replacement", "Ersetzen durch", cx));
+        query_field.update(cx, |f, cx| f.set_text(&query, cx));
+        let subs = vec![
+            cx.observe(&note, |this, _, cx| this.refresh(false, cx)),
+            cx.subscribe(&query_field, |this, _, _: &TextFieldEvent, cx| {
+                this.refresh(true, cx)
+            }),
+            cx.subscribe(&replace_field, |_, _, _: &TextFieldEvent, cx| cx.notify()),
+        ];
         let mut bar = FindBar {
             note,
-            query,
-            replacement: String::new(),
+            query_field,
+            replace_field,
             opts: FindOptions::default(),
             replace_mode,
             matches: Matches::default(),
             current: None,
             error: None,
-            focus_query: cx.focus_handle(),
-            focus_replacement: cx.focus_handle(),
-            active: Field::Query,
             generation: 0,
             search: None,
             anchor,
-            _sub: sub,
+            _subs: subs,
         };
         bar.refresh(true, cx);
         bar
@@ -108,8 +103,25 @@ impl FindBar {
         self.error.as_deref()
     }
 
-    pub fn counter_label(&self) -> String {
-        if self.query.is_empty() {
+    pub fn focus_query(&self, window: &mut Window, cx: &mut App) {
+        self.query_field.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    #[cfg(test)]
+    pub fn query_text(&self, cx: &App) -> String {
+        self.query(cx)
+    }
+
+    fn query(&self, cx: &App) -> String {
+        self.query_field.read(cx).text().to_string()
+    }
+
+    fn replacement(&self, cx: &App) -> String {
+        self.replace_field.read(cx).text().to_string()
+    }
+
+    pub fn counter_label(&self, cx: &App) -> String {
+        if self.query(cx).is_empty() {
             return String::new();
         }
         find::counter(
@@ -119,13 +131,15 @@ impl FindBar {
         )
     }
 
+    #[cfg(test)]
     pub fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
-        self.query = query.to_string();
+        self.query_field.update(cx, |f, cx| f.set_text(query, cx));
         self.refresh(true, cx);
     }
 
+    #[cfg(test)]
     pub fn set_replacement(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.replacement = text.to_string();
+        self.replace_field.update(cx, |f, cx| f.set_text(text, cx));
         cx.notify();
     }
 
@@ -149,16 +163,16 @@ impl FindBar {
         cx.notify();
     }
 
-    /// Setzt die Suche neu; `reselect` wählt den ersten Treffer ab dem Anker.
+    /// Setzt die Suche neu; `reselect` wählt den ersten Treffer ab dem Anker
+    /// und lässt den Editor dorthin springen (inkrementelle Suche).
     fn refresh(&mut self, reselect: bool, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
-        let (query, opts) = (self.query.clone(), self.opts);
+        let (query, opts) = (self.query(cx), self.opts);
         let text = self.note.read(cx).buffer().text();
         if text.len() < BACKGROUND_FROM {
             let result = find::find_all(&text, &query, opts);
-            self.apply(result, reselect);
-            cx.notify();
+            self.apply(result, reselect, cx);
             return;
         }
         self.search = Some(cx.spawn(async move |this, cx| {
@@ -167,15 +181,14 @@ impl FindBar {
                 .await;
             this.update(cx, |this, cx| {
                 if this.generation == generation {
-                    this.apply(result, reselect);
-                    cx.notify();
+                    this.apply(result, reselect, cx);
                 }
             })
             .ok();
         }));
     }
 
-    fn apply(&mut self, result: Result<Matches, String>, reselect: bool) {
+    fn apply(&mut self, result: Result<Matches, String>, reselect: bool, cx: &mut Context<Self>) {
         match result {
             Ok(m) => {
                 self.error = None;
@@ -186,10 +199,15 @@ impl FindBar {
                 self.matches = Matches::default();
             }
         }
-        if reselect || self.current.is_none_or(|i| i >= self.matches.ranges.len()) {
+        let stale = self.current.is_none_or(|i| i >= self.matches.ranges.len());
+        if reselect || stale {
             self.current = find::step(&self.matches.ranges, self.anchor, true)
                 .filter(|_| !self.matches.ranges.is_empty());
+            if let (true, Some(i)) = (reselect, self.current) {
+                cx.emit(FindEvent::Jump(self.matches.ranges[i].clone()));
+            }
         }
+        cx.notify();
     }
 
     /// Zum nächsten oder vorigen Treffer, mit Umbruch.
@@ -208,6 +226,10 @@ impl FindBar {
         }
     }
 
+    fn eol(&self, cx: &App) -> &'static str {
+        self.note.read(cx).buffer().eol()
+    }
+
     /// Ersetzt den aktuellen Treffer und geht zum nächsten.
     pub fn replace_current(&mut self, cx: &mut Context<Self>) {
         let Some(i) = self.current else { return };
@@ -215,9 +237,10 @@ impl FindBar {
         let text = self.note.read(cx).buffer().text();
         let Ok(reps) = find::replacements(
             &text,
-            &self.query,
+            &self.query(cx),
             self.opts,
-            &self.replacement,
+            &self.replacement(cx),
+            self.eol(cx),
             Some(r.clone()),
         ) else {
             return;
@@ -237,135 +260,85 @@ impl FindBar {
         }
     }
 
-    /// Ersetzt alle Treffer als einen einzigen Undo-Schritt.
+    /// Ersetzt alle Treffer als einen einzigen Undo-Schritt; der Cursor steht
+    /// danach hinter der letzten Ersetzung.
     pub fn replace_all(&mut self, cx: &mut Context<Self>) {
         let text = self.note.read(cx).buffer().text();
-        let Ok(reps) = find::replacements(&text, &self.query, self.opts, &self.replacement, None)
-        else {
+        let Ok(reps) = find::replacements(
+            &text,
+            &self.query(cx),
+            self.opts,
+            &self.replacement(cx),
+            self.eol(cx),
+            None,
+        ) else {
             return;
         };
-        if reps.is_empty() {
+        let Some((last, with)) = reps.last() else {
             return;
-        }
+        };
+        let shift: isize = reps[..reps.len() - 1]
+            .iter()
+            .map(|(r, t)| t.len() as isize - r.len() as isize)
+            .sum();
+        let caret = (last.start as isize + shift) as usize + with.len();
+        self.anchor = caret;
         self.note.update(cx, |n, cx| {
             n.edit(cx, |b| {
                 b.transaction(|b| {
                     for (r, t) in reps.iter().rev() {
                         b.replace(r.clone(), t);
                     }
-                    None
+                    Some(crate::editor::buffer::Selection::caret(caret))
                 })
             })
         });
-        self.refresh(true, cx);
-    }
-
-    fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        match self.active {
-            Field::Query => {
-                let q = format!("{}{text}", self.query);
-                self.set_query(&q, cx);
-            }
-            Field::Replacement => {
-                let r = format!("{}{text}", self.replacement);
-                self.set_replacement(&r, cx);
-            }
-        }
-    }
-
-    fn backspace(&mut self, cx: &mut Context<Self>) {
-        match self.active {
-            Field::Query => {
-                let mut q = self.query.clone();
-                q.pop();
-                self.set_query(&q, cx);
-            }
-            Field::Replacement => {
-                let mut r = self.replacement.clone();
-                r.pop();
-                self.set_replacement(&r, cx);
-            }
-        }
+        self.current = None;
+        self.refresh(false, cx);
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.active = if self.focus_replacement.is_focused(window) {
-            Field::Replacement
-        } else {
-            Field::Query
-        };
         let m = ev.keystroke.modifiers;
-        let key = ev.keystroke.key.as_str();
-        // Strg/Cmd sind Befehle; Alt+Strg ist AltGr und erzeugt Text (@, {).
+        let in_replace = self
+            .replace_field
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        // Strg+Alt ist AltGr und erzeugt Text.
         let command = m.platform || (m.control && !m.alt);
         if command {
-            match key {
-                "v" => {
-                    if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        self.type_text(t.lines().next().unwrap_or_default(), cx);
-                    }
-                }
-                "f" => self.focus_field(Field::Query, window, cx),
+            match ev.keystroke.key.as_str() {
+                "f" => self.query_field.read(cx).focus_handle(cx).focus(window, cx),
                 "h" => {
                     self.show_replace(cx);
-                    self.focus_field(Field::Replacement, window, cx);
+                    self.query_field.read(cx).focus_handle(cx).focus(window, cx);
                 }
-                "backspace" => match self.active {
-                    Field::Query => self.set_query("", cx),
-                    Field::Replacement => self.set_replacement("", cx),
-                },
                 _ => return,
             }
             cx.stop_propagation();
             return;
         }
-        match key {
+        match ev.keystroke.key.as_str() {
             "escape" => cx.emit(FindEvent::Close),
-            "enter" if self.active == Field::Replacement => self.replace_current(cx),
-            "enter" => self.step(!m.shift, cx),
-            "f3" => self.step(!m.shift, cx),
-            "backspace" => self.backspace(cx),
+            "enter" if in_replace => self.replace_current(cx),
+            "enter" | "f3" => self.step(!m.shift, cx),
             "tab" if self.replace_mode => {
-                let next = match self.active {
-                    Field::Query => Field::Replacement,
-                    Field::Replacement => Field::Query,
+                let target = if in_replace {
+                    self.query_field.read(cx).focus_handle(cx)
+                } else {
+                    self.replace_field.read(cx).focus_handle(cx)
                 };
-                self.focus_field(next, window, cx);
+                target.focus(window, cx);
             }
-            _ => {
-                let typed = ev
-                    .keystroke
-                    .key_char
-                    .as_ref()
-                    .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
-                match typed {
-                    Some(t) if !m.platform => self.type_text(t, cx),
-                    _ => return,
-                }
-            }
+            _ => return,
         }
         cx.stop_propagation();
-    }
-
-    pub fn focus_field_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_field(Field::Query, window, cx);
-    }
-
-    fn focus_field(&mut self, which: Field, window: &mut Window, cx: &mut Context<Self>) {
-        self.active = which;
-        let handle = match which {
-            Field::Query => &self.focus_query,
-            Field::Replacement => &self.focus_replacement,
-        };
-        handle.focus(window, cx);
-        cx.notify();
     }
 }
 
 impl Render for FindBar {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let muted = theme.fg_muted;
         let toggle = |id: &'static str, label: &'static str, on: bool, cx: &App| {
             button(
                 id,
@@ -378,34 +351,14 @@ impl Render for FindBar {
                 cx,
             )
         };
-        let shown = |text: &str, placeholder: &'static str, focused: bool| {
-            let caret = div().w(px(2.)).h(px(16.)).bg(if focused {
-                theme.accent
-            } else {
-                gpui::transparent_black()
-            });
-            div()
-                .flex()
-                .items_center()
-                .flex_1()
-                .overflow_hidden()
-                .child(if text.is_empty() {
-                    div().text_color(muted).child(placeholder)
-                } else {
-                    div().child(SharedString::from(text.to_string()))
-                })
-                .child(caret)
-        };
-        let q_focused = self.focus_query.is_focused(window);
-        let r_focused = self.focus_replacement.is_focused(window);
         let counter: SharedString = match &self.error {
             Some(e) => e.clone().into(),
-            None => self.counter_label().into(),
+            None => self.counter_label(cx).into(),
         };
         let counter_color = if self.error.is_some() {
             theme.danger
         } else {
-            muted
+            theme.fg_muted
         };
         let mut col =
             div()
@@ -426,11 +379,7 @@ impl Render for FindBar {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            field("find-query", &self.focus_query, cx)
-                                .flex_1()
-                                .child(shown(&self.query, "Suchen", q_focused)),
-                        )
+                        .child(self.query_field.clone())
                         .child(
                             div()
                                 .min_w(px(96.))
@@ -478,11 +427,7 @@ impl Render for FindBar {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        field("find-replacement", &self.focus_replacement, cx)
-                            .flex_1()
-                            .child(shown(&self.replacement, "Ersetzen durch", r_focused)),
-                    )
+                    .child(self.replace_field.clone())
                     .child(
                         button("find-replace-one", "Ersetzen", ButtonKind::Secondary, cx)
                             .on_click(cx.listener(|this, _, _, cx| this.replace_current(cx))),

@@ -4,3 +4,4 @@ pub mod menu;
 pub mod overlay;
 pub mod palette;
 pub mod picker;
+pub mod text_field;

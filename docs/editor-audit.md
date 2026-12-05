@@ -16,11 +16,16 @@ Befehl auslösen. CRLF-Dateien bleiben unverändert.
 | Auswahl | Ziehen über Zeilen | halb (nur solange die Maus über dem Editor bleibt) | geht (fensterweit) | `drag_selects_across_lines_and_beyond_the_editor` |
 | Auswahl | Auto-Scrollen am Rand beim Ziehen | geht nicht | geht | `dragging_at_the_edge_scrolls_automatically` |
 | Auswahl | markierten Text ziehen (verschieben, Alt kopiert) | geht nicht | geht | `dragging_selected_text_moves_it_and_alt_copies` |
-| Bewegung | Zeichen, Wort, Zeile, Dokument, Seite, Spaltenmerker | geht | geht | `cursor_moves_by_character_word_line_and_document`, `up_and_down_keep_the_column_across_lines` |
+| Bewegung | Zeichen, Wort, Zeile, Dokument, Spaltenmerker | geht | geht | `cursor_moves_by_character_word_line_and_document`, `up_and_down_keep_the_column_across_lines` |
+| Bewegung | Seite hoch/runter (um eine Ansichtshöhe) | geht, Position bisher nicht geprüft | geht | `page_up_and_down_move_by_one_viewport` |
+| Auswahl | Umschalt+Pfeile, Alles auswählen | geht, ungeprüft als eigene Zeile | geht | `cursor_moves_by_character_word_line_and_document`, `registered_editor_commands_work_through_the_action_registry` |
+| Löschen | Rücktaste, Entf, Wort davor/danach löschen, Auswahl löschen | geht | geht | `delete_keys_remove_characters_words_and_selection` |
+| Einrückung | Tab, Umschalt+Tab (Liste, mehrere Zeilen) | geht | geht | `tab_indents_lists_and_selected_lines_shift_tab_outdents` |
 | Scrollen | Mausrad / Trackpad | geht (GPUI), ungetestet | geht | `mouse_wheel_scrolls_and_shows_the_scrollbar_only_meanwhile` |
 | Scrollen | Scrollleiste beim Scrollen sichtbar, ziehbar | geht nicht | geht | dito |
 | Scrollen | Cursor wird ins Bild gescrollt | geht | geht | `the_cursor_is_scrolled_into_view` |
-| Umbruch | `editor.wrap` wirkt | geht nicht (Einstellung ohne Wirkung) | geht (ohne Umbruch horizontal scrollbar) | `wrap_setting_changes_layout` |
+| Umbruch | `editor.wrap` wirkt | geht nicht (Einstellung ohne Wirkung) | geht | `wrap_setting_changes_layout` |
+| Umbruch | ohne Umbruch: Cursor scrollt seitlich ins Bild, Umschalt+Rad und waagerechtes Rad | geht nicht (erst in Fix-Runde 1) | geht | `without_wrap_the_cursor_scrolls_sideways_into_view` |
 | Undo | gruppiertes Undo/Redo, Pause trennt, IME ein Schritt | geht | geht | `typing_through_the_input_handler_with_undo_redo`, `a_pause_in_typing_splits_undo_groups` |
 | Zwischenablage | Kopieren, Ausschneiden, Einfügen mit Auswahl | geht | geht | `clipboard_copy_cut_and_paste` |
 | Zwischenablage | ohne Auswahl: Zeile kopieren / ausschneiden | geht nicht (tat nichts) | geht | `copy_and_cut_without_selection_take_the_line` |
@@ -34,11 +39,14 @@ Befehl auslösen. CRLF-Dateien bleiben unverändert.
 | Markdown | Aufgabe `- [ ]` per Klick und Strg+Enter | geht nicht | geht | `checkbox_toggle` |
 | Markdown | Listenfortsetzung | geht | geht | `enter_continues_lists_and_empty_item_ends_them` |
 | Suchen | Suchen/Ersetzen, Optionen, Zähler, Hervorhebung, F3 | geht nicht | geht | `find_highlights_all_and_counts`, Modultests `editor::find` |
+| Suchen | Tippen springt zum ersten Treffer ab dem Cursor, Enter/F3 weiter, Umschalt+Enter zurück, Esc stellt ohne Treffer die Auswahl wieder her | halb (Editor folgte der Suche nicht) | geht | `find_starts_at_the_caret_goes_on_with_enter_and_escape_restores` |
+| Suchen | Felder mit Cursor, Entf, Wortlöschen, Auswahl, Einfügen, IME/AltGr | halb (nur Anhängen und Rücktaste) | geht (`ui::text_field`) | `find_fields_edit_like_text_fields`, Modultests `ui::text_field` |
+| Suchen | Regex `^`/`$` je Zeile (auch CRLF), Ganzes Wort an Satzzeichen, Umbruch in der Ersetzung | halb | geht | Modultests `editor::find` |
 | Suchen | Alle ersetzen ist ein Undo-Schritt | geht nicht | geht | `replace_all_is_one_undo_step` |
 | Suchen | ungültiger Regex zeigt Hinweis | geht nicht | geht | `regex_find_invalid_pattern_shows_message_not_panic` |
 | Menü | Kontextmenü im Editor | geht nicht | geht | `the_editor_context_menu_offers_clipboard_format_and_find` |
 | Status | Wort- und Zeichenzahl live | halb (nur Wörter) | geht | `app::tests` (Statusleiste), `statusbar::tests` |
-| Windows | AltGr löst keinen Befehl aus | ungeprüft | geht (GPUI bevorzugt Zeicheneingabe) | `altgr_characters_never_trigger_commands` |
+| Windows | AltGr (`@ { [`) löst keinen Befehl aus, Zeichen werden eingefügt | ungeprüft | geht (GPUI bevorzugt Zeicheneingabe, Klammern schließen sich) | `altgr_characters_never_trigger_commands` |
 | Windows | CRLF bleibt, neue Zeilen und Einfügen mit CRLF | halb (neue Zeilen waren LF, Mischformat) | geht | `crlf_files_round_trip_and_new_lines_keep_crlf`, `buffer::tests` |
 
 ## Bewusste Abweichungen und offene Punkte
@@ -49,5 +57,5 @@ Befehl auslösen. CRLF-Dateien bleiben unverändert.
   1 bis 6 haben kein Standardkürzel, weil Strg+1/Strg+2 den Fokus wechseln;
   sie stehen in Palette, Kontextmenü und lassen sich belegen.
 - „Bewegung reduzieren: System“ kann GPUI nicht abfragen; nur „An“ stoppt das Blinken.
-- Die Suchleiste nimmt nur Text am Ende entgegen (kein Cursor im Feld).
-- Im Modus ohne Umbruch scrollt der Cursor nicht horizontal ins Bild.
+- Die Eingabefelder (`ui::text_field`) haben kein Undo und keine Mausauswahl; Klick setzt nur den Fokus.
+- „Bewegung reduzieren: System“ bleibt offen (siehe oben).

@@ -92,6 +92,14 @@ impl Buffer {
 
     /// Zeilenumbruch, den neue Zeilen verwenden: der erste der Datei.
     pub fn eol(&self) -> &'static str {
+        // Der erste Umbruch im aktuellen Text gilt; ohne Umbruch der gemerkte.
+        let first = self.rope.line(0);
+        if first.len_chars() > 0 && first.char(first.len_chars() - 1) == '\n' {
+            if first.len_chars() > 1 && first.char(first.len_chars() - 2) == '\r' {
+                return "\r\n";
+            }
+            return "\n";
+        }
         self.eol
     }
 

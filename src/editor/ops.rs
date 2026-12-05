@@ -310,44 +310,80 @@ pub fn paste_url_over_selection(b: &Buffer, sel: Selection, clip: &str) -> Optio
     Some(one(r, text, Selection::caret(end)))
 }
 
+fn star_run_before(b: &Buffer, mut at: usize) -> usize {
+    let mut n = 0;
+    while at > 0 && b.slice(at - 1..at) == "*" {
+        n += 1;
+        at -= 1;
+    }
+    n
+}
+
+fn star_run_after(b: &Buffer, mut at: usize) -> usize {
+    let mut n = 0;
+    while at < b.len() && b.slice(at..at + 1) == "*" {
+        n += 1;
+        at += 1;
+    }
+    n
+}
+
 /// Fett/Kursiv/Code: umschließt die Auswahl mit `marker`, nimmt ihn wieder
 /// weg, wenn sie schon davon umgeben ist; ohne Auswahl entsteht ein leeres
-/// Paar mit dem Cursor in der Mitte.
+/// Paar mit dem Cursor in der Mitte. Sternfolgen zählen als Ganzes: Kursiv
+/// ist ein einzelner Stern in der Folge (`*`, `***`), Fett braucht zwei.
 pub fn toggle_inline(b: &Buffer, sel: Selection, marker: &str) -> Outcome {
     let r = sel.range();
     let m = marker.len();
-    let before = r.start.checked_sub(m).map(|s| b.slice(s..r.start));
-    let after = b.slice(r.end..(r.end + m).min(b.len()));
-    if before.as_deref() == Some(marker) && after == marker {
-        let inner = b.slice(r.clone());
-        return one(
-            r.start - m..r.end + m,
-            inner.clone(),
-            Selection {
-                anchor: r.start - m,
-                head: r.start - m + inner.len(),
-            },
-        );
-    }
+    let stars = marker.chars().all(|c| c == '*');
+    // Sterne am Rand der Auswahl gehören zur umgebenden Folge.
     let inner = b.slice(r.clone());
-    if inner.len() >= 2 * m && inner.starts_with(marker) && inner.ends_with(marker) {
-        let un = inner[m..inner.len() - m].to_string();
-        let len = un.len();
+    let (lead, trail) = if stars {
+        let lead = inner.len() - inner.trim_start_matches('*').len();
+        let trail = if lead == inner.len() {
+            0
+        } else {
+            inner.len() - inner.trim_end_matches('*').len()
+        };
+        (lead, trail)
+    } else {
+        (0, 0)
+    };
+    let core = r.start + lead..r.end - trail;
+    let core_text = b.slice(core.clone());
+    let (before, after) = if stars {
+        (star_run_before(b, core.start), star_run_after(b, core.end))
+    } else {
+        let bf = core
+            .start
+            .checked_sub(m)
+            .is_some_and(|s| b.slice(s..core.start) == marker);
+        let af = b.slice(core.end..(core.end + m).min(b.len())) == marker;
+        (usize::from(bf) * m, usize::from(af) * m)
+    };
+    let run = before.min(after);
+    let present = match marker {
+        "*" => run % 2 == 1,
+        "**" => run >= 2,
+        _ => run >= m,
+    };
+    if present {
+        let len = core_text.len();
         return one(
-            r.clone(),
-            un,
+            core.start - m..core.end + m,
+            core_text,
             Selection {
-                anchor: r.start,
-                head: r.start + len,
+                anchor: core.start - m,
+                head: core.start - m + len,
             },
         );
     }
     one(
-        r.clone(),
-        format!("{marker}{inner}{marker}"),
+        core.clone(),
+        format!("{marker}{core_text}{marker}"),
         Selection {
-            anchor: r.start + m,
-            head: r.start + m + inner.len(),
+            anchor: core.start + m,
+            head: core.start + m + core_text.len(),
         },
     )
 }
@@ -573,6 +609,69 @@ mod tests {
             (b.text().as_str(), b.selection()),
             ("x **", Selection::caret(3))
         );
+    }
+
+    fn toggled(text: &str, s: Selection, marker: &str) -> (String, String) {
+        let mut b = buf(text);
+        let o = toggle_inline(&b, s, marker);
+        apply(&mut b, &o);
+        let sel_text = b.slice(b.selection().range());
+        (b.text(), sel_text)
+    }
+
+    #[test]
+    fn italic_and_bold_nest_and_toggle_back_independently() {
+        // Kursiv auf fettem Text: Sternfolge wird nicht zerlegt.
+        assert_eq!(toggled("**wort**", sel(2, 6), "*").0, "***wort***");
+        assert_eq!(toggled("***wort***", sel(3, 7), "*").0, "**wort**");
+        // Auswahl samt Sternen: gleiches Ergebnis.
+        assert_eq!(toggled("**wort**", sel(0, 8), "*").0, "***wort***");
+        // Fett auf Kursiv und zurück.
+        assert_eq!(toggled("*wort*", sel(1, 5), "**").0, "***wort***");
+        assert_eq!(toggled("***wort***", sel(3, 7), "**").0, "*wort*");
+        // Innen kursiv in fettem Satz.
+        let t = "**a b c**";
+        let (out, inner) = toggled(t, sel(4, 5), "*");
+        assert_eq!((out.as_str(), inner.as_str()), ("**a *b* c**", "b"));
+        let (back, _) = toggled(&out, sel(5, 6), "*");
+        assert_eq!(back, t);
+        // Kursiv schon vorhanden in `**a *b* c**`: nur Kursiv fällt weg.
+        assert_eq!(toggled("**a *b* c**", sel(5, 6), "*").0, "**a b c**");
+        // Fett auf fettem Satz entfernt Fett, lässt `*b*` stehen.
+        assert_eq!(toggled("**a *b* c**", sel(2, 9), "**").0, "a *b* c");
+        // Mehrbyte-Text.
+        assert_eq!(toggled("äö", sel(0, 4), "*").0, "*äö*");
+    }
+
+    #[test]
+    fn line_commands_keep_crlf_and_multibyte_text_intact() {
+        let mut b = buf("äö\r\nüß€\r\nz");
+        let o = duplicate_lines(&b, Selection::caret(8));
+        apply(&mut b, &o);
+        assert_eq!(b.text(), "äö\r\nüß€\r\nüß€\r\nz");
+        assert_eq!(b.selection(), Selection::caret(8 + "üß€".len() + 2));
+        let o = delete_lines(&b, b.selection());
+        apply(&mut b, &o);
+        assert_eq!(b.text(), "äö\r\nüß€\r\nz");
+        assert!(!b.text().contains("\n\n") && b.text().matches('\n').count() == 2);
+        let c = b.selection().head;
+        assert!(b.text().is_char_boundary(c), "Cursor an Zeichengrenze");
+        let o = delete_lines(&b, Selection::caret(b.len()));
+        apply(&mut b, &o);
+        assert_eq!(
+            b.text(),
+            "äö\r\nüß€",
+            "Umbruch davor fällt mit der letzten Zeile weg"
+        );
+        let mut b = buf("a ä€ b");
+        let o = wrap_selection(&b, sel(2, 7), '(').unwrap();
+        apply(&mut b, &o);
+        assert_eq!(b.text(), "a (ä€) b");
+        assert_eq!(b.slice(b.selection().range()), "ä€");
+        let mut b = buf("x\r\ny\r\nz");
+        let o = move_lines(&b, Selection::caret(3), true).unwrap();
+        apply(&mut b, &o);
+        assert_eq!(b.text(), "y\r\nx\r\nz");
     }
 
     #[test]
