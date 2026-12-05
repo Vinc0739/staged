@@ -1,0 +1,111 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <img src="assets/logo-light.svg" alt="Staged" width="72" height="72">
+</picture>
+
+# Staged
+
+**Notes that commit.**
+
+Eine schnelle, tastaturgesteuerte Notiz-App für den Desktop mit eingebauter Git-Synchronisierung.<br>
+Geschrieben in Rust mit [GPUI](https://www.gpui.rs).
+
+[![Lizenz: Apache 2.0](https://img.shields.io/badge/Lizenz-Apache%202.0-blue.svg)](LICENSE)
+![Status: Frühe Entwicklung](https://img.shields.io/badge/Status-fr%C3%BChe%20Entwicklung-orange.svg)
+![Rust](https://img.shields.io/badge/Rust-stable-informational.svg?logo=rust)
+![Plattformen](https://img.shields.io/badge/Plattformen-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-lightgrey.svg)
+
+[Konzept](#konzept) · [Funktionen](#funktionen) · [Installation](#installation) · [Roadmap](#roadmap) · [Mitwirken](#mitwirken)
+
+</div>
+
+> [!NOTE]
+> Staged befindet sich in früher Entwicklung. Das Design steht, die App selbst ist erst ein Gerüst. Es gibt noch keine Releases.
+
+<!-- TODO: Screenshot der App (hell und dunkel) in assets/screenshot-*.png ablegen und hier einbinden -->
+
+## Konzept
+
+Notizen sind Text und Text gehört in die Versionsverwaltung. Staged speichert jede Notiz als Markdown-Datei in einem Git-Repository und zeigt dir zu jeder Notiz, was sich geändert hat, was gesichert ist und was noch aussteht. Du musst Git nicht kennen, kannst es aber jederzeit selbst benutzen.
+
+- **Dateien bleiben deine.** Reines Markdown in einem normalen Repository, lesbar mit jedem Editor, nichts ist eingesperrt.
+- **Ein durchgehender Text.** Kein Block-System: Tabellen, Formeln, Code und Listen sind Elemente im Fließtext.
+- **Git ohne Hürden.** Anmelden mit GitHub oder GitLab, einen Repository-Namen wählen, fertig. Konto und Repository bleiben in den Einstellungen unter deiner Kontrolle, manuelle Änderungen am Repository sind erlaubt.
+- **Tastatur zuerst.** Alles ist ohne Maus erreichbar.
+
+## Funktionen
+
+| Bereich | Was Staged kann |
+| --- | --- |
+| **Editor** | Markdown als durchgehender Text, Formeln (LaTeX), Python-Codeblöcke, einstellbarer Zeilenabstand |
+| **Tabellen** | Excel-ähnliche Tabellen mit Formeln (`=SUMME(B2:B9)`), Zellbezügen, Auswahl, Füllen und Rückgängig |
+| **Seitentypen** | Standard (Markdown), Canvas (verbundene Karten frei anordnen), Draw (Diagramme) |
+| **Git** | Automatisches Speichern und Synchronisieren, Notizstatus, Verlauf, Änderungen vergleichen, manueller Modus |
+| **Tastatur** | Befehlspalette (`Strg K`), Hotkey-Übersicht (`Strg /`), Kontextmenü an jedem Objekt, vollständige Navigation |
+| **Gestaltung** | Geist Mono, dunkel neutral grau, keine Rundungen, helles und dunkles Thema |
+
+### Tastatur in Kürze
+
+| Aktion | Taste |
+| --- | --- |
+| Befehlspalette | `Strg K` |
+| Hotkey-Übersicht | `Strg /` oder `?` |
+| Bereiche wechseln | `Strg 1` `Strg 2` `Strg 3`, `F6` |
+| Kontextmenü | Rechtsklick oder `Menü` / `Umschalt F10` |
+| Tabellenzelle bearbeiten | `Enter` oder `F2` |
+| Änderungen committen | `Strg Umschalt C` |
+
+Die vollständige Liste steht im [Design System](https://claude.ai/artifact/CZdWdpncJh15k2ofdrqa5C) im Kapitel „Tastatur und Hotkeys“.
+
+## Installation
+
+Es gibt noch keine fertigen Pakete. Bis dahin baust du Staged selbst.
+
+**Voraussetzungen**
+
+- Rust (stable) über [rustup](https://rustup.rs)
+- Die Systemabhängigkeiten von GPUI, siehe die [Zed-Dokumentation zum Bauen](https://zed.dev/docs/development)
+- Git
+
+```sh
+git clone https://github.com/Vinc0739/staged.git
+cd staged
+cargo run --release
+```
+
+> [!WARNING]
+> Das Gerüst wurde noch nicht auf allen Plattformen gebaut. GPUI wird direkt aus dem Zed-Repository bezogen und seine API ändert sich häufig. Bei Build-Fehlern hilft ein Blick auf die aktuelle GPUI-Version, später legen wir `gpui` in `Cargo.toml` auf einen festen Commit fest.
+
+## Roadmap
+
+- [x] Name, Logo und Design System
+- [x] Design: Editor, Tabellen mit Formeln, Kontextmenüs, Hotkeys, Git-Integration
+- [ ] Fenster, Seitenleiste als Baum und Eigenschaften
+- [ ] Markdown-Editor mit eingefügten Elementen
+- [ ] Tabellen-Element mit Formel-Engine
+- [ ] Git: Anmeldung mit GitHub und GitLab, Repository wählen, automatisches Synchronisieren
+- [ ] Notizstatus, Verlauf und Vergleich
+- [ ] Befehlspalette, Kontextmenüs, Hotkeys
+- [ ] Canvas- und Draw-Seiten
+- [ ] Erste Releases für macOS, Linux und Windows
+
+## Design System
+
+Komponenten, Beispielseiten, Tokens und Richtlinien findest du im [Staged Design System](https://claude.ai/artifact/CZdWdpncJh15k2ofdrqa5C).
+
+## Mitwirken
+
+Beiträge sind willkommen, auch Ideen und Fehlerberichte.
+
+1. Eröffne zuerst ein Issue, wenn du etwas Größeres vorhast.
+2. Forke das Repository und arbeite in einem Branch (`feature/mein-thema`).
+3. Halte dich an das Design System und führe vor dem Pull Request `cargo fmt` und `cargo clippy` aus.
+4. Beschreibe im Pull Request, was sich ändert und warum.
+
+Mit deinem Beitrag stimmst du zu, dass er unter der Apache-Lizenz 2.0 veröffentlicht wird.
+
+## Lizenz
+
+Staged steht unter der [Apache-Lizenz 2.0](LICENSE).

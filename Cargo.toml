@@ -1,0 +1,9 @@
+[package]
+name = "staged"
+version = "0.1.0"
+edition = "2021"
+description = "Staged: Notiz-Desktop-App mit Git-Integration"
+
+[dependencies]
+# GPUI kommt aus dem Zed-Repository. Für reproduzierbare Builds später auf einen festen Commit (rev) setzen.
+gpui = { git = "https://github.com/zed-industries/zed" }
