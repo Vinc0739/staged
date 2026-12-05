@@ -1,0 +1,624 @@
+# Staged App Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Die Notiz-Desktop-App Staged in Rust mit GPUI bauen: Baum und Editor, Git-Sync, überall erreichbare Menüs, vollständig per Tastatur bedienbar, mit sehr detaillierten Einstellungen, die optional im Nutzer-Repo liegen.
+
+**Architecture:** Ein Cargo-Crate. Reine Logik (Menü-Zustandsmaschine, Overlay-Platzierung, Einstellungs-Schichten, Formel-Engine, Sync-Planer) steckt in Modulen ohne GPUI-Abhängigkeit und wird mit normalen Unit-Tests geprüft. Die GPUI-Views sind dünn und werden mit `#[gpui::test]` (`TestAppContext`, `simulate_keystrokes`) geprüft. Alles, was ein Nutzer tun kann, ist eine `Action`; Menüs, Tastenkürzel, Befehlspalette und Einstellungen lesen aus derselben Registry, deshalb gibt es für jedes Ziel mindestens drei Wege.
+
+**Tech Stack:** Rust (stable), `gpui` (Zed-Repo, auf festen `rev` gepinnt, Feature `test-support` für Tests), `serde` + `toml` + `toml_edit` (Einstellungen), `notify` (Datei-Watcher), `ropey` (Textpuffer), `pulldown-cmark` (Markdown), `fuzzy-matcher` (Palette), `keyring` (Tokens), `ureq` (OAuth Device Flow), System-`git` per `std::process::Command` (Sync).
+
+**Spec:** `docs/design/README.md` (Design-System-Regeln für gpui, aus dem Design System kopiert), `docs/design/tokens.json`, `docs/design/tokens.md`, README.md (Konzept) und die Anforderung vom 2026-12-05 (siehe Global Constraints). Das Design System selbst: https://claude.ai/artifact/CZdWdpncJh15k2ofdrqa5C
+
+## Global Constraints
+
+- Die Nutzererfahrung ist wichtiger als alles andere; bei Zielkonflikten gewinnt, was einen Nutzer schneller sein Ziel erreichen lässt, auch wenn er vom Bereich abkommt.
+- Kein Border-Radius, nirgends. Einzige runde Form: der 9-px-Kreis eines Nodes im Baum (`radius-none` = 0).
+- Genau ein Akzent (`accent`). Keine Schatten außer `shadow-popover` auf Menüs, Pickern, Dialogen.
+- Dunkles Theme neutral grau: `bg-canvas` #121212, `bg-sidebar` #181818, `fg-default` #e6e6e6, `border-default` #333333. Komponenten lesen nur das `Theme`-Struct, nie feste Farben.
+- Übergänge höchstens 100 ms, keine Bewegung außer Aufklappen; bei „Bewegung reduzieren“ (System oder Einstellung) entfallen sie ganz.
+- Fokusring 2 px `accent` mit 1 px Abstand auf jedem per Tastatur erreichten Element.
+- Schrift: vier Familien `ui`, `editor`, `display`, `mono`, alle in den Einstellungen änderbar; Standard Geist Mono, `display` Geist Pixel nur Gewicht 400 und nie unter 21 px; Stapel enden auf Systemschriften. `body` 15 px, `ui` 13 px, Schriftgröße 12 bis 18 px.
+- Maße: Raster 4 px, `row-h` 28, `control-h` 30, `sidebar-w` 272, `page-w` 720.
+- Git-Zustände tragen immer Buchstaben (M, A, D) oder Wort, nie nur Farbe. In der UI kommen die Wörter Commit, Push, Branch nicht vor (Ausnahme: Modus „Manuell“ und das Änderungs-Panel).
+- Git-Konzept: Login mit GitHub oder GitLab, Nutzer wählt den Repo-Namen (Vorschlag „notizen“, Standard privat), „Automatisch“ sichern ist Standard, Konflikt-Standard „Beide behalten“, manuelle Repo-Änderungen werden geholt und bleiben jederzeit erlaubt.
+- Tokens und Passwörter liegen nur im Schlüsselbund des Betriebssystems, nie in Einstellungsdateien.
+- Einstellungen: jede Änderung wirkt sofort ohne „Übernehmen“, Zurücksetzen pro Zeile, Standard heißt „Standard“.
+- UI-Texte Deutsch; Code, Bezeichner und Commit-Messages Englisch.
+- Der Baum liegt auf der Platte als Ordner (Tree) und Markdown-Dateien (Node); manuelle Änderungen dort werden erkannt.
+
+## Review Focus
+
+- Menü öffnet nahe Fensterrand oder in einem kleinen Fenster: es klappt um, wird begrenzt und scrollt, statt abgeschnitten zu werden (Task 6, 7).
+- Maus fährt diagonal vom Eintrag zum Untermenü über andere Einträge: das Untermenü bleibt offen (Safe-Triangle, Task 7).
+- Maus verlässt ein Menü ganz: es bleibt offen, bis Esc, Klick daneben oder eine Aktion (Standard); wer „Beim Verlassen schließen“ einschaltet, bekommt 300 ms Gnadenfrist (Task 7).
+- Repo-Einstellungsdatei ist kaputtes TOML, hat unbekannte Schlüssel oder Werte außerhalb des Bereichs: App startet, letzte gültige Werte bleiben, Hinweis erscheint, Unbekanntes bleibt beim Speichern erhalten, Werte werden begrenzt (Task 3).
+- Einstellungsdatei ändert sich von außen (`git pull`, Editor) während die App offen ist: Neuladen ohne Absturz, ohne eigene Schreibschleife (Task 3).
+- Gewählte Schrift ist nicht installiert: Stapel-Fallback greift, Einstellungen zeigen eine Warnung, kein leerer Text (Task 2, 12).
+
+---
+
+## Dateistruktur
+
+```
+Cargo.toml                       Abhängigkeiten, gepinnter gpui-rev
+rust-toolchain.toml              Toolchain-Pin
+src/main.rs                      Start: Assets, Einstellungen laden, Fenster öffnen
+src/app.rs                       Staged-Root-View, Workspace-Layout
+src/theme.rs                     Theme-Struct, hell/dunkel, aus tokens.json
+src/assets.rs                    AssetSource: Schriften, Phosphor-Icons
+src/icons.rs                     Icon-Element (currentColor)
+src/actions.rs                   alle Actions + ActionRegistry (Name, Label, Standard-Kürzel, Kategorie)
+src/keymap.rs                    Keymap aus Registry + Nutzer-Overrides, Konflikterkennung
+src/settings/schema.rs           SettingDef, REGISTRY, Typen, Validierung
+src/settings/store.rs            Schichten Standard < Nutzer < Repo, Lesen/Schreiben, Watcher
+src/settings/repo_sync.rs        Repo-Schicht an/aus, Übernehmen/Hochladen
+src/ui/overlay.rs                Platzierung (place), Overlay-Layer, Fokus-Rückgabe
+src/ui/menu.rs                   MenuModel (Zustandsmaschine) + Menu-View
+src/ui/context_menu.rs           ContextMenuProvider, Rechtsklick und Shift+F10
+src/ui/palette.rs                Befehlspalette (Strg K)
+src/ui/controls.rs               Button, Field, Switch, Segmented, Tag
+src/notes/tree.rs                NoteTree (Node/Tree), Operationen
+src/notes/storage.rs             Ordner/Markdown auf der Platte, Watcher
+src/views/sidebar.rs             Baum-View, Tastaturnavigation
+src/views/statusbar.rs           Sync-Status, Zähler
+src/views/settings.rs            Einstellungsdialog
+src/views/hotkeys.rs             Hotkey-Übersicht (Strg /)
+src/views/changes.rs             Änderungs-Panel (Modus Manuell)
+src/views/onboarding.rs          Git-Onboarding
+src/editor/buffer.rs             Textpuffer, Auswahl, Undo
+src/editor/view.rs               Editor-View, EntityInputHandler
+src/editor/markdown.rs           Markdown → gestylte Spans
+src/editor/formula.rs            Formel-Engine (rein)
+src/editor/table.rs              Tabellen-Element im Text
+src/git/auth.rs                  OAuth Device Flow, Schlüsselbund
+src/git/sync.rs                  SyncPlan (rein) + git-CLI-Ausführung
+docs/design/                     Design-System-Kopie (nur lesen)
+```
+
+Reihenfolge: Phase A (Task 1–4) Fundament, Phase B (Task 5–8) Tastatur, Menüs, Palette, Phase C (Task 9–12) Inhalt und Einstellungen, Phase D (Task 13–15) Git, Tabellen, Feinschliff. Jeder Task endet mit lauffähigem, getestetem Stand.
+
+---
+
+### Task 1: Gerüst baut, testet und startet
+
+**Files:**
+- Modify: `Cargo.toml`
+- Create: `rust-toolchain.toml`, `.github/workflows/ci.yml`, `src/app.rs`, `src/assets.rs`
+- Modify: `src/main.rs`
+
+**Interfaces:**
+- Produces: `pub struct Staged` (Root-View, `impl Render`), `pub fn open_main_window(cx: &mut App)`, `pub struct Assets` (`impl AssetSource`, lädt aus eingebettetem `assets/`).
+
+- [ ] **Step 1: Linux-Systempakete und Toolchain prüfen.** GPUI braucht unter Linux u. a. `libxkbcommon-dev`, `libwayland-dev`, `libxcb`-Pakete, `libvulkan`; Liste aus dem Zed-Repo `docs/src/development/linux.md` übernehmen und in `README.md` unter „Entwicklung“ eintragen. Run: `cargo --version` Expected: stable ≥ der von `rust-toolchain.toml` gepinnten Version.
+- [ ] **Step 2: gpui auf einen festen Commit pinnen.** Aktuellen `main`-Commit des Zed-Repos als `rev = "<sha>"` in `Cargo.toml` setzen, Feature `test-support` unter `[dev-dependencies]` (`gpui = { git, rev, features = ["test-support"] }`). Alle weiteren Abhängigkeiten aus dem Tech Stack mit aktuellen Versionen eintragen.
+- [ ] **Step 3: Failing Test** in `src/app.rs`:
+
+```rust
+#[gpui::test]
+fn root_view_renders_sidebar_and_page(cx: &mut gpui::TestAppContext) {
+    let window = cx.add_window(|_, cx| Staged::new(cx));
+    window.update(cx, |staged, _, _| assert!(staged.sidebar_visible())).unwrap();
+}
+```
+
+- [ ] **Step 4: Run** `cargo test root_view_renders` Expected: FAIL (`Staged::new` fehlt) oder erster Kompilierfehler; Kompilierfehler aus dem Gerüst (GPUI-API driftet) hier beheben.
+- [ ] **Step 5: Implement** `Staged::new(cx) -> Self`, `sidebar_visible(&self) -> bool`; `open_main_window` aus dem Gerüst `main.rs` verschieben (Fenster 1100×720, Titel „Staged“). `Assets` mit `rust-embed` oder `include_dir!`.
+- [ ] **Step 6: Run** `cargo test && cargo build` Expected: PASS. CI-Workflow führt `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` auf Linux aus.
+- [ ] **Step 7: Commit** `git add -A && git commit -m "chore: pin gpui, test harness, CI"`
+
+---
+
+### Task 2: Theme, Schriften, Icons
+
+**Files:**
+- Create: `src/theme.rs`, `src/icons.rs`, `assets/fonts/` (Geist Mono, Geist Pixel 400, JetBrains Mono), `assets/icons/*.svg` (die in `phosphor-regular.json` benutzten Pfade, einzeln als SVG)
+- Test: Tests in den Modulen
+
+**Interfaces:**
+- Consumes: `docs/design/tokens.json`.
+- Produces:
+  - `pub struct Theme { pub bg_canvas: Hsla, pub bg_sidebar: Hsla, pub bg_overlay: Hsla, pub bg_hover: Hsla, pub bg_active: Hsla, pub fg_default: Hsla, pub fg_muted: Hsla, pub border_default: Hsla, pub border_strong: Hsla, pub accent: Hsla, pub git_modified: Hsla, pub git_added: Hsla, pub git_deleted: Hsla, … }` (ein Feld pro Token aus `tokens.json`)
+  - `impl Theme { pub fn light() -> Theme; pub fn dark() -> Theme; pub fn from_mode(mode: ThemeMode, system_dark: bool) -> Theme }`, `pub enum ThemeMode { System, Light, Dark }`
+  - `pub struct FontFamilies { pub ui: SharedString, pub editor: SharedString, pub display: SharedString, pub mono: SharedString }` mit `FontFamilies::resolve(&self, installed: &dyn Fn(&str) -> bool) -> (FontFamilies, Vec<MissingFont>)` (ersetzt fehlende durch Standardstapel)
+  - `pub struct TypeScale { pub body: Pixels, pub ui: Pixels, pub ui_small: Pixels, pub h1: Pixels, pub h2: Pixels, pub doc_title: Pixels }` mit `TypeScale::for_font_size(base: f32) -> TypeScale` (Basis 12..=18, proportional; `h2` nie unter 21)
+  - `pub fn icon(name: &'static str) -> Icon` (`Icon::size(Pixels)`, `Icon::color(Hsla)`, Standardgröße 16, Farbe erbt)
+  - `impl Global for ActiveTheme`; `cx.theme() -> &Theme` über Trait `ThemeExt`.
+
+- [ ] **Step 1: Write failing tests**
+
+```rust
+#[test] fn dark_tokens_match_design_system() {
+    let t = Theme::dark();
+    assert_eq!(t.bg_canvas, rgb(0x121212).into());
+    assert_eq!(t.bg_sidebar, rgb(0x181818).into());
+    assert_eq!(t.fg_default, rgb(0xe6e6e6).into());
+    assert_eq!(t.border_default, rgb(0x333333).into());
+}
+#[test] fn light_and_dark_define_every_token() { /* tokens.json: jeder Name hat beide Werte; Theme::light/dark liefern dieselben Feldnamen */ }
+#[test] fn type_scale_never_sets_display_below_21() {
+    for base in 12..=18 { assert!(TypeScale::for_font_size(base as f32).h2 >= px(21.)); }
+}
+#[test] fn missing_font_falls_back_and_is_reported() {
+    let f = FontFamilies { ui: "Nope Sans".into(), ..FontFamilies::default() };
+    let (resolved, missing) = f.resolve(&|n| n != "Nope Sans");
+    assert_eq!(resolved.ui, FontFamilies::default().ui);
+    assert_eq!(missing.len(), 1);
+}
+```
+
+- [ ] **Step 2: Run** `cargo test theme::` Expected: FAIL (nicht definiert).
+- [ ] **Step 3: Implement** `Theme` mit Werten aus `tokens.json` (Test `light_and_dark_define_every_token` liest die JSON per `include_str!`, sodass Drift auffällt). Schriften per `cx.text_system().add_fonts` aus `Assets` registrieren. Geist Pixel nie mit Gewicht ≠ 400 anfordern.
+- [ ] **Step 4: Run** `cargo test theme:: icons::` Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: theme tokens, fonts, icons"`
+
+---
+
+### Task 3: Einstellungs-Schema und Schichten-Speicher
+
+**Files:**
+- Create: `src/settings/schema.rs`, `src/settings/store.rs`, `src/settings/mod.rs`
+- Test: `src/settings/store.rs` (`#[cfg(test)]`), `tests/settings_files.rs`
+
+**Interfaces:**
+- Produces:
+  - `pub enum Kind { Bool, Choice(&'static [(&'static str, &'static str)]), Int { min: i64, max: i64 }, Float { min: f64, max: f64 }, Font, Text, Path, Keybinding(&'static str /* action */) }`
+  - `pub enum Scope { Syncable, DeviceOnly }`
+  - `pub struct SettingDef { pub key: &'static str, pub category: &'static str, pub label: &'static str, pub help: &'static str, pub kind: Kind, pub default: toml::Value, pub scope: Scope, pub keywords: &'static [&'static str] }`
+  - `pub static REGISTRY: &[SettingDef]` – die vollständige Liste (siehe Step 3)
+  - `pub struct SettingsStore` mit `pub fn load(user_path: PathBuf, repo_path: Option<PathBuf>) -> (SettingsStore, Vec<SettingsNotice>)`, `get(&self, key: &str) -> &toml::Value`, `get_bool/get_i64/get_f64/get_str(&self, key) -> …`, `set(&mut self, key: &str, v: toml::Value) -> Result<(), SetError>` (validiert, klemmt Zahlen in Bereich, schreibt in die richtige Schicht), `reset(&mut self, key: &str)`, `source(&self, key: &str) -> Source` (`Default | User | Repo`), `reload(&mut self) -> Vec<SettingsNotice>`, `set_repo_sync(&mut self, mode: RepoSyncMode)`.
+  - `pub enum SettingsNotice { InvalidFile { path: PathBuf, line: Option<usize>, message: String }, ClampedValue { key: String }, UnknownKeysKept(Vec<String>) }`
+
+Auflösung: Standard < Nutzerdatei (`<config_dir>/staged/settings.toml`) < Repo-Datei (`<repo>/.staged/settings.toml`, nur wenn `git.settings_in_repo = true`, nur `Scope::Syncable`-Schlüssel). Schreiben: DeviceOnly immer in die Nutzerdatei, Syncable in die Repo-Datei, solange die Repo-Schicht aktiv ist. Schreiben per `toml_edit`, damit Kommentare und unbekannte Schlüssel erhalten bleiben; atomar (temporäre Datei + `rename`).
+
+- [ ] **Step 1: Write failing tests**
+
+```rust
+#[test] fn repo_layer_overrides_user_only_for_syncable_keys() { /* repo setzt appearance.theme=light und window.width=1 → theme light, window.width bleibt Nutzerwert */ }
+#[test] fn set_clamps_out_of_range_and_reports() {
+    // appearance.font_size Bereich 12..=18
+    store.set("appearance.font_size", 40.into()).unwrap();
+    assert_eq!(store.get_i64("appearance.font_size"), 18);
+}
+#[test] fn broken_toml_keeps_last_good_values_and_reports_line() {
+    // Datei mit "theme = " (ungültig) → Notice::InvalidFile{line: Some(_)}, get() liefert Standard bzw. letzten gültigen Wert
+}
+#[test] fn unknown_keys_and_comments_survive_a_write() { /* Datei mit "# mein Kommentar" und future.key = 1; nach set() beides noch da */ }
+#[test] fn secrets_are_never_writable() { assert!(REGISTRY.iter().all(|d| !d.key.contains("token") && !d.key.contains("password"))); }
+#[test] fn every_definition_default_passes_its_own_validation() { for d in REGISTRY { assert!(validate(d, &d.default).is_ok(), "{}", d.key); } }
+#[test] fn reload_after_own_write_reports_no_change() { /* set(); reload() → keine Änderungsliste (verhindert Schreibschleife) */ }
+#[test] fn source_reports_repo_when_repo_layer_wins() { /* Source::Repo */ }
+```
+
+- [ ] **Step 2: Run** `cargo test settings::` Expected: FAIL.
+- [ ] **Step 3: Implement.** `REGISTRY` enthält mindestens diese Kategorien und Schlüssel (alle mit Standardwert, `help`-Text und Suchbegriffen):
+  - **Darstellung** `appearance.theme` (System/Hell/Dunkel), `appearance.font_ui|editor|display|mono`, `appearance.font_size` (12–18, 15), `appearance.line_spacing` (1.0–2.4, 1.6), `appearance.page_width` (480–1200, 720), `appearance.sidebar_width` (200–480, 272), `appearance.reduce_motion` (System/An/Aus), `appearance.accent` (nur als Wahl aus Paletten-Rampen, Standard blau).
+  - **Editor** `editor.autosave_ms` (200–5000, 800), `editor.wrap` (Bool), `editor.tab_width` (2–8), `editor.list_continue` (Bool), `editor.spellcheck` (Bool), `editor.decimal_comma` (Bool, Standard an), `editor.formula_separator` (`;`/`,`).
+  - **Menüs und Navigation** `menus.close_on_leave` (Bool, Standard aus), `menus.leave_grace_ms` (0–1500, 300), `menus.submenu_open_delay_ms` (0–600, 120), `menus.safe_triangle` (Bool, an), `menus.show_shortcuts` (Bool, an), `menus.type_ahead` (Bool, an), `menus.size` (Klein/Normal/Groß).
+  - **Tastatur** `keys.chord_timeout_ms` (300–3000, 1000), `keys.vim_motions` (Bool, aus), plus pro Action ein Eintrag `keymap.<action>` (Kind `Keybinding`, erzeugt aus der `ActionRegistry`, Task 4).
+  - **Baum und Dateien** `tree.sort` (Name/Geändert/Manuell), `tree.show_counts` (Bool), `files.root` (Pfad, DeviceOnly), `tree.confirm_delete` (Bool).
+  - **Git und Sichern** `git.mode` (Automatisch/Manuell), `git.auto_interval_s` (5–600, 30), `git.conflict` (Beide behalten/Meine/Repo-Version/Nachfragen), `git.provider`, `git.repo_name`, `git.remote_visibility` (alles DeviceOnly außer `git.mode`, `git.conflict`, `git.auto_interval_s`), `git.settings_in_repo` (Bool, aus, DeviceOnly).
+  - **Fenster** `window.width|height|maximized` (DeviceOnly).
+  Validierung klemmt Zahlen, lehnt unbekannte `Choice`-Werte ab (Notice, Standard bleibt). Datei-Watcher (`notify`) wird in `Task 12` an die UI gehängt; hier nur `reload()`.
+- [ ] **Step 4: Run** `cargo test settings::` Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: layered settings store with schema"`
+
+---
+
+### Task 4: Repo-Schicht, Aktivieren/Deaktivieren, Datei-Watcher
+
+**Files:**
+- Create: `src/settings/repo_sync.rs`
+- Test: `tests/settings_repo_sync.rs`
+
+**Interfaces:**
+- Consumes: `SettingsStore` (Task 3).
+- Produces:
+  - `pub enum RepoSyncMode { Off, On }`
+  - `pub struct RepoSyncPlan { pub will_write: Vec<String> /* Schlüssel */, pub repo_file_exists: bool, pub differing: Vec<(String, toml::Value, toml::Value)> /* Schlüssel, Nutzer, Repo */ }`
+  - `pub fn plan_enable(store: &SettingsStore) -> RepoSyncPlan`
+  - `pub enum EnableChoice { UploadMine, AdoptRepo }`; `pub fn enable(store: &mut SettingsStore, choice: EnableChoice) -> Result<()>`; `pub fn disable(store: &mut SettingsStore, keep_copy: bool)`
+  - `pub fn watch(paths: Vec<PathBuf>, on_change: impl Fn() + Send + 'static) -> Watcher` (entprellt 150 ms, ignoriert eigene Schreibvorgänge anhand Inhaltshash)
+
+- [ ] **Step 1: Write failing tests**
+
+```rust
+#[test] fn enable_with_existing_repo_file_lists_differences_first() { /* plan_enable.differing nicht leer, nichts geschrieben bevor enable() */ }
+#[test] fn upload_mine_writes_only_syncable_keys() { /* Repo-Datei enthält kein window.* und kein files.root */ }
+#[test] fn adopt_repo_keeps_device_only_values_local() { }
+#[test] fn disable_keep_copy_leaves_values_in_user_file_and_removes_repo_layer() { }
+#[test] fn external_change_to_repo_file_triggers_exactly_one_reload() { /* Datei zweimal schnell schreiben → ein Callback */ }
+#[test] fn own_write_does_not_trigger_reload() { }
+```
+
+- [ ] **Step 2: Run** `cargo test --test settings_repo_sync` Expected: FAIL.
+- [ ] **Step 3: Implement** wie in den Signaturen; `.staged/settings.toml` beginnt mit einem Kommentar „Von Staged verwaltet. Geräte-spezifisches steht hier nicht.“ Die Datei ist normaler Repo-Inhalt und wird vom Sync (Task 13) mitgenommen.
+- [ ] **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: optional settings storage in user repo"`
+
+---
+
+### Task 5: Actions, Registry, Keymap
+
+**Files:**
+- Create: `src/actions.rs`, `src/keymap.rs`
+- Test: in den Modulen
+
+**Interfaces:**
+- Consumes: `SettingsStore` (Tastenkürzel-Overrides `keymap.<action>`).
+- Produces:
+  - `pub struct ActionInfo { pub id: &'static str, pub label: &'static str, pub category: &'static str, pub default_keys: &'static [&'static str] /* z. B. "ctrl-k" */, pub context: Option<&'static str>, pub in_palette: bool, pub keywords: &'static [&'static str] }`
+  - `pub static ACTIONS: &[ActionInfo]` und GPUI-`actions!`-Definitionen; mindestens: `OpenPalette (ctrl-k)`, `ShowHotkeys (ctrl-/)`, `OpenSettings (ctrl-,)`, `QuickOpen (ctrl-p)`, `NewNote (ctrl-n)`, `NewTree (ctrl-shift-n)`, `ToggleSidebar (ctrl-b)`, `FocusSidebar (ctrl-0)`, `FocusEditor (ctrl-1)`, `ShowContextMenu (shift-f10)`, `GoBack (alt-left)`, `GoForward (alt-right)`, `SyncNow (ctrl-shift-s)`, `ToggleChanges`, `Rename (f2)`, `Delete (delete)`, plus Menü-Actions `menu::SelectNext|SelectPrev|Open|Close|Confirm`.
+  - `pub fn build_keymap(overrides: &dyn Fn(&str) -> Option<String>) -> (Vec<KeyBinding>, Vec<Conflict>)`
+  - `pub struct Conflict { pub keys: String, pub actions: Vec<&'static str>, pub context: Option<&'static str> }`
+  - `pub fn format_keys(keys: &str, mac: bool) -> String` (z. B. `ctrl-shift-s` → „Strg Umschalt S“ bzw. `⌘⇧S`)
+
+- [ ] **Step 1: Write failing tests**
+
+```rust
+#[test] fn default_keymap_has_no_conflicts() { assert!(build_keymap(&|_| None).1.is_empty()); }
+#[test] fn override_replaces_default_and_reports_conflict_with_existing() {
+    let (_, c) = build_keymap(&|a| (a == "NewNote").then(|| "ctrl-k".into()));
+    assert_eq!(c[0].keys, "ctrl-k"); assert!(c[0].actions.contains(&"OpenPalette"));
+}
+#[test] fn every_action_is_reachable_via_palette_or_flagged() { /* in_palette=false nur für menu::* */ }
+#[test] fn format_keys_german_labels() { assert_eq!(format_keys("ctrl-shift-s", false), "Strg Umschalt S"); }
+```
+
+- [ ] **Step 2: Run** `cargo test actions:: keymap::` Expected: FAIL.
+- [ ] **Step 3: Implement.** Reine Zeichenkettenlogik für Konflikte (Kontext-bewusst: gleiche Tasten in verschiedenen Kontexten sind kein Konflikt). Tasten ohne Modifikator (z. B. `g s`) feuern nie in Textfeldern oder Tabellen (Kontext `!Editing`). Ein-Buchstaben-Folgen („Chords“) nutzen `keys.chord_timeout_ms`.
+- [ ] **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: action registry and keymap with conflict detection"`
+
+---
+
+### Task 6: Overlay-Platzierung und Fokus-Rückgabe
+
+**Files:**
+- Create: `src/ui/overlay.rs`, `src/ui/mod.rs`
+- Test: `src/ui/overlay.rs`
+
+**Interfaces:**
+- Produces:
+  - `pub struct Placement { pub origin: Point<Pixels>, pub size: Size<Pixels>, pub flipped_x: bool, pub flipped_y: bool, pub scrolls: bool }`
+  - `pub fn place(anchor: Bounds<Pixels>, desired: Size<Pixels>, window: Bounds<Pixels>, side: Side, margin: Pixels) -> Placement` (bevorzugt `side`; klappt zur Gegenseite, wenn dort mehr Platz ist; begrenzt Größe auf `window − 2·margin` und setzt `scrolls`; Submenüs: `Side::Right` fällt auf links zurück)
+  - `pub fn place_at_point(point: Point<Pixels>, desired: Size<Pixels>, window: Bounds<Pixels>, margin: Pixels) -> Placement` (Kontextmenü an Mauspunkt oder Textcursor)
+  - `pub struct OverlayStack` (`push(entity, restore_focus: FocusHandle)`, `pop(window, cx)` gibt Fokus an `restore_focus` zurück; `Esc` schließt nur das oberste; Klick außerhalb schließt das oberste)
+
+- [ ] **Step 1: Write failing tests**
+
+```rust
+#[test] fn menu_flips_up_when_no_room_below() { /* Anker 20 px über Fensterunterkante → flipped_y */ }
+#[test] fn menu_larger_than_window_is_clamped_and_scrolls() { /* desired 900 hoch, Fenster 300 → size.height == 300 - 2*margin, scrolls */ }
+#[test] fn submenu_falls_back_to_left_at_right_edge() { }
+#[test] fn point_menu_never_leaves_window_even_in_corner() { /* alle vier Ecken */ }
+#[gpui::test] fn esc_closes_only_topmost_and_restores_focus(cx: &mut TestAppContext) { }
+```
+
+- [ ] **Step 2: Run** `cargo test ui::overlay` Expected: FAIL.
+- [ ] **Step 3: Implement** reine Funktionen `place`/`place_at_point` (Geometrie, kein GPUI-Zustand); `OverlayStack` als Entity. Overlays rendern mit `deferred(anchored())`, `shadow-popover`, `bg-overlay`, 1 px `border-default`.
+- [ ] **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: overlay placement and focus restore"`
+
+---
+
+### Task 7: Menü, das man immer erreicht
+
+Kern der Nutzererfahrung. Zustandsmaschine rein, View dünn.
+
+**Files:**
+- Create: `src/ui/menu.rs`
+- Test: `src/ui/menu.rs`
+
+**Interfaces:**
+- Consumes: `place` (Task 6), `ACTIONS`, `format_keys` (Task 5), `SettingsStore` Schlüssel `menus.*` (Task 3).
+- Produces:
+  - `pub enum MenuItem { Action { action: &'static str, label: SharedString, icon: Option<&'static str>, keys: Option<String>, disabled: Option<SharedString> }, Submenu { label: SharedString, icon: Option<&'static str>, items: Vec<MenuItem> }, Separator, Heading(SharedString) }` (deaktivierte Einträge nennen immer den Grund als Text)
+  - `pub struct MenuModel` mit `new(items: Vec<MenuItem>, opts: MenuOptions) -> Self`, `handle(&mut self, ev: MenuEvent, now: Instant) -> Vec<MenuEffect>`, `highlighted_path(&self) -> &[usize]`
+  - `pub enum MenuEvent { Next, Prev, First, Last, OpenSubmenu, CloseSubmenu, Confirm, Escape, Char(char), PointerEnter(Vec<usize>), PointerMove(Point<Pixels>), PointerLeaveMenu, Tick }`
+  - `pub enum MenuEffect { Highlight(Vec<usize>), OpenSub(Vec<usize>), CloseSub(usize), Run(&'static str), Dismiss, ScheduleTick(Duration) }`
+  - `pub struct MenuOptions { pub close_on_leave: bool, pub leave_grace: Duration, pub submenu_delay: Duration, pub safe_triangle: bool, pub type_ahead: bool }`
+  - `pub fn in_safe_triangle(pointer_prev: Point<Pixels>, pointer: Point<Pixels>, submenu: Bounds<Pixels>) -> bool` (Dreieck aus vorheriger Mausposition und den zwei nahen Ecken des Untermenüs)
+  - `pub struct MenuView` (`Entity`, `impl Render`, `Focusable`; öffnet mit Fokus auf dem ersten aktiven Eintrag).
+
+Verhalten (jede Zeile ein Test): Pfeil auf/ab überspringt Trenner, Überschriften und deaktivierte Einträge und läuft um; `→` öffnet Untermenü, `←` schließt es und fokussiert den Elterneintrag; `Home/End`; Buchstabe springt per Type-ahead (Puffer 800 ms); `Enter`/`Leertaste` führt aus; `Esc` schließt nur eine Ebene; Mausbewegung hebt hervor, Untermenü öffnet nach `submenu_delay`, öffnet sofort bei Klick oder `→`; solange der Zeiger im Safe-Triangle liegt, wird das offene Untermenü nicht gewechselt; `PointerLeaveMenu` tut nichts, wenn `close_on_leave` aus ist (Standard), sonst `Dismiss` nach `leave_grace`, und Rückkehr in die Grace-Zeit bricht das Schließen ab; Tastatur und Maus mischen sich ohne Springen (Hervorhebung folgt dem zuletzt benutzten Gerät); Klick daneben schließt (Overlay), Fokus kehrt zurück.
+
+- [ ] **Step 1: Write failing tests** (Auszug, jede Verhaltenszeile oben bekommt einen):
+
+```rust
+#[test] fn down_skips_separators_headings_and_disabled_and_wraps() { }
+#[test] fn right_opens_submenu_and_left_returns_focus_to_parent() { }
+#[test] fn diagonal_move_through_safe_triangle_keeps_submenu_open() {
+    let sub = Bounds::new(point(px(200.), px(0.)), size(px(150.), px(200.)));
+    assert!(in_safe_triangle(point(px(100.), px(10.)), point(px(180.), px(40.)), sub));
+    assert!(!in_safe_triangle(point(px(100.), px(10.)), point(px(100.), px(150.)), sub));
+}
+#[test] fn pointer_leaving_does_not_close_by_default() {
+    let fx = m.handle(MenuEvent::PointerLeaveMenu, t0);
+    assert!(!fx.contains(&MenuEffect::Dismiss));
+}
+#[test] fn pointer_leave_with_close_on_leave_dismisses_after_grace_and_cancels_on_return() { }
+#[test] fn type_ahead_jumps_to_matching_label_and_ignores_disabled() { }
+#[test] fn disabled_item_never_runs_and_has_reason() { }
+#[gpui::test] fn menu_opens_with_focus_and_escape_restores_focus_to_opener(cx: &mut TestAppContext) { }
+```
+
+- [ ] **Step 2: Run** `cargo test ui::menu` Expected: FAIL.
+- [ ] **Step 3: Implement** `MenuModel` als reine Zustandsmaschine (Zeit wird als Parameter hereingegeben, keine Uhr im Modell). View: Zeile `row-h` 28, Icon 16, Kürzel rechts in `mono`/`fg-muted`, Pfeil bei Untermenü; Hervorhebung `bg-hover`; Menüs sitzen in einem `OverlayStack`. Trefferzone jeder Zeile reicht über die volle Menübreite; zwischen Menü und Untermenü liegt ein unsichtbarer Hover-Steg (Brücke) in Spaltenbreite, damit kein Totraum entsteht.
+- [ ] **Step 4: Run** `cargo test ui::menu` Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: menu with safe triangle, type-ahead, keyboard model"`
+
+---
+
+### Task 8: Kontextmenü überall und Befehlspalette
+
+**Files:**
+- Create: `src/ui/context_menu.rs`, `src/ui/palette.rs`, `src/ui/controls.rs`
+- Test: in den Modulen
+
+**Interfaces:**
+- Consumes: `MenuView`, `MenuItem` (Task 7), `ACTIONS` (Task 5), `SettingsStore`/`REGISTRY` (Task 3).
+- Produces:
+  - `pub trait ContextMenuProvider { fn context_menu(&self, target: &dyn Any, cx: &App) -> Vec<MenuItem>; }`
+  - `pub fn with_context_menu<E: InteractiveElement>(el: E, id: impl Into<ElementId>, provider: WeakEntity<impl ContextMenuProvider>, target: impl Fn() -> Box<dyn Any>) -> E` (Rechtsklick, `Shift+F10` und Menü-Taste öffnen am Mauspunkt bzw. an der fokussierten Zeile; jeder Provider hängt am Ende die Einträge „Befehle durchsuchen…“ (öffnet Palette, vorbefüllt mit dem Zielnamen) und „Einstellungen dazu…“ an)
+  - `pub struct PaletteItem { pub id: String, pub kind: PaletteKind /* Action | Setting | Note | Heading */, pub label: String, pub detail: String, pub keys: Option<String> }`
+  - `pub fn rank(query: &str, items: &[PaletteItem], recent: &[String]) -> Vec<(usize, Vec<usize> /* Trefferpositionen */)>` (Fuzzy; Präfixe `>` nur Befehle, `@` Einstellungen, `#` Überschriften der Notiz, `/` Notizen; ohne Präfix alles gemischt, zuletzt benutzte zuerst bei leerer Eingabe)
+  - `pub struct Palette` View: öffnet mit `ctrl-k`, `Esc` schließt, `↑↓` wählt, `Enter` führt aus, `Tab` wechselt den Filter; zeigt das Kürzel jeder Aktion; Einstellungen springen direkt zur Zeile im Einstellungsdialog.
+  - `controls.rs`: `button()`, `field()`, `switch()`, `segmented()`, `tag()` nach Design System (Höhe 30, Fokusring, `border-strong`).
+
+- [ ] **Step 1: Write failing tests**
+
+```rust
+#[test] fn rank_prefers_prefix_and_word_start_over_substring() { }
+#[test] fn prefix_filters_limit_kind() { assert!(rank("@schrift", &items, &[]).iter().all(|(i,_)| items[*i].kind == PaletteKind::Setting)); }
+#[test] fn empty_query_lists_recent_first() { }
+#[test] fn every_registry_setting_and_palette_action_is_findable_by_label() { /* Schleife über REGISTRY und ACTIONS.in_palette */ }
+#[gpui::test] fn shift_f10_opens_context_menu_on_focused_tree_row(cx: &mut TestAppContext) { }
+#[gpui::test] fn context_menu_always_ends_with_search_commands_entry(cx: &mut TestAppContext) { }
+#[gpui::test] fn ctrl_k_opens_palette_from_inside_settings_dialog(cx: &mut TestAppContext) { /* auch aus Dialog erreichbar, Esc kehrt in den Dialog zurück */ }
+```
+
+- [ ] **Step 2: Run** `cargo test ui::` Expected: FAIL.
+- [ ] **Step 3: Implement.** `rank` per `fuzzy-matcher` (Skim), Treffer-Hervorhebung in `accent`. Die Palette ist der Rettungsanker: sie öffnet aus jedem Kontext (auch Dialoge, Texteingaben), `Esc` gibt den Fokus dorthin zurück, wo der Nutzer war.
+- [ ] **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: context menus everywhere and command palette"`
+
+---
+
+### Task 9: Notizbaum, Speicher, Seitenleiste
+
+**Files:**
+- Create: `src/notes/tree.rs`, `src/notes/storage.rs`, `src/views/sidebar.rs`
+- Test: `src/notes/*`, `tests/storage.rs`
+
+**Interfaces:**
+- Produces:
+  - `pub enum NodeKind { Node, Tree }`; `pub struct Entry { pub id: EntryId, pub kind: NodeKind, pub title: String, pub icon: Option<IconChoice>, pub children: Vec<EntryId>, pub path: PathBuf }`
+  - `pub struct NoteTree` mit `load(root: &Path) -> Result<NoteTree>`, `create(&mut self, parent: EntryId, kind: NodeKind, title: &str) -> Result<EntryId>`, `rename`, `move_to(id, new_parent, index)`, `delete(id)` (Papierkorb des Betriebssystems, nie hartes Löschen), `children(id)`, `find(path)`.
+  - `pub fn watch_root(root: PathBuf, on_change: impl Fn(Vec<FsChange>)) -> Watcher` (erkennt manuelle Änderungen)
+  - `SidebarView`: Baum mit Führungslinien (13 px Einzug, 1 px `border-default`), Node mit 9-px-Kreis (gefüllt `accent` wenn offen), Tree mit `git-branch`-Icon, Pfeil und Anzahl; Klick auf Tree klappt nur auf/zu. Tastatur: `↑↓` bewegen, `→/←` auf-/zuklappen und in/aus Kinder, `Enter` öffnet, `F2` umbenennen, `Entf` löschen (mit Rückgängig statt Dialog, wenn `tree.confirm_delete` aus), `Strg+↑/↓` verschieben, Tippen springt per Type-ahead. Rechtsklick und `Shift+F10`: Menü mit Neu, Umbenennen, Icon wählen, Verschieben, Duplizieren, Im Dateimanager zeigen, Eigenschaften.
+  - Breadcrumb im Kopf der Seite (jeder Pfadteil klickbar und öffnet dessen Geschwister als Menü): so kommt man von jeder Notiz aus zu jedem Ort, ohne die Seitenleiste zu benutzen.
+
+- [ ] **Step 1: Write failing tests**
+
+```rust
+#[test] fn load_maps_folders_to_trees_and_md_files_to_nodes() { }
+#[test] fn rename_moves_file_and_keeps_children() { }
+#[test] fn delete_goes_to_trash_and_can_be_undone() { }
+#[test] fn external_new_file_appears_in_tree_without_reload() { /* watcher */ }
+#[test] fn title_collision_gets_numeric_suffix() { assert_eq!(unique_name("Notiz", &["Notiz"]), "Notiz 2"); }
+#[test] fn non_utf8_and_hidden_dirs_are_skipped_not_fatal() { /* .git, .staged, Binärdateien */ }
+#[gpui::test] fn arrow_right_on_closed_tree_opens_then_moves_to_first_child(cx: &mut TestAppContext) { }
+#[gpui::test] fn click_on_tree_toggles_and_does_not_open_a_page(cx: &mut TestAppContext) { }
+```
+
+- [ ] **Step 2: Run** `cargo test notes:: storage` Expected: FAIL.
+- [ ] **Step 3: Implement.** `.git` und `.staged` werden nie als Einträge gezeigt. Dateinamen: Titel ↔ Dateiname mit Normalisierung, Originaltitel in Front-Matter, wenn sie abweichen.
+- [ ] **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: note tree, storage and sidebar"`
+
+---
+
+### Task 10: Editor-Kern
+
+**Files:**
+- Create: `src/editor/buffer.rs`, `src/editor/view.rs`, `src/editor/markdown.rs`
+- Test: in den Modulen
+
+**Interfaces:**
+- Produces:
+  - `pub struct Buffer` (ropey) mit `insert(&mut self, at: usize, text: &str)`, `delete(&mut self, range: Range<usize>)`, `selection() -> Selection`, `undo()/redo()` (gruppiert nach Tippen-Pausen), `text() -> String`, `line_count()`.
+  - `pub fn style_spans(text: &str) -> Vec<StyledSpan>` (Überschriften h1–h3, Fett, Kursiv, Inline-Code, Links, Listen, Codeblöcke, Zitate)
+  - `pub fn continue_list(line: &str) -> Option<String>` (Enter in Listenzeile setzt Liste fort, leere Listenzeile beendet sie)
+  - `EditorView` implementiert `EntityInputHandler` (IME, Zwischenablage, Mehrfachklick, Cursor-Bewegung wortweise `Strg+←/→`, `Strg+Z/Y`), eigener Text läuft in einem durchgehenden Fluss (keine Blöcke), Textspalte höchstens `appearance.page_width`, Zeilenabstand `appearance.line_spacing`, Autosave nach `editor.autosave_ms` Stille.
+  - Ereignis `EditorEvent::Changed { path: PathBuf }` für den Sync (Task 13).
+
+- [ ] **Step 1: Write failing tests**
+
+```rust
+#[test] fn undo_groups_typing_and_restores_selection() { }
+#[test] fn insert_handles_multibyte_and_emoji_boundaries() { /* "ä😀" Einfügen/Löschen in der Mitte */ }
+#[test] fn style_spans_marks_heading_bold_and_code() { }
+#[test] fn unterminated_code_fence_does_not_swallow_rest_as_panic() { /* offener ``` am Dateiende */ }
+#[test] fn continue_list_numbers_and_ends_on_empty_item() { assert_eq!(continue_list("2. a").as_deref(), Some("3. ")); assert_eq!(continue_list("- "), None); }
+#[test] fn very_long_line_and_empty_file_render_without_panic() { }
+#[gpui::test] fn autosave_fires_once_after_quiet_period(cx: &mut TestAppContext) { }
+```
+
+- [ ] **Step 2: Run** `cargo test editor::` Expected: FAIL.
+- [ ] **Step 3: Implement.** Für den Eingabe-Handler dem GPUI-Beispiel `examples/input.rs` im gepinnten Zed-Commit folgen. Datei-Schreiben atomar. Ungespeicherte Änderung bei externem Datei-Update: Konfliktbanner mit „Meine behalten / Neu laden / Beide behalten“ (kein stilles Überschreiben).
+- [ ] **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: editor core with markdown styling"`
+
+---
+
+### Task 11: Workspace, Statusleiste, Navigation, Hotkey-Übersicht
+
+**Files:**
+- Modify: `src/app.rs`
+- Create: `src/views/statusbar.rs`, `src/views/hotkeys.rs`
+- Test: `src/app.rs`
+
+**Interfaces:**
+- Consumes: Tasks 5–10.
+- Produces:
+  - `Workspace` mit Verlauf (`GoBack/GoForward`), Zuletzt-offen, Fokus-Ringwechsel `F6` (Seitenleiste → Editor → Statusleiste), Seitenleiste ein/aus mit `ctrl-b` (merkt Breite), Fenstergröße und -zustand werden in `window.*` gespeichert.
+  - `StatusBar`: links Sync-Status in Worten („Gesichert“, „Sichert…“, „3 nicht gesichert“, „Offline“, „Konflikt“, jeweils mit Klick → passende Aktion), rechts Wortzahl.
+  - `HotkeySheet` (`ctrl-/`): durchsuchbare Liste aller `ACTIONS` mit aktuellem Kürzel (inkl. Overrides), gruppiert nach `category`; Klick auf ein Kürzel springt zur Einstellung `keymap.<action>`.
+  - Jeder Fehler wird als Meldung am unteren Rand mit Handlung gezeigt („Notiz konnte nicht gespeichert werden. Erneut versuchen / Ordner öffnen“), nie nur im Log.
+
+- [ ] **Step 1: Write failing tests**
+
+```rust
+#[gpui::test] fn f6_cycles_focus_sidebar_editor_statusbar(cx: &mut TestAppContext) { }
+#[gpui::test] fn alt_left_returns_to_previous_note_and_cursor(cx: &mut TestAppContext) { }
+#[gpui::test] fn hotkey_sheet_lists_every_action_with_override_applied(cx: &mut TestAppContext) { }
+#[gpui::test] fn every_workspace_action_has_a_keyboard_path_without_mouse(cx: &mut TestAppContext) { /* simulate_keystrokes: Notiz anlegen, tippen, umbenennen, Einstellungen öffnen, Palette */ }
+```
+
+- [ ] **Step 2: Run** `cargo test app::` Expected: FAIL.
+- [ ] **Step 3: Implement** gemäß Signaturen; `focus_next/focus_prev` über `FocusHandle`-Ring.
+- [ ] **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: workspace navigation, status bar, hotkey sheet"`
+
+---
+
+### Task 12: Einstellungsdialog
+
+**Files:**
+- Create: `src/views/settings.rs`
+- Test: `src/views/settings.rs`
+
+**Interfaces:**
+- Consumes: `REGISTRY`, `SettingsStore` (Task 3), `RepoSyncPlan` (Task 4), Controls (Task 8).
+- Produces:
+  - `SettingsView` (Dialog, öffnet mit `ctrl-,`, Esc schließt; links Kategorien, oben ein Suchfeld das Label, Hilfetext und Suchbegriffe durchsucht und Treffer über alle Kategorien zeigt, rechts Zeilen aus Beschriftung und Steuerung).
+  - `pub fn open_settings_at(key: &str, cx: &mut App)` (Deep-Link: Palette, Kontextmenü, Hotkey-Übersicht und Menü-Einträge springen direkt zur Zeile, die kurz hervorgehoben wird).
+  - Jede Zeile: Steuerung nach `Kind`, Vorschau in der gewählten Schrift, Herkunftsmarke („Standard“, „Meine“, „Aus Repo“), Ghost-Button „Zurücksetzen“ (nur sichtbar wenn ≠ Standard), Warnung bei fehlender Schrift mit Handlung.
+  - Schrift-Liste zeigt jeden Namen in der eigenen Schrift, „Standard“ oben.
+  - Kategorie „Tastatur“: Tastenkürzel aufnehmen (Taste drücken), Konflikt sofort anzeigen mit Auswahl „Tauschen / Abbrechen“; „Alle zurücksetzen“ pro Kategorie.
+  - Kategorie „Git und Sichern“: Schalter „Einstellungen im Repo speichern“ öffnet erst einen Dialog mit `RepoSyncPlan` (was geschrieben wird, Unterschiede) und die Wahl „Meine hochladen / Repo übernehmen“; Zeilen, die im Repo liegen, tragen die Marke „Im Repo“.
+  - Kategorie „Erweitert“: Einstellungsdatei im Dateimanager zeigen, Datei neu laden, alles zurücksetzen (mit Bestätigung).
+  - Fehlerbanner oben, wenn `SettingsNotice::InvalidFile` vorliegt, mit Zeilennummer und „Datei öffnen“.
+  - Der Dialog verdeckt nie die Palette und lässt `ctrl-k` durch.
+
+- [ ] **Step 1: Write failing tests**
+
+```rust
+#[gpui::test] fn change_applies_immediately_and_reset_restores_default(cx: &mut TestAppContext) { }
+#[gpui::test] fn search_finds_setting_by_keyword_across_categories(cx: &mut TestAppContext) { /* "Hover" findet menus.submenu_open_delay_ms */ }
+#[gpui::test] fn open_settings_at_scrolls_to_and_highlights_row(cx: &mut TestAppContext) { }
+#[gpui::test] fn recording_a_conflicting_shortcut_offers_swap_without_applying(cx: &mut TestAppContext) { }
+#[gpui::test] fn enabling_repo_storage_shows_plan_before_writing(cx: &mut TestAppContext) { }
+#[gpui::test] fn missing_font_shows_warning_and_text_stays_visible(cx: &mut TestAppContext) { }
+#[gpui::test] fn every_registry_entry_has_a_control_row(cx: &mut TestAppContext) { /* Dialog rendert alle Defs ohne Panic */ }
+```
+
+- [ ] **Step 2: Run** `cargo test views::settings` Expected: FAIL.
+- [ ] **Step 3: Implement.** Datei-Watcher (Task 4) ruft `store.reload()` und aktualisiert offene Ansicht; Theme, Schriften, Seitenbreite und Menü-Optionen werden aus dem Store als `Global` verteilt, sodass Änderungen live wirken.
+- [ ] **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: detailed settings dialog with repo storage"`
+
+---
+
+### Task 13: Git-Anmeldung, Onboarding und Sync
+
+**Files:**
+- Create: `src/git/auth.rs`, `src/git/sync.rs`, `src/views/onboarding.rs`, `src/views/changes.rs`
+- Test: `src/git/sync.rs`, `tests/git_sync.rs` (echtes Temp-Repo mit lokalem „Remote“)
+
+**Interfaces:**
+- Produces:
+  - `pub enum Provider { GitHub, GitLab }`; `pub fn start_device_flow(p: Provider) -> Result<DeviceCode { user_code: String, verification_uri: String, interval: u64 }>`; `pub fn poll_device_flow(p: Provider, code: &DeviceCode) -> Result<Token>`; `pub fn store_token(p: Provider, t: &Token)`, `load_token`, `delete_token` (Schlüsselbund).
+  - `pub fn create_repo(p: Provider, token: &Token, name: &str, private: bool) -> Result<RemoteRepo>`; `pub fn list_repos(...)`; `pub fn is_name_taken(...)`; `pub fn slug_repo_name(input: &str) -> String` („Mein Studium“ → `mein-studium`).
+  - `pub enum SyncAction { Commit { paths: Vec<PathBuf> }, Pull, Push, KeepBothCopy { path: PathBuf }, AskUser { path: PathBuf }, UseMine(PathBuf), UseTheirs(PathBuf) }`; `pub fn plan_sync(local: &RepoState, remote: &RemoteState, mode: GitMode, conflict: ConflictPolicy) -> Vec<SyncAction>` (rein); `pub fn run(actions: &[SyncAction], repo: &Path) -> Result<SyncReport>` (git-CLI); `SyncReport { synced: usize, conflicts: Vec<PathBuf>, offline: bool }`.
+  - Sync läuft im Hintergrund nach `git.auto_interval_s` und nach `EditorEvent::Changed` mit Entprellung, nie im UI-Thread, blockiert Tippen nie; Offline ist ein Zustand, kein Fehler, und holt nach.
+  - `OnboardingView`: Schritte Anmelden → Repo (Vorschlag „notizen“, Namenskonflikt wird live gemeldet, Standard privat, „Vorhandenes Repo nehmen“) → Fertig; Abbrechen jederzeit, App bleibt lokal nutzbar.
+  - `ChangesPanel` (nur Modus „Manuell“): Dateiliste mit M/A/D, Diff, Beschreibung, „Sichern“, Verlauf, von außen geholte Änderungen.
+
+- [ ] **Step 1: Write failing tests**
+
+```rust
+#[test] fn default_policy_keeps_both_on_conflict() {
+    let a = plan_sync(&state_with_conflict("a.md"), &remote(), GitMode::Auto, ConflictPolicy::KeepBoth);
+    assert!(a.contains(&SyncAction::KeepBothCopy { path: "a.md".into() }));
+}
+#[test] fn manual_mode_never_commits_by_itself() { assert!(!plan_sync(&dirty(), &remote(), GitMode::Manual, ConflictPolicy::KeepBoth).iter().any(|a| matches!(a, SyncAction::Commit{..}))); }
+#[test] fn repo_name_slug_handles_umlauts_and_spaces() { assert_eq!(slug_repo_name("Mein Größtes Studium"), "mein-groesstes-studium"); }
+#[test] fn settings_file_in_repo_is_included_in_sync_paths() { /* .staged/settings.toml wird mitgenommen */ }
+#[test] fn token_never_appears_in_any_file_under_repo_or_config() { }
+#[test] fn two_clones_converge_after_edit_on_each_side(/* tests/git_sync.rs, lokales bare-Repo */) { }
+#[test] fn offline_remote_yields_offline_report_not_error() { }
+#[test] fn external_manual_commit_in_repo_is_pulled_into_tree() { }
+```
+
+- [ ] **Step 2: Run** `cargo test git:: --test git_sync` Expected: FAIL.
+- [ ] **Step 3: Implement.** Device Flow braucht keinen lokalen Redirect-Server. OAuth-Client-IDs liegen als Konstanten, Scopes minimal (GitHub `repo`, GitLab `api`). Netzwerkaufrufe mit Zeitlimit 10 s. `git` fehlt → verständliche Meldung mit Installationshinweis.
+- [ ] **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: git login, onboarding and background sync"`
+
+---
+
+### Task 14: Tabellen mit Formeln
+
+**Files:**
+- Create: `src/editor/formula.rs`, `src/editor/table.rs`
+- Test: `src/editor/formula.rs`
+
+**Interfaces:**
+- Produces:
+  - `pub enum Value { Num(f64), Text(String), Bool(bool), Empty, Error(FormulaError) }`
+  - `pub fn evaluate(cell: &str, sheet: &dyn Fn(CellRef) -> Value, opts: FormulaOpts) -> Value` (Operatoren `+ - * / ^ %`, Vergleiche, Zellen `A1`, Bereiche `A1:B5`, `$`-Anker; Funktionen mindestens `SUM AVG MIN MAX COUNT IF ROUND ABS CONCAT`; Argumenttrenner und Dezimalzeichen nach `editor.formula_separator` und `editor.decimal_comma`)
+  - `pub struct Sheet { … }` mit `set(&mut self, cell: CellRef, raw: &str)`, `value(&self, cell: CellRef) -> Value`, Abhängigkeitsgraph, Zirkelbezug → `FormulaError::Circular` (kein Absturz, kein Hängen)
+  - `table.rs`: Markdown-Pipe-Tabelle als Element im Fließtext; Zellbearbeitung per Tastatur (`Tab`, `Enter`, Pfeile, `F2`), Kontextmenü (Zeile/Spalte einfügen, löschen, sortieren), Formeln werden als `=…` im Markdown gespeichert.
+
+- [ ] **Step 1: Write failing tests**
+
+```rust
+#[test] fn sum_range_with_semicolon_and_decimal_comma() { /* "=SUMME(A1:A3;2,5)" bzw. englisch SUM */ }
+#[test] fn circular_reference_yields_error_not_hang() { /* A1 = B1, B1 = A1 */ }
+#[test] fn division_by_zero_and_bad_ref_are_errors_not_panics() { }
+#[test] fn editing_a_cell_recomputes_dependents_only() { }
+#[test] fn empty_and_text_cells_in_sum_are_ignored() { }
+#[test] fn table_roundtrips_through_markdown_with_formulas_intact() { }
+#[test] fn huge_range_is_capped_without_freezing() { /* A1:ZZ99999 */ }
+```
+
+- [ ] **Step 2: Run** `cargo test editor::formula editor::table` Expected: FAIL.
+- [ ] **Step 3: Implement.** Eigener kleiner Parser (Pratt), keine Evaluierung von Code. Vorlage für Verhalten: `components/lib/sheet.js` im Design System (Funktionsnamen deutsch und englisch).
+- [ ] **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: formula engine and table element"`
+
+---
+
+### Task 15: Feinschliff, Barrierefreiheit, Build-Pakete
+
+**Files:**
+- Modify: `src/ui/*`, `src/views/*`, `README.md`
+- Create: `tests/ux_paths.rs`, `.github/workflows/release.yml`
+
+**Interfaces:**
+- Consumes: alles bisherige.
+
+- [ ] **Step 1: Write failing tests** in `tests/ux_paths.rs` (`#[gpui::test]`), je eine für die Kernpfade ohne Maus:
+
+```rust
+fn first_start_to_first_synced_note_by_keyboard_only() { }
+fn lost_in_deep_menu_escape_then_ctrl_k_finds_target() { /* Nutzer öffnet Untermenü, bewegt Maus weg, Menü bleibt; Esc, ctrl-k, Ziel tippen, Enter */ }
+fn every_interactive_element_shows_focus_ring_with_accent() { }
+fn reduce_motion_setting_removes_all_transitions() { }
+fn contrast_of_fg_muted_on_bg_surfaces_meets_4_5() { /* hell und dunkel */ }
+```
+
+- [ ] **Step 2: Run** `cargo test --test ux_paths` Expected: FAIL.
+- [ ] **Step 3: Implement** Behebungen, die die Tests aufdecken; Barrierefreiheit (Rollen, Beschriftungen, soweit GPUI es zulässt), Release-Workflow baut Linux, macOS, Windows Artefakte.
+- [ ] **Step 4: Run** `cargo fmt --check && cargo clippy -- -D warnings && cargo test` Expected: alles PASS.
+- [ ] **Step 5: Commit** `git commit -m "chore: ux path tests, accessibility, release workflow"`
+
+---
+
+## Selbstprüfung
+
+- **Abdeckung:** Funktionalität (Tasks 9–14), Design (Task 2, Global Constraints), Nutzerführung und Erreichbarkeit von Menüs (Tasks 6–8, 11, 15), detaillierte Einstellungen (Task 3 Registry, Task 12 Dialog), Einstellungen optional im Repo (Task 3 Schichten, Task 4, Task 12, Task 13 nimmt Datei mit). Git-Konzept, Tastatur/Hotkeys, Tabellen mit Formeln aus den Projekt-Notizen sind enthalten.
+- **Typkonsistenz:** `SettingsStore`-Schlüssel `menus.*` aus Task 3 sind dieselben, die `MenuOptions` in Task 7 lesen; `EditorEvent::Changed` (Task 10) speist den Sync (Task 13); `open_settings_at` (Task 12) wird von Palette (Task 8) und Hotkey-Übersicht (Task 11) benutzt.
+- **Bekannte Unsicherheit:** Das Gerüst wurde noch nie kompiliert und die GPUI-API ändert sich; Task 1 pinnt deshalb einen Commit und löst Kompilierfehler zuerst. Der GPUI-Texteditor (Task 10) ist der größte Einzelaufwand und braucht das Beispiel `input.rs` des gepinnten Commits als Vorlage.
