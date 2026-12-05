@@ -6,7 +6,7 @@
 
 **Architecture:** Ein Cargo-Crate. Reine Logik (Menü-Zustandsmaschine, Overlay-Platzierung, Einstellungs-Schichten, Formel-Engine, Sync-Planer) steckt in Modulen ohne GPUI-Abhängigkeit und wird mit normalen Unit-Tests geprüft. Die GPUI-Views sind dünn und werden mit `#[gpui::test]` (`TestAppContext`, `simulate_keystrokes`) geprüft. Alles, was ein Nutzer tun kann, ist eine `Action`; Menüs, Tastenkürzel, Befehlspalette und Einstellungen lesen aus derselben Registry, deshalb gibt es für jedes Ziel mindestens drei Wege.
 
-**Tech Stack:** Rust (stable), `gpui` (Zed-Repo, auf festen `rev` gepinnt, Feature `test-support` für Tests), `serde` + `toml` + `toml_edit` (Einstellungen), `notify` (Datei-Watcher), `ropey` (Textpuffer), `pulldown-cmark` (Markdown), `fuzzy-matcher` (Palette), `keyring` (Tokens), `ureq` (OAuth Device Flow), System-`git` per `std::process::Command` (Sync).
+**Tech Stack:** Rust (stable), `gpui` (Zed-Repo, auf festen `rev` gepinnt, Feature `test-support` für Tests), `serde` + `toml` + `toml_edit` (Einstellungen), `notify` (Datei-Watcher), `ropey` (Textpuffer), `pulldown-cmark` (Markdown), `fuzzy-matcher` (Palette), `keyring` (Tokens), `ureq` (OAuth Device Flow), `pdfium-render` (PDF rendern und Text samt Zeichenpositionen), `zip` + `quick-xml` (PPTX lesen), optional LibreOffice `soffice --headless` (PPTX → PDF), System-`git` per `std::process::Command` (Sync).
 
 **Spec:** `docs/design/README.md` (Design-System-Regeln für gpui, aus dem Design System kopiert), `docs/design/tokens.json`, `docs/design/tokens.md`, README.md (Konzept) und die Anforderung vom 2026-12-05 (siehe Global Constraints). Das Design System selbst: https://claude.ai/artifact/CZdWdpncJh15k2ofdrqa5C
 
@@ -25,6 +25,8 @@
 - Tokens und Passwörter liegen nur im Schlüsselbund des Betriebssystems, nie in Einstellungsdateien.
 - Einstellungen: jede Änderung wirkt sofort ohne „Übernehmen“, Zurücksetzen pro Zeile, Standard heißt „Standard“.
 - UI-Texte Deutsch; Code, Bezeichner und Commit-Messages Englisch.
+- PDF und PowerPoint sind eigene Nodes (Typ Dokument) im Baum. Ein Klick rendert sie; der Text ist immer markier- und kopierbar (Strg C) und lässt sich in Notizen einfügen. Die Originaldatei bleibt unverändert.
+- Splitview: zwei Seiten nebeneinander (auch Notiz neben Dokument), jede Seite fokussier- und per Tastatur steuerbar. Seitenleiste ein-/ausblenden per Tastenkürzel, Menü und Palette.
 - Der Baum liegt auf der Platte als Ordner (Tree) und Markdown-Dateien (Node); manuelle Änderungen dort werden erkannt.
 
 ## Review Focus
@@ -34,6 +36,8 @@
 - Maus verlässt ein Menü ganz: es bleibt offen, bis Esc, Klick daneben oder eine Aktion (Standard); wer „Beim Verlassen schließen“ einschaltet, bekommt 300 ms Gnadenfrist (Task 7).
 - Repo-Einstellungsdatei ist kaputtes TOML, hat unbekannte Schlüssel oder Werte außerhalb des Bereichs: App startet, letzte gültige Werte bleiben, Hinweis erscheint, Unbekanntes bleibt beim Speichern erhalten, Werte werden begrenzt (Task 3).
 - Einstellungsdatei ändert sich von außen (`git pull`, Editor) während die App offen ist: Neuladen ohne Absturz, ohne eigene Schreibschleife (Task 3).
+- PDF ist passwortgeschützt, beschädigt, 500 Seiten groß oder ein reiner Scan ohne Text: Ansicht öffnet trotzdem, nennt den Grund in Worten, rendert Seiten lazy; bei Scan wird „Kein Text enthalten“ gezeigt statt leerer Kopie (Task 16).
+- Splitview mit derselben Notiz links und rechts, Schließen einer Seite, sehr schmales Fenster: kein Datenverlust, keine zwei konkurrierenden Schreibvorgänge, ein Pane klappt unter Mindestbreite automatisch zu (Task 15).
 - Gewählte Schrift ist nicht installiert: Stapel-Fallback greift, Einstellungen zeigen eine Warnung, kein leerer Text (Task 2, 12).
 
 ---
@@ -71,12 +75,16 @@ src/editor/view.rs               Editor-View, EntityInputHandler
 src/editor/markdown.rs           Markdown → gestylte Spans
 src/editor/formula.rs            Formel-Engine (rein)
 src/editor/table.rs              Tabellen-Element im Text
+src/workspace/panes.rs           Pane-Baum für Splitview (rein) + PaneGroup-View
+src/documents/pdf.rs             PDF laden, Seiten rendern, Textebene
+src/documents/pptx.rs            PPTX: Folientext lesen, Konvertierung nach PDF
+src/views/document.rs            Dokument-Ansicht mit Auswahl und Kopieren
 src/git/auth.rs                  OAuth Device Flow, Schlüsselbund
 src/git/sync.rs                  SyncPlan (rein) + git-CLI-Ausführung
 docs/design/                     Design-System-Kopie (nur lesen)
 ```
 
-Reihenfolge: Phase A (Task 1–4) Fundament, Phase B (Task 5–8) Tastatur, Menüs, Palette, Phase C (Task 9–12) Inhalt und Einstellungen, Phase D (Task 13–15) Git, Tabellen, Feinschliff. Jeder Task endet mit lauffähigem, getestetem Stand.
+Reihenfolge: Phase A (Task 1–4) Fundament, Phase B (Task 5–8) Tastatur, Menüs, Palette, Phase C (Task 9–12) Inhalt und Einstellungen, Phase D (Task 13–17) Git, Tabellen, Splitview, Dokumente (PDF/PowerPoint), Feinschliff. Task 15 und 16 hängen von Task 11 und 9 ab und laufen vor Task 17. Jeder Task endet mit lauffähigem, getestetem Stand.
 
 ---
 
@@ -248,7 +256,7 @@ Auflösung: Standard < Nutzerdatei (`<config_dir>/staged/settings.toml`) < Repo-
 - Consumes: `SettingsStore` (Tastenkürzel-Overrides `keymap.<action>`).
 - Produces:
   - `pub struct ActionInfo { pub id: &'static str, pub label: &'static str, pub category: &'static str, pub default_keys: &'static [&'static str] /* z. B. "ctrl-k" */, pub context: Option<&'static str>, pub in_palette: bool, pub keywords: &'static [&'static str] }`
-  - `pub static ACTIONS: &[ActionInfo]` und GPUI-`actions!`-Definitionen; mindestens: `OpenPalette (ctrl-k)`, `ShowHotkeys (ctrl-/)`, `OpenSettings (ctrl-,)`, `QuickOpen (ctrl-p)`, `NewNote (ctrl-n)`, `NewTree (ctrl-shift-n)`, `ToggleSidebar (ctrl-b)`, `FocusSidebar (ctrl-0)`, `FocusEditor (ctrl-1)`, `ShowContextMenu (shift-f10)`, `GoBack (alt-left)`, `GoForward (alt-right)`, `SyncNow (ctrl-shift-s)`, `ToggleChanges`, `Rename (f2)`, `Delete (delete)`, plus Menü-Actions `menu::SelectNext|SelectPrev|Open|Close|Confirm`.
+  - `pub static ACTIONS: &[ActionInfo]` und GPUI-`actions!`-Definitionen; mindestens: `OpenPalette (ctrl-k)`, `ShowHotkeys (ctrl-/)`, `OpenSettings (ctrl-,)`, `QuickOpen (ctrl-p)`, `NewNote (ctrl-n)`, `NewTree (ctrl-shift-n)`, `ToggleSidebar (ctrl-b)`, `SplitRight (ctrl-\)`, `SplitDown (ctrl-shift-\)`, `FocusNextPane (ctrl-2)`, `ClosePane (ctrl-w)`, `ImportDocument (ctrl-shift-i)`, `CopyPageText`, `CopyAllText`, `ZoomIn/ZoomOut/FitWidth`, `FocusSidebar (ctrl-0)`, `FocusEditor (ctrl-1)`, `ShowContextMenu (shift-f10)`, `GoBack (alt-left)`, `GoForward (alt-right)`, `SyncNow (ctrl-shift-s)`, `ToggleChanges`, `Rename (f2)`, `Delete (delete)`, plus Menü-Actions `menu::SelectNext|SelectPrev|Open|Close|Confirm`.
   - `pub fn build_keymap(overrides: &dyn Fn(&str) -> Option<String>) -> (Vec<KeyBinding>, Vec<Conflict>)`
   - `pub struct Conflict { pub keys: String, pub actions: Vec<&'static str>, pub context: Option<&'static str> }`
   - `pub fn format_keys(keys: &str, mac: bool) -> String` (z. B. `ctrl-shift-s` → „Strg Umschalt S“ bzw. `⌘⇧S`)
@@ -591,7 +599,94 @@ Verhalten (jede Zeile ein Test): Pfeil auf/ab überspringt Trenner, Überschrift
 
 ---
 
-### Task 15: Feinschliff, Barrierefreiheit, Build-Pakete
+### Task 15: Splitview und Seitenleiste ein-/ausblenden
+
+**Files:**
+- Create: `src/workspace/panes.rs`
+- Modify: `src/app.rs`, `src/views/sidebar.rs`, `src/settings/schema.rs`
+- Test: `src/workspace/panes.rs`, `src/app.rs`
+
+**Interfaces:**
+- Consumes: `Workspace` (Task 11), `OverlayStack` (Task 6), Actions (Task 5).
+- Produces:
+  - `pub enum PaneNode { Leaf(PaneId), Split { axis: Axis, ratio: f32, a: Box<PaneNode>, b: Box<PaneNode> } }`
+  - `pub struct PaneTree` mit `split(&mut self, pane: PaneId, axis: Axis) -> PaneId` (neue Seite zeigt dieselbe Notiz), `close(&mut self, pane: PaneId) -> Option<PaneId>` (liefert die Seite, die den Fokus erbt), `resize(&mut self, split_path: &[bool], ratio: f32)` (klemmt auf 0,15..=0,85), `neighbors(&self, pane: PaneId, dir: Direction) -> Option<PaneId>`, `leaves(&self) -> Vec<PaneId>`, `fn collapse_below(&mut self, total: Pixels, min_pane: Pixels)`.
+  - Drag einer Notiz aus der Seitenleiste auf den Rand einer Seite teilt dort; „In geteilter Ansicht öffnen“ steht in Kontextmenü, Palette und Pfadleiste.
+  - Seitenleiste: `ToggleSidebar` (`ctrl-b`), Menü- und Palette-Eintrag, kleiner Schalter am Fensterrand der Kopfleiste; ausgeblendet erreicht man den Baum weiter über `ctrl-0` (blendet temporär als Overlay ein und schließt nach Auswahl) und `ctrl-p`. Zustand und Breite werden in `window.sidebar_visible|width` gespeichert (DeviceOnly), Einstellungen: `appearance.sidebar_autohide_overlay` (Bool, an), `panes.min_width` (240–600, 320), `panes.sync_scroll` (Bool, aus), `panes.open_in_split_by_default` (Bool, aus).
+  - Dieselbe Notiz in zwei Seiten teilt sich einen `Buffer` (Entity); es gibt nur einen Schreibvorgang.
+
+- [ ] **Step 1: Write failing tests**
+
+```rust
+#[test] fn split_creates_pane_with_same_note_and_focuses_it() { }
+#[test] fn close_last_remaining_pane_is_ignored() { }
+#[test] fn close_returns_sibling_as_new_focus() { }
+#[test] fn resize_clamps_ratio() { assert_eq!(clamp_ratio(0.01), 0.15); assert_eq!(clamp_ratio(0.99), 0.85); }
+#[test] fn narrow_window_collapses_pane_below_min_width_without_closing_it() { }
+#[test] fn neighbors_follow_geometry_for_nested_splits() { }
+#[gpui::test] fn same_note_in_two_panes_shares_one_buffer_and_one_write(cx: &mut TestAppContext) { /* tippen links erscheint rechts, ein Autosave */ }
+#[gpui::test] fn ctrl_b_hides_and_shows_sidebar_and_keeps_width(cx: &mut TestAppContext) { }
+#[gpui::test] fn hidden_sidebar_ctrl_0_shows_overlay_and_closes_after_open(cx: &mut TestAppContext) { }
+#[gpui::test] fn split_and_pane_focus_work_by_keyboard_only(cx: &mut TestAppContext) { /* ctrl-\, ctrl-2, ctrl-w */ }
+```
+
+- [ ] **Step 2: Run** `cargo test workspace::panes app::` Expected: FAIL.
+- [ ] **Step 3: Implement** `PaneTree` rein, `PaneGroup`-View mit 1-px-Trennlinie (4 px Greiffläche, per Tastatur `ctrl-alt-←/→` verschiebbar). Aktive Seite trägt `accent`-Linie oben statt Schatten. Verlauf (`GoBack`) gilt je Seite.
+- [ ] **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: split view and sidebar toggle"`
+
+---
+
+### Task 16: PDF und PowerPoint als eigene Nodes
+
+**Files:**
+- Create: `src/documents/pdf.rs`, `src/documents/pptx.rs`, `src/documents/mod.rs`, `src/views/document.rs`
+- Modify: `src/notes/tree.rs` (`NodeKind::Document(DocKind)`), `src/notes/storage.rs`, `src/views/sidebar.rs`
+- Test: `src/documents/*`, `tests/documents.rs` mit kleinen Beispieldateien in `tests/fixtures/` (`text.pdf`, `scan.pdf`, `encrypted.pdf`, `deck.pptx`, `broken.pdf`)
+
+**Interfaces:**
+- Consumes: `NoteTree` (Task 9), `Workspace`/`PaneTree` (Task 11, 15), Actions (Task 5), Menüs (Task 7).
+- Produces:
+  - `pub enum DocKind { Pdf, Pptx }`; `NodeKind::Document(DocKind)`; Baum zeigt `file-pdf` bzw. `file-ppt`, Datei bleibt original auf der Platte im Tree-Ordner (Git nimmt sie mit; über 50 MB Warnung vor dem Sichern).
+  - `pub fn import_document(tree: &mut NoteTree, parent: EntryId, source: &Path) -> Result<EntryId, ImportError>` (kopiert, nie verschiebt; Namenskollision wie bei Notizen); Import per Menü/Palette `ImportDocument`, Kontextmenü „Dokument einfügen…“ und Drag & Drop aus dem Dateimanager.
+  - `pub struct PdfDoc` mit `open(path: &Path) -> Result<PdfDoc, DocError>` (`DocError::{Encrypted, Corrupt, Unsupported}` jeweils mit deutscher Meldung), `page_count()`, `page_size(i) -> Size<f32>`, `render_page(i, scale: f32) -> RgbaImage`, `page_text(i) -> PageText`.
+  - `pub struct PageText { pub chars: Vec<CharBox /* char, Rect in Seitenkoordinaten */>, pub lines: Vec<Range<usize>> }` mit `fn select(&self, from: Point<f32>, to: Point<f32>) -> Range<usize>` und `fn text_in(&self, r: Range<usize>) -> String` (Zeilenumbrüche an Zeilenenden, Silbentrennung bleibt unverändert).
+  - `pub struct PptxDoc` mit `open(path) -> Result<PptxDoc, DocError>`, `slides() -> Vec<Slide { title: String, paragraphs: Vec<String>, notes: String, images: Vec<ImageRef> }>`, `to_pdf(&self, out: &Path) -> Result<(), ConvertError>` (über `soffice --headless --convert-to pdf`, wenn gefunden; sonst `ConvertError::NotAvailable`).
+  - Ansichtslogik: PDF wird seitenweise gerendert, nur sichtbare Seiten plus eine Seite Vorlauf (lazy, Cache begrenzt auf `documents.page_cache` Seiten, 8–200, 40); PPTX wird über `to_pdf` angezeigt, ist `soffice` nicht da, zeigt die Ansicht die Folien als Text und Bilder mit Hinweis „Für die Originaldarstellung LibreOffice installieren“ und erlaubt trotzdem Kopieren.
+  - `DocumentView` (Seite wie jede andere, auch in Splitview): Seitenleiste mit Miniaturen und Gliederung, `Bild↑↓`, `Pos1/Ende`, `Strg+F` Suche im Dokument mit Trefferzählung, Zoom (`ctrl-+`, `ctrl--`, `ctrl-9` an Breite anpassen), Seitenzahl-Sprung per `ctrl-g`.
+  - Text: eine unsichtbare Textebene liegt über jedem Seitenbild. Ziehen markiert (Hervorhebung `accent` mit Transparenz), Doppelklick Wort, Dreifachklick Zeile, `ctrl-a` alles auf der Seite, `ctrl-shift-a` ganzes Dokument, `ctrl-c` kopiert als reinen Text. Kontextmenü: „Kopieren“, „Seitentext kopieren“, „Gesamten Text kopieren“, „Als Zitat in Notiz einfügen“ (fügt `> Text` plus Quelle `[Name, S. 3]` in die zuletzt aktive Notiz, bei Splitview in die Nachbarseite). Einfügen in Notizen geschieht über die normale Zwischenablage.
+  - Einstellungen: `documents.default_zoom` (Wahl: An Breite/100 %/…), `documents.page_cache`, `documents.invert_in_dark` (Bool, aus), `documents.open_in_split` (Bool, aus), `documents.pptx_converter_path` (Pfad, DeviceOnly).
+  - Dokumente sind schreibgeschützt; nichts verändert die Originaldatei.
+
+- [ ] **Step 1: Write failing tests**
+
+```rust
+#[test] fn pdf_text_extraction_returns_reading_order_with_line_breaks() { /* fixtures/text.pdf */ }
+#[test] fn selection_rectangle_maps_to_char_range_and_text() { }
+#[test] fn copy_text_roundtrips_umlauts_and_ligatures() { assert!(text.contains("Größe") && !text.contains('\u{fb01}')); }
+#[test] fn scan_pdf_without_text_reports_no_text_instead_of_empty_copy() { }
+#[test] fn encrypted_pdf_returns_encrypted_error_with_message() { }
+#[test] fn broken_pdf_returns_corrupt_error_not_panic() { }
+#[test] fn huge_page_count_renders_only_visible_pages() { /* Zähler der render_page-Aufrufe */ }
+#[test] fn pptx_slides_yield_titles_paragraphs_and_notes() { /* fixtures/deck.pptx */ }
+#[test] fn pptx_without_converter_degrades_to_text_view() { }
+#[test] fn import_copies_file_and_never_touches_source() { }
+#[test] fn import_name_collision_gets_numeric_suffix() { }
+#[test] fn document_node_appears_with_pdf_icon_and_survives_external_rename() { }
+#[gpui::test] fn click_on_document_node_opens_rendered_view(cx: &mut TestAppContext) { }
+#[gpui::test] fn ctrl_c_with_selection_writes_selected_text_to_clipboard(cx: &mut TestAppContext) { }
+#[gpui::test] fn quote_into_note_inserts_text_and_source_reference(cx: &mut TestAppContext) { }
+#[gpui::test] fn document_in_split_next_to_note_copy_paste_by_keyboard_only(cx: &mut TestAppContext) { /* ctrl-\, ctrl-c, ctrl-2, ctrl-v */ }
+```
+
+- [ ] **Step 2: Run** `cargo test documents:: --test documents` Expected: FAIL.
+- [ ] **Step 3: Implement.** `pdfium-render` bindet die pdfium-Bibliothek zur Laufzeit; passende Binärdatei je Plattform in `assets/pdfium/` mitliefern oder beim Build laden und in der README dokumentieren. Rendern und Textextraktion laufen im Hintergrund-Executor (`cx.background_executor()`), nie im UI-Thread. Skalierung am Display-Faktor, sonst unscharf. Die Textebene wird aus `CharBox` pro Seite aufgebaut und bei Zoom neu skaliert.
+- [ ] **Step 4: Run** `cargo test documents:: --test documents` Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: pdf and powerpoint document nodes with copyable text"`
+
+---
+
+### Task 17: Feinschliff, Barrierefreiheit, Build-Pakete
 
 **Files:**
 - Modify: `src/ui/*`, `src/views/*`, `README.md`
@@ -604,6 +699,7 @@ Verhalten (jede Zeile ein Test): Pfeil auf/ab überspringt Trenner, Überschrift
 
 ```rust
 fn first_start_to_first_synced_note_by_keyboard_only() { }
+fn pdf_open_select_copy_paste_into_note_by_keyboard_only() { }
 fn lost_in_deep_menu_escape_then_ctrl_k_finds_target() { /* Nutzer öffnet Untermenü, bewegt Maus weg, Menü bleibt; Esc, ctrl-k, Ziel tippen, Enter */ }
 fn every_interactive_element_shows_focus_ring_with_accent() { }
 fn reduce_motion_setting_removes_all_transitions() { }
@@ -619,6 +715,6 @@ fn contrast_of_fg_muted_on_bg_surfaces_meets_4_5() { /* hell und dunkel */ }
 
 ## Selbstprüfung
 
-- **Abdeckung:** Funktionalität (Tasks 9–14), Design (Task 2, Global Constraints), Nutzerführung und Erreichbarkeit von Menüs (Tasks 6–8, 11, 15), detaillierte Einstellungen (Task 3 Registry, Task 12 Dialog), Einstellungen optional im Repo (Task 3 Schichten, Task 4, Task 12, Task 13 nimmt Datei mit). Git-Konzept, Tastatur/Hotkeys, Tabellen mit Formeln aus den Projekt-Notizen sind enthalten.
+- **Abdeckung:** Funktionalität (Tasks 9–14), Design (Task 2, Global Constraints), Nutzerführung und Erreichbarkeit von Menüs (Tasks 6–8, 11, 15), detaillierte Einstellungen (Task 3 Registry, Task 12 Dialog), Einstellungen optional im Repo (Task 3 Schichten, Task 4, Task 12, Task 13 nimmt Datei mit). Git-Konzept, Tastatur/Hotkeys, Tabellen mit Formeln aus den Projekt-Notizen sind enthalten. Splitview und Seitenleisten-Schalter (Task 15) sowie PDF/PowerPoint-Nodes mit kopierbarem Text (Task 16) kamen am 2026-12-05 dazu.
 - **Typkonsistenz:** `SettingsStore`-Schlüssel `menus.*` aus Task 3 sind dieselben, die `MenuOptions` in Task 7 lesen; `EditorEvent::Changed` (Task 10) speist den Sync (Task 13); `open_settings_at` (Task 12) wird von Palette (Task 8) und Hotkey-Übersicht (Task 11) benutzt.
 - **Bekannte Unsicherheit:** Das Gerüst wurde noch nie kompiliert und die GPUI-API ändert sich; Task 1 pinnt deshalb einen Commit und löst Kompilierfehler zuerst. Der GPUI-Texteditor (Task 10) ist der größte Einzelaufwand und braucht das Beispiel `input.rs` des gepinnten Commits als Vorlage.
