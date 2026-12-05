@@ -86,7 +86,7 @@ src/git/sync.rs                  SyncPlan (rein) + git-CLI-Ausführung
 docs/design/                     Design-System-Kopie (nur lesen)
 ```
 
-Reihenfolge: Phase A (Task 1–4) Fundament, Phase B (Task 5–8) Tastatur, Menüs, Palette, Phase C (Task 9–12) Inhalt und Einstellungen, Phase D (Task 13–17) Git, Tabellen, Splitview, Dokumente (PDF/PowerPoint), Feinschliff. Task 15 und 16 hängen von Task 11 und 9 ab und laufen vor Task 17. Nachträge nach Feedback (2026-12-05): Task 18 (Papierkorb-Fix, Ordner-Symbol, Git-Statusfarbe) läuft direkt nach Task 10; Task 19 (Titelleiste) und Task 20 (Bewegung) laufen direkt nach Task 11; Task 21 (Versionen, Verlauf, Diff, Commit-Nachrichten) läuft direkt nach Task 13; Task 22 (Zusammenführen) ist ausdrücklich später und wird nicht umgesetzt. Jeder Task endet mit lauffähigem, getestetem Stand.
+Reihenfolge: Phase A (Task 1–4) Fundament, Phase B (Task 5–8) Tastatur, Menüs, Palette, Phase C (Task 9–12) Inhalt und Einstellungen, Phase D (Task 13–17) Git, Tabellen, Splitview, Dokumente (PDF/PowerPoint), Feinschliff. Task 15 und 16 hängen von Task 11 und 9 ab und laufen vor Task 17. Nachträge nach Feedback (2026-12-05): Task 18 (Papierkorb-Fix, Ordner-Symbol, Git-Statusfarbe) läuft direkt nach Task 10; Task 19 (Titelleiste) und Task 20 (Bewegung) laufen direkt nach Task 11; Task 21 (Versionen, Verlauf, Diff, Commit-Nachrichten) läuft direkt nach Task 13; Task 22 (Zusammenführen) ist ausdrücklich später und wird nicht umgesetzt. Weitere Nachträge nach Feedback (2026-12-05, später am Tag): Task 23 (Editor-Reife) und Task 24 (Slash-Befehle, Einfügen-Menü, Icons im Text) laufen direkt nach Task 11 und haben Vorrang vor Task 19; danach Task 25 (Tabs und Navigation) und Task 26 (Drag & Drop, vollständige Phosphor-Icon-Auswahl); erst dann Task 19, 20, 12, 13, 21, 14–17. Jeder Task endet mit lauffähigem, getestetem Stand.
 
 ---
 
@@ -791,6 +791,96 @@ fn contrast_of_fg_muted_on_bg_surfaces_meets_4_5() { /* hell und dunkel */ }
 ### Task 22: Merge von Branches (später)
 
 Ausdrücklich später und nicht Teil dieser Umsetzung. Gedacht: Branches zusammenführen mit verständlicher Konfliktlösung pro Datei auf Basis von Task 21 (Diff-Ansicht, „Beide behalten“ als Standard). Wird vor Beginn in einem eigenen Plan ausgearbeitet.
+
+---
+
+### Task 23: Editor-Reife (moderner Texteditor)
+
+Anlass: Vinc: „Editor ist noch nicht ausgereift: kein blinkender Cursor, Textfunktionen unvollständig oder kaputt, generell Funktionen eines modernen Editors.“ Zuerst eine ehrliche Bestandsaufnahme, dann Lücken schließen.
+
+**Files:**
+- Modify: `src/editor/view.rs`, `src/editor/buffer.rs`, `src/editor/markdown.rs`, `src/action_table.rs`
+- Create: `src/editor/find.rs` (Suchen/Ersetzen, rein), `src/views/find_bar.rs`
+- Test: Module, `src/editor/view.rs` (`#[gpui::test]`)
+
+**Interfaces:**
+- Consumes: Task 10 (Buffer/Document/EditorView), Task 5 (Registry).
+- Produces:
+  - Cursor: blinkt (530 ms an/aus, startet bei jeder Eingabe/Bewegung als „an“, steht still während Auswahl und bei „Bewegung reduzieren“, Einstellung `editor.cursor_blink` an/aus, `editor.cursor_style` Strich/Block/Unterstrich), echter Eingabe-Caret auch im leeren Dokument, Fokus-Verlust blendet ihn aus, Auswahlfarbe aus `selection`.
+  - Maus: Klick setzt Cursor, Ziehen markiert (auch über Zeilen, mit automatischem Scrollen am Rand), Doppelklick Wort, Dreifachklick Zeile, Shift+Klick erweitert, Ziehen markierten Texts verschiebt ihn (Alt: kopiert), Mausrad und Trackpad scrollen weich, Scrollleiste sichtbar beim Scrollen.
+  - Text: Einfügen als Klartext und „Einfügen ohne Formatierung“, URL über Auswahl einfügen macht einen Markdown-Link, Zeile verschieben (`alt-up/down`), Zeile duplizieren (`ctrl-shift-d`), Zeile löschen (`ctrl-shift-k`), Zeile einrücken/ausrücken, Kommentarfrei: Auswahl mit `*`, `_`, `` ` ``, `[`, `(`, `"` umschließen, automatisches Schließen von Klammern und Anführungszeichen mit Überschreiben, Markdown-Kürzel `ctrl-b/i/k` (Fett, Kursiv, Link), `Tab` in Listen rückt ein, Checkbox `- [ ]` per Klick und `ctrl-enter` umschalten, Listenfortsetzung (Task 10) bleibt, Überschrift-Ebene per `ctrl-1..6` nur im Editor-Kontext wenn kein Tab-Wechsel kollidiert (Konflikte meldet die Keymap), Wortzahl und Zeichenzahl live, weiche Umbrüche an/aus (`editor.wrap` wirkt jetzt).
+  - Suchen: `FindBar` (`ctrl-f` Suchen, `ctrl-h` Ersetzen, `F3`/`shift-F3` weiter/zurück, `Esc` schließt und gibt den Fokus zurück); Optionen Groß-/Kleinschreibung, Ganzes Wort, Regex; Treffer sind hervorgehoben, Trefferzähler „3 von 12“, „Alle ersetzen“ ist ein einzelner Undo-Schritt; Treffer in langen Notizen blockieren die Oberfläche nicht.
+  - Zwischenablage: Kopieren ohne Auswahl kopiert die Zeile, Ausschneiden ohne Auswahl schneidet die Zeile.
+  - Alle neuen Befehle sind Actions in der Registry (Palette, Hotkey-Übersicht, Rebinding), Menüeinträge im Kontextmenü des Editors (Ausschneiden, Kopieren, Einfügen, Alles auswählen, Formatieren, Suchen).
+
+- [ ] **Step 1: Bestandsaufnahme.** `docs/editor-audit.md` anlegen: Liste aller Funktionen eines modernen Editors (Cursor, Auswahl, Bewegung, Mausverhalten, Undo, Clipboard, IME, Scrollen, Suchen, Listen, Rechtschreibung nicht Teil) mit Ist-Zustand „geht / geht nicht / halb“ und je einem Test, der den Ist-Zustand belegt (rot, wenn kaputt).
+- [ ] **Step 2: Failing Tests** pro Lücke, u. a. `cursor_blinks_and_resets_on_input`, `reduced_motion_keeps_cursor_solid`, `drag_selects_across_lines`, `double_click_selects_word_triple_click_line`, `copy_without_selection_copies_line`, `move_line_up_down_keeps_cursor`, `typing_open_bracket_wraps_selection`, `auto_close_overtypes`, `paste_url_over_selection_makes_link`, `checkbox_toggle`, `find_highlights_all_and_counts`, `replace_all_is_one_undo_step`, `regex_find_invalid_pattern_shows_message_not_panic`, `wrap_setting_changes_layout`.
+- [ ] **Step 3: Run** Expected: FAIL. **Step 4: Implement.** **Step 5: Run** Expected: PASS.
+- [ ] **Step 6: Commit** `git commit -m "feat: mature editor (cursor blink, mouse, text ops, find/replace)"`
+
+---
+
+### Task 24: Slash-Befehle, Einfügen-Menü und Icons im Text
+
+**Files:**
+- Create: `src/editor/slash.rs` (rein: Befehlsliste, Filter), `src/editor/blocks.rs` (Block-Einfüge-Logik), `src/views/slash_menu.rs`
+- Modify: `src/editor/view.rs`, `src/editor/markdown.rs`, `src/ui/context_menu.rs`, `src/action_table.rs`
+- Test: Module, `src/editor/view.rs`
+
+**Interfaces:**
+- Consumes: Task 10, 23, 8 (Palette/Kontextmenü), Task 2 (Icons).
+- Produces:
+  - `SlashCommand { id, label, aliases, icon, insert: Block }` aus einer Registry (`SLASH_COMMANDS`): Text, Überschrift 1–3, Aufzählung, Nummerierung, Aufgabenliste, Zitat, Code-Block, Trennlinie, Tabelle (ruft Task 14 auf; bis dahin legt eine Markdown-Tabelle an), Bild/Datei einfügen, Dokument verlinken (PDF/PPT, Task 16), Seite verlinken, Icon, Emoji, Datum/Uhrzeit. Neue Befehle anderer Tasks registrieren sich über dieselbe Registry.
+  - `/` am Zeilenanfang oder nach Leerzeichen öffnet ein Menü am Cursor (Overlay aus Task 6) mit Filter beim Weitertippen (Fuzzy, Umlaute), Pfeile/Enter/Tab bestätigen, `Esc` oder Leerzeichen-Wüste schließt, Backspace über den `/` schließt; Auswahl ersetzt den getippten Befehl; ein Undo-Schritt macht den Einfügevorgang rückgängig.
+  - Rechtsklick im Editor: Untermenü „Einfügen“ mit denselben Einträgen (und dieselben Actions in Palette und Menüleiste), außerdem „Icon einfügen…“.
+  - Icons im Text: Syntax `:ph-<name>:` (z. B. `:ph-star:`), die Markdown-Datei bleibt lesbarer Text; im Editor werden sie als Phosphor-Icon in Textgröße gerendert, der Cursor überspringt sie als ein Zeichen, Kopieren liefert den Text `:ph-star:`; unbekannte Namen bleiben Text. `InsertIcon` öffnet die Icon-Auswahl (Task 26, bis dahin 17-Icons-Picker) und fügt die Syntax ein; Emoji bleiben normaler Text.
+
+- [ ] **Step 1: Failing Tests.** `slash_menu_opens_at_line_start_not_inside_word`; `slash_filter_handles_umlauts_and_aliases`; `slash_enter_inserts_block_replacing_typed_text`; `slash_insert_is_single_undo`; `context_menu_insert_submenu_has_same_entries`; `icon_syntax_renders_as_icon_and_cursor_skips_it`; `copy_icon_yields_syntax_text`; `unknown_icon_name_stays_text`; `slash_menu_fully_keyboard_operable`.
+- [ ] **Step 2: Run** Expected: FAIL. **Step 3: Implement.** **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: slash commands, insert menu, inline icons"`
+
+---
+
+### Task 25: Tabs und verbreitete Navigation
+
+Anlass: Vinc: „Schau auf andere Desktop-Apps wie VS Code und füge verbreitete Navigationsfunktionen hinzu.“
+
+**Files:**
+- Create: `src/views/tabs.rs`, `src/views/search.rs`, `src/views/outline.rs`, `src/notes/search.rs` (rein)
+- Modify: `src/app.rs` (Workspace), `src/action_table.rs`, `src/views/titlebar` (falls vorhanden), Menüs
+- Test: Module, `src/app.rs`
+
+**Interfaces:**
+- Consumes: Task 11 (Workspace, NavHistory, QuickOpen), Task 9, 10, 23.
+- Produces:
+  - Tabs: `TabBar` über dem Editor; Notizen und Dokumente öffnen als Tab; Einfachklick im Baum öffnet als Vorschau-Tab (kursiv, wird ersetzt), Doppelklick oder Bearbeiten macht ihn fest; Schließen `ctrl-w`, Wiederöffnen `ctrl-shift-t`, `ctrl-tab`/`ctrl-shift-tab` wechselt in zuletzt-benutzt-Reihenfolge mit Liste, `ctrl-1..9` springt zu Tab n, `alt-1..9`-Kollisionen meldet die Keymap, Tabs anheften, per Drag & Drop umsortieren, Kontextmenü (Schließen, Andere schließen, Rechte schließen, Anheften, Pfad kopieren, Im Baum zeigen), Punkt für Ungespeichertes plus Wort im Tooltip, Scrollen bei vielen Tabs mit Liste „Alle Tabs“, Tabs und Reihenfolge werden pro Fenster gespeichert und beim Start wiederhergestellt.
+  - Suchen: Globale Suche `ctrl-shift-f` über alle Notizen (Volltext, Groß-/Kleinschreibung, Ganzes Wort, Regex, Ordner einschränken), Trefferliste mit Kontextzeilen, Öffnen springt zur Stelle, im Hintergrund, abbrechbar; Gehe zu Zeile `ctrl-g`; Gehe zu Überschrift `ctrl-shift-o` (Befehlspalette mit `@`, gespeist aus `OutlineItem`).
+  - `OutlineView`: Gliederung der Notiz als Seitenleisten-Abschnitt (ein-/ausblendbar), Klick und Tastatur springen, aktuelle Überschrift markiert.
+  - Weitere gängige Funktionen: Zuletzt geöffnet (Menü Datei, Palette), Seite im Baum anzeigen (`ctrl-shift-e`), Zen-/Fokusmodus (`F11` Vollbild, `ctrl-k z` blendet alles außer Text aus), Zoom Oberfläche und Editor (`ctrl-=`, `ctrl--`, `ctrl-0`, getrennt einstellbar), Link folgen `ctrl-klick`, Rückwärts-Links einer Notiz („Verweise auf diese Seite“), Pfad/Breadcrumb kopieren, „Alle speichern“.
+  - Alles ist Action, hat ein Menü, ein Kürzel und einen Palette-Eintrag; Tastaturtest `every_navigation_feature_reachable_by_keyboard`.
+
+- [ ] **Step 1: Failing Tests** u. a. `single_click_opens_preview_tab_double_click_pins`; `ctrl_tab_cycles_in_mru_order`; `closed_tab_reopens_with_cursor`; `tabs_restore_after_restart`; `dirty_tab_close_never_loses_text`; `global_search_finds_regex_case_whole_word`; `global_search_cancels`; `outline_follows_headings_and_jumps`; `backlinks_listed`; `every_navigation_feature_reachable_by_keyboard`.
+- [ ] **Step 2: Run** Expected: FAIL. **Step 3: Implement.** **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: tabs, global search, outline, navigation features"`
+
+---
+
+### Task 26: Drag & Drop im Baum und vollständige Icon-Auswahl
+
+**Files:**
+- Create: `src/views/icon_picker.rs`, `assets/icons/phosphor/` (alle Phosphor-Icons Gewicht „regular“ als eingebettete Sammlung, Index `assets/icons/phosphor/index.json` mit Namen, Kategorien, Suchbegriffen), `tools/fetch-phosphor.sh` (reproduzierbarer Abruf aus dem offiziellen Paket `@phosphor-icons/core`, Version gepinnt, MIT-Lizenztext liegt bei)
+- Modify: `src/views/sidebar.rs`, `src/notes/tree.rs`, `src/icons.rs`, `src/assets.rs`
+- Test: Module, `src/views/sidebar.rs`
+
+**Interfaces:**
+- Consumes: Task 9 (NoteTree::move_to, Sidebar), Task 2 (Icons), Task 8 (Overlay), Task 24 (`InsertIcon`).
+- Produces:
+  - Drag & Drop: Notizen und Ordner per Maus im Baum ziehen; Ziel-Ordner wird hervorgehoben, Einfügelinie zeigt die Position, Ordner klappt nach 600 ms Verweilen auf, Drop auf Leerraum verschiebt in die Wurzel, `Esc` bricht ab; Ziehen in eigenen Unterordner ist gesperrt mit Hinweis; Mehrfachauswahl (`shift`/`ctrl`-Klick) wird gemeinsam verschoben; Verschieben nutzt `NoteTree::move_to` (keine Überschreibungen, nummerierte Namen), ist ein Undo-Schritt (`ctrl-z` im Baum) und aktualisiert offene Tabs/Buffer (`PathsMoved`). Tastatur-Äquivalent: „Ausschneiden/Einfügen“ im Baum (`ctrl-x`, `ctrl-v`) und „Verschieben nach…“ (Task 9). Drop von Dateien aus dem Dateimanager importiert `.md`, `.pdf`, `.pptx` in den Zielordner (kopiert, Original bleibt).
+  - `IconPicker` (Overlay mit Suchfeld oben, Kategorien links, virtualisiertes Raster der Icons, Vorschau-Name unten, „Zuletzt verwendet“, Tab „Emoji“, „Kein Icon“, Farbe folgt Textfarbe): findet alle Phosphor-Icons (rund 1500) über Namen und Suchbegriffe (Deutsch und Englisch, Umlaute), Pfeiltasten/Enter/`Esc`, Rasterladen ohne Ruckeln; wird von Baum (Icon ändern), Eigenschaften und Editor (`InsertIcon`) benutzt.
+
+- [ ] **Step 1: Failing Tests.** `drag_note_onto_folder_moves_it`; `drag_folder_into_own_child_is_refused`; `drop_on_name_collision_gets_numbered_name`; `drag_escape_cancels_without_change`; `hover_expands_folder_after_delay`; `multi_select_drag_moves_all`; `move_is_undoable`; `open_tab_follows_moved_note`; `file_drop_imports_md_pdf_pptx_copying`; `picker_search_finds_icon_by_german_and_english_term`; `picker_lists_all_icons_of_the_index`; `picker_keyboard_only`; `picker_virtualized_renders_visible_rows_only`; `every_icon_file_in_index_exists_and_is_valid_svg`.
+- [ ] **Step 2: Run** Expected: FAIL. **Step 3: Implement.** **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: tree drag and drop, full phosphor icon picker"`
 
 ---
 
