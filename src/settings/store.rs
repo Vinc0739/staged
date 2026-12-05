@@ -30,7 +30,7 @@ pub enum RepoSyncMode {
 }
 
 /// Hinweis an die Nutzerin, nie ein Absturzgrund.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SettingsNotice {
     InvalidFile {
         path: PathBuf,
@@ -94,6 +94,8 @@ pub struct SettingsStore {
     user: Layer,
     repo: Layer,
     pending: Vec<SettingsNotice>,
+    /// Beim letzten Lesen gemeldete Hinweise, damit gleiche nicht erneut erscheinen.
+    reported: std::collections::HashSet<SettingsNotice>,
     changes: Vec<String>,
 }
 
@@ -115,6 +117,7 @@ impl SettingsStore {
             user: Layer::new(),
             repo: Layer::new(),
             pending: Vec::new(),
+            reported: Default::default(),
             changes: Vec::new(),
         };
         let notices = store.reload_layers();
@@ -154,14 +157,14 @@ impl SettingsStore {
 
     fn reload_layers(&mut self) -> Vec<SettingsNotice> {
         let mut notices = Vec::new();
-        let user = read_layer(&self.user_path, false);
+        let user = read_layer(&self.user_path, false, &self.user);
         if user.ok {
             self.user = user.values;
         }
         notices.extend(user.notices);
         if self.repo_active() {
             if let Some(path) = self.repo_path.clone() {
-                let repo = read_layer(&path, true);
+                let repo = read_layer(&path, true, &self.repo);
                 if repo.ok {
                     self.repo = repo.values;
                 }
@@ -170,7 +173,13 @@ impl SettingsStore {
         } else {
             self.repo.clear();
         }
-        notices
+        let fresh = notices
+            .iter()
+            .filter(|n| !self.reported.contains(*n))
+            .cloned()
+            .collect();
+        self.reported = notices.into_iter().collect();
+        fresh
     }
 
     fn repo_active(&self) -> bool {
@@ -181,7 +190,14 @@ impl SettingsStore {
         find(key).unwrap_or_else(|| panic!("unbekannter Einstellungsschlüssel: {key}"))
     }
 
-    /// Wirksamer Wert. Panikt bei unbekanntem Schlüssel (Programmierfehler).
+    /// Wirksamer Wert oder `None` bei unbekanntem Schlüssel. Für dynamische
+    /// Schlüssel (z. B. `keymap.<action>`, Such-UI) statt `get`.
+    pub fn try_get(&self, key: &str) -> Option<&Value> {
+        find(key).map(|_| self.get(key))
+    }
+
+    /// Wirksamer Wert. Panikt bei unbekanntem Schlüssel (Programmierfehler);
+    /// für dynamische Schlüssel `try_get` verwenden.
     pub fn get(&self, key: &str) -> &Value {
         let def = Self::def(key);
         if def.scope == Scope::Syncable && self.repo_active() {
@@ -329,7 +345,7 @@ fn line_of(text: &str, offset: usize) -> usize {
 
 /// Liest eine Einstellungsdatei. Fehlt sie, ist sie leer (ok). Ist sie kaputt,
 /// ist `ok` falsch und der Aufrufer behält seine letzten Werte.
-fn read_layer(path: &Path, repo: bool) -> Parsed {
+fn read_layer(path: &Path, repo: bool, previous: &Layer) -> Parsed {
     let mut out = Parsed {
         values: Layer::new(),
         notices: Vec::new(),
@@ -379,11 +395,17 @@ fn read_layer(path: &Path, repo: bool) -> Parsed {
                 }
                 out.values.insert(key, v);
             }
-            Err(e) => out.notices.push(SettingsNotice::InvalidFile {
-                path: path.to_path_buf(),
-                line: None,
-                message: e.to_string(),
-            }),
+            Err(e) => {
+                // Letzten gültigen Wert behalten.
+                if let Some(prev) = previous.get(&key) {
+                    out.values.insert(key, prev.clone());
+                }
+                out.notices.push(SettingsNotice::InvalidFile {
+                    path: path.to_path_buf(),
+                    line: None,
+                    message: e.to_string(),
+                });
+            }
         }
     }
     if !unknown.is_empty() {
@@ -425,23 +447,21 @@ struct DocTable<'a> {
 impl DocTable<'_> {
     fn insert(&mut self, key: &str, item: toml_edit::Item) {
         let (table, name) = key.split_once('.').unwrap_or(("", key));
-        let target: &mut toml_edit::Table = if table.is_empty() {
-            self.doc.as_table_mut()
-        } else {
-            let entry = self
-                .doc
-                .as_table_mut()
-                .entry(table)
-                .or_insert_with(toml_edit::table);
-            match entry.as_table_like_mut() {
-                Some(_) => entry.as_table_mut().expect("Tabelle"),
-                None => {
-                    *entry = toml_edit::table();
-                    entry.as_table_mut().expect("Tabelle")
-                }
-            }
-        };
-        target.insert(name, item);
+        if table.is_empty() {
+            self.doc.as_table_mut().insert(name, item);
+            return;
+        }
+        let entry = self
+            .doc
+            .as_table_mut()
+            .entry(table)
+            .or_insert_with(toml_edit::table);
+        if entry.as_table_like().is_none() {
+            *entry = toml_edit::table();
+        }
+        if let Some(target) = entry.as_table_like_mut() {
+            target.insert(name, item);
+        }
     }
 
     fn remove(&mut self, key: &str) {
@@ -745,5 +765,70 @@ mod tests {
         assert!(fs::read_to_string(d.path().join("u/settings.toml"))
             .unwrap()
             .contains("dark"));
+    }
+
+    #[test]
+    fn inline_table_sections_do_not_panic_on_set_and_reset() {
+        let d = tempfile::tempdir().unwrap();
+        let u = write(
+            d.path(),
+            "settings.toml",
+            "appearance = { font_size = 14 }\n",
+        );
+        let (mut s, _) = SettingsStore::load(u.clone(), None);
+        assert_eq!(s.get_i64("appearance.font_size"), 14);
+        s.set("appearance.theme", "dark".into()).unwrap();
+        s.set("appearance.font_size", 16.into()).unwrap();
+        let (s2, _) = SettingsStore::load(u.clone(), None);
+        assert_eq!(s2.get_str("appearance.theme"), "dark");
+        assert_eq!(s2.get_i64("appearance.font_size"), 16);
+        s.reset("appearance.theme");
+        s.reset("appearance.font_size");
+        let (s3, n) = SettingsStore::load(u, None);
+        assert!(n.is_empty());
+        assert_eq!(s3.get_str("appearance.theme"), "system");
+        assert_eq!(s3.get_i64("appearance.font_size"), 15);
+    }
+
+    #[test]
+    fn try_get_is_none_for_unknown_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let (s, _) = SettingsStore::load(d.path().join("settings.toml"), None);
+        assert!(s.try_get("keymap.Nope").is_none());
+        assert!(s.try_get("editor.wrap").is_some());
+    }
+
+    #[test]
+    fn reload_keeps_last_valid_value_when_a_value_turns_invalid() {
+        let d = tempfile::tempdir().unwrap();
+        let u = write(
+            d.path(),
+            "settings.toml",
+            "[appearance]\ntheme = \"dark\"\n",
+        );
+        let (mut s, _) = SettingsStore::load(u.clone(), None);
+        fs::write(&u, "[appearance]\ntheme = \"pink\"\n").unwrap();
+        let n = s.reload();
+        assert!(matches!(n.as_slice(), [SettingsNotice::InvalidFile { .. }]));
+        assert_eq!(s.get_str("appearance.theme"), "dark");
+    }
+
+    #[test]
+    fn identical_notices_are_not_re_emitted_on_reload() {
+        let d = tempfile::tempdir().unwrap();
+        let u = write(
+            d.path(),
+            "settings.toml",
+            "future.key = 1\n[appearance]\nfont_size = 99\n",
+        );
+        let (mut s, n) = SettingsStore::load(u.clone(), None);
+        assert_eq!(n.len(), 2);
+        assert!(s.reload().is_empty());
+        assert!(s.reload().is_empty());
+        // Behoben und erneut kaputt: wieder melden.
+        fs::write(&u, "").unwrap();
+        assert!(s.reload().is_empty());
+        fs::write(&u, "future.key = 1\n").unwrap();
+        assert_eq!(s.reload().len(), 1);
     }
 }
