@@ -1,12 +1,6 @@
-use gpui::{
-    div, prelude::*, px, rgb, size, App, Bounds, Context, Window, WindowBounds, WindowOptions,
-};
-
-/// Farben aus dem Design System (dunkel, neutral grau, keine Rundungen).
-const BG_CANVAS: u32 = 0x121212;
-const BG_SIDEBAR: u32 = 0x181818;
-const FG_DEFAULT: u32 = 0xe6e6e6;
-const BORDER: u32 = 0x333333;
+use crate::icons::icon;
+use crate::theme::{register_fonts, set_theme, Theme, ThemeExt, ThemeMode};
+use gpui::{div, prelude::*, px, size, App, Bounds, Context, Window, WindowBounds, WindowOptions};
 
 /// Root-View: Seitenleiste plus Seite.
 pub struct Staged {
@@ -26,22 +20,24 @@ impl Staged {
 }
 
 impl Render for Staged {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
         div()
             .flex()
             .size_full()
-            .bg(rgb(BG_CANVAS))
-            .text_color(rgb(FG_DEFAULT))
+            .bg(theme.bg_canvas)
+            .text_color(theme.fg_default)
             .font_family("Geist Mono")
             .when(self.sidebar_visible(), |d| {
                 d.child(
                     div()
                         .w(px(272.))
                         .h_full()
-                        .bg(rgb(BG_SIDEBAR))
+                        .bg(theme.bg_sidebar)
                         .border_r_1()
-                        .border_color(rgb(BORDER))
+                        .border_color(theme.border_default)
                         .p_3()
+                        .child(icon("git-branch").color(theme.fg_muted))
                         .child("Notizen"),
                 )
             })
@@ -50,6 +46,14 @@ impl Render for Staged {
 }
 
 pub fn open_main_window(cx: &mut App) {
+    if let Err(err) = register_fonts(cx) {
+        eprintln!("Schriften konnten nicht geladen werden: {err}");
+    }
+    let system_dark = matches!(
+        cx.window_appearance(),
+        gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+    );
+    set_theme(Theme::from_mode(ThemeMode::System, system_dark), cx);
     let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
     cx.open_window(
         WindowOptions {
@@ -72,6 +76,7 @@ mod tests {
 
     #[gpui::test]
     fn root_view_renders_sidebar_and_page(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::theme::ActiveTheme(Theme::dark())));
         let window = cx.add_window(|_, cx| Staged::new(cx));
         window
             .update(cx, |staged, _, _| assert!(staged.sidebar_visible()))

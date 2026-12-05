@@ -5178,8 +5178,10 @@ dependencies = [
  "ropey",
  "rust-embed",
  "serde",
+ "serde_json",
  "toml 0.8.23",
  "toml_edit 0.22.27",
+ "ttf-parser",
  "ureq",
  "zip",
 ]

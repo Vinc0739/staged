@@ -1,0 +1,491 @@
+// Teile des Moduls (Schriften-Auflösung, TypeScale, Icon-Größen) nutzen erst spätere Tasks.
+#![allow(dead_code)]
+
+use crate::assets::Assets;
+use gpui::{point, px, rgb, App, BoxShadow, FontWeight, Global, Hsla, Pixels, Rgba, SharedString};
+
+/// Farbmodus der Einstellungen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Ein Feld pro Farb-Token aus `docs/design/tokens.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Theme {
+    pub bg_canvas: Hsla,
+    pub bg_sidebar: Hsla,
+    pub bg_overlay: Hsla,
+    pub bg_hover: Hsla,
+    pub bg_active: Hsla,
+    pub fg_default: Hsla,
+    pub fg_muted: Hsla,
+    pub fg_disabled: Hsla,
+    pub border_default: Hsla,
+    pub border_strong: Hsla,
+    pub accent: Hsla,
+    pub accent_subtle: Hsla,
+    pub on_accent: Hsla,
+    pub selection: Hsla,
+    pub git_modified: Hsla,
+    pub git_added: Hsla,
+    pub git_deleted: Hsla,
+    pub danger: Hsla,
+    /// Farbe von `shadow-popover` (Versatz und Unschärfe sind fest).
+    pub shadow_popover: Hsla,
+}
+
+fn c(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+
+fn rgba_f(r: u8, g: u8, b: u8, a: f32) -> Hsla {
+    Rgba {
+        r: r as f32 / 255.,
+        g: g as f32 / 255.,
+        b: b as f32 / 255.,
+        a,
+    }
+    .into()
+}
+
+impl Theme {
+    pub fn light() -> Theme {
+        Theme {
+            bg_canvas: c(0xffffff),
+            bg_sidebar: c(0xf6f8fa),
+            bg_overlay: c(0xffffff),
+            bg_hover: c(0xeaeef2),
+            bg_active: c(0xdde4eb),
+            fg_default: c(0x1f2328),
+            fg_muted: c(0x59636e),
+            fg_disabled: c(0x8c959f),
+            border_default: c(0xd1d9e0),
+            border_strong: c(0x818b98),
+            accent: c(0x0969da),
+            accent_subtle: c(0xddf4ff),
+            on_accent: c(0xffffff),
+            selection: c(0xb6e3ff),
+            git_modified: c(0x9a6700),
+            git_added: c(0x1a7f37),
+            git_deleted: c(0xcf222e),
+            danger: c(0xcf222e),
+            shadow_popover: rgba_f(31, 35, 40, 0.12),
+        }
+    }
+
+    /// Dunkel: neutral grau für Canvas, Sidebar, Text und Rand (Global
+    /// Constraints), übrige Werte aus `tokens.json`.
+    pub fn dark() -> Theme {
+        Theme {
+            bg_canvas: c(0x121212),
+            bg_sidebar: c(0x181818),
+            bg_overlay: c(0x1c2330),
+            bg_hover: c(0x262c36),
+            bg_active: c(0x2d3541),
+            fg_default: c(0xe6e6e6),
+            fg_muted: c(0x9198a1),
+            fg_disabled: c(0x6e7681),
+            border_default: c(0x333333),
+            border_strong: c(0x7d8590),
+            accent: c(0x4493f8),
+            accent_subtle: c(0x121d2f),
+            on_accent: c(0x0d1117),
+            selection: c(0x1f3a5f),
+            git_modified: c(0xd29922),
+            git_added: c(0x3fb950),
+            git_deleted: c(0xf85149),
+            danger: c(0xf85149),
+            shadow_popover: rgba_f(1, 4, 9, 0.6),
+        }
+    }
+
+    pub fn from_mode(mode: ThemeMode, system_dark: bool) -> Theme {
+        match mode {
+            ThemeMode::Light => Theme::light(),
+            ThemeMode::Dark => Theme::dark(),
+            ThemeMode::System if system_dark => Theme::dark(),
+            ThemeMode::System => Theme::light(),
+        }
+    }
+
+    /// Schatten für Menüs, Picker und Dialoge (`shadow-popover`), die einzige
+    /// erlaubte Schattenform.
+    pub fn popover_shadow(&self) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: self.shadow_popover,
+            offset: point(px(0.), px(8.)),
+            blur_radius: px(24.),
+            spread_radius: px(0.),
+            inset: false,
+        }]
+    }
+
+    /// Alle Farb-Tokens unter ihrem Namen aus `tokens.json`.
+    pub fn named_colors(&self) -> Vec<(&'static str, Hsla)> {
+        vec![
+            ("bg-canvas", self.bg_canvas),
+            ("bg-sidebar", self.bg_sidebar),
+            ("bg-overlay", self.bg_overlay),
+            ("bg-hover", self.bg_hover),
+            ("bg-active", self.bg_active),
+            ("fg-default", self.fg_default),
+            ("fg-muted", self.fg_muted),
+            ("fg-disabled", self.fg_disabled),
+            ("border-default", self.border_default),
+            ("border-strong", self.border_strong),
+            ("accent", self.accent),
+            ("accent-subtle", self.accent_subtle),
+            ("on-accent", self.on_accent),
+            ("selection", self.selection),
+            ("git-modified", self.git_modified),
+            ("git-added", self.git_added),
+            ("git-deleted", self.git_deleted),
+            ("danger", self.danger),
+        ]
+    }
+}
+
+/// Aktives Theme als Global.
+pub struct ActiveTheme(pub Theme);
+
+impl Global for ActiveTheme {}
+
+pub trait ThemeExt {
+    fn theme(&self) -> &Theme;
+}
+
+impl ThemeExt for App {
+    fn theme(&self) -> &Theme {
+        &self.global::<ActiveTheme>().0
+    }
+}
+
+/// Setzt das aktive Theme und löst ein Neuzeichnen aus.
+pub fn set_theme(theme: Theme, cx: &mut App) {
+    cx.set_global(ActiveTheme(theme));
+    cx.refresh_windows();
+}
+
+// ---------------------------------------------------------------- Schriften
+
+/// Rolle einer Schriftfamilie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontRole {
+    Ui,
+    Editor,
+    Display,
+    Mono,
+}
+
+/// Eine gewählte, aber nicht installierte Schrift.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingFont {
+    pub role: FontRole,
+    pub requested: SharedString,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontFamilies {
+    pub ui: SharedString,
+    pub editor: SharedString,
+    pub display: SharedString,
+    pub mono: SharedString,
+}
+
+pub const GEIST_MONO: &str = "Geist Mono";
+pub const GEIST_PIXEL: &str = "Geist Pixel";
+pub const JETBRAINS_MONO: &str = "JetBrains Mono";
+/// Letzte Stufe jedes Stapels: Systemschrift.
+pub const SYSTEM_MONO: &str = "monospace";
+
+impl Default for FontFamilies {
+    fn default() -> Self {
+        FontFamilies {
+            ui: GEIST_MONO.into(),
+            editor: GEIST_MONO.into(),
+            display: GEIST_PIXEL.into(),
+            mono: GEIST_MONO.into(),
+        }
+    }
+}
+
+impl FontFamilies {
+    pub fn get(&self, role: FontRole) -> &SharedString {
+        match role {
+            FontRole::Ui => &self.ui,
+            FontRole::Editor => &self.editor,
+            FontRole::Display => &self.display,
+            FontRole::Mono => &self.mono,
+        }
+    }
+
+    fn get_mut(&mut self, role: FontRole) -> &mut SharedString {
+        match role {
+            FontRole::Ui => &mut self.ui,
+            FontRole::Editor => &mut self.editor,
+            FontRole::Display => &mut self.display,
+            FontRole::Mono => &mut self.mono,
+        }
+    }
+
+    /// Ersetzt nicht installierte Schriften durch den Standardstapel (Standard
+    /// der Rolle, JetBrains Mono, Systemschrift) und meldet jede Ersetzung.
+    pub fn resolve(&self, installed: &dyn Fn(&str) -> bool) -> (FontFamilies, Vec<MissingFont>) {
+        let defaults = FontFamilies::default();
+        let mut out = self.clone();
+        let mut missing = Vec::new();
+        for role in [
+            FontRole::Ui,
+            FontRole::Editor,
+            FontRole::Display,
+            FontRole::Mono,
+        ] {
+            let requested = self.get(role).clone();
+            if installed(&requested) {
+                continue;
+            }
+            let default = defaults.get(role).clone();
+            let replacement = [default.as_ref(), GEIST_MONO, JETBRAINS_MONO, SYSTEM_MONO]
+                .into_iter()
+                .find(|n| installed(n))
+                .map(SharedString::from)
+                .unwrap_or_else(|| default.clone());
+            *out.get_mut(role) = replacement;
+            missing.push(MissingFont { role, requested });
+        }
+        (out, missing)
+    }
+}
+
+/// Geist Pixel gibt es nur in Gewicht 400; jede andere Anforderung wird
+/// darauf gesetzt, damit nie ein verzerrtes Fett entsteht.
+pub fn clamp_weight(family: &str, weight: FontWeight) -> FontWeight {
+    if family == GEIST_PIXEL {
+        FontWeight::NORMAL
+    } else {
+        weight
+    }
+}
+
+/// Registriert alle eingebetteten Schriften (`assets/fonts/*.ttf`) im
+/// Textsystem.
+pub fn register_fonts(cx: &App) -> anyhow::Result<()> {
+    let fonts = Assets::iter()
+        .filter(|p| p.starts_with("fonts/") && p.ends_with(".ttf"))
+        .filter_map(|p| Assets::get(&p).map(|f| f.data))
+        .collect::<Vec<_>>();
+    cx.text_system().add_fonts(fonts)
+}
+
+/// Prüft, ob das Textsystem eine Familie kennt.
+pub fn font_installed(cx: &App, name: &str) -> bool {
+    cx.text_system().all_font_names().iter().any(|n| n == name)
+}
+
+// ------------------------------------------------------------- Schriftgrößen
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TypeScale {
+    pub body: Pixels,
+    pub ui: Pixels,
+    pub ui_small: Pixels,
+    pub h1: Pixels,
+    pub h2: Pixels,
+    pub doc_title: Pixels,
+}
+
+/// Standardgröße von `body`.
+pub const BASE_FONT_SIZE: f32 = 15.;
+/// Geist Pixel ist unter dieser Größe schlecht lesbar.
+pub const DISPLAY_MIN: f32 = 21.;
+
+impl TypeScale {
+    /// `base` ist die Textgröße (12 bis 18 px, sonst begrenzt); alles andere
+    /// wächst proportional, Display-Stufen bleiben bei mindestens 21 px.
+    pub fn for_font_size(base: f32) -> TypeScale {
+        let base = if base.is_finite() {
+            base.clamp(12., 18.)
+        } else {
+            BASE_FONT_SIZE
+        };
+        let s = base / BASE_FONT_SIZE;
+        let scaled = |v: f32| px((v * s).round());
+        let display = |v: f32| px((v * s).round().max(DISPLAY_MIN));
+        TypeScale {
+            body: px(base.round()),
+            ui: scaled(13.),
+            ui_small: scaled(12.),
+            h1: display(28.),
+            h2: display(21.),
+            doc_title: display(38.),
+        }
+    }
+}
+
+impl Default for TypeScale {
+    fn default() -> Self {
+        TypeScale::for_font_size(BASE_FONT_SIZE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const TOKENS_JSON: &str = include_str!("../docs/design/tokens.json");
+
+    fn hex(s: &str) -> Hsla {
+        c(u32::from_str_radix(s.trim_start_matches('#'), 16).unwrap())
+    }
+
+    #[test]
+    fn dark_tokens_match_design_system() {
+        let t = Theme::dark();
+        assert_eq!(t.bg_canvas, rgb(0x121212).into());
+        assert_eq!(t.bg_sidebar, rgb(0x181818).into());
+        assert_eq!(t.fg_default, rgb(0xe6e6e6).into());
+        assert_eq!(t.border_default, rgb(0x333333).into());
+    }
+
+    #[test]
+    fn light_and_dark_define_every_token() {
+        let json: serde_json::Value = serde_json::from_str(TOKENS_JSON).unwrap();
+        let tokens = json["color"]["tokens"].as_array().unwrap();
+        // Bewusste Abweichung: neutral graues Dunkel laut Global Constraints.
+        let dark_override: BTreeMap<&str, Hsla> = BTreeMap::from([
+            ("bg-canvas", c(0x121212)),
+            ("bg-sidebar", c(0x181818)),
+            ("fg-default", c(0xe6e6e6)),
+            ("border-default", c(0x333333)),
+        ]);
+        let json_names: BTreeSet<&str> =
+            tokens.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        for (mode, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            let have: BTreeMap<_, _> = theme.named_colors().into_iter().collect();
+            assert_eq!(
+                have.keys().copied().collect::<BTreeSet<_>>(),
+                json_names,
+                "{mode}: token names drift"
+            );
+            for t in tokens {
+                let name = t["name"].as_str().unwrap();
+                let expected = match (mode, dark_override.get(name)) {
+                    ("dark", Some(o)) => *o,
+                    _ => hex(t["value"][mode].as_str().unwrap()),
+                };
+                assert_eq!(have[name], expected, "{mode} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn popover_shadow_color_matches_tokens() {
+        let json: serde_json::Value = serde_json::from_str(TOKENS_JSON).unwrap();
+        let v = &json["shadow"]["tokens"][0]["value"];
+        assert!(v["light"].as_str().unwrap().contains("rgba(31,35,40,0.12)"));
+        assert!(v["dark"].as_str().unwrap().contains("rgba(1,4,9,0.6)"));
+        assert_eq!(Theme::light().shadow_popover, rgba_f(31, 35, 40, 0.12));
+        assert_eq!(Theme::dark().shadow_popover, rgba_f(1, 4, 9, 0.6));
+        assert_eq!(Theme::dark().popover_shadow().len(), 1);
+    }
+
+    #[test]
+    fn mode_selects_theme() {
+        assert_eq!(Theme::from_mode(ThemeMode::System, true), Theme::dark());
+        assert_eq!(Theme::from_mode(ThemeMode::System, false), Theme::light());
+        assert_eq!(Theme::from_mode(ThemeMode::Light, true), Theme::light());
+        assert_eq!(Theme::from_mode(ThemeMode::Dark, false), Theme::dark());
+    }
+
+    #[test]
+    fn type_scale_never_sets_display_below_21() {
+        for base in 12..=18 {
+            let s = TypeScale::for_font_size(base as f32);
+            assert!(s.h2 >= px(21.));
+            assert!(s.h1 >= px(21.));
+            assert!(s.doc_title >= px(21.));
+            assert_eq!(s.body, px(base as f32));
+        }
+        let d = TypeScale::default();
+        assert_eq!((d.body, d.ui, d.ui_small), (px(15.), px(13.), px(12.)));
+        assert_eq!((d.h1, d.h2, d.doc_title), (px(28.), px(21.), px(38.)));
+        assert_eq!(TypeScale::for_font_size(99.).body, px(18.));
+        assert_eq!(TypeScale::for_font_size(1.).body, px(12.));
+    }
+
+    #[test]
+    fn missing_font_falls_back_and_is_reported() {
+        let f = FontFamilies {
+            ui: "Nope Sans".into(),
+            ..FontFamilies::default()
+        };
+        let (resolved, missing) = f.resolve(&|n| n != "Nope Sans");
+        assert_eq!(resolved.ui, FontFamilies::default().ui);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].role, FontRole::Ui);
+    }
+
+    #[test]
+    fn fallback_stack_ends_on_system_font() {
+        let f = FontFamilies::default();
+        let (resolved, missing) = f.resolve(&|n| n == SYSTEM_MONO);
+        assert_eq!(missing.len(), 4);
+        assert_eq!(resolved.ui, SYSTEM_MONO);
+        let (resolved, _) = f.resolve(&|n| n == JETBRAINS_MONO);
+        assert_eq!(resolved.display, JETBRAINS_MONO);
+    }
+
+    #[test]
+    fn geist_pixel_is_only_requested_at_weight_400() {
+        assert_eq!(
+            clamp_weight(GEIST_PIXEL, FontWeight::BOLD),
+            FontWeight::NORMAL
+        );
+        assert_eq!(clamp_weight(GEIST_MONO, FontWeight::BOLD), FontWeight::BOLD);
+    }
+
+    #[gpui::test]
+    fn theme_is_available_as_global(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(ActiveTheme(Theme::dark()));
+            assert_eq!(cx.theme().bg_canvas, rgb(0x121212).into());
+            set_theme(Theme::light(), cx);
+            assert_eq!(cx.theme().bg_canvas, rgb(0xffffff).into());
+        });
+    }
+
+    /// Das Test-Textsystem ist ein Stub, deshalb prüfen wir die eingebetteten
+    /// Dateien selbst: Familienname, Gewicht und Ladbarkeit.
+    #[test]
+    fn embedded_fonts_declare_expected_families() {
+        let mut seen = BTreeSet::new();
+        for p in Assets::iter().filter(|p| p.starts_with("fonts/") && p.ends_with(".ttf")) {
+            let data = Assets::get(&p).unwrap().data;
+            let face = ttf_parser::Face::parse(&data, 0).unwrap_or_else(|e| panic!("{p}: {e}"));
+            let family = face
+                .names()
+                .into_iter()
+                .find(|n| n.name_id == ttf_parser::name_id::FAMILY)
+                .and_then(|n| n.to_string())
+                .unwrap();
+            if family == GEIST_PIXEL {
+                assert_eq!(face.weight().to_number(), 400, "{p}");
+            }
+            seen.insert(family);
+        }
+        for f in [GEIST_MONO, GEIST_PIXEL, JETBRAINS_MONO] {
+            assert!(seen.contains(f), "{f} missing, have {seen:?}");
+        }
+    }
+
+    #[test]
+    fn font_licenses_are_shipped() {
+        assert!(Assets::get("fonts/OFL-Geist.txt").is_some());
+        assert!(Assets::get("fonts/OFL-JetBrainsMono.txt").is_some());
+    }
+}

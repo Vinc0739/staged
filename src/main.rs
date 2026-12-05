@@ -1,5 +1,7 @@
 mod app;
 mod assets;
+mod icons;
+mod theme;
 
 fn main() {
     gpui_platform::application()
