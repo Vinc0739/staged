@@ -2440,23 +2440,34 @@ impl EditorView {
             cx,
             move |ix, window, cx| {
                 this.update(cx, |this, cx| {
-                    let b = this.note.read(cx).buffer();
-                    let start = b.floor(range.start.min(b.len()));
-                    let end = b.floor(range.end.min(b.len())).max(start);
-                    let text = crate::editor::markdown::icon_syntax(ICON_CHOICES[ix].0);
-                    let o = Outcome {
-                        selection: Selection::caret(start + text.len()),
-                        edits: vec![Edit {
-                            range: start..end,
-                            text,
-                        }],
-                    };
-                    this.apply_outcome(o, window, cx);
-                    this.edit(cx, |b| b.seal());
+                    this.insert_icon(range, ICON_CHOICES[ix].0, window, cx)
                 })
                 .ok();
             },
         );
+    }
+
+    /// Ersetzt `range` durch die Syntax des Icons `name` (ein Undo-Schritt).
+    fn insert_icon(
+        &mut self,
+        range: Range<usize>,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let b = self.note.read(cx).buffer();
+        let start = b.floor(range.start.min(b.len()));
+        let end = b.floor(range.end.min(b.len())).max(start);
+        let text = crate::editor::markdown::icon_syntax(name);
+        let o = Outcome {
+            selection: Selection::caret(start + text.len()),
+            edits: vec![Edit {
+                range: start..end,
+                text,
+            }],
+        };
+        self.apply_outcome(o, window, cx);
+        self.edit(cx, |b| b.seal());
     }
 
     /// Das Menü als Element, wenn es offen ist.
@@ -5123,5 +5134,49 @@ mod tests {
         assert_eq!(shaped, ":ph-gibtesnicht: x");
         cx.simulate_keystrokes(w.into(), "ctrl-home right");
         assert_eq!(selection(&w, cx), Selection::caret(1));
+    }
+
+    #[gpui::test]
+    fn insert_icon_opens_the_picker_and_inserts_the_syntax_as_one_undo_step(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::overlay::OverlayStack;
+        setup(cx);
+        let overlay = cx.new(|_| OverlayStack::new());
+        cx.update(|cx| {
+            cx.set_global(ContextMenuEnv {
+                overlay: overlay.clone(),
+                options: crate::ui::menu::MenuOptions {
+                    close_on_leave: false,
+                    leave_grace: Duration::from_millis(300),
+                    submenu_delay: Duration::from_millis(120),
+                    safe_triangle: true,
+                    type_ahead: true,
+                },
+                mac: false,
+                overrides: Rc::new(|_| None),
+            })
+        });
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "a /icon");
+        cx.simulate_keystrokes(w.into(), "enter");
+        assert_eq!(
+            overlay.read_with(cx, |o, _| o.len()),
+            1,
+            "Icon-Auswahl offen"
+        );
+        assert_eq!(
+            text(&w, cx),
+            "a /icon",
+            "der Befehl bleibt bis zur Wahl stehen"
+        );
+        w.update(cx, |v, window, cx| v.insert_icon(2..7, "star", window, cx))
+            .unwrap();
+        assert_eq!(text(&w, cx), "a :ph-star:");
+        assert_eq!(selection(&w, cx), Selection::caret(11));
+        w.update(cx, |v, window, cx| v.undo(false, window, cx))
+            .unwrap();
+        assert_eq!(text(&w, cx), "a /icon");
     }
 }
