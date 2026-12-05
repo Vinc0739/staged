@@ -22,6 +22,11 @@ mod keymap;
 )]
 mod settings;
 mod theme;
+#[allow(
+    dead_code,
+    reason = "Menüs und Picker binden den Overlay-Stack erst in Task 7 an"
+)]
+mod ui;
 
 fn main() {
     gpui_platform::application()

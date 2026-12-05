@@ -114,7 +114,6 @@ impl Theme {
 
     /// Schatten für Menüs, Picker und Dialoge (`shadow-popover`), die einzige
     /// erlaubte Schattenform.
-    #[allow(dead_code)] // Menüs/Dialoge (spätere Tasks)
     pub fn popover_shadow(&self) -> Vec<BoxShadow> {
         vec![BoxShadow {
             color: self.shadow_popover,
