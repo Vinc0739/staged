@@ -74,6 +74,10 @@ pub struct MenuOptions {
 }
 
 /// Zeitfenster, in dem getippte Buchstaben zu einem Suchbegriff werden.
+/// Ruht der Zeiger so lange im Safe-Triangle über einer anderen Zeile, wechselt
+/// die Hervorhebung dorthin.
+pub const TRIANGLE_REST: Duration = Duration::from_millis(250);
+
 pub const TYPE_AHEAD_WINDOW: Duration = Duration::from_millis(800);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,7 +100,7 @@ pub struct MenuModel {
     pointer_prev: Option<Point<Pixels>>,
     sub_bounds: Option<Bounds<Pixels>>,
     /// Zeile, auf die der Zeiger im Safe-Triangle gewechselt ist.
-    deferred_enter: Option<Vec<usize>>,
+    deferred_enter: Option<(Vec<usize>, Instant)>,
     pending_open: Option<(Vec<usize>, Instant)>,
     leave_deadline: Option<Instant>,
     type_buf: String,
@@ -181,6 +185,11 @@ impl MenuModel {
         &self.open
     }
 
+    /// Ob die Tastatur zuletzt benutzt wurde (zeigt den Fokusring).
+    pub fn keyboard_active(&self) -> bool {
+        self.device == Device::Keyboard
+    }
+
     pub fn items(&self) -> &[MenuItem] {
         &self.items
     }
@@ -244,6 +253,9 @@ impl MenuModel {
     /// eintrag; Tastatur: erster wählbarer Eintrag wird hervorgehoben).
     fn open_sub(&mut self, path: Vec<usize>, enter: bool, fx: &mut Vec<MenuEffect>) {
         self.pending_open = None;
+        if !self.has_selectable_children(&path) {
+            return;
+        }
         self.truncate_open(path.len() - 1, fx);
         if self.open != path {
             self.open = path.clone();
@@ -256,6 +268,10 @@ impl MenuModel {
                 self.set_highlight(child, fx);
             }
         }
+    }
+
+    fn has_selectable_children(&self, path: &[usize]) -> bool {
+        step(self.level(path), None, true).is_some()
     }
 
     fn triangle_active(&self) -> bool {
@@ -282,7 +298,10 @@ impl MenuModel {
         self.truncate_open(keep, fx);
         self.set_highlight(path.clone(), fx);
         self.pending_open = None;
-        if matches!(self.item(&path), Some(MenuItem::Submenu { .. })) && self.open != path {
+        if matches!(self.item(&path), Some(MenuItem::Submenu { .. }))
+            && self.open != path
+            && self.has_selectable_children(&path)
+        {
             if self.opts.submenu_delay.is_zero() {
                 self.open_sub(path, false, fx);
             } else {
@@ -391,9 +410,12 @@ impl MenuModel {
                     self.device = Device::Pointer;
                     self.pointer_prev = self.pointer;
                     self.pointer = Some(pos);
+                    if let Some((_, due)) = &mut self.deferred_enter {
+                        *due = now + TRIANGLE_REST;
+                    }
                 }
                 if self.deferred_enter.is_some() && !self.triangle_active() {
-                    if let Some(p) = self.deferred_enter.take() {
+                    if let Some((p, _)) = self.deferred_enter.take() {
                         self.apply_enter(p, now, &mut fx);
                     }
                 }
@@ -401,12 +423,17 @@ impl MenuModel {
             MenuEvent::PointerEnter(path) => {
                 self.leave_deadline = None;
                 let usable = self.item(&path).is_some_and(selectable);
+                if self.device == Device::Pointer && !usable && self.item(&path).is_some() {
+                    // Andere Zeile unter dem Zeiger: ausstehendes Öffnen entfällt.
+                    self.pending_open = None;
+                }
                 if self.device == Device::Pointer && usable {
                     let inside_open = !self.open.is_empty()
                         && path.len() >= self.open.len()
                         && path.starts_with(&self.open);
                     if !inside_open && self.triangle_active() {
-                        self.deferred_enter = Some(path);
+                        self.deferred_enter = Some((path, now + TRIANGLE_REST));
+                        fx.push(MenuEffect::ScheduleTick(TRIANGLE_REST));
                     } else {
                         self.apply_enter(path, now, &mut fx);
                     }
@@ -430,6 +457,14 @@ impl MenuModel {
                 if self.leave_deadline.is_some_and(|d| now >= d) {
                     self.leave_deadline = None;
                     fx.push(MenuEffect::Dismiss);
+                }
+                if let Some((p, due)) = self.deferred_enter.clone() {
+                    if now >= due {
+                        self.deferred_enter = None;
+                        self.apply_enter(p, now, &mut fx);
+                    } else {
+                        fx.push(MenuEffect::ScheduleTick(due - now));
+                    }
                 }
                 if let Some((p, due)) = self.pending_open.clone() {
                     if now >= due {
@@ -519,6 +554,8 @@ impl MenuItem {
         self
     }
 }
+
+type MouseMoveHandler = Box<dyn Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static>;
 
 pub const ROW_H: f32 = 28.;
 pub const PAD: f32 = 4.;
@@ -661,6 +698,14 @@ impl MenuView {
         }
     }
 
+    /// Zeiger über einer nicht wählbaren Zeile (gesperrt, Trenner, Überschrift).
+    fn hover_other(&self, path: Vec<usize>, cx: &mut Context<Self>) -> MouseMoveHandler {
+        Box::new(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
+            this.dispatch(MenuEvent::PointerMove(ev.position), window, cx);
+            this.dispatch(MenuEvent::PointerEnter(path.clone()), window, cx);
+        }))
+    }
+
     fn render_level(
         &mut self,
         parent: Vec<usize>,
@@ -694,12 +739,16 @@ impl MenuView {
             path.push(ix);
             level = level.child(match item {
                 MenuItem::Separator => div()
+                    .id(SharedString::from(format!("menu-row-{path:?}")))
                     .h(px(SEPARATOR_H))
                     .flex()
                     .items_center()
+                    .on_mouse_move(self.hover_other(path.clone(), cx))
                     .child(div().h(px(1.)).w_full().mx_2().bg(theme.border_default))
                     .into_any_element(),
                 MenuItem::Heading(text) => div()
+                    .id(SharedString::from(format!("menu-row-{path:?}")))
+                    .on_mouse_move(self.hover_other(path.clone(), cx))
                     .h(px(HEADING_H))
                     .px_3()
                     .flex()
@@ -748,6 +797,7 @@ impl MenuView {
                                 .child(label),
                         );
                     if let Some(reason) = disabled {
+                        row = row.on_mouse_move(self.hover_other(path.clone(), cx));
                         row = row.child(
                             div()
                                 .flex_none()
@@ -777,6 +827,17 @@ impl MenuView {
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.dispatch(MenuEvent::Click(click_path.clone()), window, cx)
                             }));
+                    }
+                    if is_highlight && self.model.keyboard_active() {
+                        // Fokusring: 2 px Akzent, 1 px Abstand zum Zeilenrand.
+                        row = row.child(
+                            div()
+                                .absolute()
+                                .inset(px(1.))
+                                .border_2()
+                                .border_color(theme.accent)
+                                .rounded_sm(),
+                        );
                     }
                     if is_sub {
                         row = row.child(icon("caret-right").color(theme.fg_muted));
@@ -1264,7 +1325,7 @@ mod tests {
             t + ms(210),
         );
         let fx = m.handle(MenuEvent::PointerEnter(vec![5]), t + ms(210));
-        assert!(fx.is_empty());
+        assert!(!fx.contains(&MenuEffect::Highlight(vec![5])));
         assert_eq!(m.open_path(), &[4]);
         // Verlässt der Zeiger das Dreieck, greift die zurückgestellte Zeile.
         let fx = m.handle(
@@ -1292,6 +1353,174 @@ mod tests {
         );
         let fx = m.handle(MenuEvent::PointerEnter(vec![5]), t + ms(210));
         assert!(fx.contains(&MenuEffect::CloseSub(1)));
+    }
+
+    #[test]
+    fn pointer_resting_inside_triangle_over_another_row_switches_after_grace() {
+        let t = Instant::now() + ms(1000);
+        let mut m = model();
+        open_sub_via_pointer(&mut m, t);
+        m.handle(
+            MenuEvent::PointerMove(point(px(100.), px(10.))),
+            t + ms(200),
+        );
+        m.handle(
+            MenuEvent::PointerMove(point(px(180.), px(40.))),
+            t + ms(210),
+        );
+        let fx = m.handle(MenuEvent::PointerEnter(vec![5]), t + ms(210));
+        assert!(fx.iter().any(|e| matches!(e, MenuEffect::ScheduleTick(_))));
+        assert_eq!(m.highlighted_path(), &[4]);
+        // Zu früh: nichts. Danach (Zeiger ruht): Wechsel.
+        assert!(m
+            .handle(MenuEvent::Tick, t + ms(250))
+            .iter()
+            .all(|e| matches!(e, MenuEffect::ScheduleTick(_))));
+        let fx = m.handle(MenuEvent::Tick, t + ms(210 + 400));
+        assert!(fx.contains(&MenuEffect::CloseSub(1)));
+        assert!(fx.contains(&MenuEffect::Highlight(vec![5])));
+    }
+
+    #[test]
+    fn moving_within_triangle_postpones_the_deferred_switch() {
+        let t = Instant::now() + ms(1000);
+        let mut m = model();
+        open_sub_via_pointer(&mut m, t);
+        m.handle(
+            MenuEvent::PointerMove(point(px(100.), px(10.))),
+            t + ms(200),
+        );
+        m.handle(
+            MenuEvent::PointerMove(point(px(180.), px(40.))),
+            t + ms(210),
+        );
+        m.handle(MenuEvent::PointerEnter(vec![5]), t + ms(210));
+        m.handle(
+            MenuEvent::PointerMove(point(px(185.), px(42.))),
+            t + ms(300),
+        );
+        let fx = m.handle(MenuEvent::Tick, t + ms(360));
+        assert!(!fx.contains(&MenuEffect::Highlight(vec![5])));
+    }
+
+    #[test]
+    fn pending_open_is_cancelled_by_disabled_separator_and_heading_rows() {
+        for other in [vec![3], vec![2], vec![0]] {
+            let t = Instant::now();
+            let mut m = model();
+            m.handle(MenuEvent::PointerMove(point(px(5.), px(5.))), t);
+            m.handle(MenuEvent::PointerEnter(vec![4]), t);
+            m.handle(MenuEvent::PointerMove(point(px(6.), px(20.))), t + ms(10));
+            m.handle(MenuEvent::PointerEnter(other.clone()), t + ms(10));
+            let fx = m.handle(MenuEvent::Tick, t + ms(300));
+            assert!(
+                !fx.iter().any(|e| matches!(e, MenuEffect::OpenSub(_))),
+                "{other:?}"
+            );
+            assert!(m.open_path().is_empty());
+        }
+    }
+
+    #[test]
+    fn safe_triangle_is_false_for_left_submenu_when_pointer_goes_away() {
+        let sub = Bounds::new(point(px(0.), px(0.)), size(px(150.), px(200.)));
+        assert!(!in_safe_triangle(
+            point(px(250.), px(10.)),
+            point(px(250.), px(150.)),
+            sub
+        ));
+        assert!(!in_safe_triangle(
+            point(px(250.), px(10.)),
+            point(px(300.), px(40.)),
+            sub
+        ));
+    }
+
+    #[test]
+    fn without_measured_submenu_bounds_the_switch_is_immediate() {
+        let t = Instant::now() + ms(1000);
+        let mut m = model();
+        open_sub_via_pointer(&mut m, t);
+        m.set_submenu_bounds(None);
+        m.handle(
+            MenuEvent::PointerMove(point(px(100.), px(10.))),
+            t + ms(200),
+        );
+        m.handle(
+            MenuEvent::PointerMove(point(px(180.), px(40.))),
+            t + ms(210),
+        );
+        let fx = m.handle(MenuEvent::PointerEnter(vec![5]), t + ms(210));
+        assert!(fx.contains(&MenuEffect::CloseSub(1)));
+    }
+
+    fn nested() -> Vec<MenuItem> {
+        vec![sub(
+            "A",
+            vec![
+                act("NewNote", "Eins"),
+                sub("B", vec![act("Delete", "Tief"), act("Rename", "Tiefer")]),
+            ],
+        )]
+    }
+
+    #[test]
+    fn depth_two_submenu_opens_closes_and_escapes_level_by_level() {
+        let t = Instant::now();
+        let mut m = MenuModel::new(nested(), opts());
+        m.handle(MenuEvent::OpenSubmenu, t);
+        m.handle(MenuEvent::Next, t);
+        assert_eq!(m.highlighted_path(), &[0, 1]);
+        m.handle(MenuEvent::OpenSubmenu, t);
+        assert_eq!(m.open_path(), &[0, 1]);
+        assert_eq!(m.highlighted_path(), &[0, 1, 0]);
+        let fx = m.handle(MenuEvent::Escape, t);
+        assert!(fx.contains(&MenuEffect::CloseSub(2)));
+        assert_eq!(m.open_path(), &[0]);
+        assert_eq!(m.highlighted_path(), &[0, 1]);
+        m.handle(MenuEvent::OpenSubmenu, t);
+        let fx = m.handle(MenuEvent::CloseSubmenu, t);
+        assert!(fx.contains(&MenuEffect::CloseSub(2)));
+        assert_eq!(m.highlighted_path(), &[0, 1]);
+        // Zeiger auf Nachbarzeile der Ebene 1 schließt Ebene 2.
+        m.handle(MenuEvent::OpenSubmenu, t);
+        m.handle(MenuEvent::PointerMove(point(px(1.), px(1.))), t);
+        let fx = m.handle(MenuEvent::PointerEnter(vec![0, 0]), t);
+        assert!(fx.contains(&MenuEffect::CloseSub(2)));
+        assert_eq!(m.open_path(), &[0]);
+    }
+
+    #[test]
+    fn empty_or_fully_disabled_submenu_is_not_opened() {
+        let t = Instant::now();
+        let items = vec![
+            sub("Leer", vec![]),
+            sub("Gesperrt", vec![disabled("Rename", "X", "Grund")]),
+            act("Delete", "Löschen"),
+        ];
+        let mut m = MenuModel::new(items, opts());
+        assert!(m.handle(MenuEvent::OpenSubmenu, t).is_empty());
+        assert!(m.handle(MenuEvent::Confirm, t).is_empty());
+        assert!(m.open_path().is_empty());
+        m.handle(MenuEvent::PointerMove(point(px(1.), px(1.))), t);
+        m.handle(MenuEvent::PointerEnter(vec![1]), t);
+        assert!(m.handle(MenuEvent::Tick, t + ms(500)).is_empty());
+        assert!(m
+            .handle(MenuEvent::Click(vec![0]), t)
+            .iter()
+            .all(|e| !matches!(e, MenuEffect::OpenSub(_))));
+        assert!(m.open_path().is_empty());
+    }
+
+    #[test]
+    fn keyboard_active_follows_last_device() {
+        let t = Instant::now();
+        let mut m = model();
+        assert!(m.keyboard_active());
+        m.handle(MenuEvent::PointerMove(point(px(1.), px(1.))), t);
+        assert!(!m.keyboard_active());
+        m.handle(MenuEvent::Next, t);
+        assert!(m.keyboard_active());
     }
 
     #[test]
@@ -1520,6 +1749,39 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(stack.read_with(cx, |s, _| s.len()), 1);
             assert_eq!(ran.get(), 0);
+        }
+
+        #[gpui::test]
+        fn mouse_moves_onto_submenu_row_and_click_runs_it(cx: &mut gpui::TestAppContext) {
+            let (window, base, stack, ran) = setup(cx);
+            let items = vec![
+                act("Delete", "Löschen"),
+                sub(
+                    "Teilen",
+                    vec![act("CopyPageText", "Eins"), act("NewNote", "Zwei")],
+                ),
+            ];
+            let menu = open(window, cx, &stack, &base, items);
+            cx.dispatch_action(window.into(), menu::SelectNext);
+            cx.dispatch_action(window.into(), menu::Open);
+            cx.run_until_parked();
+            let area = menu.read_with(cx, |m, _| m.areas.borrow()[0]);
+            let x = area.left() + px(BRIDGE + 40.);
+            let row_y = |i: f32| area.top() + px(1. + PAD + ROW_H * (i + 0.5));
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            vcx.simulate_mouse_move(point(x, row_y(0.)), None, Default::default());
+            vcx.simulate_mouse_move(point(x, row_y(1.)), None, Default::default());
+            assert_eq!(
+                menu.read_with(&vcx, |m, _| m.model().highlighted_path().to_vec()),
+                vec![1, 1]
+            );
+            vcx.simulate_click(point(x, row_y(1.)), Default::default());
+            vcx.run_until_parked();
+            assert!(
+                stack.read_with(&vcx, |s, _| s.is_empty()),
+                "Klick im Untermenü schließt nach Ausführung"
+            );
+            assert_eq!(ran.get(), 1);
         }
 
         #[gpui::test]
