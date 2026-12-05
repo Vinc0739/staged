@@ -1,7 +1,10 @@
 mod app;
 mod assets;
 mod icons;
-#[allow(dead_code, reason = "wird ab Task 4 von UI und Editor genutzt")]
+#[allow(
+    dead_code,
+    reason = "die App bindet Einstellungen erst mit der Einstellungs-UI an"
+)]
 mod settings;
 mod theme;
 

@@ -86,7 +86,14 @@ impl std::fmt::Display for SetError {
 
 impl std::error::Error for SetError {}
 
-type Layer = BTreeMap<String, Value>;
+pub(super) type Layer = BTreeMap<String, Value>;
+
+/// Zustand der Repo-Datei, wenn die Schicht (noch) nicht aktiv ist.
+pub(super) enum RepoFile {
+    Missing,
+    Broken,
+    Valid(Layer),
+}
 
 pub struct SettingsStore {
     user_path: PathBuf,
@@ -321,17 +328,53 @@ impl SettingsStore {
     }
 
     pub fn set_repo_sync(&mut self, mode: RepoSyncMode) {
-        let on = mode == RepoSyncMode::On;
-        if let Err(e) = self.set("git.settings_in_repo", Value::Boolean(on)) {
-            self.pending.push(SettingsNotice::InvalidFile {
+        if let Err(e) = self.try_set_repo_sync(mode) {
+            self.push_notice(SettingsNotice::InvalidFile {
                 path: self.user_path.clone(),
                 line: None,
                 message: e.to_string(),
             });
-            return;
         }
+    }
+
+    /// Wie `set_repo_sync`, meldet einen Fehler aber an den Aufrufer.
+    pub fn try_set_repo_sync(&mut self, mode: RepoSyncMode) -> Result<(), SetError> {
+        self.set(
+            "git.settings_in_repo",
+            Value::Boolean(mode == RepoSyncMode::On),
+        )?;
         let notices = self.reload_layers();
         self.pending.extend(notices);
+        Ok(())
+    }
+
+    pub fn repo_path(&self) -> Option<&Path> {
+        self.repo_path.as_deref()
+    }
+
+    /// Ausdrücklich in der Nutzerdatei gesetzte Werte.
+    pub(super) fn user_values(&self) -> &Layer {
+        &self.user
+    }
+
+    /// Liest die Repo-Datei unabhängig davon, ob die Schicht aktiv ist.
+    pub(super) fn read_repo_file(&self) -> RepoFile {
+        let Some(path) = &self.repo_path else {
+            return RepoFile::Missing;
+        };
+        if !path.exists() {
+            return RepoFile::Missing;
+        }
+        let parsed = read_layer(path, true, &Layer::new());
+        if parsed.ok {
+            RepoFile::Valid(parsed.values)
+        } else {
+            RepoFile::Broken
+        }
+    }
+
+    pub(super) fn push_notice(&mut self, notice: SettingsNotice) {
+        self.pending.push(notice);
     }
 }
 
@@ -428,7 +471,7 @@ fn flatten(prefix: &str, table: &toml::Table, out: &mut Vec<(String, Value)>) {
     }
 }
 
-fn to_edit_value(v: &Value) -> toml_edit::Item {
+pub(super) fn to_edit_value(v: &Value) -> toml_edit::Item {
     match v {
         Value::Boolean(b) => toml_edit::value(*b),
         Value::Integer(i) => toml_edit::value(*i),
@@ -440,12 +483,12 @@ fn to_edit_value(v: &Value) -> toml_edit::Item {
 }
 
 /// Schreibabschnitt: `[tabelle]` + Schlüssel. Hilfsstruktur für `edit_file`.
-struct DocTable<'a> {
+pub(super) struct DocTable<'a> {
     doc: &'a mut toml_edit::DocumentMut,
 }
 
 impl DocTable<'_> {
-    fn insert(&mut self, key: &str, item: toml_edit::Item) {
+    pub(super) fn insert(&mut self, key: &str, item: toml_edit::Item) {
         let (table, name) = key.split_once('.').unwrap_or(("", key));
         if table.is_empty() {
             self.doc.as_table_mut().insert(name, item);
@@ -480,6 +523,16 @@ impl DocTable<'_> {
 /// Liest die Datei als `toml_edit`-Dokument, wendet `f` an und schreibt
 /// atomar zurück. Eine kaputte Datei wird nie überschrieben.
 fn edit_file(path: &Path, f: impl FnOnce(&mut DocTable<'_>)) -> Result<(), SetError> {
+    edit_file_with_header(path, None, f)
+}
+
+/// Wie `edit_file`; `header` (Kommentarzeilen) wird nur vorangestellt, wenn die
+/// Datei vorher leer oder neu war.
+pub(super) fn edit_file_with_header(
+    path: &Path,
+    header: Option<&str>,
+    f: impl FnOnce(&mut DocTable<'_>),
+) -> Result<(), SetError> {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -489,7 +542,11 @@ fn edit_file(path: &Path, f: impl FnOnce(&mut DocTable<'_>)) -> Result<(), SetEr
         .parse()
         .map_err(|_| SetError::FileInvalid(path.to_path_buf()))?;
     f(&mut DocTable { doc: &mut doc });
-    write_atomic(path, doc.to_string().as_bytes()).map_err(|e| SetError::Io(e.to_string()))
+    let mut out = doc.to_string();
+    if let (Some(h), true) = (header, text.trim().is_empty()) {
+        out = format!("{h}\n{out}");
+    }
+    write_atomic(path, out.as_bytes()).map_err(|e| SetError::Io(e.to_string()))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
