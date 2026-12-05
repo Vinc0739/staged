@@ -1,11 +1,9 @@
-// Teile des Moduls (Schriften-Auflösung, TypeScale, Icon-Größen) nutzen erst spätere Tasks.
-#![allow(dead_code)]
-
 use crate::assets::Assets;
 use gpui::{point, px, rgb, App, BoxShadow, FontWeight, Global, Hsla, Pixels, Rgba, SharedString};
 
 /// Farbmodus der Einstellungen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[allow(dead_code)] // Einstellungen wählen den Modus (Task 3)
 pub enum ThemeMode {
     #[default]
     System,
@@ -77,24 +75,26 @@ impl Theme {
         }
     }
 
-    /// Dunkel: neutral grau für Canvas, Sidebar, Text und Rand (Global
-    /// Constraints), übrige Werte aus `tokens.json`.
+    /// Dunkel: durchgehend neutral grau (Global Constraints). Nur Akzent,
+    /// `accent-subtle` und die Git-/Danger-Farben behalten ihren Farbton aus
+    /// `tokens.json`; alle Grau-Werte weichen bewusst von `tokens.json` ab
+    /// (siehe `DARK_NEUTRAL_OVERRIDES` im Test).
     pub fn dark() -> Theme {
         Theme {
             bg_canvas: c(0x121212),
             bg_sidebar: c(0x181818),
-            bg_overlay: c(0x1c2330),
-            bg_hover: c(0x262c36),
-            bg_active: c(0x2d3541),
+            bg_overlay: c(0x1e1e1e),
+            bg_hover: c(0x262626),
+            bg_active: c(0x2e2e2e),
             fg_default: c(0xe6e6e6),
-            fg_muted: c(0x9198a1),
-            fg_disabled: c(0x6e7681),
+            fg_muted: c(0x9a9a9a),
+            fg_disabled: c(0x6b6b6b),
             border_default: c(0x333333),
-            border_strong: c(0x7d8590),
+            border_strong: c(0x808080),
             accent: c(0x4493f8),
             accent_subtle: c(0x121d2f),
-            on_accent: c(0x0d1117),
-            selection: c(0x1f3a5f),
+            on_accent: c(0x121212),
+            selection: c(0x3a3a3a),
             git_modified: c(0xd29922),
             git_added: c(0x3fb950),
             git_deleted: c(0xf85149),
@@ -114,6 +114,7 @@ impl Theme {
 
     /// Schatten für Menüs, Picker und Dialoge (`shadow-popover`), die einzige
     /// erlaubte Schattenform.
+    #[allow(dead_code)] // Menüs/Dialoge (spätere Tasks)
     pub fn popover_shadow(&self) -> Vec<BoxShadow> {
         vec![BoxShadow {
             color: self.shadow_popover,
@@ -125,6 +126,7 @@ impl Theme {
     }
 
     /// Alle Farb-Tokens unter ihrem Namen aus `tokens.json`.
+    #[allow(dead_code)] // bisher nur Tests; Einstellungen/Vorschau später
     pub fn named_colors(&self) -> Vec<(&'static str, Hsla)> {
         vec![
             ("bg-canvas", self.bg_canvas),
@@ -235,6 +237,8 @@ impl FontFamilies {
     /// Ersetzt nicht installierte Schriften durch den Standardstapel (Standard
     /// der Rolle, JetBrains Mono, Systemschrift) und meldet jede Ersetzung.
     pub fn resolve(&self, installed: &dyn Fn(&str) -> bool) -> (FontFamilies, Vec<MissingFont>) {
+        // Generische Familien lösen immer auf, auch wenn `installed` sie nicht kennt.
+        let available = |n: &str| is_generic_family(n) || installed(n);
         let defaults = FontFamilies::default();
         let mut out = self.clone();
         let mut missing = Vec::new();
@@ -245,13 +249,13 @@ impl FontFamilies {
             FontRole::Mono,
         ] {
             let requested = self.get(role).clone();
-            if installed(&requested) {
+            if available(&requested) {
                 continue;
             }
             let default = defaults.get(role).clone();
             let replacement = [default.as_ref(), GEIST_MONO, JETBRAINS_MONO, SYSTEM_MONO]
                 .into_iter()
-                .find(|n| installed(n))
+                .find(|n| available(n))
                 .map(SharedString::from)
                 .unwrap_or_else(|| default.clone());
             *out.get_mut(role) = replacement;
@@ -259,6 +263,56 @@ impl FontFamilies {
         }
         (out, missing)
     }
+}
+
+/// Generische Familiennamen, die jede Plattform selbst auflöst.
+pub fn is_generic_family(name: &str) -> bool {
+    matches!(
+        name,
+        "monospace" | "ui-monospace" | "sans-serif" | "serif" | "system-ui"
+    )
+}
+
+/// Aufgelöste Schriften der Oberfläche (Global).
+pub struct Fonts {
+    pub families: FontFamilies,
+    #[allow(dead_code)] // Warnung in den Einstellungen (Task 12)
+    pub missing: Vec<MissingFont>,
+    pub scale: TypeScale,
+}
+
+impl Global for Fonts {}
+
+impl Fonts {
+    /// Löst die gewünschten Familien gegen `installed` auf.
+    pub fn new(
+        requested: &FontFamilies,
+        font_size: f32,
+        installed: &dyn Fn(&str) -> bool,
+    ) -> Fonts {
+        let (families, missing) = requested.resolve(installed);
+        Fonts {
+            families,
+            missing,
+            scale: TypeScale::for_font_size(font_size),
+        }
+    }
+
+    /// Gewicht für `display`; Geist Pixel bleibt bei 400.
+    pub fn display_weight(&self, requested: FontWeight) -> FontWeight {
+        clamp_weight(&self.families.display, requested)
+    }
+}
+
+/// Löst die Standardfamilien gegen das Textsystem auf und setzt `Fonts`.
+pub fn init_fonts(cx: &mut App) {
+    let fonts = {
+        let names = cx.text_system().all_font_names();
+        Fonts::new(&FontFamilies::default(), BASE_FONT_SIZE, &|n| {
+            names.iter().any(|x| x == n)
+        })
+    };
+    cx.set_global(fonts);
 }
 
 /// Geist Pixel gibt es nur in Gewicht 400; jede andere Anforderung wird
@@ -279,11 +333,6 @@ pub fn register_fonts(cx: &App) -> anyhow::Result<()> {
         .filter_map(|p| Assets::get(&p).map(|f| f.data))
         .collect::<Vec<_>>();
     cx.text_system().add_fonts(fonts)
-}
-
-/// Prüft, ob das Textsystem eine Familie kennt.
-pub fn font_installed(cx: &App, name: &str) -> bool {
-    cx.text_system().all_font_names().iter().any(|n| n == name)
 }
 
 // ------------------------------------------------------------- Schriftgrößen
@@ -356,12 +405,21 @@ mod tests {
     fn light_and_dark_define_every_token() {
         let json: serde_json::Value = serde_json::from_str(TOKENS_JSON).unwrap();
         let tokens = json["color"]["tokens"].as_array().unwrap();
-        // Bewusste Abweichung: neutral graues Dunkel laut Global Constraints.
+        // Bewusste Abweichungen: neutral graues Dunkel laut Global Constraints.
+        // Die ersten vier sind vorgegeben, der Rest ist daraus abgeleitet.
         let dark_override: BTreeMap<&str, Hsla> = BTreeMap::from([
             ("bg-canvas", c(0x121212)),
             ("bg-sidebar", c(0x181818)),
             ("fg-default", c(0xe6e6e6)),
             ("border-default", c(0x333333)),
+            ("bg-overlay", c(0x1e1e1e)),
+            ("bg-hover", c(0x262626)),
+            ("bg-active", c(0x2e2e2e)),
+            ("fg-muted", c(0x9a9a9a)),
+            ("fg-disabled", c(0x6b6b6b)),
+            ("border-strong", c(0x808080)),
+            ("selection", c(0x3a3a3a)),
+            ("on-accent", c(0x121212)),
         ]);
         let json_names: BTreeSet<&str> =
             tokens.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -381,6 +439,59 @@ mod tests {
                 assert_eq!(have[name], expected, "{mode} {name}");
             }
         }
+    }
+
+    #[test]
+    fn dark_theme_greys_are_neutral() {
+        let colored = [
+            "accent",
+            "accent-subtle",
+            "git-modified",
+            "git-added",
+            "git-deleted",
+            "danger",
+        ];
+        for (name, col) in Theme::dark().named_colors() {
+            if colored.contains(&name) {
+                continue;
+            }
+            let rgba: Rgba = col.into();
+            assert!(
+                (rgba.r - rgba.g).abs() < 0.01 && (rgba.g - rgba.b).abs() < 0.01,
+                "{name} is not neutral: {rgba:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_installed_still_ends_on_system_font() {
+        let (resolved, missing) = FontFamilies::default().resolve(&|_| false);
+        assert_eq!(missing.len(), 4);
+        for role in [
+            FontRole::Ui,
+            FontRole::Editor,
+            FontRole::Display,
+            FontRole::Mono,
+        ] {
+            assert_eq!(resolved.get(role), SYSTEM_MONO);
+        }
+        let generic = FontFamilies {
+            ui: "sans-serif".into(),
+            ..FontFamilies::default()
+        };
+        let (resolved, missing) = generic.resolve(&|_| false);
+        assert_eq!(resolved.ui, "sans-serif");
+        assert_eq!(missing.len(), 3);
+    }
+
+    #[test]
+    fn fonts_global_clamps_display_weight() {
+        let f = Fonts::new(&FontFamilies::default(), 15., &|_| true);
+        assert_eq!(f.display_weight(FontWeight::BOLD), FontWeight::NORMAL);
+        let f = Fonts::new(&FontFamilies::default(), 15., &|n| n != GEIST_PIXEL);
+        assert_eq!(f.families.display, GEIST_MONO);
+        assert_eq!(f.display_weight(FontWeight::BOLD), FontWeight::BOLD);
+        assert_eq!(f.missing.len(), 1);
     }
 
     #[test]
