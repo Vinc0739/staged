@@ -10,6 +10,7 @@ mod action_table;
 mod actions;
 mod app;
 mod assets;
+mod editor;
 mod icons;
 #[allow(
     dead_code,

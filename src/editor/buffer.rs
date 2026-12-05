@@ -1,0 +1,1007 @@
+//! Textpuffer (ropey) mit Auswahl und gruppiertem Undo sowie das Dokument
+//! einer Notiz auf der Platte. Ohne GPUI; alle Offsets sind UTF-8-Bytes.
+
+use crate::notes::storage::{parse_front_matter, write_atomic};
+use anyhow::{Context as _, Result};
+use ropey::Rope;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use unicode_segmentation::UnicodeSegmentation;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Selection {
+    pub anchor: usize,
+    pub head: usize,
+}
+
+impl Selection {
+    pub fn caret(at: usize) -> Self {
+        Selection {
+            anchor: at,
+            head: at,
+        }
+    }
+
+    pub fn range(&self) -> Range<usize> {
+        self.anchor.min(self.head)..self.anchor.max(self.head)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.head
+    }
+
+    pub fn reversed(&self) -> bool {
+        self.head < self.anchor
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// Einzelnes Zeichen eingefügt (außer Zeilenumbruch).
+    Type,
+    /// Ein Zeichen gelöscht, rückwärts oder vorwärts.
+    Delete,
+    /// Alles andere bildet eine eigene Gruppe.
+    Other,
+}
+
+#[derive(Clone, Debug)]
+struct Edit {
+    at: usize,
+    removed: String,
+    inserted: String,
+}
+
+#[derive(Clone, Debug)]
+struct Group {
+    edits: Vec<Edit>,
+    before: Selection,
+    after: Selection,
+    kind: Kind,
+}
+
+/// Textpuffer mit Auswahl und Undo. Zusammenhängendes Tippen oder Löschen
+/// bildet eine Undo-Gruppe, bis `seal` (Pause, Cursorbewegung) sie schließt.
+pub struct Buffer {
+    rope: Rope,
+    selection: Selection,
+    undo: Vec<Group>,
+    redo: Vec<Group>,
+    /// Ob die oberste Undo-Gruppe noch weitere Eingaben aufnimmt.
+    open: bool,
+    /// Während einer Transaktion: ob sie schon eine Gruppe begonnen hat.
+    txn: Option<bool>,
+    revision: u64,
+}
+
+impl Buffer {
+    pub fn new(text: &str) -> Self {
+        Buffer {
+            rope: Rope::from_str(text),
+            selection: Selection::default(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            open: false,
+            txn: None,
+            revision: 0,
+        }
+    }
+
+    pub fn text(&self) -> String {
+        self.rope.to_string()
+    }
+
+    pub fn len(&self) -> usize {
+        self.rope.len_bytes()
+    }
+
+    #[allow(dead_code, reason = "Gegenstück zu `len`; nur Tests lesen es bisher")]
+    pub fn is_empty(&self) -> bool {
+        self.rope.len_bytes() == 0
+    }
+
+    /// Anzahl der Zeilen; eine leere Datei hat eine, ein Text mit
+    /// abschließendem Zeilenumbruch eine leere letzte.
+    pub fn line_count(&self) -> usize {
+        self.rope.len_lines()
+    }
+
+    /// Zählt jede Änderung des Textes (Undo und Redo eingeschlossen).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn selection(&self) -> Selection {
+        self.selection
+    }
+
+    #[allow(
+        dead_code,
+        reason = "das Menü „Rückgängig“ liest es mit der Menüleiste"
+    )]
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    #[allow(
+        dead_code,
+        reason = "das Menü „Wiederholen“ liest es mit der Menüleiste"
+    )]
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn slice(&self, range: Range<usize>) -> String {
+        let r = self.clamp_range(range);
+        self.rope.byte_slice(r.start..r.end).to_string()
+    }
+
+    /// Setzt die Auswahl (an Zeichengrenzen eingerastet) und schließt die
+    /// laufende Undo-Gruppe.
+    pub fn set_selection(&mut self, sel: Selection) {
+        self.selection = Selection {
+            anchor: self.floor(sel.anchor),
+            head: self.floor(sel.head),
+        };
+        self.seal();
+    }
+
+    pub fn seal(&mut self) {
+        self.open = false;
+    }
+
+    /// Größter Zeichenanfang höchstens `offset`, höchstens das Textende.
+    pub fn floor(&self, offset: usize) -> usize {
+        let offset = offset.min(self.len());
+        self.rope.char_to_byte(self.rope.byte_to_char(offset))
+    }
+
+    /// Kleinster Zeichenanfang mindestens `offset`.
+    pub fn ceil(&self, offset: usize) -> usize {
+        let offset = offset.min(self.len());
+        let floor = self.floor(offset);
+        if floor == offset {
+            return offset;
+        }
+        let c = self.rope.byte_to_char(offset);
+        self.rope.char_to_byte(c + 1)
+    }
+
+    fn clamp_range(&self, r: Range<usize>) -> Range<usize> {
+        let start = self.floor(r.start.min(r.end));
+        let end = self.ceil(r.end.max(r.start));
+        start..end
+    }
+
+    #[allow(
+        dead_code,
+        reason = "Teil der Puffer-Schnittstelle; die View ersetzt immer Bereiche"
+    )]
+    pub fn insert(&mut self, at: usize, text: &str) {
+        let at = self.floor(at);
+        self.replace(at..at, text);
+    }
+
+    #[allow(
+        dead_code,
+        reason = "Teil der Puffer-Schnittstelle; die View ersetzt immer Bereiche"
+    )]
+    pub fn delete(&mut self, range: Range<usize>) {
+        self.replace(range, "");
+    }
+
+    /// Ersetzt `range` durch `text`; der Cursor steht danach hinter dem
+    /// neuen Text.
+    pub fn replace(&mut self, range: Range<usize>, text: &str) {
+        let range = self.clamp_range(range);
+        if range.is_empty() && text.is_empty() {
+            return;
+        }
+        let removed = self.slice(range.clone());
+        let kind = classify(&removed, text);
+        let caret = Selection::caret(range.start + text.len());
+        let edit = Edit {
+            at: range.start,
+            removed,
+            inserted: text.to_string(),
+        };
+        self.apply(range.start..range.end, text);
+        self.redo.clear();
+        let joins = match self.txn {
+            Some(started) => started,
+            None => {
+                self.open
+                    && self.undo.last().is_some_and(|g| {
+                        g.kind == kind
+                            && kind != Kind::Other
+                            && continues(g.edits.last(), &edit, kind)
+                    })
+            }
+        };
+        if let Some(started) = &mut self.txn {
+            *started = true;
+        }
+        if joins {
+            let g = self.undo.last_mut().expect("offene Gruppe");
+            g.edits.push(edit);
+            g.after = caret;
+        } else {
+            self.undo.push(Group {
+                edits: vec![edit],
+                before: self.selection,
+                after: caret,
+                kind,
+            });
+        }
+        self.open = kind != Kind::Other && self.txn.is_none();
+        self.selection = caret;
+    }
+
+    /// Fasst mehrere Änderungen zu einer Undo-Gruppe zusammen; `f` liefert
+    /// die Auswahl, die danach (und nach Redo) gilt.
+    pub fn transaction(&mut self, f: impl FnOnce(&mut Buffer) -> Option<Selection>) {
+        self.seal();
+        self.txn = Some(false);
+        let sel = f(self);
+        let started = self.txn == Some(true);
+        self.txn = None;
+        self.open = false;
+        if let (true, Some(sel)) = (started, sel) {
+            let sel = Selection {
+                anchor: self.floor(sel.anchor),
+                head: self.floor(sel.head),
+            };
+            self.selection = sel;
+            if let Some(g) = self.undo.last_mut() {
+                g.after = sel;
+            }
+        }
+    }
+
+    /// Ersetzt den ganzen Text als eine Undo-Gruppe; die Auswahl bleibt, so
+    /// weit sie noch im Text liegt.
+    pub fn replace_all(&mut self, text: &str) {
+        let keep = self.selection;
+        self.seal();
+        self.replace(0..self.len(), text);
+        self.seal();
+        self.selection = Selection {
+            anchor: self.floor(keep.anchor),
+            head: self.floor(keep.head),
+        };
+        if let Some(g) = self.undo.last_mut() {
+            g.after = self.selection;
+        }
+    }
+
+    fn apply(&mut self, range: Range<usize>, text: &str) {
+        let a = self.rope.byte_to_char(range.start);
+        let b = self.rope.byte_to_char(range.end);
+        if a < b {
+            self.rope.remove(a..b);
+        }
+        if !text.is_empty() {
+            self.rope.insert(a, text);
+        }
+        self.revision += 1;
+    }
+
+    /// Macht die letzte Gruppe rückgängig und stellt die Auswahl von vorher
+    /// wieder her.
+    pub fn undo(&mut self) -> bool {
+        self.seal();
+        let Some(group) = self.undo.pop() else {
+            return false;
+        };
+        for e in group.edits.iter().rev() {
+            self.apply(e.at..e.at + e.inserted.len(), &e.removed);
+        }
+        self.selection = group.before;
+        self.redo.push(group);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.seal();
+        let Some(group) = self.redo.pop() else {
+            return false;
+        };
+        for e in &group.edits {
+            self.apply(e.at..e.at + e.removed.len(), &e.inserted);
+        }
+        self.selection = group.after;
+        self.undo.push(group);
+        true
+    }
+
+    // ------------------------------------------------------------- Zeilen
+
+    pub fn line_of(&self, offset: usize) -> usize {
+        self.rope.byte_to_line(offset.min(self.len()))
+    }
+
+    pub fn line_start(&self, line: usize) -> usize {
+        self.rope
+            .line_to_byte(line.min(self.rope.len_lines().saturating_sub(1)))
+    }
+
+    /// Ende der Zeile vor ihrem Zeilenumbruch.
+    pub fn line_end(&self, line: usize) -> usize {
+        let line = line.min(self.rope.len_lines().saturating_sub(1));
+        let start = self.rope.line_to_byte(line);
+        let text = self.rope.line(line);
+        let mut len = text.len_bytes();
+        let mut chars = text.chars_at(text.len_chars()).reversed();
+        if chars.next() == Some('\n') {
+            len -= 1;
+            if chars.next() == Some('\r') {
+                len -= 1;
+            }
+        }
+        start + len
+    }
+
+    /// Text der Zeile ohne Zeilenumbruch.
+    pub fn line_text(&self, line: usize) -> String {
+        self.slice(self.line_start(line)..self.line_end(line))
+    }
+
+    // ----------------------------------------------------- Bewegungsgrenzen
+
+    pub fn prev_grapheme(&self, offset: usize) -> usize {
+        let offset = self.floor(offset);
+        if offset == 0 {
+            return 0;
+        }
+        let mut line = self.line_of(offset);
+        if self.line_start(line) == offset {
+            line -= 1;
+        }
+        let start = self.line_start(line);
+        let text = self.slice(start..self.line_range(start).end);
+        let local = offset - start;
+        text.grapheme_indices(true)
+            .map(|(i, _)| i)
+            .rfind(|i| *i < local)
+            .map_or(start, |i| start + i)
+    }
+
+    pub fn next_grapheme(&self, offset: usize) -> usize {
+        let offset = self.floor(offset);
+        if offset >= self.len() {
+            return self.len();
+        }
+        let line = self.line_of(offset);
+        let start = self.line_start(line);
+        let end = if line + 1 < self.rope.len_lines() {
+            self.line_start(line + 1)
+        } else {
+            self.len()
+        };
+        let text = self.slice(start..end);
+        let local = offset - start;
+        text.grapheme_indices(true)
+            .map(|(i, _)| i)
+            .find(|i| *i > local)
+            .map_or(end, |i| start + i)
+    }
+
+    fn char_class(c: char) -> u8 {
+        if c.is_whitespace() {
+            0
+        } else if c.is_alphanumeric() || c == '_' {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Anfang des nächsten Wortes (Strg+Rechts).
+    pub fn next_word(&self, offset: usize) -> usize {
+        let mut c = self.rope.byte_to_char(self.floor(offset));
+        let end = self.rope.len_chars();
+        if c < end {
+            let class = Self::char_class(self.rope.char(c));
+            if class != 0 {
+                while c < end && Self::char_class(self.rope.char(c)) == class {
+                    c += 1;
+                }
+            }
+        }
+        while c < end && Self::char_class(self.rope.char(c)) == 0 {
+            c += 1;
+        }
+        self.rope.char_to_byte(c)
+    }
+
+    /// Anfang des Wortes vor dem Cursor (Strg+Links).
+    pub fn prev_word(&self, offset: usize) -> usize {
+        let mut c = self.rope.byte_to_char(self.floor(offset));
+        while c > 0 && Self::char_class(self.rope.char(c - 1)) == 0 {
+            c -= 1;
+        }
+        if c > 0 {
+            let class = Self::char_class(self.rope.char(c - 1));
+            while c > 0 && Self::char_class(self.rope.char(c - 1)) == class {
+                c -= 1;
+            }
+        }
+        self.rope.char_to_byte(c)
+    }
+
+    /// Wort (oder Leerraum-/Zeichenfolge) um `offset` für den Doppelklick.
+    pub fn word_range(&self, offset: usize) -> Range<usize> {
+        let at = self.rope.byte_to_char(self.floor(offset));
+        let total = self.rope.len_chars();
+        if total == 0 {
+            return 0..0;
+        }
+        let pivot = if at < total { at } else { at - 1 };
+        let class = Self::char_class(self.rope.char(pivot));
+        let mut a = pivot;
+        while a > 0 && Self::char_class(self.rope.char(a - 1)) == class {
+            a -= 1;
+        }
+        let mut b = pivot;
+        while b < total && Self::char_class(self.rope.char(b)) == class {
+            b += 1;
+        }
+        self.rope.char_to_byte(a)..self.rope.char_to_byte(b)
+    }
+
+    /// Ganze Zeile samt Zeilenumbruch für den Dreifachklick.
+    pub fn line_range(&self, offset: usize) -> Range<usize> {
+        let line = self.line_of(offset);
+        let start = self.line_start(line);
+        let end = if line + 1 < self.rope.len_lines() {
+            self.line_start(line + 1)
+        } else {
+            self.len()
+        };
+        start..end
+    }
+
+    // --------------------------------------------------------------- UTF-16
+
+    pub fn offset_to_utf16(&self, offset: usize) -> usize {
+        let c = self.rope.byte_to_char(self.floor(offset));
+        self.rope.char_to_utf16_cu(c)
+    }
+
+    pub fn offset_from_utf16(&self, offset: usize) -> usize {
+        let max = self.rope.char_to_utf16_cu(self.rope.len_chars());
+        self.rope
+            .char_to_byte(self.rope.utf16_cu_to_char(offset.min(max)))
+    }
+}
+
+fn classify(removed: &str, inserted: &str) -> Kind {
+    let one_char = |s: &str| {
+        let mut c = s.chars();
+        c.next().is_some() && c.next().is_none()
+    };
+    if removed.is_empty() && one_char(inserted) && !inserted.contains(['\n', '\r']) {
+        Kind::Type
+    } else if inserted.is_empty() && removed.graphemes(true).count() == 1 {
+        Kind::Delete
+    } else {
+        Kind::Other
+    }
+}
+
+/// Ob `edit` unmittelbar an `last` anschließt.
+fn continues(last: Option<&Edit>, edit: &Edit, kind: Kind) -> bool {
+    let Some(last) = last else { return false };
+    match kind {
+        Kind::Type => edit.at == last.at + last.inserted.len(),
+        Kind::Delete => {
+            // Rückwärts: endet dort, wo die letzte Löschung anfing;
+            // vorwärts: beginnt dort, wo sie war.
+            edit.at + edit.removed.len() == last.at || edit.at == last.at
+        }
+        _ => false,
+    }
+}
+
+// ------------------------------------------------------------------ Dokument
+
+/// Ergebnis von `Document::save`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved,
+    /// Nichts zu schreiben: Text und Datei stimmen überein.
+    Unchanged,
+    /// Die Datei hat sich geändert; es wurde nichts überschrieben.
+    Conflict,
+}
+
+/// Ergebnis von `Document::check_disk`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskState {
+    Unchanged,
+    /// Ungespeichert war nichts: der neue Dateistand ist im Puffer.
+    Reloaded,
+    Conflict,
+}
+
+/// Wie ein Konflikt zwischen Puffer und Datei aufgelöst wird.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resolution {
+    KeepMine,
+    Reload,
+    KeepBoth,
+}
+
+/// Eine Notiz: der Text im Puffer (ohne Front-Matter) und was zuletzt auf
+/// der Platte stand. Geschrieben wird nur, wenn die Datei seit dem letzten
+/// Lesen unverändert ist; sonst entsteht ein Konflikt, nie ein stilles
+/// Überschreiben.
+pub struct Document {
+    path: PathBuf,
+    pub buffer: Buffer,
+    /// Text der Datei ohne Front-Matter beim letzten Lesen oder Schreiben.
+    disk_body: String,
+    saved_revision: u64,
+    /// Der fremde Stand, solange ein Konflikt offen ist.
+    conflict: Option<String>,
+}
+
+/// Zerlegt eine Datei in (Front-Matter samt Trenner, Text).
+fn read_note(path: &Path) -> Result<(String, String)> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("{}", path.display()))?;
+    let (_, body) = parse_front_matter(&text);
+    let prefix = text[..text.len() - body.len()].to_string();
+    Ok((prefix, body.to_string()))
+}
+
+impl Document {
+    pub fn open(path: &Path) -> Result<Document> {
+        let (_, body) = read_note(path)?;
+        let buffer = Buffer::new(&body);
+        Ok(Document {
+            path: path.to_path_buf(),
+            saved_revision: buffer.revision(),
+            buffer,
+            disk_body: body,
+            conflict: None,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.buffer.revision() != self.saved_revision
+    }
+
+    /// Der fremde Stand, solange ein Konflikt offen ist.
+    pub fn conflict(&self) -> Option<&str> {
+        self.conflict.as_deref()
+    }
+
+    fn mark_saved(&mut self) {
+        self.saved_revision = self.buffer.revision();
+    }
+
+    /// Schreibt den Text atomar, das Front-Matter bleibt wie auf der Platte.
+    pub fn save(&mut self) -> Result<SaveOutcome> {
+        if self.conflict.is_some() {
+            return Ok(SaveOutcome::Conflict);
+        }
+        let text = self.buffer.text();
+        let prefix = match read_note(&self.path) {
+            Ok((prefix, body)) => {
+                if body == text {
+                    self.disk_body = body;
+                    self.mark_saved();
+                    return Ok(SaveOutcome::Unchanged);
+                }
+                if body != self.disk_body {
+                    self.conflict = Some(body);
+                    return Ok(SaveOutcome::Conflict);
+                }
+                prefix
+            }
+            // Gelöscht oder verschoben: der Text wird nicht verworfen.
+            Err(_) if !self.path.exists() => String::new(),
+            Err(e) => return Err(e),
+        };
+        write_atomic(&self.path, format!("{prefix}{text}").as_bytes())?;
+        self.disk_body = text;
+        self.mark_saved();
+        Ok(SaveOutcome::Saved)
+    }
+
+    /// Vergleicht die Datei mit dem zuletzt bekannten Stand, etwa nach einer
+    /// Meldung des Watchers. Eigene Schreibvorgänge und reine
+    /// Front-Matter-Änderungen sind kein Ereignis.
+    pub fn check_disk(&mut self) -> Result<DiskState> {
+        let Ok((_, body)) = read_note(&self.path) else {
+            return Ok(DiskState::Unchanged);
+        };
+        if body == self.disk_body && self.conflict.is_none() {
+            return Ok(DiskState::Unchanged);
+        }
+        if body == self.buffer.text() {
+            self.disk_body = body;
+            self.conflict = None;
+            self.mark_saved();
+            return Ok(DiskState::Unchanged);
+        }
+        if self.is_dirty() {
+            if self.conflict.as_deref() == Some(body.as_str()) {
+                return Ok(DiskState::Conflict);
+            }
+            self.conflict = Some(body);
+            return Ok(DiskState::Conflict);
+        }
+        self.buffer.replace_all(&body);
+        self.disk_body = body;
+        self.conflict = None;
+        self.mark_saved();
+        Ok(DiskState::Reloaded)
+    }
+
+    /// Löst einen offenen Konflikt. Danach ist der Puffer ggf. ungespeichert
+    /// und der nächste `save` schreibt ihn.
+    pub fn resolve(&mut self, how: Resolution) {
+        let Some(theirs) = self.conflict.take() else {
+            return;
+        };
+        match how {
+            Resolution::KeepMine => {
+                self.disk_body = theirs;
+            }
+            Resolution::Reload => {
+                self.buffer.replace_all(&theirs);
+                self.disk_body = theirs;
+                self.mark_saved();
+            }
+            Resolution::KeepBoth => {
+                let mine = self.buffer.text();
+                let both = if mine.is_empty() {
+                    theirs.clone()
+                } else {
+                    format!("{mine}\n\n{theirs}")
+                };
+                self.buffer.replace_all(&both);
+                self.disk_body = theirs;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sel(a: usize, h: usize) -> Selection {
+        Selection { anchor: a, head: h }
+    }
+
+    #[test]
+    fn undo_groups_typing_and_restores_selection() {
+        let mut b = Buffer::new("hallo");
+        b.set_selection(sel(1, 3));
+        b.replace(1..3, "X");
+        assert_eq!(b.text(), "hXlo");
+        b.insert(2, "a");
+        b.insert(3, "b");
+        b.insert(4, "c");
+        assert_eq!(b.text(), "hXabclo");
+        assert_eq!(b.selection(), sel(5, 5));
+        // Das Tippen ist eine Gruppe; die Ersetzung davor eine eigene.
+        assert!(b.undo());
+        assert_eq!(b.text(), "hXlo");
+        assert_eq!(b.selection(), sel(2, 2));
+        assert!(b.undo());
+        assert_eq!(b.text(), "hallo");
+        assert_eq!(b.selection(), sel(1, 3), "Auswahl von vorher kommt zurück");
+        assert!(!b.undo());
+        assert!(b.redo() && b.redo());
+        assert_eq!(b.text(), "hXabclo");
+        assert_eq!(b.selection(), sel(5, 5));
+        assert!(!b.redo());
+    }
+
+    #[test]
+    fn pause_and_cursor_move_split_groups_and_new_edit_clears_redo() {
+        let mut b = Buffer::new("");
+        b.insert(0, "a");
+        b.insert(1, "b");
+        b.seal();
+        b.insert(2, "c");
+        b.undo();
+        assert_eq!(b.text(), "ab");
+        b.undo();
+        assert_eq!(b.text(), "");
+        b.redo();
+        b.insert(2, "z");
+        assert!(!b.can_redo(), "neue Eingabe verwirft Redo");
+        b.set_selection(Selection::caret(0));
+        b.insert(0, "y");
+        b.undo();
+        assert_eq!(b.text(), "abz");
+    }
+
+    #[test]
+    fn deleting_a_run_of_characters_is_one_group() {
+        let mut b = Buffer::new("abcd");
+        b.set_selection(Selection::caret(4));
+        b.delete(3..4);
+        b.delete(2..3);
+        b.delete(1..2);
+        assert_eq!(b.text(), "a");
+        b.undo();
+        assert_eq!(b.text(), "abcd");
+        assert_eq!(b.selection(), Selection::caret(4));
+    }
+
+    #[test]
+    fn insert_handles_multibyte_and_emoji_boundaries() {
+        let mut b = Buffer::new("ä😀");
+        b.insert(2, "x");
+        assert_eq!(b.text(), "äx😀");
+        // Offset 4 liegt mitten im Emoji (ä 0..2, x 2..3, 😀 3..7): rastet davor ein.
+        b.insert(4, "y");
+        assert_eq!(b.text(), "äxy😀");
+        b.delete(1..4);
+        assert_eq!(b.text(), "😀", "halbe Zeichen werden ganz gelöscht");
+        b.delete(1..2);
+        assert_eq!(b.text(), "");
+        b.insert(99, "ö");
+        assert_eq!(b.text(), "ö");
+        while b.undo() {}
+        assert_eq!(b.text(), "ä😀");
+    }
+
+    #[test]
+    fn grapheme_moves_cross_combining_marks_zwj_and_crlf() {
+        let b = Buffer::new("e\u{301}x👨\u{200d}👩a\r\nb");
+        assert_eq!(b.next_grapheme(0), 3);
+        assert_eq!(b.prev_grapheme(3), 0);
+        let after_x = 4;
+        let family_end = after_x + "👨\u{200d}👩".len();
+        assert_eq!(b.next_grapheme(after_x), family_end);
+        assert_eq!(b.prev_grapheme(family_end), after_x);
+        let crlf = family_end + 1;
+        assert_eq!(b.next_grapheme(crlf), crlf + 2);
+        assert_eq!(b.prev_grapheme(crlf + 2), crlf);
+        assert_eq!(b.next_grapheme(b.len()), b.len());
+        assert_eq!(b.prev_grapheme(0), 0);
+        let last = Buffer::new("a\nbc");
+        assert_eq!(last.prev_grapheme(4), 3, "auch in der letzten Zeile");
+        assert_eq!(last.prev_grapheme(3), 2);
+        assert_eq!(last.prev_grapheme(2), 1, "über den Zeilenumbruch");
+    }
+
+    #[test]
+    fn word_moves_and_ranges() {
+        let b = Buffer::new("foo bar.baz\nnext");
+        assert_eq!(b.next_word(0), 4);
+        assert_eq!(b.next_word(4), 7);
+        assert_eq!(b.next_word(7), 8);
+        assert_eq!(b.next_word(8), 12, "über den Zeilenumbruch");
+        assert_eq!(b.next_word(b.len()), b.len());
+        assert_eq!(b.prev_word(11), 8);
+        assert_eq!(b.prev_word(8), 7);
+        assert_eq!(b.prev_word(4), 0);
+        assert_eq!(b.prev_word(0), 0);
+        assert_eq!(b.word_range(5), 4..7);
+        assert_eq!(b.word_range(3), 3..4, "Leerraum bildet eine Folge");
+        assert_eq!(b.word_range(b.len()), 12..16);
+        assert_eq!(b.line_range(5), 0..12);
+        assert_eq!(b.line_range(13), 12..16);
+        assert_eq!(Buffer::new("").word_range(0), 0..0);
+    }
+
+    #[test]
+    fn lines_and_utf16_offsets() {
+        let b = Buffer::new("a😀b\r\nc\n");
+        assert_eq!(b.line_count(), 3);
+        assert_eq!(b.line_text(0), "a😀b");
+        assert_eq!(b.line_end(0), 6);
+        assert_eq!(b.line_start(1), 8);
+        assert_eq!(b.line_text(2), "");
+        assert_eq!(b.line_of(8), 1);
+        assert_eq!(b.offset_to_utf16(5), 3);
+        assert_eq!(b.offset_from_utf16(3), 5);
+        assert_eq!(b.offset_from_utf16(999), b.len());
+        assert_eq!(Buffer::new("").line_count(), 1);
+    }
+
+    #[test]
+    fn very_long_line_and_empty_file_do_not_panic() {
+        let mut b = Buffer::new("");
+        assert!(b.is_empty() && !b.undo() && !b.redo());
+        assert_eq!(b.prev_grapheme(0), 0);
+        assert_eq!(b.next_word(5), 0);
+        b.delete(0..10);
+        assert_eq!(b.line_text(0), "");
+        let long = "x".repeat(1_000_000);
+        let mut b = Buffer::new(&long);
+        b.insert(500_000, "ä");
+        assert_eq!(b.len(), 1_000_002);
+        assert_eq!(b.line_count(), 1);
+        assert_eq!(b.next_grapheme(500_000), 500_002);
+        b.undo();
+        assert_eq!(b.len(), 1_000_000);
+    }
+
+    #[test]
+    fn transaction_is_one_undo_group_with_given_selection() {
+        let mut b = Buffer::new("a\nb");
+        b.set_selection(sel(0, 3));
+        b.transaction(|b| {
+            b.replace(2..2, "  ");
+            b.replace(0..0, "  ");
+            Some(sel(0, 7))
+        });
+        assert_eq!(b.text(), "  a\n  b");
+        assert_eq!(b.selection(), sel(0, 7));
+        b.undo();
+        assert_eq!(b.text(), "a\nb");
+        assert_eq!(b.selection(), sel(0, 3));
+        b.redo();
+        assert_eq!(b.selection(), sel(0, 7));
+        assert!(!b.undo() || b.text() == "a\nb");
+    }
+
+    #[test]
+    fn replace_all_is_one_undoable_group_and_keeps_selection_inside() {
+        let mut b = Buffer::new("lang lang");
+        b.set_selection(sel(5, 9));
+        b.replace_all("kurz");
+        assert_eq!(b.selection(), sel(4, 4));
+        b.undo();
+        assert_eq!(b.text(), "lang lang");
+        assert_eq!(b.selection(), sel(5, 9));
+    }
+
+    fn note(dir: &tempfile::TempDir, text: &str) -> PathBuf {
+        let p = dir.path().join("n.md");
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    #[test]
+    fn document_strips_front_matter_and_keeps_it_on_save() {
+        let d = tempfile::tempdir().unwrap();
+        let p = note(&d, "---\ntitle: \"T\"\nx: 1\n---\nHallo");
+        let mut doc = Document::open(&p).unwrap();
+        assert_eq!(doc.buffer.text(), "Hallo");
+        assert!(!doc.is_dirty());
+        doc.buffer.insert(5, " Welt");
+        assert!(doc.is_dirty());
+        assert_eq!(doc.save().unwrap(), SaveOutcome::Saved);
+        assert!(!doc.is_dirty());
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "---\ntitle: \"T\"\nx: 1\n---\nHallo Welt"
+        );
+        let names: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "keine Temp-Datei bleibt liegen: {names:?}");
+        assert_eq!(doc.save().unwrap(), SaveOutcome::Unchanged);
+    }
+
+    #[test]
+    fn save_picks_up_a_rename_made_in_the_front_matter_meanwhile() {
+        let d = tempfile::tempdir().unwrap();
+        let p = note(&d, "---\ntitle: \"Alt\"\n---\nText");
+        let mut doc = Document::open(&p).unwrap();
+        std::fs::write(&p, "---\ntitle: \"Neu\"\n---\nText").unwrap();
+        assert_eq!(doc.check_disk().unwrap(), DiskState::Unchanged);
+        doc.buffer.insert(4, "!");
+        assert_eq!(doc.save().unwrap(), SaveOutcome::Saved);
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "---\ntitle: \"Neu\"\n---\nText!"
+        );
+    }
+
+    #[test]
+    fn external_change_with_unsaved_edit_is_a_conflict_never_overwritten() {
+        let d = tempfile::tempdir().unwrap();
+        let p = note(&d, "eins");
+        let mut doc = Document::open(&p).unwrap();
+        doc.buffer.insert(4, " meins");
+        std::fs::write(&p, "eins extern").unwrap();
+        assert_eq!(doc.save().unwrap(), SaveOutcome::Conflict);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "eins extern");
+        assert_eq!(doc.conflict(), Some("eins extern"));
+        assert_eq!(doc.save().unwrap(), SaveOutcome::Conflict, "bleibt offen");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "eins extern");
+        // Eine weitere Änderung von außen aktualisiert den fremden Stand.
+        std::fs::write(&p, "eins extern 2").unwrap();
+        assert_eq!(doc.check_disk().unwrap(), DiskState::Conflict);
+        assert_eq!(doc.conflict(), Some("eins extern 2"));
+    }
+
+    #[test]
+    fn external_change_without_edits_reloads_and_own_writes_are_ignored() {
+        let d = tempfile::tempdir().unwrap();
+        let p = note(&d, "eins");
+        let mut doc = Document::open(&p).unwrap();
+        doc.buffer.insert(4, "!");
+        doc.save().unwrap();
+        assert_eq!(doc.check_disk().unwrap(), DiskState::Unchanged, "Echo");
+        std::fs::write(&p, "zwei").unwrap();
+        assert_eq!(doc.check_disk().unwrap(), DiskState::Reloaded);
+        assert_eq!(doc.buffer.text(), "zwei");
+        assert!(!doc.is_dirty());
+        doc.buffer.undo();
+        assert_eq!(
+            doc.buffer.text(),
+            "eins!",
+            "Neuladen ist rückgängig machbar"
+        );
+    }
+
+    #[test]
+    fn identical_external_and_local_text_is_no_conflict() {
+        let d = tempfile::tempdir().unwrap();
+        let p = note(&d, "a");
+        let mut doc = Document::open(&p).unwrap();
+        doc.buffer.insert(1, "b");
+        std::fs::write(&p, "ab").unwrap();
+        assert_eq!(doc.check_disk().unwrap(), DiskState::Unchanged);
+        assert!(doc.conflict().is_none() && !doc.is_dirty());
+    }
+
+    fn conflict_doc(d: &tempfile::TempDir) -> (Document, PathBuf) {
+        let p = note(d, "basis");
+        let mut doc = Document::open(&p).unwrap();
+        doc.buffer.insert(5, " mein");
+        std::fs::write(&p, "basis dein").unwrap();
+        assert_eq!(doc.check_disk().unwrap(), DiskState::Conflict);
+        (doc, p)
+    }
+
+    #[test]
+    fn resolve_keep_mine_overwrites_on_next_save() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut doc, p) = conflict_doc(&d);
+        doc.resolve(Resolution::KeepMine);
+        assert!(doc.conflict().is_none() && doc.is_dirty());
+        assert_eq!(doc.save().unwrap(), SaveOutcome::Saved);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "basis mein");
+    }
+
+    #[test]
+    fn resolve_reload_takes_the_disk_text() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut doc, p) = conflict_doc(&d);
+        doc.resolve(Resolution::Reload);
+        assert_eq!(doc.buffer.text(), "basis dein");
+        assert!(!doc.is_dirty());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "basis dein");
+    }
+
+    #[test]
+    fn resolve_keep_both_joins_mine_then_theirs() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut doc, p) = conflict_doc(&d);
+        doc.resolve(Resolution::KeepBoth);
+        assert_eq!(doc.buffer.text(), "basis mein\n\nbasis dein");
+        assert_eq!(doc.save().unwrap(), SaveOutcome::Saved);
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "basis mein\n\nbasis dein"
+        );
+    }
+
+    #[test]
+    fn saving_after_the_file_vanished_recreates_it() {
+        let d = tempfile::tempdir().unwrap();
+        let p = note(&d, "a");
+        let mut doc = Document::open(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        doc.buffer.insert(1, "b");
+        assert_eq!(doc.save().unwrap(), SaveOutcome::Saved);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "ab");
+    }
+}

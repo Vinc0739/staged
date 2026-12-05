@@ -1,4 +1,5 @@
-use crate::actions::{FocusSidebar, NewNote, NewTree, OpenPalette, ToggleSidebar};
+use crate::actions::{FocusEditor, FocusSidebar, NewNote, NewTree, OpenPalette, ToggleSidebar};
+use crate::editor::view::{editor_bindings, notify_disk_changed, EditorOptions, EditorView};
 use crate::notes::tree::{EntryId, NodeKind};
 use crate::theme::{init_fonts, register_fonts, set_theme, Fonts, Theme, ThemeExt, ThemeMode};
 use crate::ui::context_menu::ContextMenuEnv;
@@ -7,8 +8,8 @@ use crate::ui::overlay::OverlayStack;
 use crate::ui::palette::{registry_items, take_prefill_for, Palette};
 use crate::views::sidebar::{breadcrumb, SidebarEvent, SidebarOptions, SidebarView};
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, FontWeight, Subscription,
-    Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight,
+    Subscription, Window, WindowBounds, WindowOptions,
 };
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -22,6 +23,8 @@ pub struct Staged {
     sidebar: Option<Entity<SidebarView>>,
     /// Die als Seite geöffnete Notiz.
     page: Option<EntryId>,
+    editor: Option<Entity<EditorView>>,
+    editor_options: EditorOptions,
     _sidebar_events: Option<Subscription>,
 }
 
@@ -69,6 +72,8 @@ impl Staged {
             overlay,
             sidebar: None,
             page: None,
+            editor: None,
+            editor_options: EditorOptions::default(),
             _sidebar_events: None,
         }
     }
@@ -78,21 +83,48 @@ impl Staged {
         let mut staged = Self::new(window, cx);
         let overlay = staged.overlay.clone();
         match SidebarView::open_root(root, SidebarOptions::default(), overlay, cx) {
-            Ok(sidebar) => staged.attach_sidebar(sidebar, cx),
+            Ok(sidebar) => staged.attach_sidebar(sidebar, window, cx),
             Err(err) => eprintln!("Notizordner {} nicht lesbar: {err}", root.display()),
         }
         staged
     }
 
-    fn attach_sidebar(&mut self, sidebar: Entity<SidebarView>, cx: &mut Context<Self>) {
-        self._sidebar_events = Some(cx.subscribe(&sidebar, |this, _, ev: &SidebarEvent, cx| {
-            match ev {
-                SidebarEvent::Open(id) => this.page = Some(*id),
-                SidebarEvent::Closed => this.page = None,
-            }
-            cx.notify();
-        }));
+    fn attach_sidebar(
+        &mut self,
+        sidebar: Entity<SidebarView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._sidebar_events = Some(cx.subscribe_in(
+            &sidebar,
+            window,
+            |this, sidebar, ev: &SidebarEvent, _, cx| {
+                match ev {
+                    SidebarEvent::Open(id) => {
+                        this.page = Some(*id);
+                        let path = sidebar.read(cx).tree().get(*id).map(|e| e.path.clone());
+                        this.editor = path.and_then(|p| this.open_editor(&p, cx));
+                    }
+                    SidebarEvent::Closed => {
+                        this.page = None;
+                        this.editor = None;
+                    }
+                    SidebarEvent::FilesChanged(paths) => notify_disk_changed(paths, cx),
+                }
+                cx.notify();
+            },
+        ));
         self.sidebar = Some(sidebar);
+    }
+
+    fn open_editor(&self, path: &Path, cx: &mut App) -> Option<Entity<EditorView>> {
+        match EditorView::open(path, self.editor_options.clone(), cx) {
+            Ok(editor) => Some(editor),
+            Err(err) => {
+                eprintln!("Notiz {} nicht lesbar: {err}", path.display());
+                None
+            }
+        }
     }
 
     /// Öffnet die Palette aus jedem Kontext; `Esc` gibt den Fokus an die
@@ -170,6 +202,12 @@ impl Render for Staged {
                 }
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &FocusEditor, window, cx| {
+                if let Some(editor) = &this.editor {
+                    let focus = editor.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &NewNote, window, cx| {
                 this.new_entry(NodeKind::Node, window, cx)
             }))
@@ -193,7 +231,26 @@ impl Render for Staged {
                         .children(self.sidebar.clone()),
                 )
             })
-            .child(div().flex_1().p_6().child(header))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div().w_full().flex().justify_center().px_6().pt_6().child(
+                            div()
+                                .w_full()
+                                .max_w(px(self.editor_options.page_width))
+                                .child(header),
+                        ),
+                    )
+                    .children(
+                        self.editor
+                            .clone()
+                            .map(|e| div().flex_1().min_h_0().child(e)),
+                    ),
+            )
             .child(self.overlay.clone())
     }
 }
@@ -211,6 +268,7 @@ pub fn open_main_window(cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
     let (bindings, _conflicts) = crate::keymap::build_keymap(&|_| None, cx);
     cx.bind_keys(bindings);
+    cx.bind_keys(editor_bindings());
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -290,6 +348,56 @@ mod tests {
         window
             .update(cx, |staged, _, _| assert!(staged.sidebar_visible()))
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn opening_a_note_shows_the_editor_and_typing_autosaves(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::theme::ActiveTheme(Theme::dark()));
+            init_fonts(cx);
+            let (bindings, _) = crate::keymap::build_keymap(&|_| None, cx);
+            cx.bind_keys(bindings);
+            cx.bind_keys(editor_bindings());
+        });
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_path_buf();
+        std::fs::write(root.join("Eins.md"), "Hallo").unwrap();
+        let r = root.clone();
+        let window = cx.add_window(move |window, cx| Staged::with_root(&r, window, cx));
+        let sidebar = window
+            .read_with(cx, |s, _| s.sidebar.clone().unwrap())
+            .unwrap();
+        assert!(window.read_with(cx, |s, _| s.editor.is_none()).unwrap());
+        let id = sidebar.read_with(cx, |s, _| s.tree().children(s.tree().root_id())[0]);
+        sidebar.update(cx, |s, cx| s.reveal_and_open(id, cx));
+        cx.run_until_parked();
+        assert!(window.read_with(cx, |s, _| s.editor.is_some()).unwrap());
+        // Strg 1 setzt den Fokus in den Text, dort geht das Tippen ein.
+        cx.simulate_keystrokes(window.into(), "ctrl-1");
+        cx.simulate_input(window.into(), "x");
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(root.join("Eins.md")).unwrap(),
+            "xHallo"
+        );
+        // Die Datei ändert sich von außen: die offene Notiz lädt neu.
+        std::fs::write(root.join("Eins.md"), "Extern").unwrap();
+        let path = root.canonicalize().unwrap().join("Eins.md");
+        sidebar.update(cx, |s, cx| {
+            s.apply_fs_changes(
+                &[crate::notes::storage::FsChange {
+                    path,
+                    kind: crate::notes::storage::FsChangeKind::Modified,
+                }],
+                cx,
+            )
+        });
+        let editor = window
+            .read_with(cx, |s, _| s.editor.clone().unwrap())
+            .unwrap();
+        let text = editor.read_with(cx, |e, cx| e.note().read(cx).buffer().text());
+        assert_eq!(text, "Extern");
     }
 
     #[gpui::test]

@@ -102,6 +102,8 @@ pub enum SidebarEvent {
     Open(EntryId),
     /// Die geöffnete Notiz gibt es nicht mehr.
     Closed,
+    /// Der Watcher hat Änderungen an diesen Pfaden gemeldet (auch an Inhalten).
+    FilesChanged(Vec<PathBuf>),
 }
 
 struct Editing {
@@ -362,6 +364,11 @@ impl SidebarView {
 
     /// Wendet vom Watcher gemeldete Änderungen an.
     pub fn apply_fs_changes(&mut self, changes: &[FsChange], cx: &mut Context<Self>) {
+        if !changes.is_empty() {
+            cx.emit(SidebarEvent::FilesChanged(
+                changes.iter().map(|c| c.path.clone()).collect(),
+            ));
+        }
         match self.tree.apply_changes(changes) {
             Ok(true) => {
                 self.after_tree_change(cx);
@@ -1697,6 +1704,26 @@ mod tests {
             )
         });
         assert_eq!(f.titles(cx), ["Alpha", "Extern", "Zeta"]);
+    }
+
+    #[gpui::test]
+    fn watcher_batches_are_forwarded_so_open_notes_can_check_their_files(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(true));
+        let sb = f.sidebar(cx);
+        let path = f.root.canonicalize().unwrap().join("Alpha.md");
+        sb.update(cx, |s, cx| {
+            s.apply_fs_changes(
+                &[FsChange {
+                    path: path.clone(),
+                    kind: crate::notes::storage::FsChangeKind::Modified,
+                }],
+                cx,
+            )
+        });
+        assert_eq!(
+            f.events.borrow().last(),
+            Some(&SidebarEvent::FilesChanged(vec![path]))
+        );
     }
 
     #[test]

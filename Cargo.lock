@@ -5220,6 +5220,7 @@ dependencies = [
  "toml_edit 0.22.27",
  "trash",
  "ttf-parser",
+ "unicode-segmentation",
  "ureq",
  "zip",
 ]
