@@ -1,0 +1,702 @@
+//! Ordner und Markdown-Dateien auf der Platte: sichere Dateinamen,
+//! Front-Matter, Papierkorb, Verzeichnis-Scan und Watcher. Kein GPUI.
+
+use anyhow::{anyhow, bail, Context, Result};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// Obergrenze für Dateinamen (ohne Endung), gemessen in Bytes.
+pub const MAX_NAME_BYTES: usize = 100;
+/// Name der Metadatei eines Ordners (Titel, Icon, manuelle Reihenfolge).
+pub const TREE_META: &str = ".tree.toml";
+
+/// Ob ein Name versteckt ist (`.git`, `.staged`, Metadateien). Versteckte
+/// Einträge erscheinen nie im Baum.
+pub fn is_hidden_name(name: &str) -> bool {
+    name.starts_with('.')
+}
+
+const RESERVED: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Macht aus einem Titel einen sicheren Dateinamen ohne Endung: keine
+/// Pfadtrenner, keine unter Windows verbotenen Zeichen, keine Steuerzeichen,
+/// kein führender Punkt (versteckt), keine reservierten Gerätenamen, nie leer.
+/// Der Originaltitel bleibt im Front-Matter erhalten.
+pub fn sanitize_file_name(title: &str) -> String {
+    let mapped: String = title
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let collapsed = mapped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut name = collapsed.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if name.len() > MAX_NAME_BYTES {
+        let mut end = MAX_NAME_BYTES;
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name = name[..end].trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    }
+    if name.is_empty() {
+        return "Unbenannt".into();
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_uppercase();
+    if RESERVED.contains(&stem.as_str()) {
+        return format!("{name}_");
+    }
+    name.to_string()
+}
+
+/// Hängt eine Nummer an, wenn `base` schon vergeben ist (ohne Beachtung der
+/// Groß-/Kleinschreibung, weil manche Dateisysteme sie nicht unterscheiden).
+pub fn unique_name(base: &str, existing: &[&str]) -> String {
+    let taken = |n: &str| {
+        existing
+            .iter()
+            .any(|e| e.to_lowercase() == n.to_lowercase())
+    };
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2u32..)
+        .map(|n| format!("{base} {n}"))
+        .find(|n| !taken(n))
+        .unwrap_or_else(|| unreachable!("unendliche Folge"))
+}
+
+/// Prüft, dass `name` ein einzelner Dateiname ist (kein Trenner, kein `..`).
+pub fn check_single_component(name: &str) -> Result<()> {
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None)
+            if !name.contains(['/', '\\']) && name != ".." =>
+        {
+            Ok(())
+        }
+        _ => bail!("ungültiger Dateiname: {name:?}"),
+    }
+}
+
+/// Verbindet Ordner und Name, nachdem der Name als einzelner Bestandteil
+/// bestätigt wurde: ein Name kann den Ordner nie verlassen.
+pub fn join_safe(dir: &Path, name: &str) -> Result<PathBuf> {
+    check_single_component(name)?;
+    Ok(dir.join(name))
+}
+
+// ---------------------------------------------------------------- Front-Matter
+
+/// Die von Staged gepflegten Schlüssel im Front-Matter einer Notiz.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FrontMatter {
+    pub title: Option<String>,
+    pub icon: Option<String>,
+}
+
+/// Zerlegt Text in (Zeilen des Front-Matters, Rest). `None`, wenn kein
+/// vollständiger Block (`---` … `---`) am Anfang steht.
+fn split_block(text: &str) -> Option<(Vec<&str>, &str)> {
+    let rest = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))?;
+    let mut lines = Vec::new();
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            return Some((lines, &rest[offset..]));
+        }
+        lines.push(line.trim_end_matches(['\r', '\n']));
+    }
+    None
+}
+
+fn parse_value(raw: &str) -> String {
+    let raw = raw.trim();
+    let Some(inner) = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else {
+        return raw.to_string();
+    };
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some(o) => out.push(o),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn quote_value(v: &str) -> String {
+    let mut s = String::from("\"");
+    for c in v.chars() {
+        match c {
+            '\\' => s.push_str("\\\\"),
+            '"' => s.push_str("\\\""),
+            '\n' => s.push_str("\\n"),
+            '\r' => {}
+            c => s.push(c),
+        }
+    }
+    s.push('"');
+    s
+}
+
+fn key_of(line: &str) -> Option<(&str, &str)> {
+    let (k, v) = line.split_once(':')?;
+    let k = k.trim();
+    (!k.is_empty() && !k.contains(char::is_whitespace)).then_some((k, v))
+}
+
+/// Liest `title` und `icon` aus dem Front-Matter; der Rest ist der Text.
+pub fn parse_front_matter(text: &str) -> (FrontMatter, &str) {
+    let Some((lines, body)) = split_block(text) else {
+        return (FrontMatter::default(), text);
+    };
+    let mut fm = FrontMatter::default();
+    for line in lines {
+        match key_of(line) {
+            Some(("title", v)) => fm.title = Some(parse_value(v)).filter(|t| !t.is_empty()),
+            Some(("icon", v)) => fm.icon = Some(parse_value(v)).filter(|t| !t.is_empty()),
+            _ => {}
+        }
+    }
+    (fm, body)
+}
+
+/// Setzt `title` und `icon` im Front-Matter. Fremde Schlüssel und der Text
+/// bleiben unverändert; ein leer werdender Block entfällt.
+pub fn with_front_matter(text: &str, fm: &FrontMatter) -> String {
+    let (mut lines, body): (Vec<String>, &str) = match split_block(text) {
+        Some((l, b)) => (l.into_iter().map(String::from).collect(), b),
+        None => (Vec::new(), text),
+    };
+    for (key, value) in [("title", &fm.title), ("icon", &fm.icon)] {
+        let new = value.as_ref().map(|v| format!("{key}: {}", quote_value(v)));
+        let pos = lines
+            .iter()
+            .position(|l| key_of(l).is_some_and(|(k, _)| k == key));
+        match (pos, new) {
+            (Some(p), Some(n)) => lines[p] = n,
+            (Some(p), None) => {
+                lines.remove(p);
+            }
+            (None, Some(n)) => lines.push(n),
+            (None, None) => {}
+        }
+    }
+    if lines.is_empty() {
+        return body.to_string();
+    }
+    format!("---\n{}\n---\n{body}", lines.join("\n"))
+}
+
+// ------------------------------------------------------------------ Metadatei
+
+/// Inhalt von `.tree.toml` eines Ordners.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TreeMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Manuelle Reihenfolge als Dateinamen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+}
+
+/// Liest die Metadatei; fehlt sie oder ist sie kaputt, gilt der Standard.
+pub fn read_meta(dir: &Path) -> TreeMeta {
+    std::fs::read_to_string(dir.join(TREE_META))
+        .ok()
+        .and_then(|s| toml::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Schreibt die Metadatei atomar; ein Standardwert entfernt sie.
+pub fn write_meta(dir: &Path, meta: &TreeMeta) -> Result<()> {
+    let path = dir.join(TREE_META);
+    if *meta == TreeMeta::default() {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
+    write_atomic(&path, toml::to_string(meta)?.as_bytes())
+}
+
+/// Schreibt über eine Temp-Datei im selben Ordner und benennt um, damit nie
+/// eine halbe Datei liegen bleibt.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().ok_or_else(|| anyhow!("kein Ordner"))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("kein Dateiname"))?;
+    let tmp = dir.join(format!(".{name}.staged-tmp"));
+    std::fs::write(&tmp, bytes).with_context(|| format!("{}", tmp.display()))?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------------ Scan
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskKind {
+    File,
+    Dir,
+}
+
+/// Ein sichtbarer Eintrag in einem Ordner.
+#[derive(Clone, Debug)]
+pub struct DiskEntry {
+    /// Name auf der Platte (Notizen mit `.md`).
+    pub file_name: String,
+    pub kind: DiskKind,
+    pub title: String,
+    pub icon: Option<String>,
+    pub modified: SystemTime,
+}
+
+/// Ob die ersten Bytes einer Datei gültiges UTF-8 sein können (ein am Ende
+/// abgeschnittenes Zeichen zählt nicht als Fehler).
+fn utf8_prefix_ok(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none(),
+    }
+}
+
+/// Liest die sichtbaren Einträge eines Ordners. Versteckte Namen (`.git`,
+/// `.staged`), Symlinks, Namen ohne UTF-8, Nicht-Markdown-Dateien und Dateien
+/// mit ungültigem UTF-8 werden übersprungen; einzelne Fehler sind nie fatal.
+pub fn read_dir_entries(dir: &Path) -> Result<Vec<DiskEntry>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    let meta_of_dir = |p: &Path| read_meta(p);
+    for entry in std::fs::read_dir(dir).with_context(|| format!("{}", dir.display()))? {
+        let Ok(entry) = entry else { continue };
+        let Ok(file_name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if is_hidden_name(&file_name) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        if ft.is_dir() {
+            let m = meta_of_dir(&path);
+            out.push(DiskEntry {
+                title: m.title.unwrap_or_else(|| file_name.clone()),
+                icon: m.icon,
+                file_name,
+                kind: DiskKind::Dir,
+                modified,
+            });
+        } else if ft.is_file() && file_name.ends_with(".md") && file_name.len() > 3 {
+            let mut buf = vec![0u8; 4096];
+            let Ok(mut f) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let Ok(n) = f.read(&mut buf) else { continue };
+            buf.truncate(n);
+            if !utf8_prefix_ok(&buf) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&buf);
+            let (fm, _) = parse_front_matter(&text);
+            let stem = file_name.trim_end_matches(".md").to_string();
+            out.push(DiskEntry {
+                title: fm.title.unwrap_or(stem),
+                icon: fm.icon,
+                file_name,
+                kind: DiskKind::File,
+                modified,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Alle Namen im Ordner (auch versteckte), ohne `.md`, für Kollisionsprüfung.
+pub fn existing_stems(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .map(|n| n.strip_suffix(".md").map(String::from).unwrap_or(n))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Benennt um, ohne ein vorhandenes Ziel zu überschreiben (`rename`
+/// überschreibt unter Unix still). Ein reiner Groß-/Kleinschreibungswechsel
+/// derselben Datei ist erlaubt.
+pub fn rename_no_clobber(from: &Path, to: &Path) -> Result<()> {
+    if let Ok(target) = std::fs::symlink_metadata(to) {
+        let same_file = from.file_name().zip(to.file_name()).is_some_and(|(a, b)| {
+            a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        }) && from.parent() == to.parent();
+        let _ = target;
+        if !same_file {
+            bail!("{} existiert bereits", to.display());
+        }
+    }
+    std::fs::rename(from, to).with_context(|| format!("{} → {}", from.display(), to.display()))
+}
+
+// -------------------------------------------------------------------- Papierkorb
+
+/// Merker für ein in den Papierkorb gelegtes Element.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashToken {
+    pub original: PathBuf,
+    pub id: String,
+}
+
+/// Papierkorb. Löschen heißt immer hierher verschieben, nie hartes Löschen.
+pub trait Trash {
+    fn put(&self, path: &Path) -> Result<TrashToken>;
+    /// Stellt das Element wieder her und gibt den Pfad zurück.
+    fn restore(&self, token: &TrashToken) -> Result<PathBuf>;
+}
+
+/// Papierkorb des Betriebssystems.
+pub struct OsTrash;
+
+impl Trash for OsTrash {
+    fn put(&self, path: &Path) -> Result<TrashToken> {
+        trash::delete(path).map_err(|e| anyhow!("Papierkorb: {e}"))?;
+        Ok(TrashToken {
+            original: path.to_path_buf(),
+            id: path.to_string_lossy().into_owned(),
+        })
+    }
+
+    #[cfg(any(
+        target_os = "windows",
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        )
+    ))]
+    fn restore(&self, token: &TrashToken) -> Result<PathBuf> {
+        let items = trash::os_limited::list().map_err(|e| anyhow!("Papierkorb: {e}"))?;
+        let item = items
+            .into_iter()
+            .filter(|i| i.original_path() == token.original)
+            .max_by_key(|i| i.time_deleted)
+            .ok_or_else(|| anyhow!("nicht mehr im Papierkorb"))?;
+        trash::os_limited::restore_all([item]).map_err(|e| anyhow!("Wiederherstellen: {e}"))?;
+        Ok(token.original.clone())
+    }
+
+    #[cfg(not(any(
+        target_os = "windows",
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        )
+    )))]
+    fn restore(&self, _token: &TrashToken) -> Result<PathBuf> {
+        bail!("Bitte im Papierkorb des Systems wiederherstellen")
+    }
+}
+
+/// Papierkorb in einem eigenen Ordner, für Tests und Umgebungen ohne
+/// Systempapierkorb. Wiederherstellen weicht bei Kollision auf einen
+/// nummerierten Namen aus, statt etwas zu überschreiben.
+#[allow(
+    dead_code,
+    reason = "wird von Tests und Umgebungen ohne Papierkorb genutzt"
+)]
+pub struct FolderTrash {
+    pub dir: PathBuf,
+}
+
+impl Trash for FolderTrash {
+    fn put(&self, path: &Path) -> Result<TrashToken> {
+        std::fs::create_dir_all(&self.dir)?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow!("kein Name"))?;
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let id = format!("{stamp}-{name}");
+        std::fs::rename(path, self.dir.join(&id))?;
+        Ok(TrashToken {
+            original: path.to_path_buf(),
+            id,
+        })
+    }
+
+    fn restore(&self, token: &TrashToken) -> Result<PathBuf> {
+        let from = self.dir.join(&token.id);
+        let parent = token
+            .original
+            .parent()
+            .ok_or_else(|| anyhow!("kein Ordner"))?;
+        let mut target = token.original.clone();
+        let mut n = 2;
+        while std::fs::symlink_metadata(&target).is_ok() {
+            let stem = token
+                .original
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("x");
+            let ext = token
+                .original
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|e| format!(".{e}"))
+                .unwrap_or_default();
+            target = parent.join(format!("{stem} {n}{ext}"));
+            n += 1;
+        }
+        std::fs::rename(&from, &target)?;
+        Ok(target)
+    }
+}
+
+// ----------------------------------------------------------------------- Watcher
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsChangeKind {
+    Created,
+    Modified,
+    Removed,
+}
+
+/// Eine erkannte Änderung unter dem Wurzelordner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FsChange {
+    pub path: PathBuf,
+    pub kind: FsChangeKind,
+}
+
+/// Ob ein Pfad unter `root` ein verstecktes Bestandteil hat (`.git`, `.staged`).
+pub fn is_hidden_path(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|rel| {
+        rel.components()
+            .any(|c| c.as_os_str().to_str().is_none_or(is_hidden_name))
+    })
+}
+
+/// Hält den Datei-Watcher am Leben; beim Verwerfen endet er.
+pub struct Watcher {
+    _inner: notify::RecommendedWatcher,
+}
+
+/// Beobachtet `root` rekursiv und meldet manuelle Änderungen (Dateimanager,
+/// Editor, `git pull`). Versteckte Pfade werden nicht gemeldet.
+pub fn watch_root(
+    root: PathBuf,
+    on_change: impl Fn(Vec<FsChange>) + Send + 'static,
+) -> Result<Watcher> {
+    use notify::{EventKind, RecursiveMode, Watcher as _};
+    let base = root.clone();
+    let mut inner = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        let Ok(ev) = res else { return };
+        let kind = match ev.kind {
+            EventKind::Create(_) => FsChangeKind::Created,
+            EventKind::Remove(_) => FsChangeKind::Removed,
+            EventKind::Modify(_) => FsChangeKind::Modified,
+            _ => return,
+        };
+        let changes: Vec<FsChange> = ev
+            .paths
+            .into_iter()
+            .filter(|p| p.starts_with(&base) && !is_hidden_path(&base, p))
+            .map(|path| FsChange { path, kind })
+            .collect();
+        if !changes.is_empty() {
+            on_change(changes);
+        }
+    })?;
+    inner.watch(&root, RecursiveMode::Recursive)?;
+    Ok(Watcher { _inner: inner })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_collision_gets_numeric_suffix() {
+        assert_eq!(unique_name("Notiz", &["Notiz"]), "Notiz 2");
+        assert_eq!(unique_name("Notiz", &["notiz", "Notiz 2"]), "Notiz 3");
+        assert_eq!(unique_name("Neu", &["Notiz"]), "Neu");
+    }
+
+    #[test]
+    fn sanitize_blocks_traversal_separators_and_hidden_names() {
+        for (title, want) in [
+            ("../../etc/passwd", "-..-etc-passwd"),
+            ("a/b\\c", "a-b-c"),
+            ("..", "Unbenannt"),
+            (".git", "git"),
+            ("", "Unbenannt"),
+            ("  Notiz.  ", "Notiz"),
+            ("Wer? Wie: was*", "Wer- Wie- was-"),
+            ("CON", "CON_"),
+            ("nul.txt", "nul.txt_"),
+            ("tab\tzeile\nzwei", "tab zeile zwei"),
+        ] {
+            assert_eq!(sanitize_file_name(title), want, "{title:?}");
+        }
+        for t in ["../x", "a/../b", "/abs", "C:\\x", "x\0y"] {
+            let n = sanitize_file_name(t);
+            assert!(check_single_component(&n).is_ok(), "{t:?} -> {n:?}");
+            assert!(!n.starts_with('.'));
+        }
+    }
+
+    #[test]
+    fn sanitize_truncates_on_char_boundary() {
+        let long = "ä".repeat(200);
+        let n = sanitize_file_name(&long);
+        assert!(n.len() <= MAX_NAME_BYTES && n.chars().all(|c| c == 'ä'));
+    }
+
+    #[test]
+    fn single_component_rejects_paths() {
+        for bad in ["", "..", ".", "a/b", "a\\b", "/a"] {
+            assert!(check_single_component(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_single_component("Notiz 2.md").is_ok());
+    }
+
+    #[test]
+    fn front_matter_roundtrip_keeps_unknown_keys_and_body() {
+        let text = "---\ntags: a, b\ntitle: \"Wer: \\\"ich\\\"\"\n---\n# Text\n---\nrest";
+        let (fm, body) = parse_front_matter(text);
+        assert_eq!(fm.title.as_deref(), Some("Wer: \"ich\""));
+        assert_eq!(body, "# Text\n---\nrest");
+        let out = with_front_matter(
+            text,
+            &FrontMatter {
+                title: Some("Neu".into()),
+                icon: Some("star".into()),
+            },
+        );
+        assert!(out.starts_with("---\ntags: a, b\ntitle: \"Neu\"\nicon: \"star\"\n---\n"));
+        assert!(out.ends_with("# Text\n---\nrest"));
+        let cleared = with_front_matter(&out, &FrontMatter::default());
+        assert_eq!(cleared, "---\ntags: a, b\n---\n# Text\n---\nrest");
+    }
+
+    #[test]
+    fn front_matter_block_disappears_when_empty_and_unclosed_is_body() {
+        let fm = FrontMatter {
+            title: Some("T".into()),
+            icon: None,
+        };
+        let with = with_front_matter("Text", &fm);
+        assert_eq!(with, "---\ntitle: \"T\"\n---\nText");
+        assert_eq!(with_front_matter(&with, &FrontMatter::default()), "Text");
+        let (none, body) = parse_front_matter("---\nkein Ende");
+        assert_eq!(none, FrontMatter::default());
+        assert_eq!(body, "---\nkein Ende");
+    }
+
+    #[test]
+    fn front_matter_handles_crlf() {
+        let (fm, body) = parse_front_matter("---\r\ntitle: Hallo\r\n---\r\nText");
+        assert_eq!(fm.title.as_deref(), Some("Hallo"));
+        assert_eq!(body, "Text");
+    }
+
+    #[test]
+    fn meta_roundtrip_and_default_removes_file() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(read_meta(d.path()), TreeMeta::default());
+        let m = TreeMeta {
+            title: Some("A/B".into()),
+            icon: None,
+            order: vec!["x.md".into()],
+        };
+        write_meta(d.path(), &m).unwrap();
+        assert_eq!(read_meta(d.path()), m);
+        write_meta(d.path(), &TreeMeta::default()).unwrap();
+        assert!(!d.path().join(TREE_META).exists());
+        std::fs::write(d.path().join(TREE_META), "kaputt = [").unwrap();
+        assert_eq!(read_meta(d.path()), TreeMeta::default());
+    }
+
+    #[test]
+    fn rename_no_clobber_refuses_existing_target() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a.md"), d.path().join("b.md"));
+        std::fs::write(&a, "A").unwrap();
+        std::fs::write(&b, "B").unwrap();
+        assert!(rename_no_clobber(&a, &b).is_err());
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "B");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "A");
+    }
+
+    #[test]
+    fn read_dir_skips_hidden_binary_symlink_and_non_markdown() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        std::fs::create_dir(p.join(".git")).unwrap();
+        std::fs::create_dir(p.join(".staged")).unwrap();
+        std::fs::create_dir(p.join("Ordner")).unwrap();
+        std::fs::write(p.join("gut.md"), "Text").unwrap();
+        std::fs::write(p.join("bild.png"), [0x89, 0x50, 0xff]).unwrap();
+        std::fs::write(p.join("kaputt.md"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        std::fs::write(p.join(".versteckt.md"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc", p.join("link")).unwrap();
+        let mut names: Vec<_> = read_dir_entries(p)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.file_name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Ordner", "gut.md"]);
+    }
+
+    #[test]
+    fn folder_trash_restores_and_avoids_overwriting() {
+        let d = tempfile::tempdir().unwrap();
+        let trash = FolderTrash {
+            dir: d.path().join("trash"),
+        };
+        let f = d.path().join("a.md");
+        std::fs::write(&f, "alt").unwrap();
+        let token = trash.put(&f).unwrap();
+        assert!(!f.exists());
+        std::fs::write(&f, "neu").unwrap();
+        let back = trash.restore(&token).unwrap();
+        assert_eq!(back, d.path().join("a 2.md"));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "neu");
+        assert_eq!(std::fs::read_to_string(back).unwrap(), "alt");
+    }
+}

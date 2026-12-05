@@ -33,6 +33,13 @@ actions!(
         ToggleChanges,
         Rename,
         Delete,
+        Duplicate,
+        MoveEntry,
+        MoveUp,
+        MoveDown,
+        PickIcon,
+        RevealInFiles,
+        ShowProperties,
     ]
 );
 
@@ -82,6 +89,13 @@ constructors! {
     ("ToggleChanges", ToggleChanges),
     ("Rename", Rename),
     ("Delete", Delete),
+    ("Duplicate", Duplicate),
+    ("MoveEntry", MoveEntry),
+    ("MoveUp", MoveUp),
+    ("MoveDown", MoveDown),
+    ("PickIcon", PickIcon),
+    ("RevealInFiles", RevealInFiles),
+    ("ShowProperties", ShowProperties),
     ("menu::SelectNext", menu::SelectNext),
     ("menu::SelectPrev", menu::SelectPrev),
     ("menu::Open", menu::Open),

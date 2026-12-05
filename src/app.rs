@@ -1,14 +1,16 @@
-use crate::actions::OpenPalette;
-use crate::icons::icon;
+use crate::actions::{FocusSidebar, NewNote, NewTree, OpenPalette, ToggleSidebar};
+use crate::notes::tree::{EntryId, NodeKind};
 use crate::theme::{init_fonts, register_fonts, set_theme, Fonts, Theme, ThemeExt, ThemeMode};
 use crate::ui::context_menu::ContextMenuEnv;
 use crate::ui::menu::MenuOptions;
 use crate::ui::overlay::OverlayStack;
 use crate::ui::palette::{registry_items, take_prefill_for, Palette};
+use crate::views::sidebar::{breadcrumb, SidebarEvent, SidebarOptions, SidebarView};
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, FontWeight, Window,
-    WindowBounds, WindowOptions,
+    div, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, FontWeight, Subscription,
+    Window, WindowBounds, WindowOptions,
 };
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -17,6 +19,20 @@ pub struct Staged {
     sidebar_visible: bool,
     focus: FocusHandle,
     overlay: Entity<OverlayStack>,
+    sidebar: Option<Entity<SidebarView>>,
+    /// Die als Seite geöffnete Notiz.
+    page: Option<EntryId>,
+    _sidebar_events: Option<Subscription>,
+}
+
+/// Standardordner der Notizen: `STAGED_NOTES_DIR`, sonst `Notizen` im
+/// Home-Verzeichnis (bis die Einstellung `files.root` gesetzt ist).
+pub fn default_notes_root(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if let Some(dir) = env("STAGED_NOTES_DIR").filter(|d| !d.trim().is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let home = env("HOME").or_else(|| env("USERPROFILE"))?;
+    Some(Path::new(&home).join("Notizen"))
 }
 
 impl Staged {
@@ -44,7 +60,36 @@ impl Staged {
             sidebar_visible: true,
             focus,
             overlay,
+            sidebar: None,
+            page: None,
+            _sidebar_events: None,
         }
+    }
+
+    /// Wie `new`, mit dem Notizbaum unter `root` in der Seitenleiste.
+    pub fn with_root(root: &Path, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut staged = Self::new(window, cx);
+        if let Err(err) = std::fs::create_dir_all(root) {
+            eprintln!("Notizordner {} nicht anlegbar: {err}", root.display());
+            return staged;
+        }
+        let overlay = staged.overlay.clone();
+        match SidebarView::open_root(root, SidebarOptions::default(), overlay, cx) {
+            Ok(sidebar) => staged.attach_sidebar(sidebar, cx),
+            Err(err) => eprintln!("Notizordner {} nicht lesbar: {err}", root.display()),
+        }
+        staged
+    }
+
+    fn attach_sidebar(&mut self, sidebar: Entity<SidebarView>, cx: &mut Context<Self>) {
+        self._sidebar_events = Some(cx.subscribe(&sidebar, |this, _, ev: &SidebarEvent, cx| {
+            match ev {
+                SidebarEvent::Open(id) => this.page = Some(*id),
+                SidebarEvent::Closed => this.page = None,
+            }
+            cx.notify();
+        }));
+        self.sidebar = Some(sidebar);
     }
 
     /// Öffnet die Palette aus jedem Kontext; `Esc` gibt den Fokus an die
@@ -54,6 +99,16 @@ impl Staged {
         let restore = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let items = registry_items(&|_| None, cfg!(target_os = "macos"));
         Palette::open(&self.overlay, items, &prefill, restore, window, cx);
+    }
+
+    /// Neue Notiz/neuer Ordner aus jedem Kontext: die Seitenleiste legt an und
+    /// startet das Benennen.
+    fn new_entry(&mut self, kind: NodeKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_visible = true;
+        if let Some(sb) = self.sidebar.clone() {
+            sb.update(cx, |sb, cx| sb.new_entry(kind, window, cx));
+        }
+        cx.notify();
     }
 
     pub fn sidebar_visible(&self) -> bool {
@@ -69,12 +124,55 @@ impl Render for Staged {
         let display_font = fonts.families.display.clone();
         let display_weight = fonts.display_weight(FontWeight::BOLD);
         let h2 = fonts.scale.h2;
+        let page = self.sidebar.as_ref().zip(self.page).and_then(|(sb, id)| {
+            let title = sb.read(cx).tree().get(id)?.title.clone();
+            Some((sb.clone(), id, title))
+        });
+        let header = match page {
+            Some((sb, id, title)) => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(breadcrumb(&sb, id, cx))
+                .child(
+                    div()
+                        .font_family(display_font)
+                        .font_weight(display_weight)
+                        .text_size(h2)
+                        .child(title),
+                )
+                .into_any_element(),
+            None => div()
+                .font_family(display_font)
+                .font_weight(display_weight)
+                .text_size(h2)
+                .child("Staged")
+                .into_any_element(),
+        };
         div()
             .id("staged-root")
             .track_focus(&self.focus)
             .on_action(
                 cx.listener(|this, _: &OpenPalette, window, cx| this.open_palette(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.sidebar_visible = !this.sidebar_visible;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FocusSidebar, window, cx| {
+                this.sidebar_visible = true;
+                if let Some(sb) = &this.sidebar {
+                    let focus = sb.read(cx).focus_handle().clone();
+                    window.focus(&focus, cx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &NewNote, window, cx| {
+                this.new_entry(NodeKind::Node, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NewTree, window, cx| {
+                this.new_entry(NodeKind::Tree, window, cx)
+            }))
             .flex()
             .size_full()
             .bg(theme.bg_canvas)
@@ -85,23 +183,14 @@ impl Render for Staged {
                     div()
                         .w(px(272.))
                         .h_full()
+                        .flex_none()
                         .bg(theme.bg_sidebar)
                         .border_r_1()
                         .border_color(theme.border_default)
-                        .p_3()
-                        .child(icon("git-branch").color(theme.fg_muted))
-                        .child("Notizen"),
+                        .children(self.sidebar.clone()),
                 )
             })
-            .child(
-                div().flex_1().p_6().child(
-                    div()
-                        .font_family(display_font)
-                        .font_weight(display_weight)
-                        .text_size(h2)
-                        .child("Staged"),
-                ),
-            )
+            .child(div().flex_1().p_6().child(header))
             .child(self.overlay.clone())
     }
 }
@@ -128,7 +217,10 @@ pub fn open_main_window(cx: &mut App) {
             }),
             ..Default::default()
         },
-        |window, cx| cx.new(|cx| Staged::new(window, cx)),
+        |window, cx| match default_notes_root(&|k| std::env::var(k).ok()) {
+            Some(root) => cx.new(|cx| Staged::with_root(&root, window, cx)),
+            None => cx.new(|cx| Staged::new(window, cx)),
+        },
     )
     .detach_and_log_err(cx);
     cx.activate(true);
@@ -137,6 +229,23 @@ pub fn open_main_window(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_root_prefers_env_override_then_home() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let both = env(&[("STAGED_NOTES_DIR", "/x/n"), ("HOME", "/h")]);
+        assert_eq!(default_notes_root(&both), Some(PathBuf::from("/x/n")));
+        let home = env(&[("STAGED_NOTES_DIR", " "), ("HOME", "/h")]);
+        assert_eq!(default_notes_root(&home), Some(PathBuf::from("/h/Notizen")));
+        assert_eq!(default_notes_root(&env(&[])), None);
+    }
 
     #[gpui::test]
     fn root_view_renders_sidebar_and_page(cx: &mut gpui::TestAppContext) {

@@ -185,14 +185,16 @@ mod tests {
         }
     }
 
-    /// Design-System: keine Eckenradien. Nur der Baumknoten (später) darf rund
-    /// sein; die Ausnahmeliste ist bewusst leer.
+    /// Design-System: keine Eckenradien. Einzige Ausnahme ist der 9-px-Kreis
+    /// eines Nodes im Baum (`radius-none` gilt überall sonst): genau eine Zeile in
+    /// `views/sidebar.rs`, die mit `// node-circle` markiert ist.
     #[test]
     fn no_border_radius_anywhere_in_the_sources() {
-        const ALLOWED: &[&str] = &[];
+        const ALLOWED: &[(&str, &str)] = &[("views/sidebar.rs", "// node-circle")];
         let needle = concat!("rounded", "_");
         let mut stack = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
         let mut hits = Vec::new();
+        let mut allowed_uses = 0;
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -202,7 +204,15 @@ mod tests {
                     let text = std::fs::read_to_string(&path).unwrap();
                     for (n, line) in text.lines().enumerate() {
                         let name = path.to_string_lossy().to_string();
-                        if line.contains(needle) && !ALLOWED.iter().any(|a| name.ends_with(a)) {
+                        if !line.contains(needle) {
+                            continue;
+                        }
+                        if ALLOWED
+                            .iter()
+                            .any(|(file, marker)| name.ends_with(file) && line.contains(marker))
+                        {
+                            allowed_uses += 1;
+                        } else {
                             hits.push(format!("{name}:{}", n + 1));
                         }
                     }
@@ -210,6 +220,7 @@ mod tests {
             }
         }
         assert!(hits.is_empty(), "Eckenradius verboten: {hits:?}");
+        assert_eq!(allowed_uses, 1, "genau ein Kreis (Node) darf rund sein");
     }
 
     #[gpui::test]

@@ -3,7 +3,6 @@ use gpui::{prelude::*, px, svg, App, Hsla, Pixels, SharedString, Window};
 /// Standardgröße eines Icons (`icon-md`).
 pub const ICON_MD: Pixels = px(16.);
 /// Größe in Baumzeilen (`icon-sm`).
-#[allow(dead_code)] // Baumzeilen (späterer Task)
 pub const ICON_SM: Pixels = px(14.);
 
 /// Phosphor-Icon (Regular) aus `assets/icons/<name>.svg`. Die Farbe wird vom
@@ -25,7 +24,6 @@ pub fn icon(name: &'static str) -> Icon {
 }
 
 impl Icon {
-    #[allow(dead_code)] // spätere Tasks
     pub fn size(mut self, size: Pixels) -> Self {
         self.size = size;
         self

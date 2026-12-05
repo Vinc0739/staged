@@ -3,3 +3,4 @@ pub mod controls;
 pub mod menu;
 pub mod overlay;
 pub mod palette;
+pub mod picker;

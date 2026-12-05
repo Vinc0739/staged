@@ -16,6 +16,7 @@ mod icons;
     reason = "die App bindet die Keymap erst mit Palette und Hotkey-Übersicht an"
 )]
 mod keymap;
+mod notes;
 #[allow(
     dead_code,
     reason = "die App bindet Einstellungen erst mit der Einstellungs-UI an"
@@ -27,6 +28,7 @@ mod theme;
     reason = "Menüs und Picker werden erst von den Feature-Tasks eingebunden"
 )]
 mod ui;
+mod views;
 
 fn main() {
     gpui_platform::application()

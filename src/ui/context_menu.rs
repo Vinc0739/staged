@@ -71,7 +71,7 @@ pub fn finish_items(
 /// Öffnet das Kontextmenü des Anbieters für `target`. Die Palette-Vorbelegung
 /// (Zielname) gilt nur, solange das Menü offen ist: nach dem Schließen wird sie
 /// verworfen, sobald die gewählte Action ausgeführt wurde.
-fn open_menu<P: ContextMenuProvider + 'static>(
+pub fn open_menu<P: ContextMenuProvider + 'static>(
     provider: &WeakEntity<P>,
     target: &dyn Any,
     anchor: MenuAnchor,
