@@ -5626,19 +5626,13 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "left left");
         cx.simulate_input(w.into(), "X");
         assert_eq!(query(&w, cx), "hellXo ");
-        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("home delete"));
+        cx.simulate_keystrokes(w.into(), "home delete");
         assert_eq!(query(&w, cx), "ellXo ");
-        cx.simulate_keystrokes(
-            w.into(),
-            &crate::test_keys::editor_keys("end shift-left shift-left"),
-        );
+        cx.simulate_keystrokes(w.into(), "end shift-left shift-left");
         cx.simulate_input(w.into(), "!");
         assert_eq!(query(&w, cx), "ellX!");
         cx.write_to_clipboard(ClipboardItem::new_string("AB\nCD".into()));
-        cx.simulate_keystrokes(
-            w.into(),
-            &crate::test_keys::editor_keys("home right ctrl-v"),
-        );
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("home right ctrl-v"));
         assert_eq!(query(&w, cx), "eABllX!", "erste Zeile, am Cursor");
         cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a"));
         cx.simulate_input(w.into(), "ü");

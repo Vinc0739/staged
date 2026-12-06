@@ -278,7 +278,7 @@ mod tests {
                 } else if path.extension().is_some_and(|e| e == "rs") {
                     let text = std::fs::read_to_string(&path).unwrap();
                     for (n, line) in text.lines().enumerate() {
-                        let name = path.to_string_lossy().to_string();
+                        let name = path.to_string_lossy().replace('\\', "/");
                         if !needles.iter().any(|n| line.contains(n)) {
                             continue;
                         }

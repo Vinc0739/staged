@@ -3247,7 +3247,7 @@ mod tests {
         // Git läuft in echten Hintergrund-Threads: auf die Bedingung warten
         // (Commit da und gepusht), nicht auf eine feste Zeit.
         let mut done = false;
-        for _ in 0..400 {
+        for _ in 0..1600 {
             settle(cx, 1);
             if head_of(&r) != head && remote_head(&r) == head_of(&r) {
                 done = true;

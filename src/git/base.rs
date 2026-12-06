@@ -58,6 +58,7 @@ mod tests {
             .current_dir(dir)
             .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
             .args(["-c", "commit.gpgsign=false"])
+            .args(["-c", "core.autocrlf=false"])
             .args(args)
             .output()
             .unwrap();

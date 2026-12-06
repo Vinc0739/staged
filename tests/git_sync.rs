@@ -819,6 +819,8 @@ fn manual_commit_commits_only_the_chosen_files_with_description() {
     assert!(rep.pushed, "{rep:?}");
 }
 
+// `*` ist in Dateinamen unter Windows nicht erlaubt.
+#[cfg(unix)]
 #[test]
 fn file_names_with_glob_characters_are_literal() {
     let d = tempfile::tempdir().unwrap();
