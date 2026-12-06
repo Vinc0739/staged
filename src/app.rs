@@ -3940,7 +3940,7 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "shift-f6");
         assert_eq!(focused_region(cx, w), Some(Region::StatusBar));
         // Ohne Seitenleiste fällt sie aus dem Ring.
-        cx.simulate_keystrokes(w.into(), "ctrl-b");
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-b");
         assert!(!w.read_with(cx, |s, _| s.sidebar_visible()).unwrap());
         cx.simulate_keystrokes(w.into(), "f6");
         assert_eq!(focused_region(cx, w), Some(Region::Editor));
@@ -4994,7 +4994,7 @@ mod tests {
         let w = open_window(cx, d.path());
         w.update(cx, |s, _, cx| s.set_sidebar_width(360., true, cx))
             .unwrap();
-        cx.simulate_keystrokes(w.into(), "ctrl-b ctrl-b");
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-b ctrl-shift-b");
         assert_eq!(w.read_with(cx, |s, _| s.sidebar_width()).unwrap(), 360.);
         let text = std::fs::read_to_string(cfg.path().join("settings.toml")).unwrap();
         assert!(text.contains("sidebar_width = 360"), "{text}");

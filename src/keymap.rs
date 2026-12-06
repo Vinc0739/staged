@@ -430,7 +430,7 @@ mod tests {
         assert_eq!(keys_of("OpenPalette"), ["ctrl-k", "f1"]);
         assert_eq!(keys_of("QuickOpen"), ["ctrl-p"]);
         assert_eq!(keys_of("GlobalSearch"), ["ctrl-shift-f"]);
-        assert_eq!(keys_of("ToggleSidebar"), ["ctrl-b"]);
+        assert_eq!(keys_of("ToggleSidebar"), ["ctrl-shift-b"]);
         assert_eq!(keys_of("OpenSettings"), ["ctrl-,"]);
         assert_eq!(keys_of("CloseTab"), ["ctrl-w"]);
         assert_eq!(keys_of("SaveAll"), ["ctrl-s", "ctrl-alt-s"]);

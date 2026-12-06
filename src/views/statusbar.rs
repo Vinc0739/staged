@@ -67,6 +67,16 @@ impl SyncState {
     }
 }
 
+/// Text des Sync-Status: ohne Repo (kein Branch) steht dort nie „Gesichert“,
+/// denn nichts wird gesichert.
+pub fn sync_text(sync: SyncState, has_repo: bool) -> String {
+    if sync == SyncState::Saved && !has_repo {
+        "Kein Repo verbunden".to_string()
+    } else {
+        sync.label()
+    }
+}
+
 /// Zählt Wörter: Folgen nicht leerer Zeichen. Markdown-Zeichen wie `#`, `-`
 /// oder `*` allein zählen nicht als Wort.
 pub fn word_count(text: &str) -> usize {
@@ -624,7 +634,7 @@ impl Render for StatusBar {
         let sync_label = if matches!(health, crate::git_status::Health::Behind(_)) {
             health.headline()
         } else {
-            sync.label()
+            sync_text(sync, self.branch.is_some())
         };
         let sync_button = div()
             .id("status-sync")
@@ -1133,5 +1143,15 @@ mod tests {
             assert_eq!(got.len(), 2);
             assert!(take_reported(cx).is_empty());
         });
+    }
+
+    #[test]
+    fn without_a_repo_the_bar_never_says_saved() {
+        assert_eq!(sync_text(SyncState::Saved, false), "Kein Repo verbunden");
+        assert_eq!(sync_text(SyncState::Saved, true), "Gesichert");
+        assert_eq!(
+            sync_text(SyncState::Offline, false),
+            SyncState::Offline.label()
+        );
     }
 }

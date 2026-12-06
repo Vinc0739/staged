@@ -4,15 +4,16 @@
 //! Fokus und Eingabe.
 
 use crate::actions::editor::{
-    Copy, Cut, DeleteLine, DeleteWordLeft, DeleteWordRight, DuplicateLine, Find, FindNext,
-    FindPrev, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6, Indent, InsertBulletList,
-    InsertCodeBlock, InsertDateTime, InsertDivider, InsertDocumentLink, InsertEmoji, InsertIcon,
-    InsertImage, InsertLink, InsertNumberedList, InsertPageLink, InsertQuote, InsertTable,
-    InsertTaskList, InsertText, MoveDocEnd, MoveDocStart, MoveEnd, MoveHome, MoveLineDown,
-    MoveLineUp, MovePageDown, MovePageUp, MoveWordLeft, MoveWordRight, Outdent, Paste,
-    PasteAsPlainText, Redo, Replace, SelectAll, SelectDocEnd, SelectDocStart, SelectEnd,
-    SelectHome, SelectPageDown, SelectPageUp, SelectWordLeft, SelectWordRight, ToggleBold,
-    ToggleCheckbox, ToggleItalic, Undo,
+    BulletList, Copy, Cut, DeleteLine, DeleteWordLeft, DeleteWordRight, DuplicateLine, Find,
+    FindNext, FindPrev, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6, Indent,
+    InsertBulletList, InsertCodeBlock, InsertDateTime, InsertDivider, InsertDocumentLink,
+    InsertEmoji, InsertIcon, InsertImage, InsertLink, InsertNumberedList, InsertPageLink,
+    InsertQuote, InsertTable, InsertTaskList, InsertText, MoveDocEnd, MoveDocStart, MoveEnd,
+    MoveHome, MoveLineDown, MoveLineUp, MovePageDown, MovePageUp, MoveWordLeft, MoveWordRight,
+    NumberedList, Outdent, Paste, PasteAsPlainText, QuoteBlock, Redo, Replace, SelectAll,
+    SelectDocEnd, SelectDocStart, SelectEnd, SelectHome, SelectPageDown, SelectPageUp,
+    SelectWordLeft, SelectWordRight, ToggleBold, ToggleCheckbox, ToggleCode, ToggleItalic,
+    ToggleStrike, Undo,
 };
 use crate::actions::editor::{NextChange, PrevChange, RevertChange, ShowChange};
 use crate::editor::blocks::{self, Block as InsertBlock, Stamp};
@@ -3155,6 +3156,8 @@ impl ContextMenuProvider for EditorView {
                 items: vec![
                     item("editor::ToggleBold"),
                     item("editor::ToggleItalic"),
+                    item("editor::ToggleStrike"),
+                    item("editor::ToggleCode"),
                     item("editor::InsertLink"),
                     item("editor::ToggleCheckbox"),
                     MenuItem::Separator,
@@ -3602,6 +3605,21 @@ impl Render for EditorView {
             }))
             .on_action(cx.listener(|t, _: &ToggleItalic, w, cx| {
                 t.command(|b, s| Some(ops::toggle_inline(b, s, "*")), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &ToggleStrike, w, cx| {
+                t.command(|b, s| Some(ops::toggle_inline(b, s, "~~")), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &ToggleCode, w, cx| {
+                t.command(|b, s| Some(ops::toggle_inline(b, s, "`")), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &BulletList, w, cx| {
+                t.command(|b, s| Some(ops::toggle_line_prefix(b, s, "- ")), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &NumberedList, w, cx| {
+                t.command(|b, s| Some(ops::toggle_line_prefix(b, s, "1. ")), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &QuoteBlock, w, cx| {
+                t.command(|b, s| Some(ops::toggle_line_prefix(b, s, "> ")), w, cx)
             }))
             .on_action(cx.listener(|t, _: &InsertLink, w, cx| {
                 t.command(|b, s| Some(ops::insert_link(b, s)), w, cx)
@@ -5073,9 +5091,9 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "wort", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-a ctrl-shift-b");
+        cx.simulate_keystrokes(w.into(), "ctrl-a ctrl-b");
         assert_eq!(text(&w, cx), "**wort**");
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-b ctrl-i");
+        cx.simulate_keystrokes(w.into(), "ctrl-b ctrl-i");
         assert_eq!(text(&w, cx), "*wort*");
         cx.simulate_keystrokes(w.into(), "ctrl-i ctrl-shift-l");
         assert_eq!(text(&w, cx), "[wort]()");

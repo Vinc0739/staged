@@ -3291,10 +3291,7 @@ mod tests {
             .unwrap();
         settle(cx, 5);
         assert_eq!(remote_head(&r), old_remote);
-        assert_eq!(
-            plain(&other, &["log", "-n1", "--format=%B"]).contains("Staged-Auto"),
-            true
-        );
+        assert!(plain(&other, &["log", "-n1", "--format=%B"]).contains("Staged-Auto"));
     }
 
     #[gpui::test]

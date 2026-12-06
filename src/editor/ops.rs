@@ -432,6 +432,47 @@ pub fn set_heading(b: &Buffer, sel: Selection, level: usize) -> Outcome {
     )
 }
 
+/// Setzt oder entfernt `prefix` (z. B. `- `, `1. `, `> `) am Anfang der Zeile
+/// mit dem Cursor. Hat die Zeile schon eine andere Listen- oder Zitatmarke,
+/// wird sie ersetzt; hat sie `prefix` schon, entfällt er.
+pub fn toggle_line_prefix(b: &Buffer, sel: Selection, prefix: &str) -> Outcome {
+    let line = b.line_of(sel.head);
+    let text = b.line_text(line);
+    let start = b.line_start(line);
+    let existing = line_marker_len(&text);
+    let has_same = text[..existing] == *prefix;
+    let new = if has_same { "" } else { prefix };
+    let delta = new.len() as isize - existing as isize;
+    let shift = |o: usize| (o as isize + delta).max(start as isize) as usize;
+    one(
+        start..start + existing,
+        new.to_string(),
+        Selection {
+            anchor: shift(sel.anchor),
+            head: shift(sel.head),
+        },
+    )
+}
+
+/// Länge der Listen- oder Zitatmarke am Zeilenanfang (`- `, `* `, `+ `, `1. `, `> `).
+fn line_marker_len(text: &str) -> usize {
+    let t = text.trim_start();
+    let indent = text.len() - t.len();
+    if indent > 0 {
+        return 0;
+    }
+    for p in ["- ", "* ", "+ ", "> "] {
+        if t.starts_with(p) {
+            return p.len();
+        }
+    }
+    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 && t[digits..].starts_with(". ") {
+        return digits + 2;
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,5 +733,55 @@ mod tests {
         let o = set_heading(&b, b.selection(), 3);
         apply(&mut b, &o);
         assert_eq!(b.text(), "titel", "gleiche Ebene schaltet aus");
+    }
+
+    #[test]
+    fn line_prefixes_toggle_replace_and_keep_the_cursor() {
+        let mut b = buf("Eins
+zwei");
+        let o = toggle_line_prefix(&b, Selection::caret(7), "- ");
+        apply(&mut b, &o);
+        assert_eq!(
+            b.text(),
+            "Eins
+- zwei"
+        );
+        assert_eq!(b.selection(), Selection::caret(9));
+        // Andere Marke ersetzt die vorhandene.
+        let o = toggle_line_prefix(&b, b.selection(), "1. ");
+        apply(&mut b, &o);
+        assert_eq!(
+            b.text(),
+            "Eins
+1. zwei"
+        );
+        // Dieselbe Marke noch einmal entfernt sie.
+        let o = toggle_line_prefix(&b, b.selection(), "1. ");
+        apply(&mut b, &o);
+        assert_eq!(
+            b.text(),
+            "Eins
+zwei"
+        );
+        let o = toggle_line_prefix(&b, Selection::caret(0), "> ");
+        apply(&mut b, &o);
+        assert_eq!(
+            b.text(),
+            "> Eins
+zwei"
+        );
+    }
+
+    #[test]
+    fn strike_and_code_toggle_around_the_selection() {
+        for marker in ["~~", "`"] {
+            let mut b = buf("ein Wort hier");
+            let o = toggle_inline(&b, sel(4, 8), marker);
+            apply(&mut b, &o);
+            assert_eq!(b.text(), format!("ein {marker}Wort{marker} hier"));
+            let o = toggle_inline(&b, b.selection(), marker);
+            apply(&mut b, &o);
+            assert_eq!(b.text(), "ein Wort hier");
+        }
     }
 }

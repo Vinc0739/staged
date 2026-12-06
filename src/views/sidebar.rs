@@ -125,6 +125,7 @@ struct Editing {
 
 /// Hinweiszeile unten; mit `undo` bietet sie „Rückgängig“ an.
 struct Notice {
+    #[cfg_attr(not(test), allow(dead_code))]
     text: SharedString,
     undo: Option<Deleted>,
     /// Die Hinweiszeile bietet „Rückgängig“ für die letzte Verschiebung an.
@@ -142,16 +143,25 @@ struct DraggedEntries {
 /// Der Zeiger beim Ziehen: nur der Titel (mit Anzahl) folgt der Maus.
 struct DragPreview {
     label: SharedString,
+    /// Greifpunkt innerhalb der gezogenen Zeile.
+    grab: gpui::Point<gpui::Pixels>,
 }
 
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let (size, family) = crate::ui::overlay::ui_text_base(cx);
+        // GPUI setzt das Bild an „Zeiger minus Greifpunkt“, also an die Stelle der
+        // Zeile. Der Rand gleicht den Greifpunkt aus und rückt es neben den Zeiger.
         div()
+            .ml(self.grab.x + px(GHOST_GAP))
+            .mt(self.grab.y + px(GHOST_GAP))
             .px_2()
-            .h(px(ROW_H))
+            .h(px(ROW_H - 4.))
             .flex()
             .items_center()
+            .text_size(size)
+            .when_some(family, |d, f| d.font_family(f))
             .bg(theme.bg_active)
             .border_1()
             .border_color(theme.accent)
@@ -159,6 +169,9 @@ impl Render for DragPreview {
             .child(self.label.clone())
     }
 }
+
+/// Abstand des Zieh-Bildes zum Zeiger.
+const GHOST_GAP: f32 = 10.;
 
 /// Zustand während eines laufenden Zugs.
 struct DragState {
@@ -1959,6 +1972,10 @@ impl SidebarView {
                     .border_1()
                     .border_color(theme.accent)
                     .bg(theme.bg_canvas)
+                    // Ein Klick daneben übernimmt den Namen (wie Eingabe).
+                    .on_mouse_down_out(
+                        cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| this.commit_edit(cx)),
+                    )
                     .child(
                         div()
                             .when(sel, |d| d.bg(theme.selection))
@@ -2084,10 +2101,10 @@ impl SidebarView {
             });
         let me = cx.entity().downgrade();
         with_context_menu(base, ("sidebar-row", ix), me, move || Box::new(id))
-            .on_drag(payload, move |p, _, _, cx| {
+            .on_drag(payload, move |p, grab, _, cx| {
                 drag_me.update(cx, |s, cx| s.begin_drag(cx)).ok();
                 let label = p.label.clone();
-                cx.new(|_| DragPreview { label })
+                cx.new(|_| DragPreview { label, grab })
             })
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 this.click_row_with(id, ev.click_count(), ev.modifiers(), window, cx)
