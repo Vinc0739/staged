@@ -50,32 +50,59 @@ fn contexts_overlap(a: Option<&str>, b: Option<&str>) -> bool {
     }
 }
 
-/// Löst Standardkürzel und Overrides auf. Ein Override ersetzt das Standard-
-/// kürzel; leer löst das Kürzel, Ungültiges fällt auf den Standard zurück.
+/// Schlüssel des zweiten Kürzels einer Aktion in den Overrides.
+pub fn secondary_id(action: &str) -> String {
+    format!("{action}#2")
+}
+
+/// Wie `resolve_keymap`, aber nur die Belegung eines Platzes (0 = erstes,
+/// 1 = zweites Kürzel) einer Aktion.
+fn slot_keys(overrides: &Overrides, action: &ActionInfo, slot: usize) -> Option<Vec<Stroke>> {
+    let default = || action.default_keys.get(slot).and_then(|k| parse_keys(k));
+    let id = if slot == 0 {
+        action.id.to_string()
+    } else {
+        secondary_id(action.id)
+    };
+    match overrides(&id) {
+        Some(o) if o.trim().is_empty() => None,
+        Some(o) => parse_keys(&o).or_else(default),
+        None => default(),
+    }
+}
+
+/// Löst Standardkürzel und Overrides auf. Jede Aktion hat bis zu zwei
+/// Kürzel (Platz 1 unter `<id>`, Platz 2 unter `<id>#2`). Ein Override
+/// ersetzt das Standardkürzel seines Platzes; leer löst es, Ungültiges fällt
+/// auf den Standard zurück.
 pub fn resolve_keymap(overrides: &Overrides) -> (Vec<ResolvedBinding>, Vec<Conflict>) {
     let mut bindings = Vec::new();
     let mut strokes_of = Vec::new();
     for action in ACTIONS {
-        let default = || action.default_keys.first().and_then(|k| parse_keys(k));
-        let strokes = match overrides(action.id) {
-            Some(o) if o.trim().is_empty() => None,
-            Some(o) => parse_keys(&o).or_else(default),
-            None => default(),
-        };
-        let Some(strokes) = strokes else { continue };
-        bindings.push(ResolvedBinding {
-            action,
-            keys: canonical_keys(&strokes),
-            context: effective_context(action.context, &strokes[0]),
-        });
-        strokes_of.push(strokes);
+        let mut taken: Vec<String> = Vec::new();
+        for slot in 0..2 {
+            let Some(strokes) = slot_keys(overrides, action, slot) else {
+                continue;
+            };
+            let keys = canonical_keys(&strokes);
+            if taken.contains(&keys) {
+                continue;
+            }
+            taken.push(keys.clone());
+            bindings.push(ResolvedBinding {
+                action,
+                keys,
+                context: effective_context(action.context, &strokes[0]),
+            });
+            strokes_of.push(strokes);
+        }
     }
 
     let mut conflicts: Vec<Conflict> = Vec::new();
     for i in 0..bindings.len() {
         for j in i + 1..bindings.len() {
             let (a, b) = (bindings[i].action, bindings[j].action);
-            if !contexts_overlap(a.context, b.context) {
+            if a.id == b.id || !contexts_overlap(a.context, b.context) {
                 continue;
             }
             let (sa, sb) = (&strokes_of[i], &strokes_of[j]);
@@ -132,13 +159,13 @@ pub fn build_keymap(overrides: &Overrides, cx: &App) -> (Vec<KeyBinding>, Vec<Co
         .iter()
         .filter_map(|b| make(&b.keys, b.action.id, b.context.as_deref()))
         .collect();
-    // Weitere Standardkürzel derselben Aktion (etwa `Strg +` neben `Strg =`)
-    // gelten, solange der Nutzer das Kürzel nicht selbst gesetzt hat.
-    for action in ACTIONS.iter().filter(|a| a.default_keys.len() > 1) {
-        if overrides(action.id).is_some() {
+    // Weitere Standardkürzel (ab dem dritten) gelten, solange der Nutzer
+    // keinen der beiden Plätze selbst belegt hat.
+    for action in ACTIONS.iter().filter(|a| a.default_keys.len() > 2) {
+        if overrides(action.id).is_some() || overrides(&secondary_id(action.id)).is_some() {
             continue;
         }
-        for extra in &action.default_keys[1..] {
+        for extra in &action.default_keys[2..] {
             let Some(strokes) = parse_keys(extra) else {
                 continue;
             };
@@ -153,29 +180,31 @@ pub fn build_keymap(overrides: &Overrides, cx: &App) -> (Vec<KeyBinding>, Vec<Co
     (bindings, conflicts)
 }
 
-/// Die wirksamen Tasten einer Aktion (Standard oder Override, normalisiert);
-/// `None`, wenn sie ohne Kürzel ist.
-pub fn effective_keys(overrides: &Overrides, action: &str) -> Option<String> {
-    resolve_keymap(overrides)
-        .0
-        .into_iter()
-        .find(|b| b.action.id == action)
-        .map(|b| b.keys)
+/// Die Tasten auf Platz `slot` (0 oder 1) einer Aktion.
+pub fn effective_keys_at(overrides: &Overrides, action: &str, slot: usize) -> Option<String> {
+    let info = crate::action_table::find(action)?;
+    slot_keys(overrides, info, slot).map(|s| canonical_keys(&s))
 }
 
-/// Welche andere Aktion `keys` für `action` schon belegt (gleicher oder
-/// überlappender Kontext, Tastenfolgen mit gemeinsamem Anfang). `None`, wenn
-/// die Tasten frei sind oder nicht verstanden werden.
-pub fn conflict_with(
+/// Welche andere Aktion `keys` für den Platz `slot` von `action` schon belegt
+/// (gleicher oder überlappender Kontext, Tastenfolgen mit gemeinsamem Anfang).
+/// `None`, wenn die Tasten frei sind oder nicht verstanden werden.
+pub fn conflict_with_slot(
     overrides: &Overrides,
     action: &str,
+    slot: usize,
     keys: &str,
 ) -> Option<&'static ActionInfo> {
     if keys.trim().is_empty() || !crate::keyspec::is_valid_keys(keys) {
         return None;
     }
+    let target = if slot == 0 {
+        action.to_string()
+    } else {
+        secondary_id(action)
+    };
     let proposed = |id: &str| {
-        if id == action {
+        if id == target {
             Some(keys.to_string())
         } else {
             overrides(id)
@@ -315,36 +344,47 @@ mod tests {
         assert_eq!(c.len(), 1);
     }
 
+    fn effective_keys_at0(o: &Overrides, a: &str) -> Option<String> {
+        effective_keys_at(o, a, 0)
+    }
+
+    fn conflict_with_slot_0(o: &Overrides, a: &str, k: &str) -> Option<&'static ActionInfo> {
+        conflict_with_slot(o, a, 0, k)
+    }
+
     #[test]
     fn conflict_with_names_the_other_action_and_ignores_free_or_invalid_keys() {
-        let other = conflict_with(&none, "NewNote", "ctrl-k").map(|a| a.id);
+        let other = conflict_with_slot_0(&none, "NewNote", "ctrl-k").map(|a| a.id);
         assert_eq!(other, Some("OpenPalette"));
-        assert!(conflict_with(&none, "NewNote", "ctrl-alt-shift-9").is_none());
-        assert!(conflict_with(&none, "NewNote", "ctrl-").is_none());
-        assert!(conflict_with(&none, "NewNote", "").is_none());
+        assert!(conflict_with_slot_0(&none, "NewNote", "ctrl-alt-shift-9").is_none());
+        assert!(conflict_with_slot_0(&none, "NewNote", "ctrl-").is_none());
+        assert!(conflict_with_slot_0(&none, "NewNote", "").is_none());
         assert!(
-            conflict_with(&none, "NewNote", "ctrl-n").is_none(),
+            conflict_with_slot_0(&none, "NewNote", "ctrl-n").is_none(),
             "die eigene Belegung ist kein Konflikt"
         );
         // Überschriebene Kürzel zählen mit.
         let moved = |id: &str| (id == "OpenPalette").then(|| "ctrl-shift-p".to_string());
-        assert!(conflict_with(&moved, "NewNote", "ctrl-k").is_none());
+        assert!(conflict_with_slot_0(&moved, "NewNote", "ctrl-k").is_none());
         assert_eq!(
-            conflict_with(&moved, "NewNote", "ctrl-shift-p").map(|a| a.id),
+            conflict_with_slot_0(&moved, "NewNote", "ctrl-shift-p").map(|a| a.id),
             Some("OpenPalette")
         );
     }
 
     #[test]
     fn effective_keys_follow_default_override_and_unbinding() {
-        assert_eq!(effective_keys(&none, "NewNote").as_deref(), Some("ctrl-n"));
+        assert_eq!(
+            effective_keys_at0(&none, "NewNote").as_deref(),
+            Some("ctrl-n")
+        );
         let o = |id: &str| (id == "NewNote").then(|| "shift-ctrl-j".to_string());
         assert_eq!(
-            effective_keys(&o, "NewNote").as_deref(),
+            effective_keys_at0(&o, "NewNote").as_deref(),
             Some("ctrl-shift-j")
         );
         let off = |id: &str| (id == "NewNote").then(String::new);
-        assert_eq!(effective_keys(&off, "NewNote"), None);
+        assert_eq!(effective_keys_at0(&off, "NewNote"), None);
     }
 
     #[test]
@@ -375,6 +415,86 @@ mod tests {
         assert!(bindings
             .iter()
             .any(|b| b.action().name() == "staged::NewNote" && b.keystrokes().len() == 1));
+    }
+
+    #[test]
+    fn vscode_style_defaults_are_bound_and_conflict_free() {
+        let (b, c) = resolve_keymap(&none);
+        assert!(c.is_empty(), "{c:?}");
+        let keys_of = |id: &str| {
+            b.iter()
+                .filter(|x| x.action.id == id)
+                .map(|x| x.keys.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys_of("OpenPalette"), ["ctrl-k", "f1"]);
+        assert_eq!(keys_of("QuickOpen"), ["ctrl-p"]);
+        assert_eq!(keys_of("GlobalSearch"), ["ctrl-shift-f"]);
+        assert_eq!(keys_of("ToggleSidebar"), ["ctrl-b"]);
+        assert_eq!(keys_of("OpenSettings"), ["ctrl-,"]);
+        assert_eq!(keys_of("CloseTab"), ["ctrl-w"]);
+        assert_eq!(keys_of("SaveAll"), ["ctrl-s", "ctrl-alt-s"]);
+        if !cfg!(target_os = "macos") {
+            assert_eq!(keys_of("NextTab"), ["ctrl-tab"]);
+            assert_eq!(keys_of("GoBack"), ["alt-left"]);
+            assert_eq!(keys_of("GoForward"), ["alt-right"]);
+            assert_eq!(keys_of("editor::Redo"), ["ctrl-y", "ctrl-shift-z"]);
+        }
+        assert_eq!(keys_of("editor::Undo"), ["ctrl-z"]);
+        // Das dritte Standardkürzel der Palette ist von keiner Aktion belegt.
+        assert!(!b.iter().any(|x| x.keys == "ctrl-shift-p"));
+    }
+
+    #[test]
+    fn second_slot_overrides_clears_and_conflicts_independently() {
+        let sec = secondary_id("NewNote");
+        // Zweites Kürzel gesetzt: beide gelten.
+        let o = |id: &str| (id == sec).then(|| "ctrl-alt-j".to_string());
+        let (b, c) = resolve_keymap(&o);
+        assert!(c.is_empty());
+        let keys: Vec<_> = b
+            .iter()
+            .filter(|x| x.action.id == "NewNote")
+            .map(|x| x.keys.as_str())
+            .collect();
+        assert_eq!(keys, ["ctrl-n", "ctrl-alt-j"]);
+        assert_eq!(
+            effective_keys_at(&o, "NewNote", 1).as_deref(),
+            Some("ctrl-alt-j")
+        );
+        // Standard-Zweitkürzel (F1) lässt sich lösen, das erste bleibt.
+        let off = |id: &str| (id == secondary_id("OpenPalette")).then(String::new);
+        assert_eq!(effective_keys_at(&off, "OpenPalette", 1), None);
+        assert_eq!(
+            effective_keys_at0(&off, "OpenPalette").as_deref(),
+            Some("ctrl-k")
+        );
+        // Zweiter Platz stößt auf eine fremde Belegung.
+        assert_eq!(
+            conflict_with_slot(&none, "NewNote", 1, "ctrl-k").map(|a| a.id),
+            Some("OpenPalette")
+        );
+        // Dasselbe Kürzel auf beiden Plätzen derselben Aktion ist kein Konflikt.
+        let same = |id: &str| (id == sec).then(|| "ctrl-n".to_string());
+        assert!(resolve_keymap(&same).1.is_empty());
+        assert!(conflict_with_slot(&same, "NewNote", 1, "ctrl-n").is_none());
+    }
+
+    #[gpui::test]
+    fn extra_default_binds_ctrl_shift_p_until_the_user_sets_a_slot(cx: &mut gpui::TestAppContext) {
+        let has = |b: &[KeyBinding]| {
+            b.iter().any(|b| {
+                b.action().name() == "staged::OpenPalette"
+                    && b.keystrokes()
+                        .iter()
+                        .any(|k| k.key() == "p" && k.modifiers().shift)
+            })
+        };
+        let (b, _) = cx.update(|cx| build_keymap(&none, cx));
+        assert!(has(&b));
+        let (b, _) =
+            cx.update(|cx| build_keymap(&|a| (a == "OpenPalette#2").then(|| "f9".to_string()), cx));
+        assert!(!has(&b));
     }
 
     #[test]

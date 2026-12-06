@@ -17,11 +17,12 @@ use toml::Value;
 
 use crate::actions::{menu, OpenSettings};
 use crate::app::{keymap_overrides, AppSettings};
-use crate::keymap::{conflict_with, effective_keys};
+use crate::keymap::{conflict_with_slot, effective_keys_at};
 use crate::keyspec::{format_keys, keys_from_press};
-use crate::settings::browse::{self, ADVANCED};
+use crate::settings::browse::{self, ABOUT, GENERAL, KEYS_TAB};
 use crate::settings::repo_sync::{self, EnableChoice, RepoSyncPlan};
 use crate::settings::schema::{find, Kind, Scope, SettingDef, REGISTRY};
+use crate::settings::transfer::{self, ImportPlan};
 use crate::settings::{SettingsNotice, SettingsStore, Source};
 use crate::theme::{FontFamilies, FontRole, ThemeExt};
 use crate::ui::controls::{button, segmented, switch, tag, ButtonKind, OnSelect, CONTROL_H};
@@ -31,6 +32,9 @@ use crate::ui::text_field::{TextField, TextFieldEvent};
 const DIALOG_W: f32 = 960.;
 const NAV_W: f32 = 208.;
 const FONT_ROW_H: f32 = 28.;
+const KEY_CELL_W: f32 = 168.;
+const GITHUB_URL: &str = "https://github.com/Vinc0739/staged";
+const GITHUB_URL_LABEL: &str = "github.com/Vinc0739/staged";
 const FONT_LIST_ROWS: f32 = 8.;
 /// So lange bleibt die angesprungene Zeile hervorgehoben.
 const HIGHLIGHT_FOR: Duration = Duration::from_millis(1600);
@@ -46,6 +50,8 @@ pub enum SettingsEvent {
     },
     /// „Datei neu laden“.
     Reload,
+    /// Reiter „Über“: die Lizenzen Dritter zeigen.
+    ShowLicenses,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -70,7 +76,25 @@ struct PlanState {
 
 enum Confirm {
     ResetAll,
+    ResetKeys,
     DisableRepo,
+}
+
+/// Der Platz eines Kürzels (0 = erstes, 1 = zweites) nach dem Schlüssel.
+fn slot_of(key: &str) -> usize {
+    usize::from(key.starts_with("keymap2."))
+}
+
+/// Der Schlüssel des Kürzels `slot` der Aktion `action`.
+fn slot_key(action: &str, slot: usize) -> Option<&'static str> {
+    let ix = crate::action_table::ACTIONS
+        .iter()
+        .position(|a| a.id == action)?;
+    Some(if slot == 0 {
+        crate::action_table::KEYMAP_KEYS[ix]
+    } else {
+        crate::action_table::KEYMAP2_KEYS[ix]
+    })
 }
 
 struct FontList {
@@ -101,6 +125,12 @@ pub struct SettingsView {
     font_scroll: UniformListScrollHandle,
     installed: Rc<Vec<SharedString>>,
     note: Option<String>,
+    key_filter: Entity<TextField>,
+    key_query: String,
+    /// Geplanter Import, bis der Nutzer ihn bestätigt oder verwirft.
+    import: Option<ImportPlan>,
+    /// Zeilen der Kürzel-Tabelle im letzten Bild (für Sprünge und Fokus).
+    table_cache: Vec<&'static crate::action_table::ActionInfo>,
     overlay: WeakEntity<OverlayStack>,
     _subs: Vec<Subscription>,
 }
@@ -181,13 +211,21 @@ impl SettingsView {
             let search =
                 cx.new(|cx| TextField::new("settings-search", "Einstellungen suchen …", cx));
             let categories = browse::categories();
-            let mut subs =
-                vec![
-                    cx.subscribe(&search, |this: &mut Self, field, _: &TextFieldEvent, cx| {
-                        this.query = field.read(cx).text().to_string();
+            let key_filter =
+                cx.new(|cx| TextField::new("keys-filter", "Tastenkürzel filtern …", cx));
+            let mut subs = vec![
+                cx.subscribe(&search, |this: &mut Self, field, _: &TextFieldEvent, cx| {
+                    this.query = field.read(cx).text().to_string();
+                    cx.notify();
+                }),
+                cx.subscribe(
+                    &key_filter,
+                    |this: &mut Self, field, _: &TextFieldEvent, cx| {
+                        this.key_query = field.read(cx).text().to_string();
                         cx.notify();
-                    }),
-                ];
+                    },
+                ),
+            ];
             subs.push(cx.observe_global::<AppSettings>(|_, cx| cx.notify()));
             // Aufnahme eines Kürzels: vor allen Kürzeln und Aktionen.
             let me = cx.weak_entity();
@@ -221,6 +259,10 @@ impl SettingsView {
                 font_scroll: UniformListScrollHandle::new(),
                 installed: Rc::new(installed),
                 note: None,
+                key_filter,
+                key_query: String::new(),
+                import: None,
+                table_cache: Vec::new(),
                 overlay: overlay_weak,
                 _subs: subs,
             }
@@ -251,6 +293,11 @@ impl SettingsView {
     }
 
     #[cfg(test)]
+    fn scroll_to_bottom(&self) {
+        self.scroll.scroll_to_bottom();
+    }
+
+    #[cfg(test)]
     pub fn highlighted(&self) -> Option<&'static str> {
         self.highlight
     }
@@ -269,9 +316,33 @@ impl SettingsView {
         !self.query.trim().is_empty()
     }
 
+    /// Die Aktionen der Kürzel-Tabelle, die der Filter durchlässt.
+    fn table_actions(&self, cx: &App) -> Vec<&'static crate::action_table::ActionInfo> {
+        let overrides = self.keymap_lookup(cx);
+        let lookup = |id: &str| overrides.get(id).cloned();
+        browse::keymap_rows(&self.key_query, &|a| {
+            [0, 1]
+                .iter()
+                .filter_map(|slot| effective_keys_at(&lookup, a.id, *slot))
+                .map(|k| format_keys(&k, cfg!(target_os = "macos")))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+    }
+
     /// Index der Zeile unter den Kindern der Liste (die Kopfzeile zählt mit).
     fn child_index(&self, key: &str) -> Option<usize> {
         let header = usize::from(!self.searching());
+        if key.starts_with("keymap") && !self.searching() {
+            // Kopfzeile, Einstellungen des Reiters, Spaltenkopf, Tabelle.
+            let id = key.split_once('.').map(|(_, id)| id)?;
+            let before = header + browse::defs_in(self.category).len() + 1;
+            return self
+                .table_cache
+                .iter()
+                .position(|a| a.id == id)
+                .map(|ix| ix + before);
+        }
         self.visible()
             .iter()
             .position(|d| d.key == key)
@@ -286,6 +357,11 @@ impl SettingsView {
         self.category = def.category;
         self.query.clear();
         self.search.update(cx, |f, cx| f.set_text("", cx));
+        if key.starts_with("keymap") {
+            self.key_query.clear();
+            self.key_filter.update(cx, |f, cx| f.set_text("", cx));
+        }
+        self.refresh_table(cx);
         self.highlight = Some(def.key);
         self.font_list = None;
         let handle = self.focus_of(def.key, cx);
@@ -300,6 +376,10 @@ impl SettingsView {
             .ok();
         }));
         cx.notify();
+    }
+
+    fn refresh_table(&mut self, cx: &App) {
+        self.table_cache = self.table_actions(cx);
     }
 
     fn focus_of(&mut self, key: &'static str, cx: &mut Context<Self>) -> FocusHandle {
@@ -394,6 +474,120 @@ impl SettingsView {
         }
         self.field_errors.clear();
         self.note = Some("Alle Einstellungen stehen wieder auf Standard.".to_string());
+    }
+
+    /// Setzt alle Tastenkürzel (beide Plätze) auf den Standard.
+    fn reset_all_keys(&mut self, cx: &mut Context<Self>) {
+        self.confirm = None;
+        self.swap = None;
+        self.recording = None;
+        self.with_store(cx, |s| {
+            for key in crate::action_table::KEYMAP_KEYS
+                .iter()
+                .chain(crate::action_table::KEYMAP2_KEYS)
+            {
+                s.reset(key);
+            }
+        });
+        self.note = Some("Alle Tastenkürzel stehen wieder auf Standard.".to_string());
+        cx.notify();
+    }
+
+    /// Setzt beide Kürzel einer Aktion zurück.
+    fn reset_action_keys(&mut self, action: &'static str, cx: &mut Context<Self>) {
+        for slot in 0..2 {
+            if let Some(key) = slot_key(action, slot) {
+                self.reset_key(key, cx);
+            }
+        }
+    }
+
+    // ------------------------------------------------------ Export und Import
+
+    /// Schreibt die eigenen Einstellungen als TOML nach `path`.
+    pub(crate) fn export_to(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let text = transfer::export_toml(settings(cx));
+        self.note = Some(match std::fs::write(path, text) {
+            Ok(()) => format!("Einstellungen exportiert nach {}.", path.display()),
+            Err(e) => format!("Der Export ist fehlgeschlagen ({e})."),
+        });
+        cx.notify();
+    }
+
+    fn pick_export(&mut self, cx: &mut Context<Self>) {
+        let dir = settings(cx)
+            .user_path()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default();
+        let rx = cx.prompt_for_new_path(&dir, Some("staged-einstellungen.toml"));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                this.update(cx, |this, cx| this.export_to(&path, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn pick_import(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.first() {
+                    let path = path.clone();
+                    this.update(cx, |this, cx| this.begin_import(&path, cx))
+                        .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Liest die Datei und zeigt, was sich änderte, bevor etwas geschrieben wird.
+    pub(crate) fn begin_import(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let result = std::fs::read_to_string(path)
+            .map_err(|e| format!("Die Datei ließ sich nicht lesen ({e})."))
+            .and_then(|text| transfer::plan_import(settings(cx), &text));
+        match result {
+            Ok(plan) => {
+                self.import = Some(plan);
+                self.note = None;
+            }
+            Err(message) => {
+                self.import = None;
+                self.note = Some(message);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Übernimmt den geplanten Import.
+    pub(crate) fn apply_import(&mut self, cx: &mut Context<Self>) {
+        let Some(plan) = self.import.take() else {
+            return;
+        };
+        let failed = self
+            .with_store(cx, |s| transfer::apply_import(s, &plan))
+            .unwrap_or_default();
+        self.note = Some(if failed.is_empty() {
+            format!("{} Einstellungen importiert.", plan.changes.len())
+        } else {
+            format!(
+                "{} importiert, {} nicht übernommen.",
+                plan.changes.len() - failed.len(),
+                failed.len()
+            )
+        });
+        let keys: Vec<&'static str> = self.fields.keys().copied().collect();
+        for key in keys {
+            self.sync_field(key, cx);
+        }
+        cx.notify();
     }
 
     // ----------------------------------------------------------------- Felder
@@ -502,6 +696,16 @@ impl SettingsView {
         for def in self.visible() {
             out.push((Some(def.key), self.focus_of(def.key, cx)));
         }
+        if self.category == KEYS_TAB && !self.searching() {
+            self.refresh_table(cx);
+            for action in self.table_cache.clone() {
+                for slot in 0..2 {
+                    if let Some(key) = slot_key(action.id, slot) {
+                        out.push((Some(key), self.focus_of(key, cx)));
+                    }
+                }
+            }
+        }
         out
     }
 
@@ -590,7 +794,10 @@ impl SettingsView {
             cx.notify();
             return true;
         }
-        if self.swap.take().is_some() || self.plan.take().is_some() || self.confirm.take().is_some()
+        if self.swap.take().is_some()
+            || self.plan.take().is_some()
+            || self.confirm.take().is_some()
+            || self.import.take().is_some()
         {
             cx.notify();
             return true;
@@ -655,7 +862,7 @@ impl SettingsView {
         };
         let overrides = self.keymap_lookup(cx);
         let lookup = |id: &str| overrides.get(id).cloned();
-        match conflict_with(&lookup, action, &keys) {
+        match conflict_with_slot(&lookup, action, slot_of(key), &keys) {
             Some(other) => {
                 self.swap = Some(Swap {
                     key,
@@ -673,7 +880,7 @@ impl SettingsView {
     /// Schreibt das Kürzel; entspricht es dem Standard, wird der Eintrag entfernt.
     fn store_keys(&mut self, key: &'static str, action: &str, keys: &str, cx: &mut Context<Self>) {
         let default = crate::action_table::find(action)
-            .and_then(|a| a.default_keys.first().copied())
+            .and_then(|a| a.default_keys.get(slot_of(key)).copied())
             .unwrap_or("");
         if keys == default {
             self.reset_key(key, cx);
@@ -691,19 +898,28 @@ impl SettingsView {
         };
         let overrides = self.keymap_lookup(cx);
         let lookup = |id: &str| overrides.get(id).cloned();
-        let old = effective_keys(&lookup, action).unwrap_or_default();
+        let old = effective_keys_at(&lookup, action, slot_of(swap.key)).unwrap_or_default();
+        // Der Platz der anderen Aktion, auf dem die Tasten lagen.
+        let taken = crate::keyspec::parse_keys(&swap.keys)
+            .map(|k| crate::keyspec::canonical_keys(&k))
+            .unwrap_or_else(|| swap.keys.clone());
+        let other_slot = (0..2)
+            .find(|slot| effective_keys_at(&lookup, swap.other, *slot).as_deref() == Some(&taken))
+            .unwrap_or(0);
         self.store_keys(swap.key, action, &swap.keys, cx);
-        let other_key = format!("keymap.{}", swap.other);
-        if let Some(def) = find(&other_key) {
-            self.store_keys(def.key, swap.other, &old, cx);
+        if let Some(other_key) = slot_key(swap.other, other_slot) {
+            self.store_keys(other_key, swap.other, &old, cx);
         }
         cx.notify();
     }
 
-    /// Entfernt das Kürzel der Aktion, sie bleibt ohne Tasten.
+    /// Entfernt das Kürzel der Aktion, sie bleibt ohne Tasten auf diesem Platz.
     fn clear_keys(&mut self, key: &'static str, cx: &mut Context<Self>) {
         self.swap = None;
-        self.set_value(key, Value::String(String::new()), cx);
+        match find(key).map(|d| d.kind) {
+            Some(Kind::Keybinding(action)) => self.store_keys(key, action, "", cx),
+            _ => self.set_value(key, Value::String(String::new()), cx),
+        }
     }
 
     // ------------------------------------------------------- Repo speichern
@@ -1418,7 +1634,7 @@ impl SettingsView {
             .map_or(px(12.), |f| f.scale.ui_small);
         let overrides = self.keymap_lookup(cx);
         let lookup = |id: &str| overrides.get(id).cloned();
-        let keys = effective_keys(&lookup, action);
+        let keys = effective_keys_at(&lookup, action, 0);
         let recording = self.recording.as_ref().is_some_and(|r| r.key == key);
         let shown = match (&keys, recording) {
             (_, true) => "Taste drücken … (Esc bricht ab)".to_string(),
@@ -1536,6 +1752,390 @@ impl SettingsView {
                     }),
             )
             .children(swap)
+            .into_any_element()
+    }
+
+    /// Werkzeugleiste, Spaltenkopf und eine Zeile je Aktion: Name, erstes und
+    /// zweites Kürzel. Jede Zeile ist ein eigenes Kind der Liste.
+    fn key_toolbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let confirm = matches!(self.confirm, Some(Confirm::ResetKeys));
+        let any_changed = crate::action_table::KEYMAP_KEYS
+            .iter()
+            .chain(crate::action_table::KEYMAP2_KEYS)
+            .any(|k| settings(cx).source(k) != Source::Default);
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border_default)
+            .child(div().flex_1().flex().child(self.key_filter.clone()))
+            .child(if confirm {
+                div()
+                    .debug_selector(|| "confirm-reset-keys".into())
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child("Alle Tastenkürzel zurücksetzen?")
+                    .child(
+                        button("reset-keys-yes", "Zurücksetzen", ButtonKind::Danger, cx)
+                            .debug_selector(|| "reset-keys-yes".into())
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.reset_all_keys(cx)),
+                            ),
+                    )
+                    .child(
+                        button("reset-keys-no", "Abbrechen", ButtonKind::Secondary, cx).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.confirm = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+            } else {
+                div().flex().child(
+                    button(
+                        "reset-keys",
+                        "Alle Tastenkürzel zurücksetzen …",
+                        ButtonKind::Secondary,
+                        cx,
+                    )
+                    .debug_selector(|| "reset-keys".into())
+                    .when(!any_changed, |b| b.opacity(0.5))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.confirm = Some(Confirm::ResetKeys);
+                        cx.notify();
+                    })),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn key_table(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        let small = cx
+            .try_global::<crate::theme::Fonts>()
+            .map_or(px(12.), |f| f.scale.ui_small);
+        let head = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .h(px(28.))
+            .text_size(small)
+            .text_color(theme.fg_muted)
+            .child(div().flex_1().child("Aktion"))
+            .child(div().w(px(KEY_CELL_W)).child("Kürzel"))
+            .child(div().w(px(KEY_CELL_W)).child("Zweites Kürzel"))
+            .child(div().w(px(96.)))
+            .into_any_element();
+        let mut out = vec![head];
+        let actions = self.table_cache.clone();
+        if actions.is_empty() {
+            out.push(
+                div()
+                    .p_3()
+                    .text_color(theme.fg_muted)
+                    .child(format!("Kein Kürzel zu „{}“.", self.key_query.trim()))
+                    .into_any_element(),
+            );
+        }
+        for action in actions {
+            out.push(self.key_row(action, cx));
+        }
+        out
+    }
+
+    fn key_row(
+        &mut self,
+        action: &'static crate::action_table::ActionInfo,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let small = cx
+            .try_global::<crate::theme::Fonts>()
+            .map_or(px(12.), |f| f.scale.ui_small);
+        let id = action.id;
+        let primary = slot_key(id, 0).expect("Schlüssel");
+        let secondary = slot_key(id, 1).expect("Schlüssel");
+        let changed = settings(cx).source(primary) != Source::Default
+            || settings(cx).source(secondary) != Source::Default;
+        let highlighted = self.highlight == Some(primary) || self.highlight == Some(secondary);
+        let cells = [primary, secondary].map(|k| self.key_cell(k, id, cx));
+        let swap = self
+            .swap
+            .as_ref()
+            .filter(|s| s.key == primary || s.key == secondary)
+            .map(|s| (s.key, s.keys.clone(), s.other));
+        let swap_bar = swap.map(|(key, keys, other)| {
+            let other_label = crate::action_table::find(other).map_or(other, |a| a.label);
+            let text = format!(
+                "{} gehört schon zu „{other_label}“. Tauschen gibt dieser Aktion deren bisheriges Kürzel.",
+                format_keys(&keys, cfg!(target_os = "macos"))
+            );
+            div()
+                .debug_selector(move || format!("swap-{key}"))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .pb_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(small)
+                        .text_color(theme.git_modified)
+                        .child(text),
+                )
+                .child(
+                    button(
+                        SharedString::from(format!("swap-yes-{key}")),
+                        "Tauschen",
+                        ButtonKind::Primary,
+                        cx,
+                    )
+                    .debug_selector(move || format!("swap-yes-{key}"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.do_swap(cx))),
+                )
+                .child(
+                    button(
+                        SharedString::from(format!("swap-no-{key}")),
+                        "Abbrechen",
+                        ButtonKind::Secondary,
+                        cx,
+                    )
+                    .debug_selector(move || format!("swap-no-{key}"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.swap = None;
+                        cx.notify();
+                    })),
+                )
+        });
+        div()
+            .debug_selector(move || format!("row-{primary}"))
+            .border_b_1()
+            .border_color(theme.border_default)
+            .when(highlighted, |d| d.bg(theme.accent_subtle))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .child(
+                        div().flex_1().min_w_0().child(action.label).child(
+                            div()
+                                .text_size(small)
+                                .text_color(theme.fg_muted)
+                                .child(action.category),
+                        ),
+                    )
+                    .children(cells)
+                    .child(
+                        div()
+                            .w(px(96.))
+                            .flex()
+                            .justify_end()
+                            .children(changed.then(|| {
+                                button(
+                                    SharedString::from(format!("reset-{primary}")),
+                                    "Zurücksetzen",
+                                    ButtonKind::Ghost,
+                                    cx,
+                                )
+                                .debug_selector(move || format!("reset-{primary}"))
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.reset_action_keys(id, cx)
+                                    },
+                                ))
+                            })),
+                    ),
+            )
+            .children(swap_bar)
+            .into_any_element()
+    }
+
+    /// Ein Kürzel-Feld: Klick oder `Eingabe` nimmt auf, `Entf` löscht.
+    fn key_cell(
+        &mut self,
+        key: &'static str,
+        action: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let accent = theme.accent;
+        let overrides = self.keymap_lookup(cx);
+        let lookup = |id: &str| overrides.get(id).cloned();
+        let keys = effective_keys_at(&lookup, action, slot_of(key));
+        let recording = self.recording.as_ref().is_some_and(|r| r.key == key);
+        let handle = self.focus_of(key, cx);
+        let shown = match (&keys, recording) {
+            (_, true) => "Taste drücken …".to_string(),
+            (Some(k), _) => format_keys(k, cfg!(target_os = "macos")),
+            (None, _) => "–".to_string(),
+        };
+        let mono = cx
+            .try_global::<crate::theme::Fonts>()
+            .map(|f| f.families.mono.clone());
+        let boxed = div()
+            .id(SharedString::from(format!("cell-{key}")))
+            .debug_selector(move || format!("keys-{key}"))
+            .track_focus(&handle)
+            .tab_stop(true)
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .h(px(CONTROL_H))
+            .px_2()
+            .border_2()
+            .border_color(if recording {
+                theme.accent
+            } else {
+                theme.border_strong
+            })
+            .focus_visible(move |s| s.border_color(accent))
+            .bg(theme.bg_overlay)
+            .when(keys.is_none() && !recording, |d| {
+                d.text_color(theme.fg_muted)
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if this.recording.as_ref().is_some_and(|r| r.key == key) {
+                    this.recording = None;
+                    cx.notify();
+                } else {
+                    this.start_recording(key, cx);
+                }
+            }))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                let m = ev.keystroke.modifiers;
+                if m.control || m.alt || m.platform || m.function || this.recording.is_some() {
+                    return;
+                }
+                let focused = this
+                    .row_focus
+                    .get(key)
+                    .is_some_and(|h| h.is_focused(window));
+                if focused && matches!(ev.keystroke.key.as_str(), "delete" | "backspace") {
+                    this.clear_keys(key, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(shown);
+        let boxed = match mono {
+            Some(f) => boxed.font_family(f),
+            None => boxed,
+        };
+        div()
+            .w(px(KEY_CELL_W))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(boxed)
+            .children(keys.is_some().then(|| {
+                button(
+                    SharedString::from(format!("clear-{key}")),
+                    "×",
+                    ButtonKind::Ghost,
+                    cx,
+                )
+                .debug_selector(move || format!("clear-{key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.clear_keys(key, cx)))
+            }))
+            .into_any_element()
+    }
+
+    /// Reiter „Über“: Version, Link, Lizenz und Roadmap.
+    fn about_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let small = cx
+            .try_global::<crate::theme::Fonts>()
+            .map_or(px(12.), |f| f.scale.ui_small);
+        let sections: Vec<AnyElement> = crate::roadmap::sections()
+            .into_iter()
+            .map(|section| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_color(theme.fg_default).child(section.title))
+                    .children(section.items.into_iter().map(|item| {
+                        div()
+                            .flex()
+                            .gap_2()
+                            .text_size(small)
+                            .text_color(theme.fg_muted)
+                            .child("•")
+                            .child(div().flex_1().min_w_0().child(item))
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .debug_selector(|| "about".into())
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .child(div().child(format!("Staged {}", env!("CARGO_PKG_VERSION"))))
+            .child(
+                div()
+                    .text_size(small)
+                    .text_color(theme.fg_muted)
+                    .child("Notizen mit Git-Sicherung."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        button("about-github", GITHUB_URL_LABEL, ButtonKind::Secondary, cx)
+                            .debug_selector(|| "about-github".into())
+                            .on_click(
+                                cx.listener(|_, _: &ClickEvent, _, cx| cx.open_url(GITHUB_URL)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(small)
+                            .text_color(theme.fg_muted)
+                            .child("Öffnet den Browser."),
+                    ),
+            )
+            .child(div().pt_3().child("Lizenz"))
+            .child(
+                div()
+                    .text_size(small)
+                    .text_color(theme.fg_muted)
+                    .child("Staged steht unter der Apache-License 2.0."),
+            )
+            .child(
+                div().flex().child(
+                    button(
+                        "about-licenses",
+                        "Lizenzen Dritter anzeigen",
+                        ButtonKind::Secondary,
+                        cx,
+                    )
+                    .debug_selector(|| "about-licenses".into())
+                    .on_click(
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.emit(SettingsEvent::ShowLicenses)
+                        }),
+                    ),
+                ),
+            )
+            .child(div().pt_3().child("Roadmap"))
+            .children(sections)
             .into_any_element()
     }
 
@@ -1726,6 +2326,85 @@ impl SettingsView {
                 )
                 .child(value)
         };
+        let import_card = self.import.clone().map(|plan| {
+            let fmt = |v: &Value| {
+                let t = browse::value_text(v);
+                if t.is_empty() {
+                    "leer".to_string()
+                } else {
+                    t
+                }
+            };
+            let lines: Vec<AnyElement> = plan
+                .changes
+                .iter()
+                .map(|c| {
+                    div()
+                        .text_size(small)
+                        .child(format!("{}: {} → {}", c.label, fmt(&c.old), fmt(&c.new)))
+                        .into_any_element()
+                })
+                .collect();
+            let skipped = (!plan.skipped.is_empty()).then(|| {
+                div()
+                    .text_size(small)
+                    .text_color(theme.fg_muted)
+                    .child(format!(
+                        "Nicht übernommen: {}",
+                        plan.skipped
+                            .iter()
+                            .map(|(k, why)| format!("{k} ({why})"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+            });
+            let n = plan.changes.len();
+            div()
+                .debug_selector(|| "import-plan".into())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .border_1()
+                .border_color(theme.border_strong)
+                .child(div().child(if n == 0 {
+                    "Nichts zu ändern: alles gilt schon so.".to_string()
+                } else {
+                    format!("{n} Änderungen:")
+                }))
+                .children(lines)
+                .children(skipped)
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .pt_1()
+                        .when(n > 0, |d| {
+                            d.child(
+                                button("import-yes", "Importieren", ButtonKind::Primary, cx)
+                                    .debug_selector(|| "import-yes".into())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.apply_import(cx)
+                                    })),
+                            )
+                        })
+                        .child(
+                            button(
+                                "import-no",
+                                if n > 0 { "Abbrechen" } else { "Schließen" },
+                                ButtonKind::Secondary,
+                                cx,
+                            )
+                            .debug_selector(|| "import-no".into())
+                            .on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
+                                    this.import = None;
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                )
+        });
         div()
             .flex()
             .flex_col()
@@ -1764,6 +2443,29 @@ impl SettingsView {
                     .text_color(theme.fg_muted)
                     .child("Änderungen von außen (Editor, git pull) lädt Staged von selbst. Neu laden ist für den Fall, dass das nicht greift."),
             )
+            .child(div().pt_3().child("Export und Import"))
+            .child(
+                div()
+                    .text_size(small)
+                    .text_color(theme.fg_muted)
+                    .child("Exportiert deine geänderten Einstellungen als TOML-Datei. Beim Import siehst du vorab, was sich ändert. Zugangsdaten und gerätegebundene Werte (Pfade, Fenstergröße) sind nie dabei."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        button("export-settings", "Exportieren …", ButtonKind::Secondary, cx)
+                            .debug_selector(|| "export-settings".into())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_export(cx))),
+                    )
+                    .child(
+                        button("import-settings", "Importieren …", ButtonKind::Secondary, cx)
+                            .debug_selector(|| "import-settings".into())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_import(cx))),
+                    ),
+            )
+            .children(import_card)
             .child(div().pt_3().child("Alles zurücksetzen"))
             .child(
                 div()
@@ -1840,14 +2542,17 @@ impl Render for SettingsView {
         } else {
             self.pending_scroll = None;
         }
-        let advanced = self.category == ADVANCED && !self.searching();
+        let about = self.category == ABOUT && !self.searching();
+        let keys_tab = self.category == KEYS_TAB && !self.searching();
+        let general = self.category == GENERAL && !self.searching();
         let mut children: Vec<AnyElement> = Vec::new();
-        if !advanced {
+        self.refresh_table(cx);
+        if !about {
             if !self.searching() {
                 children.push(self.category_header(cx));
             }
             let rows = self.visible();
-            if rows.is_empty() {
+            if rows.is_empty() && !keys_tab && !general {
                 children.push(
                     div()
                         .p_3()
@@ -1869,12 +2574,18 @@ impl Render for SettingsView {
                 }
             }
             children.extend(sync_options_row(group));
+            if keys_tab {
+                children.extend(self.key_table(window, cx));
+            }
         }
+        let toolbar = keys_tab.then(|| self.key_toolbar(cx));
         let banner = self.banner(cx);
         let repo_panel = self.repo_panel(cx);
         let nav = self.nav(cx);
         let note = self.note.clone();
-        let body = if advanced {
+        let body = if about {
+            self.about_panel(cx)
+        } else if general {
             self.advanced_panel(cx)
         } else {
             div().into_any_element()
@@ -1937,6 +2648,7 @@ impl Render for SettingsView {
                             .flex()
                             .flex_col()
                             .children(repo_panel)
+                            .children(toolbar)
                             .children(note.map(|n| {
                                 div()
                                     .px_3()
@@ -2280,7 +2992,7 @@ mod tests {
         vcx.run_until_parked();
         vcx.update(|window, _| window.refresh());
         vcx.run_until_parked();
-        assert_eq!(view.read_with(&vcx, |v, _| v.category()), "Tastatur");
+        assert_eq!(view.read_with(&vcx, |v, _| v.category()), "Tastenkürzel");
         assert_eq!(
             view.read_with(&vcx, |v, _| v.highlighted()),
             Some("keymap.ToggleZen")
@@ -2302,7 +3014,7 @@ mod tests {
         let fx = fixture(cx, "");
         let _view = open(&fx, cx, Some("keymap.NewNote"));
         let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
-        click(&mut vcx, "record-keymap.NewNote");
+        click(&mut vcx, "keys-keymap.NewNote");
         vcx.simulate_keystrokes("ctrl-k");
         vcx.run_until_parked();
         assert_eq!(
@@ -2327,7 +3039,7 @@ mod tests {
             Source::Default
         );
         // Tauschen: NewNote bekommt Strg K, die Palette Strg N.
-        click(&mut vcx, "record-keymap.NewNote");
+        click(&mut vcx, "keys-keymap.NewNote");
         vcx.simulate_keystrokes("ctrl-k");
         click(&mut vcx, "swap-yes-keymap.NewNote");
         assert_eq!(
@@ -2339,20 +3051,211 @@ mod tests {
             "ctrl-n"
         );
         // Ein freies Kürzel gilt sofort; Esc bricht eine Aufnahme ab, ohne den Dialog zu schließen.
-        click(&mut vcx, "record-keymap.NewTree");
+        click(&mut vcx, "keys-keymap.NewTree");
         vcx.simulate_keystrokes("escape");
         assert_eq!(fx.stack.read_with(&vcx, |s, _| s.len()), 1, "Dialog bleibt");
         assert_eq!(
             store(&mut vcx, |s| s.source("keymap.NewTree")),
             Source::Default
         );
-        click(&mut vcx, "record-keymap.NewTree");
+        click(&mut vcx, "keys-keymap.NewTree");
         vcx.simulate_keystrokes("ctrl-alt-shift-9");
         assert_eq!(
             store(&mut vcx, |s| s.get_str("keymap.NewTree").to_string()),
             "ctrl-alt-shift-9"
         );
         assert!(vcx.debug_bounds("swap-keymap.NewTree").is_none());
+    }
+
+    #[gpui::test]
+    fn shortcut_table_has_two_slots_per_action_and_resets_per_row_and_all(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("keymap2.NewNote"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        // Zweites Kürzel aufnehmen: gilt sofort, das erste bleibt.
+        click(&mut vcx, "keys-keymap2.NewNote");
+        vcx.simulate_keystrokes("ctrl-alt-shift-8");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("keymap2.NewNote").to_string()),
+            "ctrl-alt-shift-8"
+        );
+        assert_eq!(
+            store(&mut vcx, |s| s.source("keymap.NewNote")),
+            Source::Default
+        );
+        let overrides = store(&mut vcx, keymap_overrides);
+        assert_eq!(
+            overrides.get("NewNote#2").map(String::as_str),
+            Some("ctrl-alt-shift-8")
+        );
+        // Zeilen-Zurücksetzen holt beide Plätze zurück.
+        goto(&view, &mut vcx, "keymap.NewNote");
+        click(&mut vcx, "keys-keymap.NewNote");
+        vcx.simulate_keystrokes("ctrl-alt-shift-7");
+        click(&mut vcx, "reset-keymap.NewNote");
+        for key in ["keymap.NewNote", "keymap2.NewNote"] {
+            assert_eq!(store(&mut vcx, |s| s.source(key)), Source::Default, "{key}");
+        }
+        // Löschen: ein Standard-Zweitkürzel (F1) bleibt gelöst, bis zurückgesetzt.
+        goto(&view, &mut vcx, "keymap2.OpenPalette");
+        click(&mut vcx, "clear-keymap2.OpenPalette");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("keymap2.OpenPalette").to_string()),
+            ""
+        );
+        assert!(vcx.debug_bounds("clear-keymap2.OpenPalette").is_none());
+        // „Alle Tastenkürzel zurücksetzen“ fragt erst nach.
+        goto(&view, &mut vcx, "keymap.NewTree");
+        click(&mut vcx, "keys-keymap.NewTree");
+        vcx.simulate_keystrokes("ctrl-alt-shift-6");
+        click(&mut vcx, "reset-keys");
+        assert_ne!(
+            store(&mut vcx, |s| s.source("keymap.NewTree")),
+            Source::Default,
+            "erst bestätigen"
+        );
+        click(&mut vcx, "reset-keys-yes");
+        for key in ["keymap.NewTree", "keymap2.OpenPalette"] {
+            assert_eq!(store(&mut vcx, |s| s.source(key)), Source::Default, "{key}");
+        }
+        let _ = view;
+    }
+
+    #[gpui::test]
+    fn shortcut_table_filter_narrows_rows_and_a_second_slot_conflict_offers_swap(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("keymap.NewNote"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        view.update(&mut vcx, |v, cx| {
+            v.key_query = "papierkorb".into();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("row-keymap.ShowTrash").is_some());
+        assert!(vcx.debug_bounds("row-keymap.NewNote").is_none());
+        view.update(&mut vcx, |v, cx| {
+            v.key_query.clear();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        click(&mut vcx, "keys-keymap2.NewNote");
+        vcx.simulate_keystrokes("ctrl-k");
+        assert!(vcx.debug_bounds("swap-keymap2.NewNote").is_some());
+        click(&mut vcx, "swap-yes-keymap2.NewNote");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("keymap2.NewNote").to_string()),
+            "ctrl-k"
+        );
+        // Die Palette bekommt das bisherige zweite Kürzel von NewNote (leer).
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("keymap.OpenPalette").to_string()),
+            ""
+        );
+    }
+
+    #[gpui::test]
+    fn export_import_roundtrip_shows_the_plan_first_and_never_takes_device_values(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = fixture(
+            cx,
+            "[appearance]\ntheme = \"dark\"\n[window]\nwidth = 900\n[keymap]\nNewNote = \"ctrl-j\"\n",
+        );
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        let file = fx.dir.path().join("export.toml");
+        view.update(&mut vcx, |v, cx| v.export_to(&file, cx));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("ctrl-j") && text.contains("dark") && !text.contains("width"));
+        // Import in dieselbe Datei: nichts zu ändern.
+        view.update(&mut vcx, |v, cx| v.begin_import(&file, cx));
+        assert_eq!(
+            view.read_with(&vcx, |v, _| v.import.as_ref().map(|p| p.changes.len())),
+            Some(0)
+        );
+        // Eine Datei mit Änderungen, Fremdem und Zugangsdaten.
+        std::fs::write(
+            &file,
+            "[appearance]\nfont_size = 17\n[git]\ntoken = \"geheim\"\n[window]\nwidth = 400\n",
+        )
+        .unwrap();
+        view.update(&mut vcx, |v, cx| v.begin_import(&file, cx));
+        select(&view, &mut vcx, GENERAL);
+        view.update(&mut vcx, |v, _| v.scroll_to_bottom());
+        for _ in 0..3 {
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+        }
+        assert!(
+            vcx.debug_bounds("import-plan").is_some(),
+            "Plan vor dem Schreiben"
+        );
+        assert_eq!(store(&mut vcx, |s| s.get_i64("appearance.font_size")), 15);
+        click(&mut vcx, "import-yes");
+        assert_eq!(store(&mut vcx, |s| s.get_i64("appearance.font_size")), 17);
+        assert_eq!(store(&mut vcx, |s| s.get_i64("window.width")), 900);
+        let on_disk = std::fs::read_to_string(fx.user_file()).unwrap();
+        assert!(!on_disk.contains("geheim"), "{on_disk}");
+        // Kaputte Datei: Hinweis, kein Plan.
+        std::fs::write(&file, "= [[").unwrap();
+        view.update(&mut vcx, |v, cx| v.begin_import(&file, cx));
+        assert!(view.read_with(&vcx, |v, _| v.import.is_none() && v.note.is_some()));
+    }
+
+    fn select(view: &Entity<SettingsView>, vcx: &mut VisualTestContext, tab: &'static str) {
+        view.update(vcx, |v, cx| v.select_category(tab, cx));
+        vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn about_tab_shows_version_link_license_and_roadmap(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        select(&view, &mut vcx, ABOUT);
+        for id in ["about", "about-github", "about-licenses"] {
+            assert!(vcx.debug_bounds(id).is_some(), "{id}");
+        }
+        assert_eq!(GITHUB_URL, "https://github.com/Vinc0739/staged");
+        let seen = Rc::new(Cell::new(0));
+        let n = seen.clone();
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &SettingsEvent, _| {
+                if matches!(ev, SettingsEvent::ShowLicenses) {
+                    n.set(n.get() + 1);
+                }
+            })
+        });
+        click(&mut vcx, "about-licenses");
+        assert_eq!(seen.get(), 1);
+    }
+
+    #[gpui::test]
+    fn tabs_are_the_six_named_ones_and_search_spans_all_of_them(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, None);
+        let vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        assert_eq!(
+            view.read_with(&vcx, |v, _| v.categories.clone()),
+            [
+                "Allgemein",
+                "Aussehen",
+                "Editor",
+                "Git",
+                "Tastenkürzel",
+                "Über"
+            ]
+        );
+        view.update(&mut { vcx }, |v, _| {
+            v.query = "git".into();
+            let hits: Vec<_> = v.visible().iter().map(|d| d.category).collect();
+            assert!(
+                hits.contains(&"Git") && hits.contains(&"Editor"),
+                "{hits:?}"
+            );
+        });
     }
 
     #[gpui::test]
@@ -2483,9 +3386,23 @@ mod tests {
                 seen += 1;
             }
         }
-        assert_eq!(seen, REGISTRY.len());
-        // Die Seite „Erweitert“ zeigt Datei, Neuladen und Zurücksetzen.
-        view.update(&mut vcx, |v, cx| v.select_category(ADVANCED, cx));
+        let shortcuts = REGISTRY
+            .iter()
+            .filter(|d| d.key.starts_with("keymap"))
+            .count();
+        assert_eq!(seen + shortcuts, REGISTRY.len());
+        // Die Tabelle hat eine Zeile je Aktion (ohne interne Menütasten).
+        view.update(&mut vcx, |v, cx| v.select_category(KEYS_TAB, cx));
+        vcx.run_until_parked();
+        for action in crate::action_table::ACTIONS
+            .iter()
+            .filter(|a| !a.id.starts_with("menu::"))
+        {
+            let id: &'static str = Box::leak(format!("row-keymap.{}", action.id).into_boxed_str());
+            assert!(vcx.debug_bounds(id).is_some(), "{id}");
+        }
+        // Der Reiter „Allgemein“ zeigt Datei, Neuladen und Zurücksetzen.
+        view.update(&mut vcx, |v, cx| v.select_category(GENERAL, cx));
         vcx.run_until_parked();
         for id in ["reveal-file", "reload-file", "reset-all", "settings-path"] {
             assert!(vcx.debug_bounds(id).is_some(), "{id}");
@@ -2500,13 +3417,20 @@ mod tests {
         );
         let view = open(&fx, cx, None);
         let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
-        view.update(&mut vcx, |v, cx| v.select_category(ADVANCED, cx));
+        view.update(&mut vcx, |v, cx| v.select_category(GENERAL, cx));
         vcx.run_until_parked();
+        view.update(&mut vcx, |v, _| v.scroll_to_bottom());
+        for _ in 0..3 {
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+        }
         click(&mut vcx, "reset-all");
         assert!(
             store(&mut vcx, |s| !s.get_bool("editor.wrap")),
             "erst bestätigen"
         );
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
         click(&mut vcx, "reset-all-yes");
         assert!(store(&mut vcx, |s| s.get_bool("editor.wrap")));
         assert_eq!(

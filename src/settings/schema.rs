@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use toml::Value;
 
-use crate::action_table::{ACTIONS, KEYMAP_KEYS};
+use crate::action_table::{ACTIONS, KEYMAP2_KEYS, KEYMAP_KEYS};
 use crate::keyspec::is_valid_keys;
 use crate::settings::store::SetError;
 
@@ -186,13 +186,13 @@ pub static REGISTRY: LazyLock<Vec<SettingDef>> = LazyLock::new(build_registry);
 fn build_registry() -> Vec<SettingDef> {
     use Kind::*;
     use Scope::{DeviceOnly, Syncable};
-    const DAR: &str = "Darstellung";
+    const DAR: &str = "Aussehen";
     const EDI: &str = "Editor";
-    const MEN: &str = "Menüs und Navigation";
-    const TAS: &str = "Tastatur";
-    const BAU: &str = "Baum und Dateien";
-    const GIT: &str = "Git und Sichern";
-    const FEN: &str = "Fenster";
+    const MEN: &str = "Allgemein";
+    const TAS: &str = "Tastenkürzel";
+    const BAU: &str = "Allgemein";
+    const GIT: &str = "Git";
+    const FEN: &str = "Allgemein";
     let font = |key, label, help, default| {
         def(key, DAR, label, help, Font, s(default), Syncable, &["schrift", "font", "schriftart"])
     };
@@ -261,6 +261,10 @@ fn build_registry() -> Vec<SettingDef> {
     defs.extend(ACTIONS.iter().zip(KEYMAP_KEYS).map(|(a, key)| {
         def(key, TAS, a.label, "Tastenkürzel für diese Aktion; leer lässt sie ohne Kürzel.", Keybinding(a.id), s(a.default_keys.first().copied().unwrap_or("")), Syncable, a.keywords)
     }));
+    // Zweites Kürzel pro Action (`keymap2.<id>`).
+    defs.extend(ACTIONS.iter().zip(KEYMAP2_KEYS).map(|(a, key)| {
+        def(key, TAS, a.label, "Zweites Tastenkürzel für diese Aktion; leer lässt den Platz frei.", Keybinding(a.id), s(a.default_keys.get(1).copied().unwrap_or("")), Syncable, a.keywords)
+    }));
     defs
 }
 
@@ -274,7 +278,7 @@ mod tests {
             let key = format!("keymap.{}", a.id);
             let d = find(&key).unwrap_or_else(|| panic!("fehlt: {key}"));
             assert_eq!(d.kind, Kind::Keybinding(a.id));
-            assert_eq!(d.category, "Tastatur");
+            assert_eq!(d.category, "Tastenkürzel");
             assert_eq!(d.label, a.label);
             assert_eq!(d.scope, Scope::Syncable);
             assert_eq!(d.default, s(a.default_keys.first().copied().unwrap_or("")));

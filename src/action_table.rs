@@ -38,6 +38,9 @@ macro_rules! action_table {
         /// Einstellungsschlüssel `keymap.<id>`, parallel zu `ACTIONS`
         /// (statisch, damit `Kind::Keybinding` ohne Leck auskommt).
         pub static KEYMAP_KEYS: &[&str] = &[ $( concat!("keymap.", $id) ),* ];
+
+        /// Einstellungsschlüssel `keymap2.<id>` für das zweite Kürzel.
+        pub static KEYMAP2_KEYS: &[&str] = &[ $( concat!("keymap2.", $id) ),* ];
     };
 }
 
@@ -63,8 +66,8 @@ macro_rules! per_os {
 }
 
 action_table! {
-    ("OpenPalette", "Befehlspalette öffnen", NAV, &["ctrl-k"], None, true, &["befehle", "palette", "suche"]),
-    ("ShowLicenses", "Über Staged: Lizenzen", NAV, &["f1"], None, true, &["über", "lizenz", "lizenzen", "phosphor", "schrift", "licenses"]),
+    ("OpenPalette", "Befehlspalette öffnen", NAV, &["ctrl-k", "f1", "ctrl-shift-p"], None, true, &["befehle", "palette", "suche"]),
+    ("ShowLicenses", "Über Staged: Lizenzen", NAV, &["ctrl-alt-l"], None, true, &["über", "lizenz", "lizenzen", "phosphor", "schrift", "licenses"]),
     ("ShowHotkeys", "Tastenkürzel anzeigen", NAV, &["ctrl-/"], None, true, &["hotkeys", "kürzel", "hilfe"]),
     ("OpenSettings", "Einstellungen öffnen", NAV, &["ctrl-,"], None, true, &["optionen", "konfiguration", "settings"]),
     ("QuickOpen", "Notiz schnell öffnen", NAV, &["ctrl-p"], None, true, &["suchen", "springen", "datei"]),
@@ -158,7 +161,7 @@ action_table! {
     ("FollowLink", "Link folgen", NAV, &["f12"], None, true, &["link","verweis","öffnen","folgen"]),
     ("ShowBacklinks", "Verweise auf diese Seite", NAV, &["shift-f12"], None, true, &["backlinks","rückverweise","links","verweise"]),
     ("CopyBreadcrumb", "Pfadanzeige kopieren", NAV, &["ctrl-alt-c"], None, true, &["breadcrumb","pfad","kopieren","ordner"]),
-    ("SaveAll", "Alle Notizen speichern", NOTE, &["ctrl-alt-s"], None, true, &["speichern","alle","sichern"]),
+    ("SaveAll", "Alle Notizen speichern", NOTE, &["ctrl-s", "ctrl-alt-s"], None, true, &["speichern","alle","sichern"]),
     ("ToggleFullscreen", "Vollbild ein- oder ausschalten", VIEW, &["f11"], None, true, &["vollbild","fullscreen","fenster"]),
     ("ToggleZen", "Zen-Modus ein- oder ausschalten", VIEW, &["shift-f11"], None, true, &["zen","fokus","ablenkungsfrei","ruhe"]),
     ("EditorZoomIn", "Editor vergrößern", VIEW, &["ctrl-=", "ctrl-shift-=", "ctrl-+"], Some("Editor"), true, &["zoom","schrift","größer","editor"]),
@@ -168,7 +171,7 @@ action_table! {
     ("UiZoomOut", "Oberfläche verkleinern", VIEW, &["ctrl-alt-pagedown"], None, true, &["zoom","oberfläche","kleiner","menüs"]),
     ("UiZoomReset", "Oberflächen-Zoom zurücksetzen", VIEW, &["ctrl-alt-shift-z"], None, true, &["zoom","oberfläche","zurücksetzen","menüs"]),
     ("editor::Undo", "Rückgängig", EDIT, &["ctrl-z"], Some("Editor"), true, &["undo","zurück","widerrufen"]),
-    ("editor::Redo", "Wiederholen", EDIT, per_os!(&["ctrl-shift-z"], &["ctrl-y"]), Some("Editor"), true, &["redo","wiederherstellen"]),
+    ("editor::Redo", "Wiederholen", EDIT, per_os!(&["ctrl-shift-z", "ctrl-y"], &["ctrl-y", "ctrl-shift-z"]), Some("Editor"), true, &["redo","wiederherstellen"]),
     ("editor::Cut", "Ausschneiden", EDIT, &["ctrl-x"], Some("Editor"), true, &["cut","kopieren","verschieben"]),
     ("editor::Copy", "Kopieren", EDIT, &["ctrl-c"], Some("Editor"), true, &["copy","zwischenablage"]),
     ("editor::Paste", "Einfügen", EDIT, &["ctrl-v"], Some("Editor"), true, &["paste","zwischenablage"]),
@@ -274,7 +277,6 @@ mod tests {
     #[test]
     fn required_actions_and_defaults_exist() {
         let expect = [
-            ("OpenPalette", "ctrl-k"),
             ("ShowHotkeys", "ctrl-/"),
             ("OpenSettings", "ctrl-,"),
             ("QuickOpen", "ctrl-p"),
@@ -302,6 +304,10 @@ mod tests {
             ("Rename", "f2"),
             ("Delete", "delete"),
         ];
+        assert_eq!(
+            find("OpenPalette").unwrap().default_keys,
+            &["ctrl-k", "f1", "ctrl-shift-p"]
+        );
         for (id, keys) in expect {
             assert_eq!(find(id).unwrap().default_keys, &[keys], "{id}");
         }

@@ -3,6 +3,8 @@ name = "staged"
 version = "0.1.0"
 edition = "2021"
 description = "Staged: Notiz-Desktop-App mit Git-Integration"
+license = "Apache-2.0"
+repository = "https://github.com/Vinc0739/staged"
 
 [dependencies]
 # GPUI kommt aus dem Zed-Repository, auf festen Commit gepinnt.

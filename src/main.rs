@@ -13,6 +13,7 @@ mod keyspec;
 mod licenses;
 mod notes;
 mod reveal;
+mod roadmap;
 mod settings;
 mod theme;
 mod ui;

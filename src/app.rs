@@ -120,14 +120,20 @@ pub fn menu_options(store: &SettingsStore) -> MenuOptions {
 /// Vom Nutzer gesetzte Kürzel (`keymap.<id>`); Standardwerte gehören nicht
 /// dazu, damit die Tabelle die einzige Quelle der Standardkürzel bleibt.
 pub fn keymap_overrides(store: &SettingsStore) -> HashMap<String, String> {
-    ACTIONS
-        .iter()
-        .filter_map(|a| {
-            let key = format!("keymap.{}", a.id);
-            (store.try_get(&key).is_some() && store.source(&key) != Source::Default)
-                .then(|| (a.id.to_string(), store.get_str(&key).to_string()))
-        })
-        .collect()
+    let mut out = HashMap::new();
+    for a in ACTIONS {
+        // Platz 1 unter `<id>`, Platz 2 unter `<id>#2`.
+        for (prefix, id) in [
+            ("keymap", a.id.to_string()),
+            ("keymap2", crate::keymap::secondary_id(a.id)),
+        ] {
+            let key = format!("{prefix}.{}", a.id);
+            if store.try_get(&key).is_some() && store.source(&key) != Source::Default {
+                out.insert(id, store.get_str(&key).to_string());
+            }
+        }
+    }
+    out
 }
 
 fn theme_mode(store: &SettingsStore) -> ThemeMode {
@@ -1328,6 +1334,7 @@ impl Workspace {
                 self.apply_settings(window, cx);
             }
             SettingsEvent::Reload => self.reload_settings(window, cx),
+            SettingsEvent::ShowLicenses => self.open_licenses(window, cx),
         }
     }
 
@@ -3112,6 +3119,15 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go_history(true, cx)))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_history(false, cx)))
+            // Maus-Seitentasten: zurück und vor wie `GoBack` und `GoForward`.
+            .on_mouse_down(
+                gpui::MouseButton::Navigate(gpui::NavigationDirection::Back),
+                cx.listener(|this, _, _, cx| this.go_history(true, cx)),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward),
+                cx.listener(|this, _, _, cx| this.go_history(false, cx)),
+            )
             .on_action(cx.listener(|this, _: &SyncNow, window, cx| this.sync_now(window, cx)))
             .on_action(
                 cx.listener(|this, _: &ConnectGit, window, cx| this.open_onboarding(window, cx)),
@@ -3808,7 +3824,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             dialog.read_with(cx, |d, _| (d.category(), d.highlighted())),
-            ("Tastatur", Some("keymap.OpenPalette"))
+            ("Tastenkürzel", Some("keymap.OpenPalette"))
         );
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 0);
@@ -4401,7 +4417,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             dialog.read_with(cx, |d, _| (d.category(), d.highlighted())),
-            ("Darstellung", Some("appearance.accent"))
+            ("Aussehen", Some("appearance.accent"))
         );
         // Eine Änderung im Dialog wirkt im selben Augenblick auf die App.
         dialog.update(cx, |d, cx| {

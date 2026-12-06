@@ -6,24 +6,58 @@ use toml::Value;
 
 use super::schema::{Kind, SettingDef, REGISTRY};
 use super::store::Source;
+use crate::action_table::{ActionInfo, ACTIONS};
 
-/// Kategorie ohne Einstellungen aus der Registry: Datei und Zurücksetzen.
-pub const ADVANCED: &str = "Erweitert";
+/// Reiter ohne Einstellungen aus der Registry: Version, Links, Lizenzen.
+pub const ABOUT: &str = "Über";
+/// Reiter mit der Tabelle aller Tastenkürzel.
+pub const KEYS_TAB: &str = "Tastenkürzel";
+/// Reiter mit Datei, Export/Import und Zurücksetzen unter den Einstellungen.
+pub const GENERAL: &str = "Allgemein";
 
-/// Kategorien in der Reihenfolge der Registry, „Erweitert“ zuletzt.
+/// Die Reiter des Dialogs in fester Reihenfolge.
+pub const TABS: &[&str] = &[GENERAL, "Aussehen", "Editor", "Git", KEYS_TAB, ABOUT];
+
+/// Reiter in der Reihenfolge von `TABS`.
 pub fn categories() -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = Vec::new();
-    for d in REGISTRY.iter() {
-        if !out.contains(&d.category) {
-            out.push(d.category);
-        }
-    }
-    out.push(ADVANCED);
-    out
+    TABS.to_vec()
 }
 
 pub fn defs_in(category: &str) -> Vec<&'static SettingDef> {
-    REGISTRY.iter().filter(|d| d.category == category).collect()
+    REGISTRY
+        .iter()
+        .filter(|d| d.category == category)
+        // Die Kürzel stehen in der Tabelle des Reiters „Tastenkürzel“.
+        .filter(|d| !d.key.starts_with("keymap"))
+        .collect()
+}
+
+/// Die Aktionen der Kürzel-Tabelle (ohne die internen Menütasten), gefiltert
+/// nach Name, Kategorie, Schlagwort, Id oder den aktuellen Tasten
+/// (`keys_of` liefert deren Anzeigetext). Jedes Wort muss vorkommen.
+pub fn keymap_rows(
+    query: &str,
+    keys_of: &dyn Fn(&ActionInfo) -> String,
+) -> Vec<&'static ActionInfo> {
+    let words: Vec<String> = fold(query).split_whitespace().map(str::to_string).collect();
+    ACTIONS
+        .iter()
+        .filter(|a| !a.id.starts_with("menu::"))
+        .filter(|a| {
+            if words.is_empty() {
+                return true;
+            }
+            let hay = fold(&format!(
+                "{} {} {} {} {}",
+                a.label,
+                a.category,
+                a.id,
+                a.keywords.join(" "),
+                keys_of(a)
+            ));
+            words.iter().all(|w| hay.contains(w.as_str()))
+        })
+        .collect()
 }
 
 /// Kleinbuchstaben ohne Umlaute, damit „untermenu“ „Untermenü“ findet.
@@ -56,6 +90,10 @@ pub fn search(query: &str) -> Vec<&'static SettingDef> {
     }
     let mut hits: Vec<(u32, usize, &'static SettingDef)> = Vec::new();
     for (ix, def) in REGISTRY.iter().enumerate() {
+        // Das zweite Kürzel erscheint nicht doppelt in den Treffern.
+        if def.key.starts_with("keymap2.") {
+            continue;
+        }
         let label = fold(def.label);
         let keywords = fold(&def.keywords.join(" "));
         let rest = fold(&format!(
@@ -228,19 +266,51 @@ mod tests {
     }
 
     #[test]
-    fn categories_follow_the_registry_and_end_with_advanced() {
+    fn tabs_are_fixed_and_every_setting_has_one() {
         let c = categories();
-        assert_eq!(c.first(), Some(&"Darstellung"));
-        assert_eq!(c.last(), Some(&ADVANCED));
-        for name in ["Editor", "Tastatur", "Git und Sichern", "Fenster"] {
-            assert!(c.contains(&name), "{name}");
+        assert_eq!(
+            c,
+            [
+                "Allgemein",
+                "Aussehen",
+                "Editor",
+                "Git",
+                "Tastenkürzel",
+                "Über"
+            ]
+        );
+        for d in REGISTRY.iter() {
+            assert!(c.contains(&d.category), "{}", d.key);
         }
-        let mut sorted = c.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), c.len(), "keine Kategorie doppelt");
-        let total: usize = c.iter().map(|c| defs_in(c).len()).sum();
-        assert_eq!(total, REGISTRY.len(), "jede Einstellung hat eine Kategorie");
+        let in_tabs: usize = c.iter().map(|c| defs_in(c).len()).sum();
+        let shortcuts = REGISTRY
+            .iter()
+            .filter(|d| d.key.starts_with("keymap"))
+            .count();
+        assert_eq!(in_tabs + shortcuts, REGISTRY.len());
+    }
+
+    #[test]
+    fn keymap_rows_filter_by_name_keys_and_skip_menu_internals() {
+        let none = |_: &ActionInfo| String::new();
+        let all = keymap_rows("", &none);
+        assert!(all.iter().all(|a| !a.id.starts_with("menu::")));
+        assert!(all.iter().any(|a| a.id == "NewNote"));
+        let hits = keymap_rows("neue notiz", &none);
+        assert!(hits.iter().any(|a| a.id == "NewNote"));
+        assert!(hits.len() < all.len());
+        let by_keys = keymap_rows("strg k", &|a| {
+            if a.id == "OpenPalette" {
+                "Strg K".into()
+            } else {
+                String::new()
+            }
+        });
+        assert_eq!(
+            by_keys.iter().map(|a| a.id).collect::<Vec<_>>(),
+            ["OpenPalette"]
+        );
+        assert!(keymap_rows("zzzzqq", &none).is_empty());
     }
 
     #[test]

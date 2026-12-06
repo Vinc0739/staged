@@ -6,6 +6,7 @@ pub mod browse;
 pub mod repo_sync;
 pub mod schema;
 pub mod store;
+pub mod transfer;
 
 pub use schema::REGISTRY;
 pub use store::{SettingsNotice, SettingsStore, Source};
