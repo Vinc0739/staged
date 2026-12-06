@@ -75,6 +75,8 @@ pub struct EditorOptions {
     pub cursor_blink: bool,
     /// Schwebende Formatleiste an der Auswahl (`editor.selection_toolbar`).
     pub selection_toolbar: bool,
+    /// Geschriebene Textfarben dem Theme anpassen (`editor.adapt_text_colors`).
+    pub adapt_text_colors: bool,
     pub cursor_style: CursorShape,
     /// „Weniger Bewegung“: der Cursor blinkt nicht.
     pub reduce_motion: bool,
@@ -101,6 +103,7 @@ impl Default for EditorOptions {
             wrap: true,
             cursor_blink: true,
             selection_toolbar: true,
+            adapt_text_colors: false,
             cursor_style: CursorShape::Bar,
             reduce_motion: false,
             gutter: GutterOptions::default(),
@@ -119,6 +122,7 @@ impl EditorOptions {
             wrap: store.get_bool("editor.wrap"),
             cursor_blink: store.get_bool("editor.cursor_blink"),
             selection_toolbar: store.get_bool("editor.selection_toolbar"),
+            adapt_text_colors: store.get_bool("editor.adapt_text_colors"),
             cursor_style: match store.get_str("editor.cursor_style") {
                 "block" => CursorShape::Block,
                 "underline" => CursorShape::Underline,
@@ -526,6 +530,9 @@ struct FlowStyle {
     reveal: Option<usize>,
     emphasis: Hsla,
     code: Hsla,
+    /// Geschriebene Text- und Hintergrundfarben dem Theme anpassen
+    /// (`Some(dunkles Theme)`); `None`: so zeigen, wie sie dastehen.
+    adapt_tints: Option<bool>,
     /// Inline-Diff: alter Text über geänderten Zeilen (leer, wenn aus).
     ghosts: Vec<gutter::GhostBlock>,
     /// Inline-Diff: neue und geänderte Zeilen mit grünem Streifen.
@@ -593,6 +600,8 @@ struct Flags {
     link: bool,
     marker: bool,
     muted: bool,
+    /// Textfarbe und Hintergrund aus `<span style="…">` (der innerste gewinnt).
+    tint: crate::editor::colorspan::Tint,
 }
 
 fn flags_for(spans: &[&StyledSpan]) -> (Flags, Block, u8) {
@@ -608,6 +617,10 @@ fn flags_for(spans: &[&StyledSpan]) -> (Flags, Block, u8) {
             SpanKind::Link => f.link = true,
             SpanKind::Marker => f.marker = true,
             SpanKind::ListMarker => f.muted = true,
+            SpanKind::Tint(t) => {
+                f.tint.fg = t.fg.or(f.tint.fg);
+                f.tint.bg = t.bg.or(f.tint.bg);
+            }
             SpanKind::CodeBlock => block = Block::Code,
             SpanKind::Quote => {
                 block = Block::Quote;
@@ -631,6 +644,16 @@ fn raw_color(f: &Flags, block: Block, heading: u8, st: &FlowStyle) -> Hsla {
     } else {
         st.fg
     }
+}
+
+/// Farbe eines Farb-Spans für die Anzeige; mit Anpassung ans Theme, wenn eingeschaltet.
+fn tint_color(c: crate::ui::colour::Rgba, background: bool, adapt: Option<bool>) -> Hsla {
+    let c = match adapt {
+        Some(dark) if background => crate::ui::colour::adapt_background(c, dark),
+        Some(dark) => crate::ui::colour::adapt_foreground(c, dark),
+        None => c,
+    };
+    crate::theme::hsla_of([c.r, c.g, c.b, c.a])
 }
 
 fn build_flow(
@@ -776,9 +799,19 @@ fn build_flow(
                         st.accent
                     } else if f.marker || f.muted {
                         st.muted
+                    } else if let Some(c) = f.tint.fg {
+                        // (nur außerhalb der Markdown-Ansicht: dort gilt `raw_color`)
+                        tint_color(c, false, st.adapt_tints)
                     } else {
                         st.fg
                     };
+                    // Markdown-Ansicht: Quelltext, ohne Farbe aus den Spans.
+                    let background = f
+                        .tint
+                        .bg
+                        .filter(|_| !st.raw)
+                        .map(|c| tint_color(c, true, st.adapt_tints))
+                        .or_else(|| (f.code && blk != Block::Code).then_some(st.code_bg));
                     let is_marked =
                         marked.is_some_and(|m| m.start <= a && m.end >= b && !m.is_empty());
                     let in_icon = slots.slots.iter().any(|s| {
@@ -791,7 +824,7 @@ fn build_flow(
                         len: if in_icon { ICON_SLOT.len() } else { b - a },
                         font,
                         color,
-                        background_color: (f.code && blk != Block::Code).then_some(st.code_bg),
+                        background_color: background,
                         underline: (f.link || is_marked).then_some(UnderlineStyle {
                             thickness: px(1.),
                             color: Some(color),
@@ -3644,6 +3677,7 @@ fn style_for(
         reveal,
         emphasis: theme.git_modified,
         code: theme.git_added,
+        adapt_tints: options.adapt_text_colors.then(|| theme.bg_canvas.l < 0.5),
         ghosts: Vec::new(),
         tinted: Vec::new(),
         ghost_bg: theme.git_deleted.opacity(0.12),
@@ -4528,6 +4562,7 @@ mod tests {
             reveal: None,
             emphasis: gpui::hsla(0.1, 1., 0.5, 1.),
             code: gpui::hsla(0.3, 1., 0.5, 1.),
+            adapt_tints: None,
             ghosts: Vec::new(),
             tinted: Vec::new(),
             ghost_bg: gpui::hsla(0., 1., 0.5, 0.1),

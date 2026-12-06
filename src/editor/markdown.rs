@@ -13,6 +13,9 @@ pub enum SpanKind {
     CodeBlock,
     Quote,
     Marker,
+    /// Text mit Farbe und/oder Hintergrund (`<span style="…">`); das Span
+    /// deckt nur den Inhalt, die Tags sind `Marker`.
+    Tint(crate::editor::colorspan::Tint),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -275,6 +278,21 @@ fn inline(text: &str, base: usize, out: &mut Vec<StyledSpan>) {
                 Some(end) => {
                     push(out, base + i..base + end, SpanKind::Link);
                     i = end;
+                }
+                None => i += 1,
+            },
+            b'<' => match crate::editor::colorspan::parse_open(&text[i..]).and_then(
+                |(len, tint)| {
+                    crate::editor::colorspan::find_close(text, i + len).map(|c| (len, tint, c))
+                },
+            ) {
+                Some((len, tint, close)) => {
+                    let close_len = crate::editor::colorspan::CLOSE_TAG.len();
+                    push(out, base + i..base + i + len, SpanKind::Marker);
+                    push(out, base + i + len..base + close, SpanKind::Tint(tint));
+                    push(out, base + close..base + close + close_len, SpanKind::Marker);
+                    inline(&text[i + len..close], base + i + len, out);
+                    i = close + close_len;
                 }
                 None => i += 1,
             },
@@ -569,6 +587,68 @@ impl IconSlots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tint_spans(text: &str) -> Vec<(String, crate::editor::colorspan::Tint)> {
+        style_spans(text)
+            .into_iter()
+            .filter_map(|s| match s.kind {
+                SpanKind::Tint(t) => Some((text[s.range].to_string(), t)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn colour_spans_become_a_tint_over_the_content_and_markers_over_the_tags() {
+        let text = "a <span style=\"color:#FF0000\">rot</span> b";
+        let spans = style_spans(text);
+        let t = tint_spans(text);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].0, "rot");
+        assert_eq!(
+            t[0].1.fg,
+            Some(crate::ui::colour::Rgba::rgb(255, 0, 0))
+        );
+        let markers: Vec<&str> = spans
+            .iter()
+            .filter(|s| s.kind == SpanKind::Marker)
+            .map(|s| &text[s.range.clone()])
+            .collect();
+        assert_eq!(markers, ["<span style=\"color:#FF0000\">", "</span>"]);
+    }
+
+    #[test]
+    fn colour_spans_nest_with_bold_and_italic_in_both_directions() {
+        let outer = "<span style=\"color:#00FF00\">x **fett** *kursiv*</span>";
+        let spans = style_spans(outer);
+        assert!(spans.iter().any(|s| s.kind == SpanKind::Bold));
+        assert!(spans.iter().any(|s| s.kind == SpanKind::Italic));
+        assert_eq!(tint_spans(outer).len(), 1);
+        let inner = "**<span style=\"background:#0000FF\">fett</span>**";
+        let spans = style_spans(inner);
+        let bold = spans.iter().find(|s| s.kind == SpanKind::Bold).unwrap();
+        assert_eq!(bold.range, 0..inner.len());
+        let t = tint_spans(inner);
+        assert_eq!(t[0].0, "fett");
+        assert!(t[0].1.bg.is_some() && t[0].1.fg.is_none());
+    }
+
+    #[test]
+    fn other_html_stays_plain_text_without_any_span() {
+        for text in [
+            "<b>fett</b>",
+            "<span class=\"x\">a</span>",
+            "<span style=\"color:red\">a</span>",
+            "<span style=\"color:#ff0000;font-size:99px\">a</span>",
+            "<script>x</script> <img src=x onerror=y>",
+        ] {
+            assert!(tint_spans(text).is_empty(), "{text}");
+            assert!(
+                style_spans(text).iter().all(|s| s.kind != SpanKind::Marker),
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn hidden_syntax_maps_offsets_both_ways() {
