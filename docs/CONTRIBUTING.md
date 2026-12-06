@@ -16,7 +16,16 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-CI runs the same checks on Windows, macOS and Linux, plus `cargo deny` and `cargo audit`.
+CI runs the same checks on Windows, macOS and Linux (tests via `cargo nextest`), plus `cargo deny` and `cargo audit`.
+
+### CI speed
+
+- One job per OS builds once with `--profile ci` (see `Cargo.toml`: dev profile with minimal debug info). Clippy runs first on Linux and the tests reuse its target directory.
+- `Swatinem/rust-cache` uses one `shared-key` per OS, keyed by `Cargo.lock` and the pinned toolchain. Only the per-OS test job saves it.
+- Faster linkers are set in the workflow only (mold on Linux, rust-lld on Windows), so local builds are unaffected.
+- Docs-only changes (`docs/**`, `*.md`, `LICENSE`) skip the heavy jobs; the `ci-ok` job always reports.
+- Locally, `cargo nextest run` is optional: `cargo install cargo-nextest --locked`.
+
 
 ## Guidelines
 
