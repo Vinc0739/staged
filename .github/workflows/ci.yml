@@ -1,20 +1,118 @@
 name: CI
+
 on:
   push:
+    branches: [main]
+    tags-ignore: ["v*"]
   pull_request:
+  workflow_dispatch:
+
+# Newer runs of the same ref cancel the older ones.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
 jobs:
-  check:
+  # Fast fail: formatting needs no dependencies and finishes in seconds.
+  fmt:
+    name: fmt
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Systempakete
+      # rust-toolchain.toml pins the version; rustup installs it on first use.
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: clippy
+    needs: fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux system packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc g++ clang cmake pkg-config libasound2-dev libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libxkbcommon-dev libssl-dev libzstd-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libdrm-dev libgbm-dev libglib2.0-dev libgit2-dev
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+          sudo apt-get install -y --no-install-recommends \
+            gcc g++ clang cmake pkg-config libasound2-dev libfontconfig-dev \
+            libwayland-dev libxkbcommon-x11-dev libxkbcommon-dev libssl-dev \
+            libzstd-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
+            libdrm-dev libgbm-dev libglib2.0-dev libgit2-dev
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      # The cache key includes Cargo.lock and the rustc version (rust-toolchain.toml).
+      # The test job on Linux uses the same shared-key, so dependencies are built once.
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+        with:
+          shared-key: ci-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  test:
+    name: test (${{ matrix.os }})
+    needs: fmt
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux system packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc g++ clang cmake pkg-config libasound2-dev libfontconfig-dev \
+            libwayland-dev libxkbcommon-x11-dev libxkbcommon-dev libssl-dev \
+            libzstd-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
+            libdrm-dev libgbm-dev libglib2.0-dev libgit2-dev
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-${{ runner.os == 'Linux' && 'linux' || matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Tests run without a window or GPU (gpui test-support).
+      - run: cargo test --locked --all-targets
+      - run: cargo test --locked --doc
+
+  # Licenses, bans, sources and known vulnerabilities (config: deny.toml).
+  deny:
+    name: cargo-deny
+    needs: fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --locked
+
+  audit:
+    name: cargo-audit
+    needs: fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Advisory database changes daily; do not block unrelated PRs on a new advisory.
+    continue-on-error: true
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

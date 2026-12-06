@@ -7,55 +7,124 @@
 
 # Staged
 
-**Notes that commit.**
+**Notes that commit.** <!-- provisional slogan -->
 
-Eine schnelle, tastaturgesteuerte Notiz-App für den Desktop mit eingebauter Git-Synchronisierung.<br>
-Geschrieben in Rust mit [GPUI](https://www.gpui.rs).
+A fast, keyboard-driven desktop notes app with built-in Git sync.<br>
+Written in Rust with [GPUI](https://www.gpui.rs).
 
-[![Lizenz: Apache 2.0](https://img.shields.io/badge/Lizenz-Apache%202.0-blue.svg)](LICENSE)
-![Status: Frühe Entwicklung](https://img.shields.io/badge/Status-fr%C3%BChe%20Entwicklung-orange.svg)
-![Rust](https://img.shields.io/badge/Rust-stable-informational.svg?logo=rust)
-![Plattformen](https://img.shields.io/badge/Plattformen-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-lightgrey.svg)
+[![CI](https://github.com/Vinc0739/staged/actions/workflows/ci.yml/badge.svg)](https://github.com/Vinc0739/staged/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+![Status: pre-release](https://img.shields.io/badge/status-pre--release-orange.svg)
+![Platforms](https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-lightgrey.svg)
 
-[Konzept](#konzept) · [Funktionen](#funktionen) · [Installation](#installation) · [Roadmap](#roadmap) · [Mitwirken](#mitwirken)
+[Features](#features) · [Install](#install) · [Quick start](#quick-start) · [Git setup](#git-setup) · [Build](#build-from-source) · [Roadmap](docs/roadmap.md) · [Contributing](#contributing)
 
 </div>
 
 > [!NOTE]
-> Staged befindet sich in früher Entwicklung. Das Design steht, die App selbst ist erst ein Gerüst. Es gibt noch keine Releases.
+> Staged is **pre-release software**. There are no stable releases yet, features are still moving and your notes folder deserves a backup. The interface is currently **German only**; an English UI is not planned yet. Eine deutsche Kurzfassung steht unten.
 
-<!-- TODO: Screenshot der App (hell und dunkel) in assets/screenshot-*.png ablegen und hier einbinden -->
+<!-- TODO: screenshots in assets/screenshot-light.png and assets/screenshot-dark.png -->
+<p align="center"><em>Screenshot placeholder: editor, note tree and history (light and dark)</em></p>
 
-## Konzept
+## What it is
 
-Notizen sind Text und Text gehört in die Versionsverwaltung. Staged speichert jede Notiz als Markdown-Datei in einem Git-Repository und zeigt dir zu jeder Notiz, was sich geändert hat, was gesichert ist und was noch aussteht. Staged benutzt die echten Git-Begriffe (Commit, Push, Pull, Branch, Diff), erklärt sie kurz auf Deutsch und lässt dich jederzeit selbst mit Git im Ordner arbeiten.
+Notes are text, and text belongs in version control. Staged stores every note as a plain Markdown file in an ordinary Git repository and shows, per note, what changed, what is saved and what is pending. It uses the real Git vocabulary (commit, push, pull, branch, diff), explains it briefly, and lets you work with Git in the same folder at any time. Nothing is locked in.
 
-- **Dateien bleiben deine.** Reines Markdown in einem normalen Repository, lesbar mit jedem Editor, nichts ist eingesperrt.
-- **Ein durchgehender Text.** Kein Block-System: Tabellen, Formeln, Code und Listen sind Elemente im Fließtext.
-- **Git ohne Hürden.** Anmelden mit GitHub oder GitLab (oder mit einem eigenen Token), einen Repository-Namen wählen, fertig. „Automatisch“ committet und pusht im Hintergrund, „Manuell“ sammelt Änderungen in der Änderungsansicht. Konto und Repository bleiben in den Einstellungen unter deiner Kontrolle, manuelle Änderungen am Repository sind erlaubt.
-- **Tastatur zuerst.** Alles ist ohne Maus erreichbar.
+## Features
 
-## Funktionen
+- **Notes as plain files.** Markdown in a normal folder, readable by any editor.
+- **Git sync.** Sign in with GitHub or GitLab (or paste a token), pick a repository name, done. Local use works without any account.
+- **Automatic commits.** "Automatic" mode commits, pulls (merge, never rebase) and pushes in the background; "Manual" mode collects changes in a review view.
+- **Branches, history and diff.** Per-note status, history, comparison of versions, conflict handling that never loses text.
+- **Editor.** One continuous text: tables with spreadsheet formulas (`=SUMME(B2:B9)`), LaTeX formulas, code blocks, outline, find in all notes, tabs and split view.
+- **Command palette.** Every action is searchable (`Ctrl K`).
+- **Keyboard first.** Everything is reachable without a mouse; context menu on every object.
+- **Trash and recovery.** Deleted notes can be restored; unsaved tabs are backed up when closed.
+- **Page types.** Standard Markdown, PDF and PowerPoint documents; Canvas and Draw are planned.
 
-| Bereich | Was Staged kann |
+## Install
+
+No stable release yet. Pre-release builds (unsigned) appear on the [Releases](https://github.com/Vinc0739/staged/releases) page once the first tag is published:
+
+| Platform | File | Notes |
+| --- | --- | --- |
+| Windows | `.zip` or `-setup.exe` | Unsigned: SmartScreen shows a warning ("More info" > "Run anyway"). |
+| macOS | `.dmg` (universal) | Unsigned and not notarised yet: right-click > Open on first start. |
+| Linux | `.AppImage` or `.tar.gz` | `chmod +x` and run. Needs Vulkan drivers. |
+
+Verify downloads against `SHA256SUMS`. winget, Scoop and Homebrew are planned, see [docs/distribution.md](docs/distribution.md). Until then, [build from source](#build-from-source). Staged calls your system `git` (2.25 or newer), so install Git first.
+
+## Quick start
+
+1. Start Staged. Notes live in the folder set by `files.root` (default `~/Notizen`, override with `STAGED_NOTES_DIR`). It is only created when you write the first note.
+2. `Ctrl K` opens the command palette, `Ctrl /` shows all shortcuts.
+3. Create a note, write. Tabs, tree and search work as in any editor.
+4. Optional: connect Git (next section). The app stays fully usable offline.
+
+## Git setup
+
+Menu **Git > Mit GitHub oder GitLab verbinden...** (also in the palette). Two ways to sign in:
+
+1. **Browser (OAuth device flow).** No local server, no client secret. This needs the client ID of an OAuth app. There is **no registered Staged app yet**; a GitHub App with device flow is planned. Until then register your own OAuth app and set `STAGED_GITHUB_CLIENT_ID` / `STAGED_GITLAB_CLIENT_ID` (details in the German section below).
+2. **Personal access token.** Paste a token (GitHub: classic, scope `repo`; GitLab: scope `api`). Works today.
+
+Tokens are stored only in the OS keychain, never in settings files, remote URLs or process arguments. Staged never runs `reset --hard`, `clean` or force-push.
+
+## Build from source
+
+Requirements: [rustup](https://rustup.rs) (the pinned toolchain in `rust-toolchain.toml` installs itself), Git, and the GPUI system libraries.
+
+```sh
+git clone https://github.com/Vinc0739/staged.git
+cd staged
+cargo run --release
+```
+
+- **Windows:** Visual Studio Build Tools (MSVC, Windows SDK) and CMake.
+- **macOS:** Xcode command line tools (`xcode-select --install`) and Xcode's Metal toolchain.
+- **Linux (Debian/Ubuntu):**
+
+```sh
+sudo apt-get install -y gcc g++ clang cmake pkg-config libasound2-dev libfontconfig-dev \
+  libwayland-dev libxkbcommon-x11-dev libxkbcommon-dev libssl-dev libzstd-dev libvulkan-dev \
+  libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libdrm-dev libgbm-dev libglib2.0-dev libgit2-dev
+```
+
+GPUI is pinned to a Zed commit in `Cargo.toml`; its API changes often. Tests run without a window or GPU: `cargo test`.
+
+## Configuration and shortcuts
+
+Settings live in the app (Settings dialog) and in `.staged/settings.toml` in the notes folder. All shortcuts can be changed; defaults:
+
+| Action | Key |
 | --- | --- |
-| **Editor** | Markdown als durchgehender Text, Formeln (LaTeX), Python-Codeblöcke, einstellbarer Zeilenabstand |
-| **Tabellen** | Excel-ähnliche Tabellen mit Formeln (`=SUMME(B2:B9)`), Zellbezügen, Auswahl, Füllen und Rückgängig |
-| **Seitentypen** | Standard (Markdown), Canvas (verbundene Karten frei anordnen), Draw (Diagramme) |
-| **Git** | Automatisches Speichern und Synchronisieren, Notizstatus, Verlauf, Änderungen vergleichen, manueller Modus |
-| **Tastatur** | Befehlspalette (`Strg K`), Hotkey-Übersicht (`Strg /`), Kontextmenü an jedem Objekt, vollständige Navigation |
-| **Gestaltung** | Geist Mono, dunkel neutral grau, keine Rundungen, helles und dunkles Thema |
+| Command palette | `Ctrl K` |
+| All shortcuts | `Ctrl /` or `?` |
+| Switch panes | `Ctrl 1` `Ctrl 2` `Ctrl 3`, `F6` |
+| Close / reopen tab | `Ctrl W` / `Ctrl Shift T` |
+| Search all notes | `Ctrl Shift F` |
+| Commit changes | `Ctrl Shift C` |
 
-### Tastatur in Kürze
+On macOS `Ctrl` means `Cmd`. The full German list follows below.
 
-| Aktion | Taste |
-| --- | --- |
-| Befehlspalette | `Strg K` |
-| Hotkey-Übersicht | `Strg /` oder `?` |
-| Bereiche wechseln | `Strg 1` `Strg 2` `Strg 3`, `F6` |
-| Kontextmenü | Rechtsklick oder `Menü` / `Umschalt F10` |
-| Tabellenzelle bearbeiten | `Enter` oder `F2` |
-| Änderungen committen | `Strg Umschalt C` |
+## Roadmap
+
+See [docs/roadmap.md](docs/roadmap.md). Distribution plans: [docs/distribution.md](docs/distribution.md).
+
+## Contributing
+
+Issues and pull requests are welcome, see [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md). Before a PR: `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. The [design system](https://claude.ai/artifact/CZdWdpncJh15k2ofdrqa5C) describes components and tokens.
+
+## License
+
+[Apache License 2.0](LICENSE). Contributions are licensed the same way.
+
+---
+
+## Auf Deutsch
+
+Staged ist eine Notiz-App für den Desktop: Notizen als Markdown-Dateien in einem Git-Repository, automatische Commits, Verlauf und Vergleich, Tabellen mit Formeln, Befehlspalette und volle Tastaturbedienung. Die Oberfläche ist deutsch. Das Projekt ist noch in früher Entwicklung (pre-release). Die folgenden Abschnitte enthalten die ausführliche deutsche Dokumentation.
 
 ### Tabs und Navigation
 
@@ -82,43 +151,6 @@ Notizen öffnen als Tabs: Ein Klick zeigt eine Vorschau (kursiv), die der nächs
 Geändert gegenüber früheren Versionen: Der Papierkorb liegt jetzt auf `Strg Umschalt Entf` (vorher `Strg Umschalt T`, das nun den letzten Tab wieder öffnet); „Seite schließen“ liegt auf `Strg Alt W`. Die Tabs nutzen `Alt 1` bis `Alt 9`, weil `Strg 1` und `Strg 2` den Fokus wechseln.
 
 Die vollständige Liste steht im [Design System](https://claude.ai/artifact/CZdWdpncJh15k2ofdrqa5C) im Kapitel „Tastatur und Hotkeys“.
-
-## Installation
-
-Es gibt noch keine fertigen Pakete. Bis dahin baust du Staged selbst.
-
-**Voraussetzungen**
-
-- Rust (stable) über [rustup](https://rustup.rs)
-- Die Systemabhängigkeiten von GPUI, siehe die [Zed-Dokumentation zum Bauen](https://zed.dev/docs/development)
-- Git
-
-```sh
-git clone https://github.com/Vinc0739/staged.git
-cd staged
-cargo run --release
-```
-
-> [!WARNING]
-> Das Gerüst wurde noch nicht auf allen Plattformen gebaut. GPUI wird direkt aus dem Zed-Repository bezogen und seine API ändert sich häufig. Bei Build-Fehlern hilft ein Blick auf die aktuelle GPUI-Version, `gpui` ist in `Cargo.toml` auf einen festen Commit gepinnt.
-
-## Entwicklung
-
-GPUI ist auf einen festen Zed-Commit gepinnt (siehe `Cargo.toml`); die Toolchain steht in `rust-toolchain.toml` (1.100.0, wie im Zed-Repo). Tests laufen ohne Fenster und GPU: `cargo test`.
-
-Linux-Systempakete (Debian/Ubuntu), so wie sie zum Bauen und Testen gebraucht wurden:
-
-```sh
-sudo apt-get install -y gcc g++ clang cmake pkg-config libasound2-dev libfontconfig-dev \
-  libwayland-dev libxkbcommon-x11-dev libxkbcommon-dev libssl-dev libzstd-dev libvulkan-dev \
-  libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libdrm-dev libgbm-dev libglib2.0-dev libgit2-dev
-```
-
-Vor dem Pull Request: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (das macht auch die CI).
-
-### Notizordner
-
-Staged liest die Notizen aus dem Ordner der Einstellung `files.root`. Ist sie leer, gilt die Umgebungsvariable `STAGED_NOTES_DIR` und sonst `~/Notizen`. Der Ordner wird erst angelegt, wenn du die erste Notiz oder den ersten Ordner erstellst; vorher bleibt die Platte unberührt.
 
 ## Git einrichten
 
@@ -161,40 +193,8 @@ Nur im Schlüsselbund des Betriebssystems: Windows Anmeldeinformationsverwaltung
 - Nie destruktiv: kein `reset --hard`, kein `clean`, kein Force-Push. Ungesicherte lokale Änderungen an Dateien, die ein Pull überschreiben würde, bleiben unangetastet (der Abruf wartet). Bei losgelöstem HEAD (detached) tut Staged nichts. Dateien über 50 MB bleiben aus der automatischen Sicherung. Zeilenenden bleiben unverändert (`core.autocrlf=false` für Staged-Aufrufe).
 - Von außen geholte oder per Hand gemachte Änderungen erscheinen im Baum; neu geholte Dateien meldet die Änderungsansicht.
 
-## Roadmap
-
-- [x] Name, Logo und Design System
-- [x] Design: Editor, Tabellen mit Formeln, Kontextmenüs, Hotkeys, Git-Integration
-- [ ] Fenster, Seitenleiste als Baum und Eigenschaften
-- [ ] Markdown-Editor mit eingefügten Elementen
-- [ ] Tabellen-Element mit Formel-Engine
-- [x] Git: Anmeldung mit GitHub und GitLab, Repository wählen, automatisches Synchronisieren
-- [ ] Notizstatus, Verlauf und Vergleich
-- [ ] Befehlspalette, Kontextmenüs, Hotkeys
-- [ ] Canvas- und Draw-Seiten
-- [ ] Erste Releases für macOS, Linux und Windows
-
 ## Papierkorb
 
 Gelöschte Notizen und Ordner liegen im Papierkorb von Staged unter `<Notizordner>/.staged/trash/<Zeit>-<Name>/` (mit einer kleinen `meta.toml`: ursprünglicher Pfad, Löschzeit, Art, Titel, Icon). Das ist ein einfaches Verschieben auf demselben Datenträger und funktioniert auf Linux, macOS und Windows gleich. Wiederherstellen legt den Eintrag an den alten Ort zurück (fehlende Ordner werden neu angelegt, ein belegter Name bekommt eine Nummer, nichts wird überschrieben). Die Ansicht „Papierkorb“ öffnest du mit `Strg Umschalt Entf`, über die Seitenleiste oder die Befehlspalette; endgültiges Löschen fragt immer nach. Die Einstellung `files.trash_retention_days` (Standard 30, `0` = nie) räumt beim Start auf, `files.delete_mode` wählt zwischen „Intern“ und dem Papierkorb des Betriebssystems („System“).
 
 `.staged/trash/` ist versteckt (nicht im Baum). Staged trägt ihn beim Abgleich in die `.gitignore` des Notizordners ein (`notes::trash::REPO_IGNORE`, ohne vorhandene Zeilen zu ändern); `.staged/settings.toml` wird nur mitgenommen, wenn `git.settings_in_repo` an ist.
-
-## Design System
-
-Komponenten, Beispielseiten, Tokens und Richtlinien findest du im [Staged Design System](https://claude.ai/artifact/CZdWdpncJh15k2ofdrqa5C).
-
-## Mitwirken
-
-Beiträge sind willkommen, auch Ideen und Fehlerberichte.
-
-1. Eröffne zuerst ein Issue, wenn du etwas Größeres vorhast.
-2. Forke das Repository und arbeite in einem Branch (`feature/mein-thema`).
-3. Halte dich an das Design System und führe vor dem Pull Request `cargo fmt` und `cargo clippy` aus.
-4. Beschreibe im Pull Request, was sich ändert und warum.
-
-Mit deinem Beitrag stimmst du zu, dass er unter der Apache-Lizenz 2.0 veröffentlicht wird.
-
-## Lizenz
-
-Staged steht unter der [Apache-Lizenz 2.0](LICENSE).
