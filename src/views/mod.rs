@@ -13,6 +13,7 @@ pub mod onboarding;
 pub mod outline;
 pub mod prompt;
 pub mod search;
+pub mod selection_toolbar;
 pub mod settings;
 pub mod sidebar;
 pub mod slash_menu;

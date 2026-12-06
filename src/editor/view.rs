@@ -73,6 +73,8 @@ pub struct EditorOptions {
     pub tab_width: usize,
     pub wrap: bool,
     pub cursor_blink: bool,
+    /// Schwebende Formatleiste an der Auswahl (`editor.selection_toolbar`).
+    pub selection_toolbar: bool,
     pub cursor_style: CursorShape,
     /// „Weniger Bewegung“: der Cursor blinkt nicht.
     pub reduce_motion: bool,
@@ -98,6 +100,7 @@ impl Default for EditorOptions {
             tab_width: 4,
             wrap: true,
             cursor_blink: true,
+            selection_toolbar: true,
             cursor_style: CursorShape::Bar,
             reduce_motion: false,
             gutter: GutterOptions::default(),
@@ -115,6 +118,7 @@ impl EditorOptions {
             tab_width: store.get_i64("editor.tab_width").clamp(1, 16) as usize,
             wrap: store.get_bool("editor.wrap"),
             cursor_blink: store.get_bool("editor.cursor_blink"),
+            selection_toolbar: store.get_bool("editor.selection_toolbar"),
             cursor_style: match store.get_str("editor.cursor_style") {
                 "block" => CursorShape::Block,
                 "underline" => CursorShape::Underline,
@@ -1313,6 +1317,8 @@ pub struct EditorView {
     blink: Option<Task<()>>,
     /// Ob der Editor beim letzten Zeichnen den Fokus hatte.
     focused: bool,
+    /// Auswahl, für die die Formatleiste mit Esc weggeschickt wurde.
+    toolbar_dismissed: Option<Selection>,
     /// Maus: Stelle des letzten Ereignisses, Ziehen von Text, Auto-Scrollen.
     last_mouse: Point<Pixels>,
     drag_text: Option<DragText>,
@@ -1422,6 +1428,7 @@ impl EditorView {
             cursor_on: true,
             blink: None,
             focused: false,
+            toolbar_dismissed: None,
             last_mouse: Point::default(),
             drag_text: None,
             drop_at: None,
@@ -1568,6 +1575,75 @@ impl EditorView {
         let head = b.selection().head;
         let r = flow.caret_rect(head, b.next_grapheme(head), self.options.cursor_style);
         Some(Bounds::new(self.text_bounds.origin + r.origin, r.size))
+    }
+
+    /// Zeigt die Formatleiste: eingeschaltet, Text markiert, Fokus im Editor,
+    /// nicht mit Esc weggeschickt (für diese Auswahl).
+    fn toolbar_shown(&self, cx: &App) -> bool {
+        if !self.options.selection_toolbar || !self.focused {
+            return false;
+        }
+        let sel = self.note.read(cx).buffer().selection();
+        sel.anchor != sel.head && self.toolbar_dismissed != Some(sel)
+    }
+
+    fn toolbar_element(
+        &mut self,
+        theme: &Theme,
+        text: &str,
+        spans: &[StyledSpan],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.toolbar_shown(cx) {
+            return None;
+        }
+        let flow = self.flow.as_ref()?;
+        let b = self.note.read(cx).buffer();
+        let range = b.selection().range();
+        let r = flow.caret_rect(
+            range.start,
+            b.next_grapheme(range.start),
+            self.options.cursor_style,
+        );
+        let at = Bounds::new(self.text_bounds.origin + r.origin, r.size);
+        let active = ops::active_formats(text, spans, range);
+        let placement =
+            crate::views::selection_toolbar::toolbar_placement(at, window.viewport_size());
+        let weak = cx.weak_entity();
+        let on_action: crate::views::selection_toolbar::OnAction =
+            Rc::new(move |action, window, cx| {
+                weak.update(cx, |t, cx| t.toolbar_action(action, window, cx))
+                    .ok();
+            });
+        Some(
+            crate::views::selection_toolbar::selection_toolbar(active, placement, theme, on_action)
+                .into_any_element(),
+        )
+    }
+
+    fn toolbar_action(
+        &mut self,
+        action: crate::views::selection_toolbar::ToolbarAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::views::selection_toolbar::ToolbarAction as A;
+        match action {
+            A::Bold => self.command(|b, s| Some(ops::toggle_inline(b, s, "**")), window, cx),
+            A::Italic => self.command(|b, s| Some(ops::toggle_inline(b, s, "*")), window, cx),
+            A::Strike => self.command(|b, s| Some(ops::toggle_inline(b, s, "~~")), window, cx),
+            A::Code => self.command(|b, s| Some(ops::toggle_inline(b, s, "`")), window, cx),
+            A::Link => self.command(|b, s| Some(ops::insert_link(b, s)), window, cx),
+            A::Heading(l) => self.set_heading(l, window, cx),
+            A::Bullet => self.command(|b, s| Some(ops::toggle_line_prefix(b, s, "- ")), window, cx),
+            A::Numbered => self.command(
+                |b, s| Some(ops::toggle_line_prefix(b, s, "1. ")),
+                window,
+                cx,
+            ),
+            A::Quote => self.command(|b, s| Some(ops::toggle_line_prefix(b, s, "> ")), window, cx),
+        }
     }
 
     fn set_selection(&mut self, sel: Selection, window: &Window, cx: &mut Context<Self>) {
@@ -3442,6 +3518,8 @@ impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let (text, spans) = self.spans(cx);
+        let text_for_toolbar = text.clone();
+        let spans_for_toolbar = spans.clone();
         let selection = self.selection(cx);
         // Render-Ansicht: die Zeile mit dem Cursor zeigt ihre Syntax.
         let reveal = self.mode.hides_syntax().then(|| {
@@ -3499,6 +3577,10 @@ impl Render for EditorView {
             }),
         };
         let slash = self.slash_element(&theme, window, cx);
+        let toolbar = {
+            let t = text_for_toolbar.clone();
+            self.toolbar_element(&theme, &t, &spans_for_toolbar, window, cx)
+        };
         let gutter_popover = self.gutter_popover_element(&theme, window, cx);
         let banner = self.banner(cx);
         let motion = crate::ui::motion::Motion::of(cx);
@@ -3695,6 +3777,9 @@ impl Render for EditorView {
                 if t.slash.is_some() {
                     t.slash = None;
                     cx.notify();
+                } else if t.toolbar_shown(cx) {
+                    t.toolbar_dismissed = Some(t.note.read(cx).buffer().selection());
+                    cx.notify();
                 } else if t.gutter.popover.take().is_some() {
                     cx.notify();
                 } else {
@@ -3777,6 +3862,7 @@ impl Render for EditorView {
             .children(find_bar)
             .child(editor)
             .children(slash)
+            .children(toolbar)
             .children(gutter_popover)
     }
 }
@@ -4380,6 +4466,53 @@ mod tests {
             .unwrap();
         draw(&w, cx);
         assert_eq!(hidden(&w, cx), [0, 0, 0]);
+    }
+
+    #[gpui::test]
+    fn selection_toolbar_shows_for_a_selection_applies_formats_and_hides_with_escape(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("Hallo Welt\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            vcx.debug_bounds("selection-toolbar").is_none(),
+            "ohne Auswahl keine Leiste"
+        );
+        vcx.simulate_keystrokes("shift-right shift-right shift-right shift-right shift-right");
+        vcx.run_until_parked();
+        let bar = vcx
+            .debug_bounds("selection-toolbar")
+            .expect("Leiste bei Auswahl");
+        let vp = vcx.update(|window, _| window.viewport_size());
+        assert!(bar.origin.x >= px(0.) && bar.origin.x + bar.size.width <= vp.width);
+        // Fett über die Leiste; der Fokus bleibt im Text.
+        let b = vcx.debug_bounds("sel-tool-0").unwrap();
+        vcx.simulate_click(b.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(text(&w, &mut vcx), "**Hallo** Welt\n");
+        vcx.simulate_keystrokes("shift-right");
+        assert_eq!(
+            selection(&w, &mut vcx).range().len(),
+            6,
+            "Tastatur geht weiter im Text"
+        );
+        // Esc blendet sie aus, solange die Auswahl gleich bleibt.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("selection-toolbar").is_none());
+        // Ausgeschaltet in den Einstellungen: nie.
+        w.update(&mut vcx, |v, _, cx| {
+            v.toolbar_dismissed = None;
+            v.options.selection_toolbar = false;
+            cx.notify();
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("selection-toolbar").is_none());
     }
 
     #[gpui::test]

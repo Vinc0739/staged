@@ -454,6 +454,71 @@ pub fn toggle_line_prefix(b: &Buffer, sel: Selection, prefix: &str) -> Outcome {
     )
 }
 
+/// Welche Formatierung die Auswahl schon trägt (für die Auswahlleiste).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActiveFormats {
+    pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
+    pub code: bool,
+    pub link: bool,
+    /// Überschriftenebene der Zeile (0: keine).
+    pub heading: u8,
+    pub bullet: bool,
+    pub numbered: bool,
+    pub quote: bool,
+}
+
+/// Formatierung der Auswahl `range` im `text` mit seinen `spans`. Eine Spanne
+/// zählt, wenn sie die ganze Auswahl deckt.
+pub fn active_formats(
+    text: &str,
+    spans: &[crate::editor::markdown::StyledSpan],
+    range: Range<usize>,
+) -> ActiveFormats {
+    use crate::editor::markdown::SpanKind;
+    let covers = |kind: &dyn Fn(&SpanKind) -> bool| {
+        spans
+            .iter()
+            .any(|s| kind(&s.kind) && s.range.start <= range.start && s.range.end >= range.end)
+    };
+    let around = |m: &str| {
+        let before = range
+            .start
+            .checked_sub(m.len())
+            .and_then(|a| text.get(a..range.start));
+        let after = text.get(range.end..(range.end + m.len()).min(text.len()));
+        before == Some(m) && after == Some(m)
+    };
+    let line_start = text[..range.start.min(text.len())]
+        .rfind('\n')
+        .map_or(0, |i| i + 1);
+    let line = text[line_start..].split('\n').next().unwrap_or("");
+    let marker = line_marker_len(line);
+    let m = &line[..marker];
+    ActiveFormats {
+        bold: covers(&|k| *k == SpanKind::Bold),
+        italic: covers(&|k| *k == SpanKind::Italic),
+        strike: around("~~"),
+        code: covers(&|k| *k == SpanKind::Code),
+        link: covers(&|k| *k == SpanKind::Link),
+        heading: spans
+            .iter()
+            .find_map(|s| match s.kind {
+                SpanKind::Heading(l)
+                    if s.range.start <= range.start && s.range.end >= range.start =>
+                {
+                    Some(l)
+                }
+                _ => None,
+            })
+            .unwrap_or(0),
+        bullet: matches!(m, "- " | "* " | "+ "),
+        numbered: m.ends_with(". ") && m.chars().next().is_some_and(|c| c.is_ascii_digit()),
+        quote: m == "> ",
+    }
+}
+
 /// Länge der Listen- oder Zitatmarke am Zeilenanfang (`- `, `* `, `+ `, `1. `, `> `).
 fn line_marker_len(text: &str) -> usize {
     let t = text.trim_start();
@@ -783,5 +848,27 @@ zwei"
             apply(&mut b, &o);
             assert_eq!(b.text(), "ein Wort hier");
         }
+    }
+
+    #[test]
+    fn active_formats_reflect_what_the_selection_carries() {
+        use crate::editor::markdown::style_spans;
+        let t = "## Titel\nText **fett** und ~~weg~~ und `code`\n- punkt\n> zitat";
+        let spans = style_spans(t);
+        let at = |needle: &str| {
+            let s = t.find(needle).unwrap();
+            s..s + needle.len()
+        };
+        assert!(active_formats(t, &spans, at("fett")).bold);
+        assert!(!active_formats(t, &spans, at("Text")).bold);
+        assert!(active_formats(t, &spans, at("weg")).strike);
+        assert!(active_formats(t, &spans, at("code")).code);
+        assert_eq!(active_formats(t, &spans, at("Titel")).heading, 2);
+        assert!(active_formats(t, &spans, at("punkt")).bullet);
+        assert!(active_formats(t, &spans, at("zitat")).quote);
+        assert_eq!(
+            active_formats(t, &spans, at("und")),
+            ActiveFormats::default()
+        );
     }
 }

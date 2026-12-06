@@ -242,6 +242,7 @@ fn build_registry() -> Vec<SettingDef> {
         def("editor.autosave_ms", EDI, "Automatisch speichern nach", "Pause nach dem Tippen in Millisekunden, bevor gespeichert wird.", Int { min: 200, max: 5000 }, Value::Integer(800), Syncable, &["autosave", "speichern"]),
         def("editor.wrap", EDI, "Zeilenumbruch", "Lange Zeilen am Rand umbrechen.", Bool, Value::Boolean(true), Syncable, &["umbruch", "wrap"]),
         def("editor.cursor_blink", EDI, "Blinkender Cursor", "Der Textcursor blinkt, solange nichts markiert ist.", Bool, Value::Boolean(true), Syncable, &["cursor", "blinken", "caret"]),
+        def("editor.selection_toolbar", EDI, "Formatleiste bei Auswahl", "Markierter Text zeigt eine schwebende Leiste für Fett, Kursiv, Überschrift, Liste und mehr.", Bool, Value::Boolean(true), Syncable, &["leiste", "toolbar", "auswahl", "format", "markieren"]),
         def("editor.cursor_style", EDI, "Cursor-Form", "Strich, Block oder Unterstrich.", Choice(CURSOR_STYLE), s("bar"), Syncable, &["cursor", "block", "strich", "unterstrich", "caret"]),
         def("editor.tab_width", EDI, "Tabulatorbreite", "Anzahl der Leerzeichen pro Einrückung.", Int { min: 2, max: 8 }, Value::Integer(4), Syncable, &["tab", "einrückung", "indent"]),
         def("editor.git_gutter", EDI, "Änderungsmarken am Rand", "Zeigt links neben dem Text, welche Zeilen sich gegenüber dem letzten Commit geändert haben. Dezent ist schmal und blass, Deutlich kräftiger.", Choice(GUTTER), s("subtle"), Syncable, &["git", "gutter", "änderung", "markierung", "rand", "zeilen", "diff"]),
