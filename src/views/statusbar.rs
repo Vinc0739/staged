@@ -272,7 +272,6 @@ impl StatusBar {
         }
     }
 
-    #[cfg(test)]
     pub fn notices(&self) -> &[Notice] {
         &self.notices
     }

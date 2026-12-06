@@ -190,6 +190,8 @@ fn build_registry() -> Vec<SettingDef> {
         def("appearance.page_width", DAR, "Seitenbreite", "Maximale Breite des Textes in Pixeln.", Int { min: 480, max: 1200 }, Value::Integer(720), Syncable, &["breite", "width", "spalte"]),
         def("appearance.sidebar_width", DAR, "Breite der Seitenleiste", "Breite des Notizbaums in Pixeln.", Int { min: 200, max: 480 }, Value::Integer(272), Syncable, &["sidebar", "seitenleiste", "baum"]),
         def("appearance.show_outline", DAR, "Gliederung zeigen", "Die Überschriften der Notiz als Abschnitt unter dem Notizbaum.", Bool, Value::Boolean(false), Syncable, &["gliederung", "outline", "überschriften"]),
+        def("appearance.editor_zoom", DAR, "Zoom im Editor", "Größe von Text und Überschriften der Notiz in Prozent.", Int { min: 50, max: 250 }, Value::Integer(100), Syncable, &["zoom", "größe", "editor", "schrift"]),
+        def("appearance.ui_zoom", DAR, "Zoom der Oberfläche", "Größe von Menüs, Leisten und Dialogen in Prozent.", Int { min: 70, max: 150 }, Value::Integer(100), Syncable, &["zoom", "größe", "oberfläche", "menü"]),
         def("appearance.reduce_motion", DAR, "Weniger Bewegung", "Animationen verringern oder dem System folgen.", Choice(MOTION), s("system"), Syncable, &["animation", "motion", "barrierefreiheit"]),
         def("appearance.accent", DAR, "Akzentfarbe", "Farbrampe für hervorgehobene Elemente.", Choice(ACCENT), s("blue"), Syncable, &["akzent", "accent", "farbe"]),
         // Editor

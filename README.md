@@ -57,6 +57,30 @@ Notizen sind Text und Text gehört in die Versionsverwaltung. Staged speichert j
 | Tabellenzelle bearbeiten | `Enter` oder `F2` |
 | Änderungen committen | `Strg Umschalt C` |
 
+### Tabs und Navigation
+
+Notizen öffnen als Tabs: Ein Klick zeigt eine Vorschau (kursiv), die der nächste Klick ersetzt; Doppelklick, Bearbeiten oder Anheften machen sie fest. Die Tabs bleiben pro Fenster erhalten und kommen beim Start zurück (nur vorhandene Dateien). Ein ungespeicherter Tab zeigt einen Punkt; schließt du ihn, wird der Text vorher gesichert.
+
+| Aktion | Taste |
+| --- | --- |
+| Tab schließen / wieder öffnen | `Strg W` / `Strg Umschalt T` |
+| Zwischen Tabs wechseln (zuletzt benutzt zuerst) | `Strg Tab` / `Strg Umschalt Tab` (macOS: `Strg Alt →` / `Strg Alt ←`) |
+| Nachbar-Tab | `Strg Bild↓` / `Strg Bild↑` |
+| Zu Tab 1 bis 8, letzter Tab, Liste aller Tabs | `Alt 1` bis `Alt 8`, `Alt 9`, `Alt 0` |
+| Tab anheften, verschieben | `Strg Alt P`, `Strg Umschalt Bild↑/↓` |
+| Andere Tabs, Tabs rechts, alle Tabs schließen | `Strg Alt T`, `Strg Alt R`, `Strg Umschalt W` |
+| In allen Notizen suchen | `Strg Umschalt F` (`Alt C` Groß-/Kleinschreibung, `Alt W` ganzes Wort, `Alt R` regulärer Ausdruck) |
+| Gehe zu Zeile / zu Überschrift | `Strg G` / `Strg Umschalt O` (Palette mit `#`) |
+| Gliederung ein-/ausblenden | `Strg Alt O` |
+| Zuletzt geöffnete Notizen | `Strg R` |
+| Notiz im Baum zeigen, Pfad kopieren | `Strg Umschalt E`, `Strg Umschalt C` |
+| Link folgen, Verweise auf diese Seite | `F12` oder `Strg`-Klick, `Umschalt F12` |
+| Alle Notizen speichern | `Strg Alt S` |
+| Vollbild, Zen-Modus | `F11`, `Umschalt F11` |
+| Zoom Editor / Oberfläche | `Strg =` `Strg -`, `Strg Umschalt =` `Strg Umschalt -` (zurücksetzen: `Strg Alt Z`, `Strg Alt Umschalt Z`) |
+
+Geändert gegenüber früheren Versionen: Der Papierkorb liegt jetzt auf `Strg Umschalt Entf` (vorher `Strg Umschalt T`, das nun den letzten Tab wieder öffnet); „Seite schließen“ liegt auf `Strg Alt W`. Die Tabs nutzen `Alt 1` bis `Alt 9`, weil `Strg 1` und `Strg 2` den Fokus wechseln.
+
 Die vollständige Liste steht im [Design System](https://claude.ai/artifact/CZdWdpncJh15k2ofdrqa5C) im Kapitel „Tastatur und Hotkeys“.
 
 ## Installation

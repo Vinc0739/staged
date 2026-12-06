@@ -2,6 +2,7 @@
 //! Reine Logik ohne GPUI-Abhängigkeit.
 
 pub mod headings;
+pub mod links;
 pub mod outline;
 pub mod search;
 pub mod storage;

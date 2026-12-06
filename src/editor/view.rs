@@ -1762,6 +1762,22 @@ impl EditorView {
         self.last_mouse = ev.position;
         let offset = self.offset_at(ev.position, cx);
         let sel = self.selection(cx);
+        // Strg-Klick auf einen Link folgt ihm (wie F12).
+        if ev.click_count <= 1
+            && ev.modifiers.secondary(cx)
+            && !ev.modifiers.shift
+            && !ev.modifiers.alt
+        {
+            let on_link = {
+                let text = self.note.read(cx).buffer().text();
+                crate::notes::links::link_at(&text, offset).is_some()
+            };
+            if on_link {
+                self.set_selection(Selection::caret(offset), window, cx);
+                window.dispatch_action(Box::new(crate::actions::FollowLink), cx);
+                return;
+            }
+        }
         let plain = !ev.modifiers.shift && !ev.modifiers.alt;
         // Klick auf das Kästchen einer Aufgabe schaltet sie um.
         if ev.click_count <= 1 && plain {

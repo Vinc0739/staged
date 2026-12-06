@@ -4,18 +4,22 @@
 
 use crate::action_table::ACTIONS;
 use crate::actions::{
-    CloseAllTabs, CloseOtherTabs, CloseTab, CloseTabsToRight, CopyPath, EmptyTrash, FocusEditor,
-    FocusNextRegion, FocusPrevRegion, FocusSidebar, GlobalSearch, GoBack, GoForward, GotoHeading,
+    CloseAllTabs, CloseOtherTabs, CloseTab, CloseTabsToRight, CopyBreadcrumb, CopyPath,
+    EditorZoomIn, EditorZoomOut, EditorZoomReset, EmptyTrash, FocusEditor, FocusNextRegion,
+    FocusPrevRegion, FocusSidebar, FollowLink, GlobalSearch, GoBack, GoForward, GotoHeading,
     GotoLine, GotoTab1, GotoTab2, GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7, GotoTab8,
     GotoTab9, MoveTabLeft, MoveTabRight, NewNote, NewTree, NextTab, OpenPalette, OpenSettings,
-    PinTab, PrevTab, QuickOpen, ReopenClosedTab, RestoreFromTrash, RevealInTree, ShowAllTabs,
-    ShowHotkeys, ShowTrash, SyncNow, TabLeft, TabRight, ToggleOutline, ToggleSidebar,
+    PinTab, PrevTab, QuickOpen, RecentNotes, ReopenClosedTab, RestoreFromTrash, RevealInTree,
+    SaveAll, ShowAllTabs, ShowBacklinks, ShowHotkeys, ShowTrash, SyncNow, TabLeft, TabRight,
+    ToggleFullscreen, ToggleOutline, ToggleSidebar, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
 };
 use crate::editor::buffer::Selection;
 use crate::editor::view::{
     editor_bindings, notes_moved, notify_disk_changed, EditorOptions, EditorView, NoteBuffer,
 };
 use crate::notes::headings::{current_heading, outline};
+use crate::notes::links::{backlinks_in, link_at, resolve, LinkTarget};
+use crate::notes::search::collect_notes;
 use crate::notes::storage::write_atomic;
 use crate::notes::tabs::{OpenMode, SessionFile, TabModel};
 use crate::notes::trash::InternalTrash;
@@ -424,6 +428,15 @@ struct PendingJump {
     end: usize,
 }
 
+/// Zoom in Prozent aus den Einstellungen (100 ohne).
+fn zoom_setting(cx: &App, key: &str) -> i64 {
+    cx.try_global::<AppSettings>()
+        .map_or(100, |s| s.0.get_i64(key))
+}
+
+/// Schritt der Zoom-Aktionen in Prozent.
+const ZOOM_STEP: i64 = 10;
+
 /// Welche Tabs „Schließen“ trifft.
 #[derive(Clone, Copy)]
 enum CloseWhich {
@@ -477,6 +490,11 @@ pub struct Workspace {
     goto: Option<Entity<GotoLineView>>,
     outline: Entity<OutlineView>,
     outline_visible: bool,
+    /// Zen-Modus: nur der Text, ohne Seitenleiste, Tabs und Statusleiste.
+    zen: bool,
+    ui_zoom: i64,
+    editor_zoom: i64,
+    backlinks_task: Option<Task<()>>,
     /// Trefferstelle, die die nächste Öffnung der Notiz markiert.
     pending_jump: Option<PendingJump>,
     trash_view: Option<Entity<TrashView>>,
@@ -609,6 +627,10 @@ impl Workspace {
             goto: None,
             outline,
             outline_visible,
+            zen: false,
+            ui_zoom: zoom_setting(cx, "appearance.ui_zoom"),
+            editor_zoom: zoom_setting(cx, "appearance.editor_zoom"),
+            backlinks_task: None,
             pending_jump: None,
             trash_view: None,
             shown_conflicts: Default::default(),
@@ -621,6 +643,7 @@ impl Workspace {
         };
         ws.say_conflicts(conflicts, cx);
         ws.drain_reported(cx);
+        ws.apply_zoom(cx);
         ws
     }
 
@@ -1175,6 +1198,9 @@ impl Workspace {
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         );
         set_theme(Theme::from_mode(snap.theme, dark), cx);
+        self.ui_zoom = zoom_setting(cx, "appearance.ui_zoom");
+        self.editor_zoom = zoom_setting(cx, "appearance.editor_zoom");
+        self.apply_zoom(cx);
         self.editor_options = snap.editor.clone();
         if let Some(editor) = &self.editor {
             editor.update(cx, |e, cx| e.set_options(snap.editor.clone(), cx));
@@ -2259,6 +2285,255 @@ impl Workspace {
         cx.notify();
     }
 
+    // ------------------------------------------------------- Weitere Navigation
+
+    /// Liste von Notizen (und optional einer Zeile) zum Auswählen.
+    fn pick_notes(
+        &mut self,
+        entries: Vec<(PathBuf, Option<usize>, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items: Vec<PickItem> = entries
+            .iter()
+            .map(|(path, _, detail)| {
+                PickItem::new(self.tab_title(path, cx))
+                    .icon("file-text")
+                    .detail(detail.clone())
+            })
+            .collect();
+        let restore = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        let anchor = MenuAnchor::AtPoint(point(
+            (window.viewport_size().width - px(320.)) / 2.,
+            px(TAB_H + 48.),
+        ));
+        let me = cx.entity().downgrade();
+        ListPicker::open(
+            &self.overlay,
+            items,
+            0,
+            anchor,
+            restore,
+            window,
+            cx,
+            move |ix, window, cx| {
+                let Some((path, line, _)) = entries.get(ix).cloned() else {
+                    return;
+                };
+                me.update(cx, |this, cx| {
+                    let jump = line.map(|line| PendingJump {
+                        path: path.clone(),
+                        line,
+                        start: 0,
+                        end: 0,
+                    });
+                    if this.shown.as_deref() == Some(path.as_path()) {
+                        if let Some(j) = jump {
+                            this.apply_jump(&j, window, cx);
+                        }
+                    } else {
+                        this.pending_jump = jump;
+                        if !this.open_path_as(&path, None, OpenMode::Permanent, cx) {
+                            this.pending_jump = None;
+                        }
+                    }
+                })
+                .ok();
+            },
+        );
+    }
+
+    /// Liste der zuletzt geöffneten Notizen (die angezeigte steht nicht darin).
+    fn show_recent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let entries: Vec<_> = self
+            .recent
+            .iter()
+            .filter(|p| p.is_file() && self.shown.as_deref() != Some(p.as_path()))
+            .map(|p| {
+                let detail = root
+                    .as_deref()
+                    .and_then(|r| p.parent()?.strip_prefix(r).ok())
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_default();
+                (p.clone(), None, detail)
+            })
+            .collect();
+        if entries.is_empty() {
+            self.say(
+                Notice::info("Es gibt keine zuletzt geöffneten Notizen.", vec![]),
+                cx,
+            );
+            return;
+        }
+        self.pick_notes(entries, window, cx);
+    }
+
+    /// Folgt dem Link unter dem Cursor: Notiz im Tab, Adresse im Browser.
+    fn follow_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(editor), Some(root), Some(from)) =
+            (self.editor.clone(), self.root.clone(), self.shown.clone())
+        else {
+            return;
+        };
+        let (text, head) = {
+            let buf = editor.read(cx).note().read(cx).buffer();
+            (buf.text(), buf.selection().head)
+        };
+        let Some(link) = link_at(&text, head) else {
+            self.say(
+                Notice::info("Unter dem Cursor steht kein Link.", vec![]),
+                cx,
+            );
+            return;
+        };
+        let dir = from.parent().unwrap_or(&root).to_path_buf();
+        match resolve(&link.target, &dir, &root, &|p| p.is_file()) {
+            LinkTarget::Note(path) => {
+                if self.shown.as_deref() != Some(path.as_path()) {
+                    self.open_path_as(&path, None, OpenMode::Permanent, cx);
+                }
+            }
+            LinkTarget::External(url) => cx.open_url(&url),
+            LinkTarget::Missing(target) => self.say(
+                Notice::new(
+                    format!("Das Ziel „{target}“ gibt es nicht."),
+                    vec![NoticeAction::new(
+                        "Ordner öffnen",
+                        NoticeActionKind::RevealPath(dir),
+                    )],
+                ),
+                cx,
+            ),
+        }
+        let _ = window;
+    }
+
+    /// Sucht im Hintergrund alle Notizen, die auf die angezeigte verweisen.
+    fn show_backlinks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(root), Some(target)) = (self.root.clone(), self.shown.clone()) else {
+            self.say(Notice::info("Es ist keine Notiz geöffnet.", vec![]), cx);
+            return;
+        };
+        self.backlinks_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let scan_root = root.clone();
+            let scan_target = target.clone();
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    let never = std::sync::atomic::AtomicBool::new(false);
+                    let mut out: Vec<(PathBuf, usize, String)> = Vec::new();
+                    for file in collect_notes(&scan_root, None, 20_000, &never) {
+                        let small = std::fs::metadata(&file).is_ok_and(|m| m.len() <= 4 << 20);
+                        let Some(text) =
+                            small.then(|| std::fs::read_to_string(&file).ok()).flatten()
+                        else {
+                            continue;
+                        };
+                        for b in
+                            backlinks_in(&text, &file, &scan_root, &scan_target, &|p| p.is_file())
+                        {
+                            out.push((file.clone(), b.line, b.snippet));
+                        }
+                    }
+                    out
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.backlinks_task = None;
+                if found.is_empty() {
+                    this.say(
+                        Notice::info("Keine andere Notiz verweist auf diese Seite.", vec![]),
+                        cx,
+                    );
+                    return;
+                }
+                let entries = found
+                    .into_iter()
+                    .map(|(path, line, snippet)| (path, Some(line), snippet))
+                    .collect();
+                this.pick_notes(entries, window, cx);
+            })
+            .ok();
+        }));
+    }
+
+    /// Kopiert „Ordner › Unterordner › Notiz“ der angezeigten Notiz.
+    fn copy_breadcrumb(&mut self, cx: &mut Context<Self>) {
+        let (Some(sidebar), Some(path)) = (self.sidebar.clone(), self.shown.clone()) else {
+            return;
+        };
+        let text = {
+            let tree = sidebar.read(cx).tree();
+            tree.find(&path).map(|id| {
+                tree.breadcrumb(id)
+                    .into_iter()
+                    .filter_map(|p| tree.get(p).map(|e| e.title.clone()))
+                    .collect::<Vec<_>>()
+                    .join(" › ")
+            })
+        };
+        if let Some(text) = text {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.say(Notice::info("Pfadanzeige kopiert.", vec![]), cx);
+        }
+    }
+
+    /// Alle offenen Notizen schreiben und die Rückmeldung zeigen.
+    fn save_all_notes(&mut self, cx: &mut Context<Self>) {
+        let dirty = self.any_dirty(cx);
+        self.save_all(cx);
+        if dirty {
+            self.say(Notice::info("Alle Notizen gespeichert.", vec![]), cx);
+        }
+    }
+
+    /// Zen-Modus: nur der Text. Der Fokus geht in den Editor, damit er nicht in
+    /// der ausgeblendeten Seitenleiste hängen bleibt.
+    fn toggle_zen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.zen = !self.zen;
+        if self.zen {
+            let target = self
+                .editor
+                .as_ref()
+                .map(|e| e.focus_handle(cx))
+                .unwrap_or_else(|| self.focus.clone());
+            window.focus(&target, cx);
+        }
+        cx.notify();
+    }
+
+    /// Zoom in Schritten: `ui` wählt Oberfläche oder Editor, `dir` 0 setzt zurück.
+    fn zoom(&mut self, ui: bool, dir: i64, cx: &mut Context<Self>) {
+        let (key, value, lo, hi) = if ui {
+            ("appearance.ui_zoom", &mut self.ui_zoom, 70, 150)
+        } else {
+            ("appearance.editor_zoom", &mut self.editor_zoom, 50, 250)
+        };
+        *value = if dir == 0 {
+            100
+        } else {
+            (*value + dir * ZOOM_STEP).clamp(lo, hi)
+        };
+        let v = *value;
+        self.persist(key, Value::Integer(v), cx);
+        self.apply_zoom(cx);
+    }
+
+    /// Setzt den Zoom in den Schriftgrößen und lässt alles neu zeichnen.
+    fn apply_zoom(&mut self, cx: &mut Context<Self>) {
+        let (ui, editor) = (self.ui_zoom, self.editor_zoom);
+        if cx.try_global::<Fonts>().is_some() {
+            cx.update_global::<Fonts, _>(|f, _| f.set_zoom(ui, editor));
+        }
+        let options = self.editor_options.clone();
+        let views: Vec<_> = self.tab_views.values().map(|t| t.view.clone()).collect();
+        for v in views {
+            v.update(cx, |e, cx| e.set_options(options.clone(), cx));
+        }
+        cx.notify();
+    }
+
     /// Zeigt die aktive Notiz im Baum und gibt ihm den Fokus.
     fn reveal_in_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(sidebar), Some(path)) = (self.sidebar.clone(), self.tabs.active_path()) else {
@@ -2519,6 +2794,24 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &ToggleOutline, window, cx| this.toggle_outline(window, cx)),
             );
+        let root = root
+            .on_action(
+                cx.listener(|this, _: &RecentNotes, window, cx| this.show_recent(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &FollowLink, window, cx| this.follow_link(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ShowBacklinks, window, cx| this.show_backlinks(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &CopyBreadcrumb, _, cx| this.copy_breadcrumb(cx)))
+            .on_action(cx.listener(|this, _: &SaveAll, _, cx| this.save_all_notes(cx)))
+            .on_action(cx.listener(|_, _: &ToggleFullscreen, window, _| window.toggle_fullscreen()))
+            .on_action(cx.listener(|this, _: &ToggleZen, window, cx| this.toggle_zen(window, cx)))
+            .on_action(cx.listener(|this, _: &EditorZoomIn, _, cx| this.zoom(false, 1, cx)))
+            .on_action(cx.listener(|this, _: &EditorZoomOut, _, cx| this.zoom(false, -1, cx)))
+            .on_action(cx.listener(|this, _: &EditorZoomReset, _, cx| this.zoom(false, 0, cx)))
+            .on_action(cx.listener(|this, _: &UiZoomIn, _, cx| this.zoom(true, 1, cx)))
+            .on_action(cx.listener(|this, _: &UiZoomOut, _, cx| this.zoom(true, -1, cx)))
+            .on_action(cx.listener(|this, _: &UiZoomReset, _, cx| this.zoom(true, 0, cx)));
         let root = self.bind_tab_actions(root, cx);
         let cycle = self.cycle_overlay(cx);
         root.on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
@@ -2553,7 +2846,7 @@ impl Render for Workspace {
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .when(self.sidebar_visible(), |d| {
+                .when(self.sidebar_visible() && !self.zen, |d| {
                     d.child(
                         div()
                             .w(px(self.sidebar_width))
@@ -2596,7 +2889,9 @@ impl Render for Workspace {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .children((!self.tabs.is_empty()).then(|| self.tab_bar.clone()))
+                        .children(
+                            (!self.tabs.is_empty() && !self.zen).then(|| self.tab_bar.clone()),
+                        )
                         .child(
                             div().w_full().flex().justify_center().px_6().pt_6().child(
                                 div()
@@ -2612,7 +2907,10 @@ impl Render for Workspace {
                         ),
                 ),
         )
-        .child(self.statusbar.clone())
+        .children(
+            (!self.zen || !self.statusbar.read(cx).notices().is_empty())
+                .then(|| self.statusbar.clone()),
+        )
         .children(cycle)
         .child(self.overlay.clone())
     }
@@ -3102,6 +3400,19 @@ mod tests {
         "GotoLine",
         "GotoHeading",
         "ToggleOutline",
+        "RecentNotes",
+        "FollowLink",
+        "ShowBacklinks",
+        "CopyBreadcrumb",
+        "SaveAll",
+        "ToggleFullscreen",
+        "ToggleZen",
+        "EditorZoomIn",
+        "EditorZoomOut",
+        "EditorZoomReset",
+        "UiZoomIn",
+        "UiZoomOut",
+        "UiZoomReset",
     ];
 
     fn workspace_actions() -> Vec<&'static crate::action_table::ActionInfo> {
@@ -4359,7 +4670,7 @@ mod tests {
             for n in ["A", "B", "C", "D"] {
                 std::fs::write(
                     d.path().join(format!("{n}.md")),
-                    format!("# Kopf {n}\n\nerste Zeile {n}\nZiel {n} hier\n\n## Teil {n}\n\nEnde"),
+                    format!("# Kopf {n}\n\nerste Zeile {n}\nZiel {n} hier\n\n## Teil {n}\n\nEnde\n\nLink: [zu A](A.md)"),
                 )
                 .unwrap();
             }
@@ -4500,6 +4811,98 @@ mod tests {
                     assert_eq!(items, 2);
                     press(cx);
                     assert!(!w.read_with(cx, |s, _| s.outline_visible).unwrap());
+                }
+                "RecentNotes" => {
+                    let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
+                    press(cx);
+                    assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
+                    cx.simulate_keystrokes(w.into(), "enter");
+                    cx.run_until_parked();
+                    assert_eq!(shown_note(cx, w).as_deref(), Some("C"));
+                }
+                "FollowLink" => {
+                    w.update(cx, |s, window, cx| s.goto_line(9, 8, window, cx))
+                        .unwrap();
+                    press(cx);
+                    assert_eq!(shown_note(cx, w).as_deref(), Some("A"));
+                }
+                "ShowBacklinks" => {
+                    let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
+                    cx.simulate_keystrokes(w.into(), "alt-1");
+                    cx.run_until_parked();
+                    press(cx);
+                    cx.executor().advance_clock(Duration::from_millis(50));
+                    cx.run_until_parked();
+                    assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
+                    cx.simulate_keystrokes(w.into(), "enter");
+                    cx.run_until_parked();
+                    assert_ne!(shown_note(cx, w).as_deref(), Some("A"));
+                    assert_eq!(caret_line(cx, w), 9);
+                }
+                "CopyBreadcrumb" => {
+                    press(cx);
+                    let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+                    assert!(text.ends_with('D'), "{text}");
+                }
+                "SaveAll" => {
+                    let note = w
+                        .read_with(cx, |s, cx| {
+                            s.editor.as_ref().unwrap().read(cx).note().clone()
+                        })
+                        .unwrap();
+                    note.update(cx, |n, cx| n.edit(cx, |b| b.insert(0, "x")));
+                    assert!(w.read_with(cx, |s, cx| s.any_dirty(cx)).unwrap());
+                    press(cx);
+                    assert!(!w.read_with(cx, |s, cx| s.any_dirty(cx)).unwrap());
+                }
+                "ToggleFullscreen" => {
+                    press(cx);
+                    assert!(w.update(cx, |_, window, _| window.is_fullscreen()).unwrap());
+                    press(cx);
+                    assert!(!w.update(cx, |_, window, _| window.is_fullscreen()).unwrap());
+                }
+                "ToggleZen" => {
+                    press(cx);
+                    assert!(w.read_with(cx, |s, _| s.zen).unwrap());
+                    press(cx);
+                    assert!(!w.read_with(cx, |s, _| s.zen).unwrap());
+                }
+                "EditorZoomIn" | "EditorZoomOut" | "EditorZoomReset" => {
+                    cx.simulate_keystrokes(w.into(), "ctrl-1");
+                    let body =
+                        |cx: &mut TestAppContext| cx.update(|cx| cx.global::<Fonts>().scale.body);
+                    let base = body(cx);
+                    press(cx);
+                    let (zoom, now) = (w.read_with(cx, |s, _| s.editor_zoom).unwrap(), body(cx));
+                    match id {
+                        "EditorZoomIn" => assert!(zoom == 110 && now > base),
+                        "EditorZoomOut" => assert!(zoom == 90 && now < base),
+                        _ => {
+                            assert_eq!(zoom, 100);
+                            cx.simulate_keystrokes(w.into(), "ctrl-=");
+                            assert_eq!(w.read_with(cx, |s, _| s.editor_zoom).unwrap(), 110);
+                            press(cx);
+                            assert_eq!(body(cx), base);
+                        }
+                    }
+                }
+                "UiZoomIn" | "UiZoomOut" | "UiZoomReset" => {
+                    let ui =
+                        |cx: &mut TestAppContext| cx.update(|cx| cx.global::<Fonts>().scale.ui);
+                    let base = ui(cx);
+                    press(cx);
+                    let (zoom, now) = (w.read_with(cx, |s, _| s.ui_zoom).unwrap(), ui(cx));
+                    match id {
+                        "UiZoomIn" => assert!(zoom == 110 && now > base),
+                        "UiZoomOut" => assert!(zoom == 90 && now < base),
+                        _ => {
+                            assert_eq!(zoom, 100);
+                            cx.simulate_keystrokes(w.into(), "ctrl-shift-=");
+                            assert_eq!(w.read_with(cx, |s, _| s.ui_zoom).unwrap(), 110);
+                            press(cx);
+                            assert_eq!(ui(cx), base);
+                        }
+                    }
                 }
                 other => panic!("{other}: Tastaturweg ohne Test"),
             }

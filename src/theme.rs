@@ -291,6 +291,8 @@ pub struct Fonts {
     #[allow(dead_code)] // Warnung in den Einstellungen (Task 12)
     pub missing: Vec<MissingFont>,
     pub scale: TypeScale,
+    /// Schriftgrößen ohne Zoom.
+    base: TypeScale,
 }
 
 impl Global for Fonts {}
@@ -307,7 +309,14 @@ impl Fonts {
             families,
             missing,
             scale: TypeScale::for_font_size(font_size),
+            base: TypeScale::for_font_size(font_size),
         }
+    }
+
+    /// Wendet den Zoom an (Prozent): `ui` für Menüs und Leisten, `editor`
+    /// für Text und Überschriften der Notiz.
+    pub fn set_zoom(&mut self, ui: i64, editor: i64) {
+        self.scale = self.base.zoomed(ui as f32 / 100., editor as f32 / 100.);
     }
 
     /// Gewicht für `display`; Geist Pixel bleibt bei 400.
@@ -383,6 +392,22 @@ impl TypeScale {
             h1: display(28.),
             h2: display(21.),
             doc_title: display(38.),
+        }
+    }
+}
+
+impl TypeScale {
+    /// Skaliert die Oberflächenstufen mit `ui`, Text und Überschriften mit
+    /// `editor`; nichts wird kleiner als 8 px.
+    pub fn zoomed(self, ui: f32, editor: f32) -> TypeScale {
+        let by = |v: Pixels, f: f32| px((f32::from(v) * f).round().max(8.));
+        TypeScale {
+            body: by(self.body, editor),
+            ui: by(self.ui, ui),
+            ui_small: by(self.ui_small, ui),
+            h1: by(self.h1, editor),
+            h2: by(self.h2, editor),
+            doc_title: by(self.doc_title, editor),
         }
     }
 }
