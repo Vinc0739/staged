@@ -85,6 +85,7 @@ action_table! {
     ("FocusEditor", "Editor fokussieren", NAV, &["ctrl-1"], None, true, &["fokus", "text", "schreiben"]),
     ("FocusNextRegion", "Nächsten Bereich fokussieren", NAV, &["f6"], None, true, &["fokus", "bereich", "wechseln", "f6"]),
     ("FocusPrevRegion", "Vorherigen Bereich fokussieren", NAV, &["shift-f6"], None, true, &["fokus", "bereich", "zurück", "f6"]),
+    ("FocusMenuBar", "Menüleiste fokussieren", NAV, &["f10"], None, true, &["menü", "menüleiste", "titelleiste", "alt", "f10"]),
     ("ShowContextMenu", "Kontextmenü öffnen", NAV, &["shift-f10"], None, true, &["menü", "rechtsklick", "kontext"]),
     ("GoBack", "Zurück", NAV, per_os!(&["ctrl-["], &["alt-left"]), None, true, &["verlauf", "zurück", "back"]),
     ("GoForward", "Vor", NAV, per_os!(&["ctrl-]"], &["alt-right"]), None, true, &["verlauf", "vor", "forward"]),

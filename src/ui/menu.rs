@@ -601,7 +601,13 @@ pub struct MenuView {
     areas: HitAreas,
     hovered: HashSet<usize>,
     scroll: Vec<ScrollHandle>,
+    /// Links/Rechts am Rand der obersten Ebene (`true` = rechts); die Menüleiste
+    /// wechselt damit zum Nachbarmenü.
+    on_edge: Option<EdgeHandler>,
 }
+
+/// Rückruf für Pfeiltasten am Rand eines Menüs.
+pub type EdgeHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
 impl MenuView {
     /// Öffnet ein Menü im Overlay-Stack; der Fokus liegt danach auf dem ersten
@@ -630,6 +636,7 @@ impl MenuView {
             areas: areas.clone(),
             hovered: HashSet::new(),
             scroll: Vec::new(),
+            on_edge: None,
         });
         overlay.update(cx, |stack, cx| {
             stack.push_placed_with_areas(view.clone(), placement, areas, restore_focus, window, cx)
@@ -645,6 +652,30 @@ impl MenuView {
 
     pub fn model(&self) -> &MenuModel {
         &self.model
+    }
+
+    /// Meldet Links/Rechts am Rand der obersten Ebene an `handler`.
+    pub fn set_on_edge(&mut self, handler: EdgeHandler) {
+        self.on_edge = Some(handler);
+    }
+
+    fn highlight_is_submenu(&self) -> bool {
+        matches!(
+            self.model.item(self.model.highlighted_path()),
+            Some(MenuItem::Submenu { .. })
+        )
+    }
+
+    /// Pfeil am Rand: Nachbarmenü statt Untermenü. Liefert, ob er verbraucht ist.
+    fn edge(&self, right: bool, window: &mut Window, cx: &mut App) -> bool {
+        let at_top = self.model.open_path().is_empty() && self.model.highlighted_path().len() <= 1;
+        match &self.on_edge {
+            Some(h) if at_top && (!right || !self.highlight_is_submenu()) => {
+                h(right, window, cx);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn sync_bounds(&mut self) {
@@ -960,7 +991,9 @@ impl Render for MenuView {
                 this.dispatch(MenuEvent::Prev, window, cx)
             }))
             .on_action(cx.listener(|this, _: &menu::Open, window, cx| {
-                this.dispatch(MenuEvent::OpenSubmenu, window, cx)
+                if !this.edge(true, window, cx) {
+                    this.dispatch(MenuEvent::OpenSubmenu, window, cx)
+                }
             }))
             .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
                 this.dispatch(MenuEvent::Confirm, window, cx)
@@ -971,6 +1004,10 @@ impl Render for MenuView {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let m = ev.keystroke.modifiers;
                 if m.control || m.alt || m.platform {
+                    return;
+                }
+                if ev.keystroke.key == "left" && this.edge(false, window, cx) {
+                    cx.stop_propagation();
                     return;
                 }
                 let event = match ev.keystroke.key.as_str() {

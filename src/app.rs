@@ -5,14 +5,14 @@
 use crate::action_table::ACTIONS;
 use crate::actions::{
     CloseAllTabs, CloseOtherTabs, CloseTab, CloseTabsToRight, CopyBreadcrumb, CopyPath,
-    EditorZoomIn, EditorZoomOut, EditorZoomReset, EmptyTrash, FocusEditor, FocusNextRegion,
-    FocusPrevRegion, FocusSidebar, FollowLink, GlobalSearch, GoBack, GoForward, GotoHeading,
-    GotoLine, GotoTab1, GotoTab2, GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7, GotoTab8,
-    GotoTab9, MoveTabLeft, MoveTabRight, NewNote, NewTree, NextTab, OpenPalette, OpenSettings,
-    PinTab, PrevTab, QuickOpen, RecentNotes, ReopenClosedTab, RestoreFromTrash, RevealInTree,
-    SaveAll, ShowAllTabs, ShowBacklinks, ShowHotkeys, ShowLicenses, ShowTrash, SyncNow, TabLeft,
-    TabRight, ToggleFullscreen, ToggleOutline, ToggleSidebar, ToggleZen, UiZoomIn, UiZoomOut,
-    UiZoomReset,
+    EditorZoomIn, EditorZoomOut, EditorZoomReset, EmptyTrash, FocusEditor, FocusMenuBar,
+    FocusNextRegion, FocusPrevRegion, FocusSidebar, FollowLink, GlobalSearch, GoBack, GoForward,
+    GotoHeading, GotoLine, GotoTab1, GotoTab2, GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7,
+    GotoTab8, GotoTab9, MoveTabLeft, MoveTabRight, NewNote, NewTree, NextTab, OpenPalette,
+    OpenSettings, PinTab, PrevTab, QuickOpen, RecentNotes, ReopenClosedTab, RestoreFromTrash,
+    RevealInTree, SaveAll, ShowAllTabs, ShowBacklinks, ShowHotkeys, ShowLicenses, ShowTrash,
+    SyncNow, TabLeft, TabRight, ToggleFullscreen, ToggleOutline, ToggleSidebar, ToggleZen,
+    UiZoomIn, UiZoomOut, UiZoomReset,
 };
 use crate::editor::buffer::Selection;
 use crate::editor::view::{
@@ -45,11 +45,13 @@ use crate::views::statusbar::{
     StatusBar, StatusBarEvent, SyncState,
 };
 use crate::views::tabs::{TabBar, TabBarEvent, TabItem, TAB_H};
+use crate::views::titlebar::{self, TitleBar, TitleBarEvent};
 use crate::views::trash::{TrashEvent, TrashView};
 use gpui::{
     div, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity, FocusHandle,
-    Focusable, FontWeight, Global, ModifiersChangedEvent, MouseButton, MouseMoveEvent,
-    MouseUpEvent, Stateful, Subscription, Task, Window, WindowBounds, WindowOptions,
+    Focusable, FontWeight, Global, KeyDownEvent, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Stateful, Subscription, Task, Window,
+    WindowBounds, WindowOptions,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -473,6 +475,7 @@ pub struct Workspace {
     /// Gemerkte Cursor wiederhergestellter Tabs, bis ihre Ansicht entsteht.
     saved_cursors: HashMap<PathBuf, usize>,
     tab_bar: Entity<TabBar>,
+    titlebar: Entity<TitleBar>,
     /// Wie die nächste Seitenleisten-Öffnung als Tab erscheint.
     pending_mode: Option<OpenMode>,
     session_path: Option<PathBuf>,
@@ -540,6 +543,7 @@ impl Workspace {
         let snap = snapshot(cx);
         let statusbar = cx.new(StatusBar::new);
         let tab_bar = cx.new(|_| TabBar::new());
+        let titlebar = cx.new(|cx| TitleBar::new(overlay.clone(), focus.clone(), cx));
         let outline = cx.new(OutlineView::new);
         let outline_visible = cx
             .try_global::<AppSettings>()
@@ -558,6 +562,13 @@ impl Workspace {
                 this.on_tab_bar_event(ev, window, cx)
             }),
         );
+        subs.push(cx.subscribe_in(
+            &titlebar,
+            window,
+            |this, _, ev: &TitleBarEvent, window, cx| match ev {
+                TitleBarEvent::Close => this.close_window(window, cx),
+            },
+        ));
         subs.push(cx.on_app_quit(|this, cx| {
             this.save_session(cx);
             async {}
@@ -614,6 +625,7 @@ impl Workspace {
             tab_views: HashMap::new(),
             saved_cursors: HashMap::new(),
             tab_bar,
+            titlebar,
             pending_mode: None,
             session_path: session_path(cx),
             cycle_task: None,
@@ -1337,6 +1349,37 @@ impl Workspace {
     }
 
     // ------------------------------------------------------------------ Fenster
+
+    /// Titel der Seite und ob ihr Tab ungespeicherten Text hat, für die Titelleiste.
+    fn titlebar_page(&self, cx: &App) -> (Option<String>, bool) {
+        let title = self
+            .sidebar
+            .as_ref()
+            .zip(self.page)
+            .and_then(|(sb, id)| Some(sb.read(cx).tree().get(id)?.title.to_string()));
+        let dirty = self
+            .shown
+            .as_ref()
+            .and_then(|p| self.tab_views.get(p))
+            .is_some_and(|t| t.view.read(cx).note().read(cx).is_dirty());
+        (title, dirty)
+    }
+
+    /// Schließen-Knopf: erst alles sichern. Bleibt Text ungesichert, bleibt das Fenster offen.
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_all(cx);
+        if self.any_dirty(cx) {
+            self.say(
+                Notice::new(
+                    "Das Fenster bleibt offen, weil nicht alle Notizen gespeichert werden konnten.",
+                    vec![],
+                ),
+                cx,
+            );
+            return;
+        }
+        window.remove_window();
+    }
 
     fn schedule_window_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window_save = Some(cx.spawn_in(window, async move |this, cx| {
@@ -2812,8 +2855,12 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let (page_title, page_dirty) = self.titlebar_page(cx);
+        self.titlebar
+            .update(cx, |bar, _| bar.set_page(page_title, page_dirty));
+        let resize_layer = titlebar::resize_layer(window);
         let fonts = cx.global::<Fonts>();
         let ui_font = fonts.families.ui.clone();
         let display_font = fonts.families.display.clone();
@@ -2880,6 +2927,10 @@ impl Render for Workspace {
                 }
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &FocusMenuBar, window, cx| {
+                this.titlebar
+                    .update(cx, |bar, cx| bar.toggle_focus(window, cx))
+            }))
             .on_action(cx.listener(|this, _: &FocusEditor, window, cx| {
                 if let Some(editor) = &this.editor {
                     let focus = editor.read(cx).focus_handle(cx);
@@ -2945,7 +2996,37 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &UiZoomReset, _, cx| this.zoom(true, 0, cx)));
         let root = self.bind_tab_actions(root, cx);
         let cycle = self.cycle_overlay(cx);
-        root.on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
+        root.capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            let m = ev.keystroke.modifiers;
+            if m.alt && !m.control && !m.platform && !m.shift {
+                let c = ev
+                    .keystroke
+                    .key
+                    .chars()
+                    .next()
+                    .filter(|c| c.is_alphabetic());
+                if let Some(c) = c.filter(|_| ev.keystroke.key.chars().count() == 1) {
+                    if this
+                        .titlebar
+                        .update(cx, |bar, cx| bar.alt_char(c, window, cx))
+                    {
+                        cx.stop_propagation();
+                    }
+                }
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, ev: &MouseDownEvent, window, cx| {
+                if titlebar::begin_resize(ev.position, window) {
+                    cx.stop_propagation();
+                }
+            }),
+        )
+        .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
+            this.titlebar.update(cx, |bar, cx| {
+                bar.modifiers_changed(&ev.modifiers, window, cx)
+            });
             if this.tabs.cycle_list().is_some() && !(ev.modifiers.control || ev.modifiers.platform)
             {
                 this.commit_cycle(cx);
@@ -2972,6 +3053,7 @@ impl Render for Workspace {
         .bg(theme.bg_canvas)
         .text_color(theme.fg_default)
         .font_family(ui_font)
+        .child(self.titlebar.clone())
         .child(
             div()
                 .flex_1()
@@ -3043,6 +3125,7 @@ impl Render for Workspace {
                 .then(|| self.statusbar.clone()),
         )
         .children(cycle)
+        .children(resize_layer)
         .child(self.overlay.clone())
     }
 }
@@ -3103,10 +3186,9 @@ pub fn open_main_window(cx: &mut App) {
     cx.open_window(
         WindowOptions {
             window_bounds: Some(bounds),
-            titlebar: Some(gpui::TitlebarOptions {
-                title: Some("Staged".into()),
-                ..Default::default()
-            }),
+            titlebar: Some(titlebar::titlebar_options()),
+            window_decorations: Some(gpui::WindowDecorations::Client),
+            window_min_size: Some(size(px(480.), px(320.))),
             ..Default::default()
         },
         |window, cx| {
@@ -3634,6 +3716,22 @@ mod tests {
                         w.read_with(cx, |s, _| s.settings_request().cloned()).unwrap(),
                         Some(None)
                     );
+                }
+                "FocusMenuBar" => {
+                    let active = |cx: &mut TestAppContext| {
+                        w.read_with(cx, |s, cx| s.titlebar.read(cx).state().keyboard())
+                            .unwrap()
+                    };
+                    press(cx, id);
+                    assert!(active(cx), "F10 fokussiert die Menüleiste");
+                    cx.simulate_keystrokes(w.into(), "down");
+                    assert_eq!(overlays(cx), 1, "Pfeil nach unten öffnet das Menü");
+                    cx.simulate_keystrokes(w.into(), "escape");
+                    assert_eq!(overlays(cx), 0);
+                    assert!(!active(cx), "Esc gibt den Fokus zurück");
+                    press(cx, id);
+                    press(cx, id);
+                    assert!(!active(cx), "F10 noch einmal gibt ihn zurück");
                 }
                 "ToggleSidebar" => {
                     press(cx, id);
@@ -5398,5 +5496,140 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "up up enter");
         cx.run_until_parked();
         assert_eq!(shown_note(cx, w).as_deref(), Some("A"));
+    }
+
+    fn bar_state(
+        cx: &mut gpui::VisualTestContext,
+        w: WindowHandle<Workspace>,
+    ) -> (Option<usize>, bool) {
+        w.read_with(cx, |s, cx| {
+            let st = s.titlebar.read(cx).state().clone();
+            (st.open(), st.keyboard())
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn menubar_opens_by_click_switches_by_hover_and_arrows_and_closes_by_escape(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{Modifiers, VisualTestContext};
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let center = |vcx: &mut VisualTestContext, i: usize| {
+            w.read_with(vcx, |s, cx| s.titlebar.read(cx).title_bounds(i).center())
+                .unwrap()
+        };
+        let overlays = |vcx: &mut VisualTestContext| overlay.read_with(vcx, |o, _| o.len());
+        let c0 = center(&mut vcx, 0);
+        assert!(
+            c0.x > px(0.) && c0.y < px(36.),
+            "Titel liegen in der Leiste"
+        );
+        vcx.simulate_click(c0, Modifiers::default());
+        assert_eq!((overlays(&mut vcx), bar_state(&mut vcx, w).0), (1, Some(0)));
+        // Nachbartitel überfahren: das offene Menü wechselt, es bleibt eines.
+        let c2 = center(&mut vcx, 2);
+        vcx.simulate_mouse_move(c2, None, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!((overlays(&mut vcx), bar_state(&mut vcx, w).0), (1, Some(2)));
+        // Pfeil rechts am Rand des Dropdowns: nächstes Menü.
+        vcx.simulate_keystrokes("right");
+        assert_eq!((overlays(&mut vcx), bar_state(&mut vcx, w).0), (1, Some(3)));
+        vcx.simulate_keystrokes("left left");
+        assert_eq!(bar_state(&mut vcx, w).0, Some(1));
+        // Esc schließt und gibt den Fokus zurück.
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(
+            (overlays(&mut vcx), bar_state(&mut vcx, w)),
+            (0, (None, false))
+        );
+        // Zweiter Klick auf denselben Titel schließt wieder.
+        vcx.simulate_click(c0, Modifiers::default());
+        assert_eq!(overlays(&mut vcx), 1);
+        vcx.simulate_click(c0, Modifiers::default());
+        assert_eq!((overlays(&mut vcx), bar_state(&mut vcx, w).0), (0, None));
+    }
+
+    #[gpui::test]
+    fn alt_letter_and_alt_tap_drive_the_menubar(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("alt-h");
+        assert_eq!(bar_state(&mut vcx, w).0, Some(4), "Alt+H öffnet Hilfe");
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(bar_state(&mut vcx, w), (None, false));
+        // Alt allein: Fokus auf die Leiste, Pfeil und Eingabe öffnen das Menü.
+        vcx.simulate_modifiers_change(gpui::Modifiers::alt());
+        vcx.simulate_modifiers_change(gpui::Modifiers::default());
+        assert_eq!(bar_state(&mut vcx, w), (None, true));
+        vcx.simulate_keystrokes("right enter");
+        assert_eq!(bar_state(&mut vcx, w).0, Some(1));
+        vcx.simulate_keystrokes("escape");
+        // Alt mit einer anderen Taste (Zurück) zählt nicht als Alleinklick.
+        vcx.simulate_modifiers_change(gpui::Modifiers::alt());
+        vcx.simulate_keystrokes("alt-left");
+        vcx.simulate_modifiers_change(gpui::Modifiers::default());
+        assert_eq!(bar_state(&mut vcx, w), (None, false));
+    }
+
+    #[gpui::test]
+    fn menu_entry_runs_its_registered_action_and_page_title_follows_the_note(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::VisualTestContext;
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        assert_eq!(
+            w.read_with(&vcx, |s, cx| s
+                .titlebar
+                .read(cx)
+                .page()
+                .0
+                .map(str::to_string))
+                .unwrap(),
+            None
+        );
+        open_note(&mut vcx, w, "Eins");
+        vcx.run_until_parked();
+        assert_eq!(
+            w.read_with(&vcx, |s, cx| s
+                .titlebar
+                .read(cx)
+                .page()
+                .0
+                .map(str::to_string))
+                .unwrap()
+                .as_deref(),
+            Some("Eins")
+        );
+        // Ansicht, Eintrag „Seitenleiste ein- oder ausblenden“ per Tastatur.
+        vcx.simulate_keystrokes("alt-a enter");
+        assert!(!w.read_with(&vcx, |s, _| s.sidebar_visible()).unwrap());
+        assert_eq!(bar_state(&mut vcx, w), (None, false));
+    }
+
+    #[gpui::test]
+    fn close_saves_and_removes_the_window(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        open_note(cx, w, "Eins");
+        // Gespeichert: schließen entfernt das Fenster.
+        w.update(cx, |s, window, cx| s.close_window(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(w.update(cx, |_, _, _| ()).is_err(), "Fenster ist weg");
     }
 }
