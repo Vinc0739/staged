@@ -12,8 +12,8 @@ use crate::actions::editor::{
     MoveHome, MoveLineDown, MoveLineUp, MovePageDown, MovePageUp, MoveWordLeft, MoveWordRight,
     NumberedList, Outdent, Paste, PasteAsPlainText, QuoteBlock, Redo, Replace, SelectAll,
     SelectDocEnd, SelectDocStart, SelectEnd, SelectHome, SelectPageDown, SelectPageUp,
-    SelectWordLeft, SelectWordRight, ToggleBold, ToggleCheckbox, ToggleCode, ToggleItalic,
-    TextBackground, TextColor, ToggleStrike, Undo,
+    SelectWordLeft, SelectWordRight, TextBackground, TextColor, ToggleBold, ToggleCheckbox,
+    ToggleCode, ToggleItalic, ToggleStrike, Undo,
 };
 use crate::actions::editor::{NextChange, PrevChange, RevertChange, ShowChange};
 use crate::editor::blocks::{self, Block as InsertBlock, Stamp};
@@ -31,8 +31,8 @@ use crate::editor::viewmode::ViewMode;
 use crate::git::linediff::{self, ChangeKind, LineChange};
 use crate::settings::store::SettingsStore;
 use crate::theme::{Fonts, Theme, ThemeExt};
-use crate::ui::context_menu::{with_context_menu, ContextMenuEnv, ContextMenuProvider};
 use crate::ui::color_picker::PopoverResult;
+use crate::ui::context_menu::{with_context_menu, ContextMenuEnv, ContextMenuProvider};
 use crate::ui::controls::{button, ButtonKind};
 use crate::ui::menu::{MenuAnchor, MenuItem};
 use crate::views::find_bar::{FindBar, FindEvent};
@@ -2981,9 +2981,7 @@ impl EditorView {
             (TintKind::Text, PopoverResult::Color(c)) => colorspan::TintEdit::text_color(c),
             (TintKind::Background, PopoverResult::Color(c)) => colorspan::TintEdit::background(c),
             (TintKind::Text, PopoverResult::None) => colorspan::TintEdit::clear_text_color(),
-            (TintKind::Background, PopoverResult::None) => {
-                colorspan::TintEdit::clear_background()
-            }
+            (TintKind::Background, PopoverResult::None) => colorspan::TintEdit::clear_background(),
         };
         let outcome = self.with_buffer(cx, |b, sel| {
             if let Some(r) = slash.clone() {
@@ -3008,7 +3006,14 @@ impl EditorView {
                     _ => colorspan::Tint::default(),
                 };
                 let open = tint.open_tag().unwrap_or_default();
-                let text = format!("{open}{}", if open.is_empty() { "" } else { colorspan::CLOSE_TAG });
+                let text = format!(
+                    "{open}{}",
+                    if open.is_empty() {
+                        ""
+                    } else {
+                        colorspan::CLOSE_TAG
+                    }
+                );
                 return Some(Outcome {
                     selection: Selection::caret(start + open.len()),
                     edits: vec![Edit {
@@ -6961,7 +6966,11 @@ mod tests {
             text(&w, cx),
             "hallo <span style=\"color:#FF0000\">welt</span>\n"
         );
-        assert_eq!(selection(&w, cx).range().len(), 4, "Auswahl bleibt auf dem Text");
+        assert_eq!(
+            selection(&w, cx).range().len(),
+            4,
+            "Auswahl bleibt auf dem Text"
+        );
         // Hintergrund kommt in dieselbe Spanne.
         tint(
             &w,
@@ -6975,12 +6984,14 @@ mod tests {
             "hallo <span style=\"color:#FF0000;background:#FFFF00\">welt</span>\n"
         );
         // Ein Undo nimmt genau den letzten Schritt zurück.
-        w.update(cx, |v, window, cx| v.undo(false, window, cx)).unwrap();
+        w.update(cx, |v, window, cx| v.undo(false, window, cx))
+            .unwrap();
         assert_eq!(
             text(&w, cx),
             "hallo <span style=\"color:#FF0000\">welt</span>\n"
         );
-        w.update(cx, |v, window, cx| v.undo(false, window, cx)).unwrap();
+        w.update(cx, |v, window, cx| v.undo(false, window, cx))
+            .unwrap();
         assert_eq!(text(&w, cx), "hallo welt\n");
     }
 
@@ -6995,10 +7006,7 @@ mod tests {
         // Cursor ohne Auswahl: leere Spanne, der Cursor steht darin.
         select(&w, 5, 5, cx);
         tint(&w, TintKind::Text, PopoverResult::Color(red()), None, cx);
-        assert_eq!(
-            text(&w, cx),
-            "a b c<span style=\"color:#FF0000\"></span>\n"
-        );
+        assert_eq!(text(&w, cx), "a b c<span style=\"color:#FF0000\"></span>\n");
         let open = "<span style=\"color:#FF0000\">".len();
         assert_eq!(selection(&w, cx), Selection::caret(5 + open));
         cx.simulate_input(w.into(), "x");
@@ -7011,11 +7019,14 @@ mod tests {
         let (_d, p) = note_file("/farbe\n");
         let w = open_view(cx, &p, EditorOptions::default());
         select(&w, 6, 6, cx);
-        tint(&w, TintKind::Background, PopoverResult::Color(red()), Some(0..6), cx);
-        assert_eq!(
-            text(&w, cx),
-            "<span style=\"background:#FF0000\"></span>\n"
+        tint(
+            &w,
+            TintKind::Background,
+            PopoverResult::Color(red()),
+            Some(0..6),
+            cx,
         );
+        assert_eq!(text(&w, cx), "<span style=\"background:#FF0000\"></span>\n");
         // „Keine“ über Slash entfernt nur den Befehlstext.
         let (_d2, p2) = note_file("/farbe\n");
         let w2 = open_view(cx, &p2, EditorOptions::default());
@@ -7039,9 +7050,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn coloured_text_lays_out_in_all_three_modes_with_the_tags_as_syntax(
-        cx: &mut TestAppContext,
-    ) {
+    fn coloured_text_lays_out_in_all_three_modes_with_the_tags_as_syntax(cx: &mut TestAppContext) {
         setup(cx);
         let (_d, p) = note_file("a <span style=\"color:#FF0000\">**b**</span> c\n");
         let w = open_view(cx, &p, EditorOptions::default());
@@ -7064,7 +7073,10 @@ mod tests {
             match mode {
                 // Quelltext bleibt vollständig lesbar.
                 ViewMode::Markdown | ViewMode::Preview => {
-                    assert!(shaped.contains("<span style=\"color:#FF0000\">"), "{mode:?}")
+                    assert!(
+                        shaped.contains("<span style=\"color:#FF0000\">"),
+                        "{mode:?}"
+                    )
                 }
                 // Render blendet die Tags aus (Cursor steht in Zeile 0, dort ist sie offen).
                 ViewMode::Render => {}

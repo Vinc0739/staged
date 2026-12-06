@@ -16,155 +16,9 @@
 
 use crate::editor::buffer::{Buffer, Selection};
 use crate::editor::ops::{Edit, Outcome};
-use crate::ui::colour::{parse_hex, to_hex, Rgba};
+pub use crate::editor::tint::*;
+use crate::ui::colour::Rgba;
 use std::ops::Range;
-
-/// Textfarbe und Hintergrund einer Spanne (je optional).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Tint {
-    pub fg: Option<Rgba>,
-    pub bg: Option<Rgba>,
-}
-
-impl Tint {
-    pub fn is_none(&self) -> bool {
-        self.fg.is_none() && self.bg.is_none()
-    }
-
-    /// Das öffnende Tag, `None` ohne Farbe.
-    pub fn open_tag(&self) -> Option<String> {
-        let mut decls = Vec::new();
-        if let Some(c) = self.fg {
-            decls.push(format!("color:{}", to_hex(Rgba { a: 255, ..c }, false)));
-        }
-        if let Some(c) = self.bg {
-            decls.push(format!("background:{}", to_hex(c, true)));
-        }
-        (!decls.is_empty()).then(|| format!("<span style=\"{}\">", decls.join(";")))
-    }
-}
-
-pub const CLOSE_TAG: &str = "</span>";
-const OPEN_START: &str = "<span";
-
-/// Liest ein öffnendes Tag am Anfang von `s`. Liefert Länge und Farben, wenn es
-/// genau der Whitelist entspricht.
-pub fn parse_open(s: &str) -> Option<(usize, Tint)> {
-    let rest = s.strip_prefix("<span style=\"")?;
-    let end = rest.find('"')?;
-    let decls = &rest[..end];
-    if !rest[end..].starts_with("\">") {
-        return None;
-    }
-    let mut tint = Tint::default();
-    let body = decls.strip_suffix(';').unwrap_or(decls);
-    if body.is_empty() {
-        return None;
-    }
-    for decl in body.split(';') {
-        let decl = decl.trim_matches(' ');
-        let (name, value) = decl.split_once(':')?;
-        let value = value.trim_matches(' ');
-        if !value.starts_with('#') {
-            return None;
-        }
-        match name.trim_matches(' ') {
-            "color" if tint.fg.is_none() => {
-                // Genau sechs Ziffern, keine Kurzform, kein Alpha.
-                if value.len() != 7 {
-                    return None;
-                }
-                tint.fg = Some(parse_hex(value, false)?);
-            }
-            "background" if tint.bg.is_none() => {
-                if value.len() != 7 && value.len() != 9 {
-                    return None;
-                }
-                tint.bg = Some(parse_hex(value, true)?);
-            }
-            _ => return None,
-        }
-    }
-    let len = "<span style=\"".len() + end + 2;
-    Some((len, tint))
-}
-
-/// Position des `</span>`, das zum Tag gehört, dessen Inhalt bei `from`
-/// beginnt. Jedes `<span` (auch ein nicht erlaubtes) zählt als Tiefe, damit
-/// ein fremdes Tag den Abschluss nicht verschiebt.
-pub fn find_close(text: &str, from: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut i = from;
-    while i < text.len() {
-        let rest = &text[i..];
-        if rest.starts_with(CLOSE_TAG) {
-            if depth == 0 {
-                return Some(i);
-            }
-            depth -= 1;
-            i += CLOSE_TAG.len();
-        } else if is_open_start(rest) {
-            depth += 1;
-            i += OPEN_START.len();
-        } else {
-            i += rest.chars().next().map_or(1, char::len_utf8);
-        }
-    }
-    None
-}
-
-fn is_open_start(rest: &str) -> bool {
-    rest.strip_prefix(OPEN_START)
-        .is_some_and(|r| r.starts_with([' ', '>', '\t']))
-}
-
-/// Ein ausgewertetes Farb-Span im Text.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TintSpan {
-    /// Vom `<` des öffnenden bis hinter das schließende Tag.
-    pub outer: Range<usize>,
-    pub open: Range<usize>,
-    pub content: Range<usize>,
-    pub close: Range<usize>,
-    pub tint: Tint,
-}
-
-/// Alle erlaubten Spans, zeilenweise (ein Span endet nie hinter dem
-/// Zeilenende), äußere vor inneren.
-pub fn parse_spans(text: &str) -> Vec<TintSpan> {
-    let mut out = Vec::new();
-    let mut base = 0;
-    for line in text.split_inclusive('\n') {
-        let content = line.strip_suffix('\n').unwrap_or(line);
-        scan_line(content, base, &mut out);
-        base += line.len();
-    }
-    out.sort_by_key(|s| (s.outer.start, std::cmp::Reverse(s.outer.end)));
-    out
-}
-
-fn scan_line(line: &str, base: usize, out: &mut Vec<TintSpan>) {
-    let mut i = 0;
-    while let Some(p) = line[i..].find('<') {
-        let at = i + p;
-        if let Some((len, tint)) = parse_open(&line[at..]) {
-            if let Some(close) = find_close(line, at + len) {
-                out.push(TintSpan {
-                    outer: base + at..base + close + CLOSE_TAG.len(),
-                    open: base + at..base + at + len,
-                    content: base + at + len..base + close,
-                    close: base + close..base + close + CLOSE_TAG.len(),
-                    tint,
-                });
-                // Innere Spans zeigt derselbe Durchlauf über dem Inhalt.
-                scan_line(&line[at + len..close], base + at + len, out);
-                i = close + CLOSE_TAG.len();
-                continue;
-            }
-        }
-        i = at + 1;
-    }
-}
 
 // ------------------------------------------------------------- Bearbeiten
 
@@ -545,7 +399,10 @@ mod tests {
         let t = "a <span style=\"color:#FF0000\">b <span style=\"background:#0000FF\">c</span> d</span> e";
         let s = parse_spans(t);
         assert_eq!(s.len(), 2);
-        assert_eq!(&t[s[0].content.clone()], "b <span style=\"background:#0000FF\">c</span> d");
+        assert_eq!(
+            &t[s[0].content.clone()],
+            "b <span style=\"background:#0000FF\">c</span> d"
+        );
         assert_eq!(&t[s[1].content.clone()], "c");
         assert_eq!(&t[s[0].open.clone()], "<span style=\"color:#FF0000\">");
         assert_eq!(&t[s[0].close.clone()], "</span>");
@@ -564,22 +421,46 @@ mod tests {
     fn spans_do_not_cross_lines_and_unclosed_ones_are_plain() {
         assert!(parse_spans("<span style=\"color:#FF0000\">a\nb</span>").is_empty());
         assert!(parse_spans("<span style=\"color:#FF0000\">a").is_empty());
-        assert_eq!(parse_spans("x\n<span style=\"color:#FF0000\">a</span>").len(), 1);
+        assert_eq!(
+            parse_spans("x\n<span style=\"color:#FF0000\">a</span>").len(),
+            1
+        );
     }
 
     #[test]
     fn serialises_the_documented_forms() {
-        let only_fg = Tint { fg: Some(red()), bg: None };
-        assert_eq!(only_fg.open_tag().unwrap(), "<span style=\"color:#FF0000\">");
-        let only_bg = Tint { fg: None, bg: Some(blue()) };
-        assert_eq!(only_bg.open_tag().unwrap(), "<span style=\"background:#0000FF\">");
-        let both = Tint { fg: Some(red()), bg: Some(yellow()) };
+        let only_fg = Tint {
+            fg: Some(red()),
+            bg: None,
+        };
+        assert_eq!(
+            only_fg.open_tag().unwrap(),
+            "<span style=\"color:#FF0000\">"
+        );
+        let only_bg = Tint {
+            fg: None,
+            bg: Some(blue()),
+        };
+        assert_eq!(
+            only_bg.open_tag().unwrap(),
+            "<span style=\"background:#0000FF\">"
+        );
+        let both = Tint {
+            fg: Some(red()),
+            bg: Some(yellow()),
+        };
         assert_eq!(
             both.open_tag().unwrap(),
             "<span style=\"color:#FF0000;background:#FFFF00\">"
         );
-        let alpha = Tint { fg: None, bg: Some(Rgba::new(1, 2, 3, 4)) };
-        assert_eq!(alpha.open_tag().unwrap(), "<span style=\"background:#01020304\">");
+        let alpha = Tint {
+            fg: None,
+            bg: Some(Rgba::new(1, 2, 3, 4)),
+        };
+        assert_eq!(
+            alpha.open_tag().unwrap(),
+            "<span style=\"background:#01020304\">"
+        );
         assert!(Tint::default().open_tag().is_none());
         // Was geschrieben wird, liest sich wieder.
         for t in [only_fg, only_bg, both, alpha] {
@@ -604,7 +485,10 @@ mod tests {
         let sel = t.find("ab").unwrap()..t.find("ab").unwrap() + 2;
         let _ = end;
         let (t2, picked) = run(&t, sel, TintEdit::background(yellow())).unwrap();
-        assert_eq!(t2, "<span style=\"color:#FF0000;background:#FFFF00\">ab</span>");
+        assert_eq!(
+            t2,
+            "<span style=\"color:#FF0000;background:#FFFF00\">ab</span>"
+        );
         assert_eq!(picked, "ab");
     }
 
@@ -694,7 +578,10 @@ mod tests {
     fn nested_spans_are_flattened_inside_the_affected_region_only() {
         let src = "<span style=\"color:#FF0000\">a <span style=\"background:#0000FF\">b</span> c</span> and more";
         let (t, _) = run(src, 0..src.len(), TintEdit::clear_text_color()).unwrap();
-        assert_eq!(t, "a <span style=\"background:#0000FF\">b</span> c and more");
+        assert_eq!(
+            t,
+            "a <span style=\"background:#0000FF\">b</span> c and more"
+        );
     }
 
     #[test]

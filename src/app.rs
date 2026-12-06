@@ -14,12 +14,12 @@ use crate::actions::{
     GitCommit, GitFetch, GitPull, GitPush, GlobalSearch, GoBack, GoForward, GotoHeading, GotoLine,
     GotoTab1, GotoTab2, GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7, GotoTab8, GotoTab9,
     MoveTabLeft, MoveTabRight, NewBranch, NewNote, NewTree, NextTab, OpenFileDiff, OpenPalette,
-    OpenRepoInBrowser, OpenSettings, PageBackgroundCrosses, PageBackgroundDefault,
+    OpenRepoInBrowser, OpenSettings, OpenStart, PageBackgroundCrosses, PageBackgroundDefault,
     PageBackgroundDots, PageBackgroundGrid, PageBackgroundLines, PageBackgroundNone, PinTab,
     PrevTab, QuickOpen, RecentNotes, RenameBranch, ReopenClosedTab, RestoreFileVersion,
     RestoreFromTrash, RevealInTree, RevertCommit, SaveAll, ShowAllTabs, ShowBacklinks, ShowHistory,
     ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash, SwitchBranch, SyncNow, TabLeft,
-    TabRight, ToggleChanges, ToggleFullscreen, ToggleInlineDiff, OpenStart, ToggleOutline, ToggleSidebar,
+    TabRight, ToggleChanges, ToggleFullscreen, ToggleInlineDiff, ToggleOutline, ToggleSidebar,
     ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
 };
 use crate::actions::{
@@ -37,7 +37,8 @@ use crate::notes::links::{backlinks_in, link_at, resolve, LinkTarget};
 use crate::notes::search::collect_notes;
 use crate::notes::storage::write_atomic;
 use crate::notes::tabs::{
-    is_start, recent_from_rel, recent_to_rel, start_path, OpenMode, SessionFile, TabModel, WindowSession,
+    is_start, recent_from_rel, recent_to_rel, start_path, OpenMode, SessionFile, TabModel,
+    WindowSession,
 };
 use crate::notes::trash::InternalTrash;
 use crate::notes::tree::{EntryId, NodeKind};
@@ -1023,7 +1024,11 @@ impl Workspace {
             .editor
             .as_ref()
             .is_some_and(|e| e.focus_handle(cx).contains_focused(window, cx))
-            || self.start.read(cx).focus_handle(cx).contains_focused(window, cx);
+            || self
+                .start
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx);
         let mut probe = self.tabs.clone();
         if let Some(old) = probe.open(path, mode).replaced {
             if !self.flush_ok(&old, cx) {
@@ -3465,10 +3470,7 @@ impl Render for Workspace {
         }
         if std::mem::take(&mut self.focus_start)
             && show_start
-            && matches!(
-                self.focused_region(window, cx),
-                None | Some(Region::Editor)
-            )
+            && matches!(self.focused_region(window, cx), None | Some(Region::Editor))
         {
             let focus = self.start.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
@@ -4306,8 +4308,10 @@ mod tests {
     }
 
     fn start_active(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> bool {
-        w.read_with(cx, |s, _| s.tabs.active_path().is_some_and(|p| is_start(&p)))
-            .unwrap()
+        w.read_with(cx, |s, _| {
+            s.tabs.active_path().is_some_and(|p| is_start(&p))
+        })
+        .unwrap()
     }
 
     fn empty_state_drawn(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> bool {
@@ -4335,8 +4339,10 @@ mod tests {
         assert_eq!(start_tabs(cx, w), 0);
         assert!(!start_is_drawn(cx, w));
         // Die Aktion öffnet ihn wieder, ein zweites Mal nur noch aktiv.
-        w.update(cx, |s, window, cx| s.open_start(window, cx)).unwrap();
-        w.update(cx, |s, window, cx| s.open_start(window, cx)).unwrap();
+        w.update(cx, |s, window, cx| s.open_start(window, cx))
+            .unwrap();
+        w.update(cx, |s, window, cx| s.open_start(window, cx))
+            .unwrap();
         cx.run_until_parked();
         assert_eq!(start_tabs(cx, w), 1);
         assert!(start_active(cx, w) && start_is_drawn(cx, w));
@@ -4349,7 +4355,8 @@ mod tests {
         let d = notes_fixture(&["Eins"]);
         let w = open_window(cx, d.path());
         click_note(cx, w, "Eins", 2);
-        w.update(cx, |s, window, cx| s.open_start(window, cx)).unwrap();
+        w.update(cx, |s, window, cx| s.open_start(window, cx))
+            .unwrap();
         cx.run_until_parked();
         assert!(start_active(cx, w));
         // Zurück zur zuletzt benutzten Notiz per Tab-Wechsel.
@@ -4393,7 +4400,8 @@ mod tests {
         let d = notes_fixture(&["Eins"]);
         let w = open_window(cx, d.path());
         click_note(cx, w, "Eins", 2);
-        w.update(cx, |s, window, cx| s.open_start(window, cx)).unwrap();
+        w.update(cx, |s, window, cx| s.open_start(window, cx))
+            .unwrap();
         cx.run_until_parked();
         let w2 = open_window(cx, d.path());
         cx.run_until_parked();

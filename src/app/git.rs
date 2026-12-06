@@ -3056,6 +3056,45 @@ mod tests {
     }
 
     #[gpui::test]
+    fn status_popover_keeps_size_and_place_when_commits_arrive(cx: &mut TestAppContext) {
+        let r = rig(cx, "provider = \"github\"\n", None);
+        for i in 0..3 {
+            std::fs::write(r.notes.join("Eins.md"), format!("v{i}\n")).unwrap();
+            plain(&r.notes, &["commit", "-qam", &format!("Stand {i}")]);
+        }
+        r.w.update(cx, |ws, window, cx| ws.open_git_popover(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let pop =
+            r.w.read_with(cx, |s, _| s.git.popover.clone().unwrap().upgrade().unwrap())
+                .unwrap();
+        let bounds = |cx: &mut TestAppContext| {
+            let mut vcx = gpui::VisualTestContext::from_window(r.w.into(), cx);
+            vcx.debug_bounds("git-popover").unwrap()
+        };
+        let first_placed = pop.read_with(cx, |p, _| p.placed());
+        let first = bounds(cx);
+        let loading_first = pop.read_with(cx, |p, _| p.commits().is_none());
+        for _ in 0..40 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(25));
+            if pop.read_with(cx, |p, _| p.commits().is_some()) {
+                break;
+            }
+        }
+        cx.run_until_parked();
+        assert!(pop.read_with(cx, |p, _| p.commits().is_some()));
+        // Mit Commits (oder leer) ist es genau so groß und sitzt genau dort.
+        assert_eq!(pop.read_with(cx, |p, _| p.placed()), first_placed);
+        let after = bounds(cx);
+        assert_eq!(after, first);
+        assert!(
+            loading_first || first_placed.1 > 0.,
+            "erstes Bild lädt noch oder ist schon fertig"
+        );
+    }
+
+    #[gpui::test]
     fn status_popover_is_a_keyboard_menu_that_grows_with_its_choices(cx: &mut TestAppContext) {
         let r = rig(cx, "provider = \"github\"\n", None);
         r.w.update(cx, |ws, window, cx| ws.open_git_popover(window, cx))

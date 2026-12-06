@@ -15,6 +15,7 @@ use crate::git_status::{
 use crate::gitsvc::GitSettings;
 use crate::icons::{icon, ICON_MD};
 use crate::theme::{Fonts, Theme, ThemeExt};
+use crate::ui::action_row::{action_row, row_style, RowVariant};
 use crate::ui::menu::{MenuSize, PAD};
 use crate::ui::overlay::{OverlayStack, Placement};
 use crate::ui::scrollbar::scroll_pane;
@@ -90,17 +91,22 @@ pub fn drawn_rows(expanded: Option<Expand>, can_browser: bool) -> usize {
     1 + 4 + choices + 2 + usize::from(can_browser)
 }
 
-/// Höhe des Inhalts: Zeilen, drei Trennlinien, Commit-Zeilen (mindestens
-/// eine für „lädt“ oder „keine Commits“), optional die Fehlerzeile.
+/// Höhe des Abschnittskopfs „Letzte Commits“.
+pub const SECTION_H: f32 = 24.;
+
+/// Höhe des Inhalts: Zeilen, drei Trennlinien, der Commit-Bereich und
+/// optional die Fehlerzeile. Der Commit-Bereich reserviert immer `RECENT`
+/// Zeilen samt Abschnittskopf, egal ob geladen, leer oder noch ladend: so
+/// öffnet das Popover in Endgröße und springt nicht, wenn Commits eintreffen.
 pub fn content_height(
     row_h: f32,
     expanded: Option<Expand>,
     can_browser: bool,
-    commit_rows: usize,
     with_error: bool,
 ) -> f32 {
     2. * PAD
-        + row_h * (drawn_rows(expanded, can_browser) + commit_rows.max(1)) as f32
+        + row_h * (drawn_rows(expanded, can_browser) + RECENT) as f32
+        + SECTION_H
         + 3. * SEPARATOR_H
         + if with_error { ERROR_H } else { 0. }
 }
@@ -348,19 +354,14 @@ impl GitPopover {
         widest = widest.max(w("Sicherungsmodus") + w(mode_label(choices.mode)) + 48.);
         widest = widest.max(w("Auslöser") + w(trigger_label(choices.trigger)) + 48.);
         widest = widest.max(w("Repo im Browser öffnen"));
-        if let Some(rows) = &self.commits {
-            for r in rows {
-                widest = widest.max(w(&r.message) + w(r.marker()) + 24.);
-            }
-        }
+        // Commit-Texte beeinflussen die Breite bewusst nicht (sie werden
+        // gekürzt): sonst änderte sich die Größe, sobald Commits eintreffen.
         // Rahmen, seitlicher Innenabstand, Icon-Spalte samt Lücke.
         let content_w = 2. + 24. + 16. + 8. + widest;
-        let commit_rows = self.commits.as_ref().map_or(1, Vec::len);
         let content_h = content_height(
             row_h,
             self.expanded,
             self.can_browser,
-            commit_rows,
             self.interval_error.is_some(),
         );
         popover_size(content_w, content_h, viewport)
@@ -479,6 +480,7 @@ impl GitPopover {
     /// Eine Menüzeile: Icon, Beschriftung, rechts Wert oder Grund. Gesperrte
     /// Zeilen sind gedimmt und nennen den Grund.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn row_el(
         &self,
         row: Option<PopRow>,
@@ -488,7 +490,9 @@ impl GitPopover {
         trailing: Option<SharedString>,
         caret: Option<&'static str>,
         indent: bool,
-        disabled: bool,
+        variant: RowVariant,
+        icon_tint: Option<Hsla>,
+        disabled_tip: Option<&'static str>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let theme = cx.theme().clone();
@@ -496,26 +500,20 @@ impl GitPopover {
         let rows = self.selectable(cx);
         let pos = row.and_then(|r| rows.iter().position(|x| *x == r));
         let focused = pos.is_some() && pos == self.selected;
-        let (hover, active) = (theme.bg_hover, theme.bg_active);
-        let mut el = div()
-            .id(id)
-            .debug_selector(move || id.to_string())
-            .relative()
-            .flex()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .flex_none()
-            .h(px(row_h))
-            .px_3()
-            .when(indent, |d| d.pl_8())
-            .when(focused, |d| d.bg(theme.bg_hover))
-            .when(disabled, |d| d.text_color(theme.fg_disabled))
-            .when_some(row.filter(|_| !disabled), |d, r| {
-                d.cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .active(move |s| s.bg(active))
-                    .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+        let style = row_style(variant, &theme);
+        let icon_color = if variant == RowVariant::Disabled {
+            style.icon
+        } else {
+            icon_tint.unwrap_or(style.icon)
+        };
+        let mut el =
+            action_row(id, variant, row_h, cx)
+                .debug_selector(move || id.to_string())
+                .relative()
+                .when(indent, |d| d.pl_8())
+                .when(focused, |d| d.bg(theme.bg_hover))
+                .when_some(row.filter(|_| style.interactive), |d, r| {
+                    d.on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
                         let rows = this.selectable(cx);
                         let at = rows.iter().position(|x| *x == r);
                         if at.is_some() && this.selected != at {
@@ -523,18 +521,20 @@ impl GitPopover {
                             cx.notify();
                         }
                     }))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.activate(r, window, cx)
-                    }))
-            });
-        if !indent {
-            el = el.child(div().size(ICON_MD).flex_none().children(icon_name.map(|n| {
-                icon(n).color(if disabled {
-                    theme.fg_disabled
-                } else {
-                    theme.fg_muted
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| this.activate(r, window, cx),
+                    ))
                 })
-            })));
+                .when_some(disabled_tip.filter(|_| !style.interactive), |d, tip| {
+                    d.tooltip(crate::ui::controls::text_tooltip(tip))
+                });
+        if !indent {
+            el = el.child(
+                div()
+                    .size(ICON_MD)
+                    .flex_none()
+                    .children(icon_name.map(|n| icon(n).color(icon_color))),
+            );
         }
         el = el.child(div().flex_1().min_w_0().truncate().child(label.into()));
         if let Some(t) = trailing {
@@ -543,7 +543,7 @@ impl GitPopover {
                     .flex_none()
                     .max_w(px(180.))
                     .truncate()
-                    .text_color(if disabled {
+                    .text_color(if variant == RowVariant::Disabled {
                         theme.fg_disabled
                     } else {
                         theme.fg_muted
@@ -653,7 +653,9 @@ impl Render for GitPopover {
             None,
             None,
             false,
-            false,
+            RowVariant::Primary,
+            Some(theme.accent),
+            None,
             cx,
         ));
         list.push(self.row_el(
@@ -668,7 +670,9 @@ impl Render for GitPopover {
                 "caret-right"
             }),
             false,
-            false,
+            RowVariant::Secondary,
+            Some(theme.info),
+            None,
             cx,
         ));
         if self.expanded == Some(Expand::Mode) {
@@ -681,7 +685,9 @@ impl Render for GitPopover {
                     (choices.mode == mode).then(|| "gewählt".into()),
                     None,
                     true,
-                    false,
+                    RowVariant::Secondary,
+                    None,
+                    None,
                     cx,
                 ));
             }
@@ -702,7 +708,13 @@ impl Render for GitPopover {
                 "caret-right"
             }),
             false,
-            !auto,
+            if auto {
+                RowVariant::Secondary
+            } else {
+                RowVariant::Disabled
+            },
+            Some(theme.info),
+            Some("Nur bei automatischem Sichern verfügbar."),
             cx,
         ));
         if auto && self.expanded == Some(Expand::Trigger) {
@@ -726,7 +738,9 @@ impl Render for GitPopover {
                     (choices.trigger == t).then(|| "gewählt".into()),
                     None,
                     true,
-                    false,
+                    RowVariant::Secondary,
+                    None,
+                    None,
                     cx,
                 ));
             }
@@ -784,53 +798,84 @@ impl Render for GitPopover {
             );
         }
         list.push(separator(&theme));
-        // Letzte Commits: eine Zeile je Commit, lange Texte gekürzt, Tooltip
-        // zeigt alles.
-        match &self.commits {
-            None => list.push(
-                div()
-                    .h(px(row_h))
-                    .flex_none()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .child(crate::ui::spinner::spinner(
+        // Letzte Commits: Abschnittskopf und ein Block fester Höhe (`RECENT`
+        // Zeilen). Beim Laden stehen Platzhalterzeilen darin, so ändert sich
+        // die Größe nicht, wenn die Commits eintreffen. Commit-Zeilen sind
+        // reine Infozeilen (nicht klickbar).
+        list.push(
+            div()
+                .h(px(SECTION_H))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .text_size(small)
+                .text_color(theme.fg_muted)
+                .child(
+                    div()
+                        .size(ICON_MD)
+                        .flex_none()
+                        .child(icon("git-branch").color(theme.info)),
+                )
+                .child(div().flex_1().child("Letzte Commits"))
+                .when(self.commits.is_none(), |d| {
+                    d.child(crate::ui::spinner::spinner(
                         "git-popover-loading",
-                        "Lade Commits…",
+                        "Lade…",
                         cx,
                     ))
-                    .into_any_element(),
-            ),
-            Some(rows) if rows.is_empty() => list.push(
-                div()
-                    .h(px(row_h))
-                    .flex_none()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .text_color(theme.fg_muted)
-                    .child("Noch keine Commits.")
-                    .into_any_element(),
-            ),
+                })
+                .into_any_element(),
+        );
+        let mut block = div()
+            .debug_selector(|| "git-popover-commits".into())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .overflow_hidden()
+            .h(px(row_h * RECENT as f32));
+        match &self.commits {
+            None => {
+                for i in 0..RECENT {
+                    // Verschieden breite Balken, damit es nach Text aussieht.
+                    let w = [0.72, 0.55, 0.64, 0.48, 0.6][i % 5];
+                    block = block.child(
+                        div()
+                            .id(("git-popover-skeleton", i))
+                            .h(px(row_h))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .px_3()
+                            .child(div().h(px(8.)).w(gpui::relative(w)).bg(theme.bg_hover)),
+                    );
+                }
+            }
+            Some(rows) if rows.is_empty() => {
+                block = block.child(
+                    div()
+                        .h(px(row_h))
+                        .flex_none()
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .text_color(theme.fg_muted)
+                        .child("Noch keine Commits."),
+                );
+            }
             Some(rows) => {
                 for (i, r) in rows.iter().enumerate() {
                     let tip = format!("{}\n{} · {} · {}", r.message, r.when, r.author, r.marker());
-                    list.push(
-                        div()
-                            .id(("git-popover-commit", i))
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_2()
-                            .w_full()
-                            .h(px(row_h))
-                            .px_3()
+                    let marker = if r.auto { theme.success } else { theme.accent };
+                    block = block.child(
+                        action_row(("git-popover-commit", i), RowVariant::Info, row_h, cx)
                             .tooltip(crate::ui::controls::text_tooltip(tip))
                             .child(
                                 div()
                                     .size(ICON_MD)
                                     .flex_none()
-                                    .child(icon("git-commit").color(theme.fg_muted)),
+                                    .child(icon("git-commit").color(marker)),
                             )
                             .child(
                                 div()
@@ -843,14 +888,14 @@ impl Render for GitPopover {
                                 div()
                                     .flex_none()
                                     .text_size(small)
-                                    .text_color(theme.fg_muted)
+                                    .text_color(marker)
                                     .child(r.marker()),
-                            )
-                            .into_any_element(),
+                            ),
                     );
                 }
             }
         }
+        list.push(block.into_any_element());
         list.push(separator(&theme));
         list.push(self.row_el(
             Some(PopRow::History),
@@ -860,7 +905,9 @@ impl Render for GitPopover {
             None,
             None,
             false,
-            false,
+            RowVariant::Secondary,
+            Some(theme.accent),
+            None,
             cx,
         ));
         list.push(self.row_el(
@@ -871,7 +918,9 @@ impl Render for GitPopover {
             None,
             None,
             false,
-            false,
+            RowVariant::Secondary,
+            Some(theme.git_modified),
+            None,
             cx,
         ));
         if self.can_browser {
@@ -883,7 +932,9 @@ impl Render for GitPopover {
                 None,
                 None,
                 false,
-                false,
+                RowVariant::Secondary,
+                Some(theme.accent),
+                None,
                 cx,
             ));
         }
@@ -979,13 +1030,12 @@ mod tests {
 
     #[test]
     fn content_height_counts_rows_separators_and_commits() {
-        let base = content_height(28., None, true, 5, false);
-        assert_eq!(base, 8. + 28. * (1. + 4. + 2. + 1. + 5.) + 27.);
-        assert!(content_height(28., Some(Expand::Trigger), true, 5, false) > base);
+        let base = content_height(28., None, true, false);
         assert_eq!(
-            content_height(28., None, true, 0, false),
-            content_height(28., None, true, 1, false)
+            base,
+            8. + 28. * (1. + 4. + 2. + 1. + RECENT as f32) + SECTION_H + 27.
         );
-        assert_eq!(content_height(28., None, true, 5, true), base + ERROR_H);
+        assert!(content_height(28., Some(Expand::Trigger), true, false) > base);
+        assert_eq!(content_height(28., None, true, true), base + ERROR_H);
     }
 }

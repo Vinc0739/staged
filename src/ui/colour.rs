@@ -261,8 +261,19 @@ mod tests {
         );
         assert_eq!(parse_hex("#ff880080", false), None, "ohne Alpha ungültig");
         for bad in [
-            "", "#", "#12", "#12345", "#1234567", "#gggggg", "rot", "#ff88 00", "#ÄÄÄ", "##fff",
-            "#ff8800ff00", "0x112233", "#-12345",
+            "",
+            "#",
+            "#12",
+            "#12345",
+            "#1234567",
+            "#gggggg",
+            "rot",
+            "#ff88 00",
+            "#ÄÄÄ",
+            "##fff",
+            "#ff8800ff00",
+            "0x112233",
+            "#-12345",
         ] {
             assert_eq!(parse_hex(bad, true), None, "{bad:?}");
         }
@@ -294,12 +305,33 @@ mod tests {
         assert_eq!((red.h, red.s, red.v), (0., 1., 1.));
         let hsl = rgb_to_hsl(Rgba::rgb(0, 255, 0));
         assert_eq!((hsl.h, hsl.s, hsl.l), (120., 1., 0.5));
-        assert_eq!(hsl_to_rgb(Hsl { h: 240., s: 1., l: 0.5 }), (0, 0, 255));
-        assert_eq!(hsv_to_rgb(Hsv { h: 60., s: 1., v: 1. }), (255, 255, 0));
+        assert_eq!(
+            hsl_to_rgb(Hsl {
+                h: 240.,
+                s: 1.,
+                l: 0.5
+            }),
+            (0, 0, 255)
+        );
+        assert_eq!(
+            hsv_to_rgb(Hsv {
+                h: 60.,
+                s: 1.,
+                v: 1.
+            }),
+            (255, 255, 0)
+        );
         let grey = rgb_to_hsl(Rgba::rgb(128, 128, 128));
         assert_eq!(grey.s, 0.);
         assert_eq!(rgb_to_hsv(Rgba::rgb(0, 0, 0)).s, 0.);
-        assert_eq!(hsl_to_rgb(Hsl { h: 0., s: 0., l: 1. }), (255, 255, 255));
+        assert_eq!(
+            hsl_to_rgb(Hsl {
+                h: 0.,
+                s: 0.,
+                l: 1.
+            }),
+            (255, 255, 255)
+        );
     }
 
     #[test]

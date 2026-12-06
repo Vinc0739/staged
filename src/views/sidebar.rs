@@ -2327,7 +2327,8 @@ impl Render for SidebarView {
                                 move |s| s.bg(hover)
                             })
                             .focus_visible({
-                                let (focus_bg, focus_border) = (theme.bg_active, theme.border_strong);
+                                let (focus_bg, focus_border) =
+                                    (theme.bg_active, theme.border_strong);
                                 move |s| s.bg(focus_bg).border_color(focus_border)
                             })
                             .child(icon("trash").color(theme.fg_muted))

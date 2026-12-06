@@ -15,7 +15,7 @@ pub enum SpanKind {
     Marker,
     /// Text mit Farbe und/oder Hintergrund (`<span style="…">`); das Span
     /// deckt nur den Inhalt, die Tags sind `Marker`.
-    Tint(crate::editor::colorspan::Tint),
+    Tint(crate::editor::tint::Tint),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -281,16 +281,18 @@ fn inline(text: &str, base: usize, out: &mut Vec<StyledSpan>) {
                 }
                 None => i += 1,
             },
-            b'<' => match crate::editor::colorspan::parse_open(&text[i..]).and_then(
-                |(len, tint)| {
-                    crate::editor::colorspan::find_close(text, i + len).map(|c| (len, tint, c))
-                },
-            ) {
+            b'<' => match crate::editor::tint::parse_open(&text[i..]).and_then(|(len, tint)| {
+                crate::editor::tint::find_close(text, i + len).map(|c| (len, tint, c))
+            }) {
                 Some((len, tint, close)) => {
-                    let close_len = crate::editor::colorspan::CLOSE_TAG.len();
+                    let close_len = crate::editor::tint::CLOSE_TAG.len();
                     push(out, base + i..base + i + len, SpanKind::Marker);
                     push(out, base + i + len..base + close, SpanKind::Tint(tint));
-                    push(out, base + close..base + close + close_len, SpanKind::Marker);
+                    push(
+                        out,
+                        base + close..base + close + close_len,
+                        SpanKind::Marker,
+                    );
                     inline(&text[i + len..close], base + i + len, out);
                     i = close + close_len;
                 }
@@ -588,7 +590,7 @@ impl IconSlots {
 mod tests {
     use super::*;
 
-    fn tint_spans(text: &str) -> Vec<(String, crate::editor::colorspan::Tint)> {
+    fn tint_spans(text: &str) -> Vec<(String, crate::editor::tint::Tint)> {
         style_spans(text)
             .into_iter()
             .filter_map(|s| match s.kind {
@@ -605,10 +607,7 @@ mod tests {
         let t = tint_spans(text);
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].0, "rot");
-        assert_eq!(
-            t[0].1.fg,
-            Some(crate::ui::colour::Rgba::rgb(255, 0, 0))
-        );
+        assert_eq!(t[0].1.fg, Some(crate::ui::colour::Rgba::rgb(255, 0, 0)));
         let markers: Vec<&str> = spans
             .iter()
             .filter(|s| s.kind == SpanKind::Marker)

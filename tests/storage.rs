@@ -10,8 +10,16 @@ mod icon_color;
 pub mod markdown;
 #[path = "../src/notes/mod.rs"]
 mod notes;
+#[path = "../src/editor/tint.rs"]
+pub mod tint;
 mod editor {
     pub use super::markdown;
+    pub use super::tint;
+}
+#[path = "../src/ui/colour.rs"]
+pub mod colour;
+mod ui {
+    pub use super::colour;
 }
 
 use notes::storage::{watch_root, FolderTrash, FsChange};

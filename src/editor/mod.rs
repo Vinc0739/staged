@@ -9,5 +9,6 @@ pub mod gutter;
 pub mod markdown;
 pub mod ops;
 pub mod slash;
+pub mod tint;
 pub mod view;
 pub mod viewmode;

@@ -1887,7 +1887,10 @@ mod tests {
     // ------------------------------------------------ Task 39: Hervorhebung
 
     fn hover_row(m: &mut MenuModel, row: usize, t: Instant) {
-        m.handle(MenuEvent::PointerMove(point(px(5.), px(5. + row as f32))), t);
+        m.handle(
+            MenuEvent::PointerMove(point(px(5.), px(5. + row as f32))),
+            t,
+        );
         m.handle(MenuEvent::PointerEnter(vec![row]), t);
     }
 

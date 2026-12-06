@@ -9,8 +9,8 @@
 
 use crate::theme::{Fonts, Theme, ThemeExt};
 use crate::ui::colour::{
-    hsl_fields, hsl_to_rgb, hsv_to_rgba, parse_hex, parse_hsl_fields, parse_rgb_fields,
-    rgb_to_hsl, rgb_to_hsv, to_hex, Hsl, Hsv, Rgba,
+    hsl_fields, hsl_to_rgb, hsv_to_rgba, parse_hex, parse_hsl_fields, parse_rgb_fields, rgb_to_hsl,
+    rgb_to_hsv, to_hex, Hsl, Hsv, Rgba,
 };
 use crate::ui::text_field::{TextField, TextFieldEvent};
 use gpui::{
@@ -287,9 +287,11 @@ impl ColorPicker {
         ] {
             let fid = SharedString::from(format!("{id}-{fld:?}"));
             let f = cx.new(|cx| TextField::new(fid, ph, cx));
-            subs.push(cx.subscribe(&f, move |this: &mut Self, _, _: &TextFieldEvent, cx| {
-                this.field_changed(fld, cx)
-            }));
+            subs.push(
+                cx.subscribe(&f, move |this: &mut Self, _, _: &TextFieldEvent, cx| {
+                    this.field_changed(fld, cx)
+                }),
+            );
             fields.push((fld, f));
         }
         let recent = recent_file
@@ -385,7 +387,10 @@ impl ColorPicker {
             (Fld::H, h.to_string()),
             (Fld::S, s.to_string()),
             (Fld::L, l.to_string()),
-            (Fld::A, ((f32::from(c.a) / 255. * 100.).round() as u32).to_string()),
+            (
+                Fld::A,
+                ((f32::from(c.a) / 255. * 100.).round() as u32).to_string(),
+            ),
         ];
         for (fld, text) in texts {
             if Some(fld) == except {
@@ -614,7 +619,14 @@ impl Render for ColorPicker {
             .try_global::<Fonts>()
             .map_or(px(12.), |f| f.scale.ui_small);
         let hsv = self.hsv;
-        let pure = hsv_to_rgba(Hsv { s: 1., v: 1., ..hsv }, 255);
+        let pure = hsv_to_rgba(
+            Hsv {
+                s: 1.,
+                v: 1.,
+                ..hsv
+            },
+            255,
+        );
         let pure_h = crate::theme::hsla_of([pure.r, pure.g, pure.b, 255]);
         let white = gpui::hsla(0., 0., 1., 1.);
         let black = gpui::hsla(0., 0., 0., 1.);
@@ -642,20 +654,16 @@ impl Render for ColorPicker {
             .border_color(theme.border_strong)
             .focus_visible(move |s| s.border_color(focus_border))
             .cursor_crosshair()
-            .child(
-                div().absolute().size_full().bg(linear_gradient(
-                    90.,
-                    linear_color_stop(white, 0.),
-                    linear_color_stop(white.opacity(0.), 1.),
-                )),
-            )
-            .child(
-                div().absolute().size_full().bg(linear_gradient(
-                    180.,
-                    linear_color_stop(black.opacity(0.), 0.),
-                    linear_color_stop(black, 1.),
-                )),
-            )
+            .child(div().absolute().size_full().bg(linear_gradient(
+                90.,
+                linear_color_stop(white, 0.),
+                linear_color_stop(white.opacity(0.), 1.),
+            )))
+            .child(div().absolute().size_full().bg(linear_gradient(
+                180.,
+                linear_color_stop(black.opacity(0.), 0.),
+                linear_color_stop(black, 1.),
+            )))
             // Fadenkreuz: zwei dünne Linien und ein Quadrat um die Mitte.
             .child(
                 div()
@@ -673,12 +681,9 @@ impl Render for ColorPicker {
                     ),
             )
             .child(
-                canvas(
-                    move |b, _, _| sq.set(b),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
+                canvas(move |b, _, _| sq.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
             )
             .on_mouse_down(
                 MouseButton::Left,
@@ -726,7 +731,11 @@ impl Render for ColorPicker {
                 ))
             }))
             .child(slider_handle(hue_x, white, black))
-            .child(canvas(move |b, _, _| hb.set(b), |_, _, _, _| {}).absolute().size_full())
+            .child(
+                canvas(move |b, _, _| hb.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -761,7 +770,11 @@ impl Render for ColorPicker {
                     linear_color_stop(cur_h, 1.),
                 )))
                 .child(slider_handle(ax, white, black))
-                .child(canvas(move |b, _, _| ab.set(b), |_, _, _, _| {}).absolute().size_full())
+                .child(
+                    canvas(move |b, _, _| ab.set(b), |_, _, _, _| {})
+                        .absolute()
+                        .size_full(),
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -812,19 +825,13 @@ impl Render for ColorPicker {
                 })
                 .when(on, |d| d.bg(theme.accent_subtle).text_color(theme.accent))
                 .when(!on, |d| {
-                    d.text_color(theme.fg_muted)
-                        .hover(|s| s.bg(theme.bg_hover))
+                    d.text_color(theme.fg_muted).hover(|s| s.bg(theme.bg_hover))
                 })
                 .child(m.label())
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_mode(m, cx)))
         }));
 
-        let boxed = |f: Fld, w: f32| {
-            div()
-                .w(px(w))
-                .flex_none()
-                .child(self.field(f).clone())
-        };
+        let boxed = |f: Fld, w: f32| div().w(px(w)).flex_none().child(self.field(f).clone());
         let mut fields = div().flex().items_center().gap_1();
         match self.mode {
             Mode::Hex => fields = fields.child(boxed(Fld::Hex, 110.)),
@@ -861,45 +868,43 @@ impl Render for ColorPicker {
             ),
         };
 
-        let swatch_row = |label: &'static str,
-                          colors: Vec<Rgba>,
-                          cx: &mut Context<Self>,
-                          theme: &Theme| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(small)
-                        .text_color(theme.fg_muted)
-                        .child(label),
-                )
-                .child(div().flex().flex_wrap().gap_1().children(
-                    colors.into_iter().enumerate().map(|(ix, c)| {
-                        let hex = to_hex(c, true);
-                        let tip = hex.clone();
-                        let sel = format!("{id}-{label}-{ix}");
+        let swatch_row =
+            |label: &'static str, colors: Vec<Rgba>, cx: &mut Context<Self>, theme: &Theme| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
                         div()
-                            .id(SharedString::from(sel.clone()))
-                            .debug_selector(move || sel.clone())
-                            .size(px(20.))
-                            .flex_none()
-                            .border_1()
-                            .border_color(theme.border_strong)
-                            .cursor_pointer()
-                            .hover({
-                                let b = theme.fg_default;
-                                move |s| s.border_color(b)
-                            })
-                            .tooltip(crate::ui::controls::text_tooltip(SharedString::from(tip)))
-                            .child(swatch(c, theme).size_full())
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.choose(c, cx)
-                            }))
-                    }),
-                ))
-        };
+                            .text_size(small)
+                            .text_color(theme.fg_muted)
+                            .child(label),
+                    )
+                    .child(div().flex().flex_wrap().gap_1().children(
+                        colors.into_iter().enumerate().map(|(ix, c)| {
+                            let hex = to_hex(c, true);
+                            let tip = hex.clone();
+                            let sel = format!("{id}-{label}-{ix}");
+                            div()
+                                .id(SharedString::from(sel.clone()))
+                                .debug_selector(move || sel.clone())
+                                .size(px(20.))
+                                .flex_none()
+                                .border_1()
+                                .border_color(theme.border_strong)
+                                .cursor_pointer()
+                                .hover({
+                                    let b = theme.fg_default;
+                                    move |s| s.border_color(b)
+                                })
+                                .tooltip(crate::ui::controls::text_tooltip(SharedString::from(tip)))
+                                .child(swatch(c, theme).size_full())
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.choose(c, cx)
+                                }))
+                        }),
+                    ))
+            };
         let presets = swatch_row("Voreinstellungen", preset_colors(), cx, &theme);
         let recent = (!self.recent.colors.is_empty())
             .then(|| swatch_row("Zuletzt benutzt", self.recent.colors.clone(), cx, &theme));
@@ -978,7 +983,12 @@ fn slider_handle(x: f32, white: Hsla, black: Hsla) -> gpui::Div {
         .h(px(BAR_H))
         .border_1()
         .border_color(white)
-        .child(div().size_full().border_1().border_color(black.opacity(0.7)))
+        .child(
+            div()
+                .size_full()
+                .border_1()
+                .border_color(black.opacity(0.7)),
+        )
 }
 
 // ------------------------------------------------------------ Popover
@@ -1048,9 +1058,8 @@ impl ColorPopover {
         };
         let weak = overlay.downgrade();
         let view = cx.new(|cx| {
-            let picker = cx.new(|cx| {
-                ColorPicker::new(cfg.id, cfg.initial, cfg.with_alpha, recent_file, cx)
-            });
+            let picker =
+                cx.new(|cx| ColorPicker::new(cfg.id, cfg.initial, cfg.with_alpha, recent_file, cx));
             let sub = cx.subscribe(
                 &picker,
                 |this: &mut ColorPopover, _, ev: &ColorPickerEvent, cx| {
@@ -1118,10 +1127,12 @@ impl Render for ColorPopover {
             .flex_col()
             .gap_2()
             .p_3()
-            .on_action(cx.listener(|this, _: &crate::actions::menu::Confirm, _, cx| {
-                let c = this.picker.read(cx).color();
-                this.finish(PopoverResult::Color(c), cx);
-            }))
+            .on_action(
+                cx.listener(|this, _: &crate::actions::menu::Confirm, _, cx| {
+                    let c = this.picker.read(cx).color();
+                    this.finish(PopoverResult::Color(c), cx);
+                }),
+            )
             .child(
                 div()
                     .text_size(small)
@@ -1189,12 +1200,19 @@ mod tests {
 
     #[test]
     fn arrows_nudge_the_square_the_hue_and_the_alpha() {
-        let c = Hsv { h: 10., s: 0.5, v: 0.5 };
+        let c = Hsv {
+            h: 10.,
+            s: 0.5,
+            v: 0.5,
+        };
         assert_eq!(nudge_square(c, "right", false).unwrap().s, 0.51);
         assert_eq!(nudge_square(c, "left", true).unwrap().s, 0.4);
         assert_eq!(nudge_square(c, "up", false).unwrap().v, 0.51);
         assert_eq!(nudge_square(c, "down", true).unwrap().v, 0.4);
-        assert_eq!(nudge_square(Hsv { s: 1., ..c }, "right", true).unwrap().s, 1.);
+        assert_eq!(
+            nudge_square(Hsv { s: 1., ..c }, "right", true).unwrap().s,
+            1.
+        );
         assert!(nudge_square(c, "a", false).is_none());
         assert_eq!(nudge_hue(10., "right", false), Some(11.));
         assert_eq!(nudge_hue(10., "left", true), Some(0.));
@@ -1341,15 +1359,28 @@ mod tests {
         fn alpha_exists_only_where_asked_and_hex_carries_it(cx: &mut TestAppContext) {
             let (w, p) = open(cx, Some(Rgba::new(1, 2, 3, 128)), true);
             assert!(p.read_with(cx, |p, _| p.has_alpha()));
-            assert_eq!(p.read_with(cx, |p, cx| p.text_of(Fld::Hex, cx)), "#01020380");
+            assert_eq!(
+                p.read_with(cx, |p, cx| p.text_of(Fld::Hex, cx)),
+                "#01020380"
+            );
             type_into(cx, w, &p, Fld::Hex, "#FF000040");
-            assert_eq!(p.read_with(cx, |p, _| p.color()), Rgba::new(255, 0, 0, 0x40));
+            assert_eq!(
+                p.read_with(cx, |p, _| p.color()),
+                Rgba::new(255, 0, 0, 0x40)
+            );
             type_into(cx, w, &p, Fld::Hex, "#00FF00");
             assert_eq!(p.read_with(cx, |p, _| p.color().a), 0x40, "Alpha bleibt");
             let (w2, p2) = open(cx, Some(Rgba::new(1, 2, 3, 128)), false);
-            assert_eq!(p2.read_with(cx, |p, _| p.color().a), 255, "ohne Alpha deckend");
+            assert_eq!(
+                p2.read_with(cx, |p, _| p.color().a),
+                255,
+                "ohne Alpha deckend"
+            );
             type_into(cx, w2, &p2, Fld::Hex, "#FF000040");
-            assert!(p2.read_with(cx, |p, _| p.is_invalid()), "8 Ziffern ohne Alpha");
+            assert!(
+                p2.read_with(cx, |p, _| p.is_invalid()),
+                "8 Ziffern ohne Alpha"
+            );
         }
 
         #[gpui::test]
@@ -1357,7 +1388,10 @@ mod tests {
             let (w, p) = open(cx, Some(Rgba::rgb(1, 2, 3)), false);
             let mut vcx = VisualTestContext::from_window(w.into(), cx);
             vcx.run_until_parked();
-            for (sel, other) in [("cp-mode-RGB", "cp-mode-HSL"), ("cp-mode-HSL", "cp-mode-HEX")] {
+            for (sel, other) in [
+                ("cp-mode-RGB", "cp-mode-HSL"),
+                ("cp-mode-HSL", "cp-mode-HEX"),
+            ] {
                 let b = vcx.debug_bounds(sel).unwrap();
                 vcx.simulate_click(b.center(), Default::default());
                 vcx.run_until_parked();
@@ -1407,7 +1441,10 @@ mod tests {
             let before = p.read_with(&vcx, |p, _| p.hsv);
             vcx.simulate_keystrokes("left left shift-down");
             let after = p.read_with(&vcx, |p, _| p.hsv);
-            assert!((before.s - after.s - 0.02).abs() < 1e-4, "{before:?} {after:?}");
+            assert!(
+                (before.s - after.s - 0.02).abs() < 1e-4,
+                "{before:?} {after:?}"
+            );
             assert!((before.v - after.v - 0.1).abs() < 1e-4);
             // Tab geht von der Fläche weiter zum Farbtonregler.
             vcx.simulate_keystrokes("tab");

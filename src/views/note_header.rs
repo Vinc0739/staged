@@ -234,7 +234,9 @@ impl Render for NoteHeader {
                         gpui::transparent_black()
                     })
                     .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
-                    .when(focused && !editing, |d| d.bg(focus_bg).border_color(focus_border))
+                    .when(focused && !editing, |d| {
+                        d.bg(focus_bg).border_color(focus_border)
+                    })
                     .cursor_text()
                     .font_family(display_font)
                     .font_weight(display_weight)
