@@ -55,8 +55,6 @@ use std::time::Duration;
 
 /// Halbe Periode des Cursor-Blinkens.
 pub const BLINK: Duration = Duration::from_millis(530);
-/// So lange bleibt die Scrollleiste nach dem Scrollen sichtbar.
-const SCROLLBAR_HOLD: Duration = Duration::from_millis(900);
 
 /// Eine Pause im Tippen schließt die Undo-Gruppe.
 pub const UNDO_PAUSE: Duration = Duration::from_millis(1000);
@@ -1270,15 +1268,11 @@ pub struct EditorView {
     blink: Option<Task<()>>,
     /// Ob der Editor beim letzten Zeichnen den Fokus hatte.
     focused: bool,
-    scrollbar_visible: bool,
-    scrollbar_task: Option<Task<()>>,
     /// Maus: Stelle des letzten Ereignisses, Ziehen von Text, Auto-Scrollen.
     last_mouse: Point<Pixels>,
     drag_text: Option<DragText>,
     drop_at: Option<usize>,
     autoscroll: Option<Task<()>>,
-    /// Griff der Scrollleiste: Mausposition und Scrollstand beim Anfassen.
-    thumb_drag: Option<(Pixels, Pixels)>,
     find: Option<Entity<FindBar>>,
     /// Gerade ausblendende Suchleiste (Nummer, Leiste); wird nach der
     /// Ausblend-Dauer verworfen, ohne den Fokus-Rückgang zu verzögern.
@@ -1364,13 +1358,10 @@ impl EditorView {
             cursor_on: true,
             blink: None,
             focused: false,
-            scrollbar_visible: false,
-            scrollbar_task: None,
             last_mouse: Point::default(),
             drag_text: None,
             drop_at: None,
             autoscroll: None,
-            thumb_drag: None,
             find: None,
             find_closing: None,
             find_serial: 0,
@@ -2013,7 +2004,7 @@ impl EditorView {
     /// Mausbewegung im ganzen Fenster: Auswahl ziehen, Text ziehen, Griff der
     /// Scrollleiste.
     fn drag_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selecting.is_none() && self.drag_text.is_none() && self.thumb_drag.is_none() {
+        if self.selecting.is_none() && self.drag_text.is_none() {
             return;
         }
         if ev.pressed_button != Some(MouseButton::Left) {
@@ -2021,18 +2012,6 @@ impl EditorView {
             return;
         }
         self.last_mouse = ev.position;
-        if let Some((y0, off0)) = self.thumb_drag {
-            let vh = self.scroll.bounds().size.height;
-            let max = self.scroll.max_offset().y;
-            let thumb = scroll_thumb(vh, max, off0).1;
-            let track = (vh - thumb).max(px(1.));
-            let mut offset = self.scroll.offset();
-            offset.y = (off0 - (ev.position.y - y0) * (max / track)).clamp(-max, px(0.));
-            self.scroll.set_offset(offset);
-            self.show_scrollbar(cx);
-            cx.notify();
-            return;
-        }
         if let Some(d) = &mut self.drag_text {
             let far = (ev.position.x - d.start.x).abs() + (ev.position.y - d.start.y).abs();
             if far > px(4.) {
@@ -2053,7 +2032,6 @@ impl EditorView {
         self.selecting = None;
         self.drag_text = None;
         self.drop_at = None;
-        self.thumb_drag = None;
         self.autoscroll = None;
         cx.notify();
     }
@@ -2096,9 +2074,8 @@ impl EditorView {
             }
             cx.notify();
         }
-        if self.selecting.is_some() || self.thumb_drag.is_some() {
+        if self.selecting.is_some() {
             self.selecting = None;
-            self.thumb_drag = None;
             self.autoscroll = None;
         }
     }
@@ -2142,7 +2119,6 @@ impl EditorView {
         offset.y = (offset.y - step).clamp(-max, px(0.));
         self.scroll.set_offset(offset);
         self.text_bounds.origin.y += offset.y - before;
-        self.show_scrollbar(cx);
         if let Some(sel) = self.extend_to(self.last_mouse, cx) {
             self.edit(cx, |b| b.set_selection(sel));
         } else if self.drag_text.as_ref().is_some_and(|d| d.moved) {
@@ -2165,20 +2141,6 @@ impl EditorView {
         self.scroll.set_offset(offset);
         // Das Standard-Scrollen soll nicht zusätzlich senkrecht laufen.
         cx.stop_propagation();
-        cx.notify();
-    }
-
-    /// Zeigt die Scrollleiste und blendet sie nach kurzer Pause wieder aus.
-    fn show_scrollbar(&mut self, cx: &mut Context<Self>) {
-        self.scrollbar_visible = true;
-        self.scrollbar_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SCROLLBAR_HOLD).await;
-            this.update(cx, |v, cx| {
-                v.scrollbar_visible = false;
-                cx.notify();
-            })
-            .ok();
-        }));
         cx.notify();
     }
 
@@ -3380,19 +3342,6 @@ fn paint_icons(
     }
 }
 
-/// Höhe und Lage des Scrollleisten-Griffs: (Abstand von oben, Höhe).
-fn scroll_thumb(viewport: Pixels, max_offset: Pixels, offset_y: Pixels) -> (Pixels, Pixels) {
-    let content = viewport + max_offset;
-    let thumb = (viewport * (viewport / content)).max(px(24.)).min(viewport);
-    let track = viewport - thumb;
-    let top = if max_offset > px(0.) {
-        track * ((-offset_y).clamp(px(0.), max_offset) / max_offset)
-    } else {
-        px(0.)
-    };
-    (top, thumb)
-}
-
 // --------------------------------------------------------------------- Render
 
 fn style_for(theme: &Theme, fonts: &Fonts, options: &EditorOptions) -> FlowStyle {
@@ -3476,15 +3425,6 @@ impl Render for EditorView {
             )),
             (None, None) => None,
         };
-        // Scrollleiste: nur beim Scrollen sichtbar.
-        if self.scrollbar_visible && self.scrollbar_task.is_none() {
-            self.show_scrollbar(cx);
-        }
-        let viewport = self.scroll.bounds().size.height;
-        let max_offset = self.scroll.max_offset().y;
-        let thumb = (self.scrollbar_visible && max_offset > px(0.) && viewport > px(0.))
-            .then(|| scroll_thumb(viewport, max_offset, self.scroll.offset().y));
-        let thumb_color = theme.border_strong;
         let weak = cx.weak_entity();
         let editor = div()
             .id("editor")
@@ -3694,7 +3634,6 @@ impl Render for EditorView {
                         .when(wrap, |d| d.overflow_y_scroll())
                         .when(!wrap, |d| d.overflow_scroll().flex().items_start())
                         .track_scroll(&self.scroll)
-                        .on_scroll(cx.listener(|this, _, _, cx| this.show_scrollbar(cx)))
                         .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
                         .child(
                             div()
@@ -3718,23 +3657,7 @@ impl Render for EditorView {
                                 ),
                         ),
                 )
-                .children(thumb.map(|(top, height)| {
-                    div()
-                        .id("editor-scrollbar")
-                        .absolute()
-                        .right_0()
-                        .top(top)
-                        .w(px(8.))
-                        .h(height)
-                        .bg(thumb_color)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                this.thumb_drag = Some((ev.position.y, this.scroll.offset().y));
-                                cx.stop_propagation();
-                            }),
-                        )
-                })),
+                .child(crate::ui::scrollbar::scrollbar("editor-scrollbar", &self.scroll)),
             );
         // Die Leiste liegt außerhalb des Kontexts `Editor`, damit Enter und
         // Tab dort Schaltflächen bedienen statt Text einzufügen.
@@ -4807,12 +4730,11 @@ mod tests {
     }
 
     #[gpui::test]
-    fn mouse_wheel_scrolls_and_shows_the_scrollbar_only_meanwhile(cx: &mut TestAppContext) {
+    fn mouse_wheel_scrolls(cx: &mut TestAppContext) {
         setup(cx);
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, &"zeile\n".repeat(300), cx);
-        assert!(!w.read_with(cx, |v, _| v.scrollbar_visible).unwrap());
         let origin = w.read_with(cx, |v, _| v.text_bounds.origin).unwrap();
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
         vcx.simulate_event(gpui::ScrollEvent {
@@ -4824,9 +4746,6 @@ mod tests {
         });
         let y = w.read_with(&vcx, |v, _| v.scroll.offset().y).unwrap();
         assert!(y <= px(-100.), "Mausrad scrollt: {y:?}");
-        assert!(w.read_with(&vcx, |v, _| v.scrollbar_visible).unwrap());
-        tick(&mut vcx, 1200);
-        assert!(!w.read_with(&vcx, |v, _| v.scrollbar_visible).unwrap());
     }
 
     #[gpui::test]

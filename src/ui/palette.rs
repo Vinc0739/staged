@@ -585,7 +585,8 @@ impl Render for Palette {
                     .items_center()
                     .gap_2()
                     .h(px(INPUT_H))
-                    .px_3()
+                    .pl_3()
+                    .pr(px(crate::ui::overlay::CLOSE_RESERVE))
                     .border_b_1()
                     .border_color(theme.border_default)
                     .child(
@@ -607,8 +608,12 @@ impl Render for Palette {
             )
             .child(
                 div()
-                    .id("palette-list")
+                    .relative()
                     .flex_1()
+                    .child(
+                div()
+                    .id("palette-list")
+                    .size_full()
                     .flex()
                     .flex_col()
                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
@@ -631,6 +636,23 @@ impl Render for Palette {
                                 .child("Keine Treffer"),
                         )
                     }),
+                    )
+                    .child(crate::ui::scrollbar::virtual_scrollbar(
+                        "palette-scrollbar",
+                        self.results.len().saturating_sub(VISIBLE_ROWS) as f32 * ROW_H,
+                        self.first_visible as f32 * ROW_H,
+                        {
+                            let me = cx.entity();
+                            std::rc::Rc::new(move |px_from_top, _, cx| {
+                                me.update(cx, |this, cx| {
+                                    let max = this.results.len().saturating_sub(VISIBLE_ROWS);
+                                    this.first_visible =
+                                        ((px_from_top / ROW_H).round() as usize).min(max);
+                                    cx.notify();
+                                })
+                            })
+                        },
+                    )),
             )
             .child(
                 div()

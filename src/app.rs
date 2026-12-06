@@ -1568,7 +1568,7 @@ impl Workspace {
     /// Setzt die Breite der Seitenleiste (200 bis 480 px); `persist` merkt sie
     /// in `appearance.sidebar_width`. Aus- und Einblenden behält sie.
     pub fn set_sidebar_width(&mut self, width: f32, persist: bool, cx: &mut Context<Self>) {
-        self.sidebar_width = width.clamp(200., 480.);
+        self.sidebar_width = width.clamp(crate::views::sidebar::MIN_SIDEBAR_W, 480.);
         if persist {
             let w = self.sidebar_width.round() as i64;
             self.persist("appearance.sidebar_width", Value::Integer(w), cx);

@@ -2086,26 +2086,26 @@ impl Render for SidebarView {
             div()
                 .id(id)
                 .tab_stop(true)
-                .h(px(ROW_H))
-                .px_2()
+                .flex_none()
+                .size(px(ROW_H))
                 .flex()
                 .items_center()
-                .gap_1()
+                .justify_center()
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .focus_visible(move |s| s.border_2().border_color(accent))
                 .text_color(theme.fg_muted)
                 .child(icon(name).color(theme.fg_muted))
-                .child(label)
+                .tooltip(crate::ui::controls::text_tooltip(label))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.new_entry(kind, window, cx)
                 }))
         };
-        let new_note = header_button("new-note", "file-text", "Notiz", NodeKind::Node, cx);
+        let new_note = header_button("new-note", "file-text", "Neue Notiz", NodeKind::Node, cx);
         let new_tree = header_button(
             "new-tree",
             "folder-simple-plus",
-            "Ordner",
+            "Neuer Ordner",
             NodeKind::Tree,
             cx,
         );
@@ -2168,22 +2168,33 @@ impl Render for SidebarView {
                     .flex()
                     .items_center()
                     .h(px(ROW_H + 4.))
-                    .pl_3()
-                    .pr_1()
+                    .pl(px(HEADER_PAD_L))
+                    .pr(px(HEADER_PAD_R))
+                    .min_w(px(header_fixed_width()))
+                    .overflow_hidden()
                     .border_b_1()
                     .border_color(theme.border_default)
-                    .child(div().flex_1().text_color(theme.fg_muted).child("Notizen"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.fg_muted)
+                            .child("Notizen"),
+                    )
                     .child(new_note)
                     .child(new_tree)
                     .child(
                         div()
                             .id("show-trash")
                             .tab_stop(true)
-                            .h(px(ROW_H))
-                            .px_2()
+                            .flex_none()
+                            .size(px(ROW_H))
                             .flex()
                             .items_center()
+                            .justify_center()
                             .cursor_pointer()
+                            .tooltip(crate::ui::controls::text_tooltip("Papierkorb"))
                             .hover({
                                 let hover = theme.bg_hover;
                                 move |s| s.bg(hover)
@@ -2198,10 +2209,11 @@ impl Render for SidebarView {
                             })),
                     ),
             )
-            .child(
+            .child(crate::ui::scrollbar::scroll_pane(
+                "sidebar-scrollbar",
+                &self.scroll,
                 div()
                     .id("sidebar-list")
-                    .flex_1()
                     .flex()
                     .flex_col()
                     .overflow_y_scroll()
@@ -2244,11 +2256,31 @@ impl Render for SidebarView {
                                 .child("Noch keine Notizen. Mit Strg+N legst du die erste an."),
                         )
                     }),
-            )
+            ))
             .children(hint)
             .children(notice)
             .children(drag_watch)
     }
+}
+
+/// Schmalste Breite der Seitenleiste.
+pub const MIN_SIDEBAR_W: f32 = 200.;
+/// Innenabstand der Kopfzeile links und rechts.
+const HEADER_PAD_L: f32 = 12.;
+const HEADER_PAD_R: f32 = 4.;
+/// Knöpfe der Kopfzeile: neue Notiz, neuer Ordner, Papierkorb.
+const HEADER_BUTTONS: usize = 3;
+
+/// Breite, die die Kopfzeile neben dem Titel fest belegt.
+pub fn header_fixed_width() -> f32 {
+    HEADER_PAD_L + HEADER_PAD_R + HEADER_BUTTONS as f32 * ROW_H
+}
+
+/// Platz für den Titel „Notizen“ bei Seitenleistenbreite `width`; kleiner als
+/// null gibt es nicht, der Titel kürzt dann mit Auslassungspunkten.
+#[cfg(test)]
+pub fn header_title_width(width: f32) -> f32 {
+    (width - header_fixed_width() - 1.).max(0.)
 }
 
 #[cfg(test)]
@@ -2457,6 +2489,14 @@ mod tests {
         sb.read_with(cx, |s, _| {
             (s.ghosts.iter().map(|g| g.kind).collect(), s.entering.len())
         })
+    }
+
+    #[test]
+    fn header_buttons_fit_at_every_allowed_width() {
+        // Bei der schmalsten Breite bleibt Platz für den Titel; nichts läuft über.
+        assert!(header_title_width(MIN_SIDEBAR_W) >= 60.);
+        assert_eq!(header_title_width(0.), 0.);
+        assert!(header_fixed_width() < MIN_SIDEBAR_W);
     }
 
     #[test]

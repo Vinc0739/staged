@@ -474,6 +474,8 @@ impl Render for OverlayStack {
             .children(self.entries.iter().enumerate().map(|(ix, entry)| {
                 let mut panel = div()
                     .id(("overlay", ix))
+                    // Mausrad und Klicks gehören dem Overlay, nicht der Seite dahinter.
+                    .occlude()
                     .key_context("Menu")
                     .track_focus(&entry.panel_focus)
                     .bg(theme.bg_overlay)

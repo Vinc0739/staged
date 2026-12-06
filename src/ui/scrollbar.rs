@@ -87,15 +87,56 @@ struct State {
 pub enum Source {
     Plain(ScrollHandle),
     List(UniformListScrollHandle),
+    /// Eigene Scroll-Logik (z. B. virtualisierte Raster): `max` und `scrolled`
+    /// in Pixeln, `set` bekommt den neuen Stand in Pixeln von oben.
+    Virtual {
+        max: f32,
+        scrolled: f32,
+        set: SetScroll,
+    },
 }
 
+/// Rückruf: neuer Scrollstand in Pixeln von oben.
+pub type SetScroll = std::rc::Rc<dyn Fn(f32, &mut Window, &mut App)>;
+
 impl Source {
-    fn handle(&self) -> ScrollHandle {
+    /// (größter Scrollstand, aktueller Stand), jeweils in Pixeln.
+    fn metrics(&self) -> (f32, f32) {
         match self {
-            Source::Plain(h) => h.clone(),
-            Source::List(l) => l.0.borrow().base_handle.clone(),
+            Source::Plain(h) => (f32::from(h.max_offset().y), -f32::from(h.offset().y)),
+            Source::List(l) => {
+                let h = l.0.borrow().base_handle.clone();
+                (f32::from(h.max_offset().y), -f32::from(h.offset().y))
+            }
+            Source::Virtual { max, scrolled, .. } => (*max, *scrolled),
         }
     }
+
+    fn set(&self, scrolled: f32, window: &mut Window, cx: &mut App) {
+        match self {
+            Source::Plain(h) => set_handle(h, scrolled, window),
+            Source::List(l) => set_handle(&l.0.borrow().base_handle.clone(), scrolled, window),
+            Source::Virtual { set, .. } => set(scrolled, window, cx),
+        }
+    }
+
+    /// Sichtbarer Bereich des gescrollten Elements, falls bekannt.
+    fn area(&self) -> Option<Bounds<Pixels>> {
+        match self {
+            Source::Plain(h) => Some(h.bounds()),
+            Source::List(l) => Some(l.0.borrow().base_handle.bounds()),
+            Source::Virtual { .. } => None,
+        }
+    }
+}
+
+fn set_handle(h: &ScrollHandle, scrolled: f32, window: &mut Window) {
+    let cur = h.offset();
+    h.set_offset(Point {
+        x: cur.x,
+        y: px(-scrolled),
+    });
+    window.refresh();
 }
 
 #[derive(IntoElement)]
@@ -128,6 +169,19 @@ pub fn scroll_pane(
         .child(scrollbar(id, handle))
 }
 
+/// Leiste für eigene Scroll-Logik (siehe [`Source::Virtual`]).
+pub fn virtual_scrollbar(
+    id: impl Into<ElementId>,
+    max: f32,
+    scrolled: f32,
+    set: SetScroll,
+) -> Scrollbar {
+    Scrollbar {
+        id: id.into(),
+        source: Source::Virtual { max, scrolled, set },
+    }
+}
+
 /// Leiste für eine `uniform_list`.
 pub fn list_scrollbar(id: impl Into<ElementId>, handle: &UniformListScrollHandle) -> Scrollbar {
     Scrollbar {
@@ -139,14 +193,14 @@ pub fn list_scrollbar(id: impl Into<ElementId>, handle: &UniformListScrollHandle
 impl RenderOnce for Scrollbar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let handle = self.source.handle();
+        let source = self.source.clone();
         let state = window.use_keyed_state(self.id.clone(), cx, |_, _| State {
             hovered: false,
             drag: None,
             last_offset: 0.,
             last_change: None,
         });
-        let offset = -f32::from(handle.offset().y);
+        let offset = source.metrics().1;
         let now = Instant::now();
         let changed = state.read(cx).last_offset != offset;
         if changed {
@@ -199,8 +253,7 @@ impl RenderOnce for Scrollbar {
                     move |bounds, _, _| bounds,
                     move |track: Bounds<Pixels>, _, window, _| {
                         let viewport = f32::from(track.size.height);
-                        let max = f32::from(handle.max_offset().y);
-                        let scrolled = -f32::from(handle.offset().y);
+                        let (max, scrolled) = source.metrics();
                         let Some(t) = thumb(viewport, max, scrolled) else {
                             return;
                         };
@@ -212,7 +265,7 @@ impl RenderOnce for Scrollbar {
                             size(px(THUMB_W), px(t.len)),
                         );
                         window.paint_quad(fill(thumb_bounds, thumb_color));
-                        install_input(window, &state, &handle, track, t);
+                        install_input(window, &state, &source, track, t);
                     },
                 )
                 .size_full(),
@@ -224,29 +277,30 @@ impl RenderOnce for Scrollbar {
 fn install_input(
     window: &mut Window,
     state: &gpui::Entity<State>,
-    handle: &ScrollHandle,
+    source: &Source,
     track: Bounds<Pixels>,
     t: Thumb,
 ) {
     let viewport = f32::from(track.size.height);
-    let max = f32::from(handle.max_offset().y);
-    // Zeiger über dem Scrollbereich oder der Leiste: Daumen zeigen.
-    let area = handle.bounds();
+    let (max, _) = source.metrics();
+    // Zeiger über dem Scrollbereich oder der Leiste: Daumen zeigen. Ohne
+    // bekannten Bereich gilt die Fläche links der Leiste mit gleicher Höhe.
+    let area = source.area().unwrap_or_else(|| {
+        Bounds::new(
+            point(track.origin.x - px(400.), track.origin.y),
+            size(px(400. + WIDTH), track.size.height),
+        )
+    });
     window.on_mouse_event({
         let state = state.clone();
-        let handle = handle.clone();
+        let source = source.clone();
         move |ev: &MouseMoveEvent, _, window, cx| {
             let on_area = area.contains(&ev.position) || track.contains(&ev.position);
             let drag = state.read(cx).drag;
             if let Some(grab) = drag {
                 let top = f32::from(ev.position.y - track.origin.y) - grab;
                 let scrolled = offset_for_thumb_top(viewport, max, top);
-                let cur = handle.offset();
-                handle.set_offset(Point {
-                    x: cur.x,
-                    y: px(-scrolled),
-                });
-                window.refresh();
+                source.set(scrolled, window, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -260,7 +314,7 @@ fn install_input(
     });
     window.on_mouse_event({
         let state = state.clone();
-        let handle = handle.clone();
+        let source = source.clone();
         move |ev: &MouseDownEvent, phase, window, cx| {
             if ev.button != MouseButton::Left
                 || !phase.bubble()
@@ -275,14 +329,9 @@ fn install_input(
                     cx.notify();
                 });
             } else {
-                let scrolled = -f32::from(handle.offset().y);
+                let scrolled = source.metrics().1;
                 let target = page_target(viewport, max, scrolled, rel, t);
-                let cur = handle.offset();
-                handle.set_offset(Point {
-                    x: cur.x,
-                    y: px(-target),
-                });
-                window.refresh();
+                source.set(target, window, cx);
             }
             cx.stop_propagation();
         }

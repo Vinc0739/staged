@@ -1381,13 +1381,26 @@ impl SettingsView {
         )
         .track_scroll(&self.font_scroll)
         .h(px(font_list_height()));
+        // Das Mausrad gehört der Liste, solange sie scrollen kann; die
+        // Einstellungsseite dahinter bleibt stehen.
+        let guard = self.font_scroll.clone();
         div()
             .id(SharedString::from(format!("font-list-box-{key}")))
             .debug_selector(move || format!("font-list-{key}"))
+            .relative()
             .border_1()
             .border_color(theme.border_strong)
             .bg(theme.bg_overlay)
+            .on_scroll(move |_, _, cx| {
+                if guard.is_scrollable() {
+                    cx.stop_propagation();
+                }
+            })
             .child(list)
+            .child(crate::ui::scrollbar::list_scrollbar(
+                SharedString::from(format!("font-scrollbar-{key}")),
+                &self.font_scroll,
+            ))
             .into_any_element()
     }
 
@@ -1903,7 +1916,8 @@ impl Render for SettingsView {
                     .gap_3()
                     .h(px(52.))
                     .flex_none()
-                    .px_3()
+                    .pl_3()
+                    .pr(px(crate::ui::overlay::CLOSE_RESERVE))
                     .border_b_1()
                     .border_color(theme.border_default)
                     .child("Einstellungen")
@@ -1931,19 +1945,19 @@ impl Render for SettingsView {
                                     .text_color(theme.fg_muted)
                                     .child(n)
                             }))
-                            .child(
+                            .child(crate::ui::scrollbar::scroll_pane(
+                                "settings-scrollbar",
+                                &self.scroll,
                                 div()
                                     .id("settings-list")
                                     .debug_selector(|| "settings-list".into())
-                                    .flex_1()
-                                    .min_h_0()
                                     .flex()
                                     .flex_col()
                                     .overflow_y_scroll()
                                     .track_scroll(&self.scroll)
                                     .children(children)
                                     .child(body),
-                            ),
+                            )),
                     ),
             )
             .child(
