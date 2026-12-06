@@ -123,6 +123,24 @@ pub fn is_valid_keys(keys: &str) -> bool {
     parse_keys(keys).is_some()
 }
 
+/// Der aufgenommene Tastendruck als Text für `keymap.<id>`; `None` für
+/// reine Modifikatortasten und Tasten, die die Keymap nicht kennt.
+pub fn keys_from_press(
+    (ctrl, alt, shift, cmd, func): (bool, bool, bool, bool, bool),
+    key: &str,
+) -> Option<String> {
+    let stroke = parse_stroke(key)?;
+    let stroke = Stroke {
+        ctrl,
+        alt,
+        shift,
+        cmd,
+        func,
+        ..stroke
+    };
+    Some(stroke.canonical())
+}
+
 pub(crate) fn canonical_keys(strokes: &[Stroke]) -> String {
     strokes
         .iter()
@@ -205,4 +223,53 @@ pub fn format_keys(keys: &str, mac: bool) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NONE: (bool, bool, bool, bool, bool) = (false, false, false, false, false);
+
+    #[test]
+    fn a_pressed_key_becomes_canonical_text() {
+        assert_eq!(
+            keys_from_press((true, false, true, false, false), "n").as_deref(),
+            Some("ctrl-shift-n")
+        );
+        assert_eq!(
+            keys_from_press((true, true, false, false, false), "q").as_deref(),
+            Some("ctrl-alt-q"),
+            "AltGr+Q wird als Strg+Alt aufgenommen"
+        );
+        assert_eq!(keys_from_press(NONE, "f5").as_deref(), Some("f5"));
+        assert_eq!(
+            keys_from_press((false, false, false, true, false), "pageup").as_deref(),
+            Some("cmd-pageup")
+        );
+        assert_eq!(
+            keys_from_press((true, false, false, false, false), "-").as_deref(),
+            Some("ctrl--")
+        );
+        for modifier in [
+            "shift", "control", "alt", "platform", "function", "capslock",
+        ] {
+            assert_eq!(keys_from_press(NONE, modifier), None, "{modifier}");
+        }
+    }
+
+    #[test]
+    fn recorded_text_round_trips_through_the_validator() {
+        for press in [("ctrl", "k"), ("alt", "left"), ("cmd", "enter")] {
+            let flags = (
+                press.0 == "ctrl",
+                press.0 == "alt",
+                false,
+                press.0 == "cmd",
+                false,
+            );
+            let keys = keys_from_press(flags, press.1).unwrap();
+            assert!(is_valid_keys(&keys), "{keys}");
+        }
+    }
 }

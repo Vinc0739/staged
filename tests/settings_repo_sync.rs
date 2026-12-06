@@ -1,5 +1,9 @@
 //! Repo-Schicht an/aus und Datei-Watcher ohne GPUI.
-#![allow(dead_code, reason = "das Modul wird hier nur teilweise genutzt")]
+#![allow(
+    dead_code,
+    unused_imports,
+    reason = "das Modul wird hier nur teilweise genutzt"
+)]
 
 #[path = "../src/action_table.rs"]
 mod action_table;
@@ -16,7 +20,7 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use settings::repo_sync::{disable, enable, plan_enable, watch, EnableChoice};
-use settings::{RepoSyncMode, SettingsStore, Source};
+use settings::store::{RepoSyncMode, SettingsStore, Source};
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -214,7 +218,7 @@ fn own_write_does_not_trigger_reload() {
     let w = watch(vec![f.repo.clone(), f.user.clone()], cb);
     sleep(Duration::from_millis(200));
     store.set("appearance.theme", "dark".into()).unwrap();
-    w.acknowledge_own_write(&f.repo);
+    w.acknowledge_content(&f.repo, &fs::read(&f.repo).unwrap());
     sleep(Duration::from_millis(800));
     assert_eq!(n.load(Ordering::SeqCst), 0);
     // Eine echte Änderung danach wird weiterhin gemeldet.

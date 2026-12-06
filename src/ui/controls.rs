@@ -13,6 +13,8 @@ pub enum ButtonKind {
     Primary,
     Secondary,
     Danger,
+    /// Ohne Rahmen und Fläche, für leise Zweitaktionen wie „Zurücksetzen“.
+    Ghost,
 }
 
 /// Fokusring: 2 px `accent`, nur bei Tastaturbedienung sichtbar.
@@ -32,6 +34,11 @@ pub fn button(
         ButtonKind::Primary => (theme.accent, theme.on_accent, theme.accent),
         ButtonKind::Secondary => (theme.bg_overlay, theme.fg_default, theme.border_strong),
         ButtonKind::Danger => (theme.bg_overlay, theme.danger, theme.danger),
+        ButtonKind::Ghost => (
+            gpui::transparent_black(),
+            theme.fg_muted,
+            gpui::transparent_black(),
+        ),
     };
     let hover = theme.bg_hover;
     ring(
@@ -107,10 +114,19 @@ pub fn switch(id: impl Into<ElementId>, on: bool, cx: &App) -> Stateful<Div> {
     )
 }
 
+/// Rückruf einer Auswahl: Index des gewählten Segments.
+pub type OnSelect = std::rc::Rc<dyn Fn(usize, &mut gpui::Window, &mut App)>;
+
 /// Segmentierte Auswahl; `selected` ist der Index des aktiven Segments. Jedes
-/// Segment ist ein eigenes Stateful-Element, das der Aufrufer mit `on_click`
-/// versehen kann (Ids `<id>-<index>`).
-pub fn segmented(id: impl Into<SharedString>, labels: &[&str], selected: usize, cx: &App) -> Div {
+/// Segment ist ein eigenes Stateful-Element (Ids `<id>-<index>`); ein Klick auf
+/// ein Segment ruft `on_select` mit dessen Index.
+pub fn segmented(
+    id: impl Into<SharedString>,
+    labels: &[&str],
+    selected: usize,
+    on_select: Option<OnSelect>,
+    cx: &App,
+) -> Div {
     let theme = cx.theme();
     let id: SharedString = id.into();
     let last = labels.len().saturating_sub(1);
@@ -122,9 +138,12 @@ pub fn segmented(id: impl Into<SharedString>, labels: &[&str], selected: usize, 
         .overflow_hidden()
         .children(labels.iter().enumerate().map(|(ix, label)| {
             let active = ix == selected;
-            ring(
+            let seg_id = SharedString::from(format!("{id}-{ix}"));
+            let sel = seg_id.clone();
+            let seg = ring(
                 div()
-                    .id(SharedString::from(format!("{id}-{ix}")))
+                    .id(seg_id)
+                    .debug_selector(move || sel.to_string())
                     .tab_stop(true)
                     .flex()
                     .items_center()
@@ -138,7 +157,14 @@ pub fn segmented(id: impl Into<SharedString>, labels: &[&str], selected: usize, 
                     })
                     .child(SharedString::from(label.to_string())),
                 theme,
-            )
+            );
+            match &on_select {
+                Some(f) => {
+                    let f = f.clone();
+                    seg.on_click(move |_, window, cx| f(ix, window, cx))
+                }
+                None => seg,
+            }
         }))
 }
 
@@ -180,7 +206,11 @@ mod tests {
                         .debug_selector(|| "f".into()),
                 )
                 .child(switch("s", true, cx).debug_selector(|| "s".into()))
-                .child(segmented("seg", &["Hell", "Dunkel"], 1, cx))
+                .child(segmented("seg", &["Hell", "Dunkel"], 1, None, cx))
+                .child(
+                    button("g", "Zurücksetzen", ButtonKind::Ghost, cx)
+                        .debug_selector(|| "g".into()),
+                )
                 .child(tag("Neu", cx))
         }
     }
@@ -243,7 +273,7 @@ mod tests {
         });
         let mut vcx = VisualTestContext::from_window(window.into(), cx);
         vcx.run_until_parked();
-        for id in ["b", "f"] {
+        for id in ["b", "f", "g"] {
             let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id}"));
             assert_eq!(b.size.height, px(CONTROL_H), "{id}");
         }

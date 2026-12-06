@@ -32,13 +32,14 @@ use crate::ui::context_menu::{ContextMenuEnv, KeyOverrides};
 use crate::ui::menu::{MenuAnchor, MenuOptions};
 use crate::ui::overlay::OverlayStack;
 use crate::ui::palette::{
-    registry_items, take_prefill_for, Palette, PaletteEvent, PaletteItem, PaletteKind,
+    registry_items, take_prefill, take_prefill_for, Palette, PaletteEvent, PaletteItem, PaletteKind,
 };
 use crate::ui::picker::{ListPicker, PickItem};
 use crate::views::goto::{GotoEvent, GotoLine as GotoLineView};
 use crate::views::hotkeys::{HotkeyEvent, HotkeySheet};
 use crate::views::outline::{OutlineEvent, OutlineView};
 use crate::views::search::{SearchEvent, SearchView};
+use crate::views::settings::{SettingsEvent, SettingsView};
 use crate::views::sidebar::{breadcrumb, SidebarEvent, SidebarOptions, SidebarView};
 use crate::views::statusbar::{
     char_count, take_reported, word_count, Notice, NoticeAction, NoticeActionKind, NoticeQueue,
@@ -50,7 +51,7 @@ use crate::views::trash::{TrashEvent, TrashView};
 use gpui::{
     div, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity, FocusHandle,
     Focusable, FontWeight, Global, KeyDownEvent, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Stateful, Subscription, Task, Window,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Stateful, Subscription, Task, WeakEntity, Window,
     WindowBounds, WindowOptions,
 };
 use std::collections::HashMap;
@@ -199,6 +200,7 @@ pub fn settings_notice(notice: &SettingsNotice, user_file: &Path) -> Notice {
 }
 
 /// Alles, was die App aus den Einstellungen liest, auf einmal.
+#[derive(Debug, PartialEq)]
 struct Snapshot {
     menu: MenuOptions,
     editor: EditorOptions,
@@ -208,6 +210,16 @@ struct Snapshot {
     sidebar_width: f32,
     files_root: String,
     reduce_motion: String,
+    accent: String,
+    fonts: crate::theme::FontFamilies,
+    font_size: f32,
+    ui_zoom: i64,
+    editor_zoom: i64,
+    show_outline: bool,
+    /// Fenstergröße und -zustand beim nächsten Start.
+    window: (i64, i64, bool),
+    trash_days: i64,
+    settings_in_repo: bool,
 }
 
 impl Snapshot {
@@ -221,8 +233,39 @@ impl Snapshot {
             sidebar_width: store.get_i64("appearance.sidebar_width") as f32,
             reduce_motion: store.get_str("appearance.reduce_motion").to_string(),
             files_root: store.get_str("files.root").to_string(),
+            accent: store.get_str("appearance.accent").to_string(),
+            fonts: crate::theme::FontFamilies::from_store(store),
+            font_size: store.get_i64("appearance.font_size") as f32,
+            ui_zoom: store.get_i64("appearance.ui_zoom"),
+            editor_zoom: store.get_i64("appearance.editor_zoom"),
+            show_outline: store.get_bool("appearance.show_outline"),
+            window: (
+                store.get_i64("window.width"),
+                store.get_i64("window.height"),
+                store.get_bool("window.maximized"),
+            ),
+            trash_days: store.get_i64("files.trash_retention_days"),
+            settings_in_repo: store.get_bool("git.settings_in_repo"),
         }
     }
+}
+
+/// Löst die gewählten Schriften gegen die installierten auf und setzt `Fonts`
+/// (Zoom folgt danach mit `apply_zoom`). Fehlt eine Schrift, greift der
+/// Stapel und die Einstellungen zeigen die Warnung.
+fn install_fonts(snap: &Snapshot, cx: &mut App) {
+    let names = cx.text_system().all_font_names();
+    let fonts = Fonts::new(&snap.fonts, snap.font_size, &|n| {
+        names.iter().any(|x| x == n)
+    });
+    cx.set_global(fonts);
+}
+
+fn system_dark(cx: &App) -> bool {
+    matches!(
+        cx.window_appearance(),
+        gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+    )
 }
 
 fn snapshot(cx: &App) -> Option<Snapshot> {
@@ -473,8 +516,8 @@ pub struct Workspace {
     /// Die Meldung „Tabs nicht gemerkt“ kam schon.
     session_warned: bool,
     files_root_setting: String,
-    /// Letzte Anfrage an den Einstellungsdialog (Task 12 öffnet ihn dort).
-    settings_request: Option<Option<String>>,
+    /// Der offene Einstellungsdialog, falls einer da ist.
+    settings_view: Option<WeakEntity<SettingsView>>,
     hotkeys: Option<Entity<HotkeySheet>>,
     palette: Option<Entity<Palette>>,
     search: Option<Entity<SearchView>>,
@@ -597,6 +640,9 @@ impl Workspace {
             overrides: overrides_fn(overrides.clone()),
         });
         let conflicts = install_keymap(&overrides, cx);
+        if let Some(snap) = &snap {
+            install_fonts(snap, cx);
+        }
         let mut ws = Self {
             sidebar_visible: true,
             sidebar_width: width,
@@ -626,7 +672,7 @@ impl Workspace {
             last_save_error: None,
             session_warned: false,
             files_root_setting: files_root,
-            settings_request: None,
+            settings_view: None,
             hotkeys: None,
             palette: None,
             search: None,
@@ -1147,40 +1193,84 @@ impl Workspace {
             }
             NoticeActionKind::ShowTrash => self.open_trash(false, window, cx),
             NoticeActionKind::RetryRoot(root) => self.open_root(root, window, cx),
-            NoticeActionKind::RevealPath(path) => cx.reveal_path(path),
-            NoticeActionKind::OpenSetting(key) => self.open_settings_at(key.clone(), cx),
+            NoticeActionKind::RevealPath(path) => {
+                if crate::reveal::reveal(path).is_err() {
+                    cx.reveal_path(path);
+                }
+            }
+            NoticeActionKind::OpenSetting(key) => self.open_settings_at(key.clone(), window, cx),
         }
     }
 
     // ------------------------------------------------------------ Einstellungen
 
-    /// Öffnet die Einstellungen an der Zeile `key`. Der Einstellungsdialog
-    /// (Task 12) übernimmt die Anfrage aus `settings_request`; bis dahin zeigt
-    /// eine Meldung, wo die Einstellung steht.
-    pub fn open_settings_at(&mut self, key: Option<String>, cx: &mut Context<Self>) {
-        self.settings_request = Some(key.clone());
-        let file = cx
-            .try_global::<AppSettings>()
-            .map(|s| s.0.user_path().to_path_buf());
-        let label = key
-            .as_deref()
-            .and_then(crate::settings::schema::find)
-            .map(|d| d.label);
-        let text = match label {
-            Some(label) => format!(
-                "Der Einstellungsdialog ist noch nicht verfügbar. „{label}“ steht in der Einstellungsdatei."
-            ),
-            None => "Der Einstellungsdialog ist noch nicht verfügbar. Die Einstellungen stehen in der Einstellungsdatei.".to_string(),
-        };
-        let actions = file
-            .map(|f| {
-                vec![NoticeAction::new(
-                    "Datei zeigen",
-                    NoticeActionKind::RevealPath(f),
-                )]
-            })
-            .unwrap_or_default();
-        self.say(Notice::info(text, actions), cx);
+    /// Öffnet die Einstellungen, bei `key` direkt an dieser Zeile (sie wird
+    /// kurz hervorgehoben). Ist der Dialog schon offen, springt er dorthin.
+    pub fn open_settings_at(
+        &mut self,
+        key: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cx.try_global::<AppSettings>().is_none() {
+            self.say(
+                Notice::new("Die Einstellungen sind gerade nicht verfügbar.", vec![]),
+                cx,
+            );
+            return;
+        }
+        let open = self
+            .settings_view
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .filter(|v| self.overlay.read(cx).contains(v.entity_id()));
+        if let Some(view) = open {
+            view.update(cx, |v, cx| match key.as_deref() {
+                Some(k) => v.go_to(k, window, cx),
+                None => {
+                    let focus = v.search_focus(cx);
+                    window.focus(&focus, cx);
+                }
+            });
+            return;
+        }
+        let restore = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        let view = SettingsView::open(&self.overlay, key.as_deref(), restore, window, cx);
+        cx.subscribe_in(&view, window, |this, _, ev: &SettingsEvent, window, cx| {
+            this.on_settings_event(ev, window, cx)
+        })
+        .detach();
+        self.settings_view = Some(view.downgrade());
+    }
+
+    /// Der Dialog hat geschrieben oder will neu laden: Watcher beruhigen,
+    /// Hinweise zeigen, Werte anwenden.
+    fn on_settings_event(
+        &mut self,
+        ev: &SettingsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            SettingsEvent::Changed { written, notices } => {
+                // Eigene Schreibvorgänge lösen kein Neuladen aus.
+                if let Some(watcher) = &self.settings_watcher {
+                    for (path, bytes) in written {
+                        watcher.acknowledge_content(path, bytes);
+                    }
+                }
+                if let Some(file) = cx
+                    .try_global::<AppSettings>()
+                    .map(|s| s.0.user_path().to_path_buf())
+                {
+                    for n in notices {
+                        self.say(settings_notice(n, &file), cx);
+                    }
+                }
+                self.apply_settings(window, cx);
+            }
+            SettingsEvent::Reload => self.reload_settings(window, cx),
+        }
     }
 
     /// Schreibt eine Einstellung; ein Fehler wird zur Meldung.
@@ -1243,21 +1333,23 @@ impl Workspace {
         let overlay = self.overlay.clone();
         cx.set_global(ContextMenuEnv {
             overlay,
-            options: snap.menu,
+            options: snap.menu.clone(),
             mac: cfg!(target_os = "macos"),
             overrides: overrides_fn(snap.overrides.clone()),
         });
         let conflicts = install_keymap(&snap.overrides, cx);
         self.say_conflicts(conflicts, cx);
-        let dark = matches!(
-            cx.window_appearance(),
-            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-        );
-        set_theme(Theme::from_mode(snap.theme, dark), cx);
+        let dark = system_dark(cx);
+        set_theme(Theme::from_settings(snap.theme, dark, &snap.accent), cx);
+        install_fonts(&snap, cx);
         crate::ui::motion::Motion::install_from_setting(&snap.reduce_motion, cx);
-        self.ui_zoom = zoom_setting(cx, "appearance.ui_zoom");
-        self.editor_zoom = zoom_setting(cx, "appearance.editor_zoom");
+        self.ui_zoom = snap.ui_zoom;
+        self.editor_zoom = snap.editor_zoom;
         self.apply_zoom(cx);
+        if snap.show_outline != self.outline_visible {
+            self.outline_visible = snap.show_outline;
+            self.refresh_outline(cx);
+        }
         self.editor_options = snap.editor.clone();
         if let Some(editor) = &self.editor {
             editor.update(cx, |e, cx| e.set_options(snap.editor.clone(), cx));
@@ -1557,7 +1649,9 @@ impl Workspace {
             &palette,
             window,
             |this, _, ev: &PaletteEvent, window, cx| match ev {
-                PaletteEvent::OpenSetting(key) => this.open_settings_at(Some(key.clone()), cx),
+                PaletteEvent::OpenSetting(key) => {
+                    this.open_settings_at(Some(key.clone()), window, cx)
+                }
                 PaletteEvent::OpenNote(path) => {
                     this.open_path_as(Path::new(path), None, OpenMode::Permanent, cx);
                 }
@@ -1593,8 +1687,10 @@ impl Workspace {
         cx.subscribe_in(
             &sheet,
             window,
-            |this, _, ev: &HotkeyEvent, _, cx| match ev {
-                HotkeyEvent::OpenSetting(key) => this.open_settings_at(Some(key.clone()), cx),
+            |this, _, ev: &HotkeyEvent, window, cx| match ev {
+                HotkeyEvent::OpenSetting(key) => {
+                    this.open_settings_at(Some(key.clone()), window, cx)
+                }
             },
         )
         .detach();
@@ -2834,8 +2930,8 @@ impl Workspace {
     }
 
     #[cfg(test)]
-    pub fn settings_request(&self) -> Option<&Option<String>> {
-        self.settings_request.as_ref()
+    pub fn settings_dialog(&self) -> Option<Entity<SettingsView>> {
+        self.settings_view.as_ref().and_then(WeakEntity::upgrade)
     }
 
     #[cfg(test)]
@@ -2905,7 +3001,11 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &ShowLicenses, window, cx| this.open_licenses(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings_at(None, cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                // Aus einem Kontextmenü gilt dessen Vorbelegung nicht für Einstellungen.
+                take_prefill(cx);
+                this.open_settings_at(None, window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
             )
@@ -3162,13 +3262,16 @@ pub fn open_main_window(cx: &mut App) {
             cx,
         ),
     }
-    let system_dark = matches!(
-        cx.window_appearance(),
-        gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-    );
+    let dark = system_dark(cx);
     init_fonts(cx);
     let mode = store.as_ref().map_or(ThemeMode::System, theme_mode);
-    set_theme(Theme::from_mode(mode, system_dark), cx);
+    let accent = store
+        .as_ref()
+        .map_or("blue", |s| s.get_str("appearance.accent"));
+    set_theme(Theme::from_settings(mode, dark, accent), cx);
+    if let Some(store) = &store {
+        install_fonts(&Snapshot::of(store), cx);
+    }
     let bounds = window_bounds_for(store.as_ref(), cx);
     crate::ui::motion::Motion::install_from_setting(
         store
@@ -3545,12 +3648,21 @@ mod tests {
         // Eingabe an einer Zeile springt zur Einstellung `keymap.<id>`.
         cx.simulate_input(w.into(), "palette");
         cx.simulate_keystrokes(w.into(), "enter");
-        assert_eq!(overlay.read_with(cx, |o, _| o.len()), 0);
+        cx.run_until_parked();
         assert_eq!(
-            w.read_with(cx, |s, _| s.settings_request().cloned())
-                .unwrap(),
-            Some(Some("keymap.OpenPalette".to_string()))
+            overlay.read_with(cx, |o, _| o.len()),
+            1,
+            "Einstellungen offen"
         );
+        let dialog = w
+            .read_with(cx, |s, _| s.settings_dialog().unwrap())
+            .unwrap();
+        assert_eq!(
+            dialog.read_with(cx, |d, _| (d.category(), d.highlighted())),
+            ("Tastatur", Some("keymap.OpenPalette"))
+        );
+        cx.simulate_keystrokes(w.into(), "escape");
+        assert_eq!(overlay.read_with(cx, |o, _| o.len()), 0);
         cx.simulate_keystrokes(w.into(), "ctrl-shift-p");
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1, "neues Kürzel");
     }
@@ -3706,12 +3818,10 @@ mod tests {
                     assert_eq!(overlays(cx), 0, "{id}");
                 }
                 "OpenSettings" => {
-                    w.update(cx, |s, _, _| s.settings_request = None).unwrap();
                     press(cx, id);
-                    assert_eq!(
-                        w.read_with(cx, |s, _| s.settings_request().cloned()).unwrap(),
-                        Some(None)
-                    );
+                    assert_eq!(overlays(cx), 1, "{id}");
+                    cx.simulate_keystrokes(w.into(), "escape");
+                    assert_eq!(overlays(cx), 0, "{id}");
                 }
                 "FocusMenuBar" => {
                     let active = |cx: &mut TestAppContext| {
@@ -3955,6 +4065,163 @@ mod tests {
                 .map(Path::to_path_buf)
         });
         assert_eq!(repo, Some(b.path().join(".staged").join("settings.toml")));
+    }
+
+    /// Ein anderer, gültiger Wert für `def`.
+    fn other_value(def: &crate::settings::schema::SettingDef) -> Value {
+        use crate::settings::schema::Kind;
+        match (def.kind, &def.default) {
+            (Kind::Bool, Value::Boolean(b)) => Value::Boolean(!b),
+            (Kind::Choice(options), Value::String(cur)) => Value::String(
+                options
+                    .iter()
+                    .find(|(v, _)| v != cur)
+                    .unwrap()
+                    .0
+                    .to_string(),
+            ),
+            (Kind::Int { min, max }, Value::Integer(i)) => Value::Integer(if i + 10 <= max {
+                i + 10
+            } else {
+                (i - 10).max(min)
+            }),
+            (Kind::Float { max, .. }, Value::Float(f)) => {
+                Value::Float(if f + 0.2 <= max { f + 0.2 } else { f - 0.2 })
+            }
+            (Kind::Font, _) => Value::String("Fira Code".into()),
+            (Kind::Keybinding(_), _) => Value::String("ctrl-alt-shift-9".into()),
+            _ => Value::String("x".into()),
+        }
+    }
+
+    #[test]
+    fn every_non_deferred_setting_changes_what_the_app_reads() {
+        for def in crate::settings::REGISTRY.iter() {
+            let d = tempfile::tempdir().unwrap();
+            let (mut store, _) = SettingsStore::load(
+                d.path().join("settings.toml"),
+                Some(d.path().join("notes/.staged/settings.toml")),
+            );
+            let before = Snapshot::of(&store);
+            store.set(def.key, other_value(def)).unwrap();
+            let after = Snapshot::of(&store);
+            match crate::settings::browse::deferred(def.key) {
+                Some(_) => assert_eq!(
+                    before, after,
+                    "{} gilt als „noch ohne Wirkung“, die App liest sie aber schon: Markierung entfernen",
+                    def.key
+                ),
+                None => assert_ne!(before, after, "{} wirkt nirgends", def.key),
+            }
+        }
+    }
+
+    fn overlay_len(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> usize {
+        let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
+        overlay.read_with(cx, |o, _| o.len())
+    }
+
+    #[gpui::test]
+    fn ctrl_comma_opens_settings_toggles_and_lets_ctrl_k_open_the_palette_above(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let d = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        cx.simulate_keystrokes(w.into(), "ctrl-,");
+        assert_eq!(overlay_len(cx, w), 1, "Strg Komma öffnet den Dialog");
+        // Noch einmal: springt nicht in einen zweiten Dialog, sondern schließt.
+        cx.simulate_keystrokes(w.into(), "ctrl-,");
+        cx.run_until_parked();
+        assert_eq!(overlay_len(cx, w), 0);
+        cx.simulate_keystrokes(w.into(), "ctrl-,");
+        cx.simulate_keystrokes(w.into(), "ctrl-k");
+        assert_eq!(overlay_len(cx, w), 2, "die Palette liegt über dem Dialog");
+        cx.simulate_keystrokes(w.into(), "escape");
+        assert_eq!(overlay_len(cx, w), 1, "Esc schließt nur die Palette");
+        cx.simulate_keystrokes(w.into(), "escape");
+        assert_eq!(overlay_len(cx, w), 0);
+    }
+
+    #[gpui::test]
+    fn palette_setting_hit_opens_the_dialog_at_that_row_and_changes_apply_live(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let d = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        settings_store(cfg.path(), "[appearance]\ntheme = \"dark\"\n");
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        let blue = cx.update(|cx| cx.theme().accent);
+        cx.simulate_keystrokes(w.into(), "ctrl-k");
+        cx.simulate_input(w.into(), "Akzentfarbe");
+        cx.simulate_keystrokes(w.into(), "enter");
+        cx.run_until_parked();
+        let dialog = w
+            .read_with(cx, |s, _| s.settings_dialog().unwrap())
+            .unwrap();
+        assert_eq!(
+            dialog.read_with(cx, |d, _| (d.category(), d.highlighted())),
+            ("Darstellung", Some("appearance.accent"))
+        );
+        // Eine Änderung im Dialog wirkt im selben Augenblick auf die App.
+        dialog.update(cx, |d, cx| {
+            d.set_value("appearance.accent", Value::String("green".into()), cx)
+        });
+        cx.run_until_parked();
+        assert_ne!(cx.update(|cx| cx.theme().accent), blue);
+        // Der Watcher-Schutz: der eigene Schreibvorgang wurde gemeldet.
+        let left = cx.update(|cx| cx.update_global::<AppSettings, _>(|s, _| s.0.take_written()));
+        assert!(left.is_empty(), "der Dialog hat alles weitergegeben");
+        // Auch das Kontextmenü „Einstellungen dazu…“ führt zum Dialog.
+        cx.simulate_keystrokes(w.into(), "escape");
+        w.update(cx, |s, window, cx| s.open_settings_at(None, window, cx))
+            .unwrap();
+        assert_eq!(overlay_len(cx, w), 1);
+    }
+
+    #[gpui::test]
+    fn outline_setting_applies_live(cx: &mut TestAppContext) {
+        init(cx);
+        let d = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        assert!(!w.read_with(cx, |s, _| s.outline_visible).unwrap());
+        settings_store(cfg.path(), "[appearance]\nshow_outline = true\n");
+        w.update(cx, |s, window, cx| s.reload_settings(window, cx))
+            .unwrap();
+        assert!(w.read_with(cx, |s, _| s.outline_visible).unwrap());
+    }
+
+    #[gpui::test]
+    fn font_size_families_and_accent_settings_apply_live(cx: &mut TestAppContext) {
+        init(cx);
+        let d = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        settings_store(cfg.path(), "[appearance]\ntheme = \"dark\"\n");
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        let blue = cx.update(|cx| cx.theme().accent);
+        let body = cx.update(|cx| cx.global::<Fonts>().scale.body);
+        assert_eq!(body, px(15.));
+        settings_store(
+            cfg.path(),
+            "[appearance]\ntheme = \"dark\"\naccent = \"green\"\nfont_size = 18\n\
+             font_editor = \"monospace\"\nfont_ui = \"Gibt Es Nicht\"\n",
+        );
+        w.update(cx, |s, window, cx| s.reload_settings(window, cx))
+            .unwrap();
+        cx.update(|cx| {
+            assert_ne!(cx.theme().accent, blue, "Akzent wirkt sofort");
+            let f = cx.global::<Fonts>();
+            assert_eq!(f.scale.body, px(18.), "Schriftgröße wirkt sofort");
+            assert_eq!(f.families.editor.as_ref(), "monospace");
+            assert_ne!(f.families.ui.as_ref(), "Gibt Es Nicht", "Stapel greift");
+        });
     }
 
     #[gpui::test]

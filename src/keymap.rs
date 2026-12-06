@@ -3,8 +3,6 @@
 //! Die Auflösung (`resolve_keymap`, `format_keys`) ist reine
 //! Zeichenkettenlogik; GPUI wird erst in `build_keymap` berührt.
 
-use std::time::Duration;
-
 use gpui::{App, KeyBinding};
 
 use crate::action_table::{ActionInfo, ACTIONS};
@@ -155,10 +153,41 @@ pub fn build_keymap(overrides: &Overrides, cx: &App) -> (Vec<KeyBinding>, Vec<Co
     (bindings, conflicts)
 }
 
-/// Wartezeit zwischen den Teilen einer Tastenfolge (`keys.chord_timeout_ms`),
-/// auf den erlaubten Bereich begrenzt.
-pub fn chord_timeout(ms: Option<i64>) -> Duration {
-    Duration::from_millis(ms.unwrap_or(1000).clamp(300, 3000) as u64)
+/// Die wirksamen Tasten einer Aktion (Standard oder Override, normalisiert);
+/// `None`, wenn sie ohne Kürzel ist.
+pub fn effective_keys(overrides: &Overrides, action: &str) -> Option<String> {
+    resolve_keymap(overrides)
+        .0
+        .into_iter()
+        .find(|b| b.action.id == action)
+        .map(|b| b.keys)
+}
+
+/// Welche andere Aktion `keys` für `action` schon belegt (gleicher oder
+/// überlappender Kontext, Tastenfolgen mit gemeinsamem Anfang). `None`, wenn
+/// die Tasten frei sind oder nicht verstanden werden.
+pub fn conflict_with(
+    overrides: &Overrides,
+    action: &str,
+    keys: &str,
+) -> Option<&'static ActionInfo> {
+    if keys.trim().is_empty() || !crate::keyspec::is_valid_keys(keys) {
+        return None;
+    }
+    let proposed = |id: &str| {
+        if id == action {
+            Some(keys.to_string())
+        } else {
+            overrides(id)
+        }
+    };
+    let (_, conflicts) = resolve_keymap(&proposed);
+    let other = conflicts
+        .iter()
+        .filter(|c| c.actions.contains(&action))
+        .flat_map(|c| c.actions.iter())
+        .find(|a| **a != action)?;
+    crate::action_table::find(other)
 }
 
 #[cfg(test)]
@@ -287,6 +316,38 @@ mod tests {
     }
 
     #[test]
+    fn conflict_with_names_the_other_action_and_ignores_free_or_invalid_keys() {
+        let other = conflict_with(&none, "NewNote", "ctrl-k").map(|a| a.id);
+        assert_eq!(other, Some("OpenPalette"));
+        assert!(conflict_with(&none, "NewNote", "ctrl-alt-shift-9").is_none());
+        assert!(conflict_with(&none, "NewNote", "ctrl-").is_none());
+        assert!(conflict_with(&none, "NewNote", "").is_none());
+        assert!(
+            conflict_with(&none, "NewNote", "ctrl-n").is_none(),
+            "die eigene Belegung ist kein Konflikt"
+        );
+        // Überschriebene Kürzel zählen mit.
+        let moved = |id: &str| (id == "OpenPalette").then(|| "ctrl-shift-p".to_string());
+        assert!(conflict_with(&moved, "NewNote", "ctrl-k").is_none());
+        assert_eq!(
+            conflict_with(&moved, "NewNote", "ctrl-shift-p").map(|a| a.id),
+            Some("OpenPalette")
+        );
+    }
+
+    #[test]
+    fn effective_keys_follow_default_override_and_unbinding() {
+        assert_eq!(effective_keys(&none, "NewNote").as_deref(), Some("ctrl-n"));
+        let o = |id: &str| (id == "NewNote").then(|| "shift-ctrl-j".to_string());
+        assert_eq!(
+            effective_keys(&o, "NewNote").as_deref(),
+            Some("ctrl-shift-j")
+        );
+        let off = |id: &str| (id == "NewNote").then(String::new);
+        assert_eq!(effective_keys(&off, "NewNote"), None);
+    }
+
+    #[test]
     fn every_default_key_is_valid() {
         for a in ACTIONS {
             for k in a.default_keys {
@@ -331,13 +392,5 @@ mod tests {
         assert_eq!(format_keys("ctrl-shift-s", true), "⌘⇧S");
         assert_eq!(format_keys("alt-left", true), "⌥←");
         assert_eq!(format_keys("g s", true), "G S");
-    }
-
-    #[test]
-    fn chord_timeout_clamps_to_setting_range() {
-        assert_eq!(chord_timeout(Some(1000)), Duration::from_millis(1000));
-        assert_eq!(chord_timeout(Some(10)), Duration::from_millis(300));
-        assert_eq!(chord_timeout(Some(99999)), Duration::from_millis(3000));
-        assert_eq!(chord_timeout(None), Duration::from_millis(1000));
     }
 }

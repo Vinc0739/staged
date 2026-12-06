@@ -129,11 +129,6 @@ impl ListPicker {
         view
     }
 
-    #[cfg(test)]
-    pub fn selected(&self) -> usize {
-        self.selected
-    }
-
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.selected = ix;
         self.scroll.scroll_to_item(ix);

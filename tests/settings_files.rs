@@ -1,5 +1,9 @@
 //! Dateibasierte Szenarien für den Einstellungs-Speicher ohne GPUI.
-#![allow(dead_code, reason = "das Modul wird hier nur teilweise genutzt")]
+#![allow(
+    dead_code,
+    unused_imports,
+    reason = "das Modul wird hier nur teilweise genutzt"
+)]
 
 #[path = "../src/action_table.rs"]
 mod action_table;
@@ -10,7 +14,7 @@ mod settings;
 
 use std::fs;
 
-use settings::{RepoSyncMode, SettingsNotice, SettingsStore, Source};
+use settings::store::{RepoSyncMode, SettingsNotice, SettingsStore, Source};
 
 #[test]
 fn repo_file_with_broken_toml_unknown_and_out_of_range_values_never_blocks_startup() {

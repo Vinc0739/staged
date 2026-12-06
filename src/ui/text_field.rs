@@ -302,11 +302,6 @@ impl TextField {
         cx.notify();
     }
 
-    #[cfg(test)]
-    pub fn edit(&self) -> &LineEdit {
-        &self.edit
-    }
-
     fn changed(&mut self, cx: &mut Context<Self>) {
         cx.emit(TextFieldEvent::Changed);
         cx.notify();

@@ -1,17 +1,11 @@
-//! Einstellungen: Schema (`schema`) und Schichten-Speicher (`store`).
+//! Einstellungen: Schema (`schema`), Schichten-Speicher (`store`), Suche und
+//! Blättern für den Dialog (`browse`) und die Repo-Schicht (`repo_sync`).
 //! Reine Logik, keine GPUI-Abhängigkeit.
 
+pub mod browse;
 pub mod repo_sync;
 pub mod schema;
 pub mod store;
 
-#[allow(
-    unused_imports,
-    reason = "öffentliche Schnittstelle; die App bindet sie erst mit der Einstellungs-UI an"
-)]
-pub use schema::{validate, Kind, Scope, SettingDef, REGISTRY};
-#[allow(
-    unused_imports,
-    reason = "öffentliche Schnittstelle; die App bindet sie erst mit der Einstellungs-UI an"
-)]
-pub use store::{RepoSyncMode, SetError, SettingsNotice, SettingsStore, Source};
+pub use schema::REGISTRY;
+pub use store::{SettingsNotice, SettingsStore, Source};

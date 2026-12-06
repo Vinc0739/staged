@@ -5,6 +5,7 @@ pub mod icon_picker;
 pub mod licenses;
 pub mod outline;
 pub mod search;
+pub mod settings;
 pub mod sidebar;
 pub mod slash_menu;
 pub mod statusbar;

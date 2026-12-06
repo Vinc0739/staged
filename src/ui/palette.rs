@@ -275,14 +275,12 @@ impl Palette {
         view
     }
 
+    #[cfg(test)]
     pub fn query(&self) -> &str {
         &self.query
     }
 
-    pub fn results(&self) -> &[(usize, Vec<usize>)] {
-        &self.results
-    }
-
+    #[cfg(test)]
     pub fn selected_id(&self) -> Option<&str> {
         let (ix, _) = self.results.get(self.selected)?;
         Some(self.items[*ix].id.as_str())

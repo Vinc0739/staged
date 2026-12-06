@@ -32,6 +32,10 @@ pub enum MenuItem {
         items: Vec<MenuItem>,
     },
     Separator,
+    #[allow(
+        dead_code,
+        reason = "das Menümodell kennt Überschriften; noch legt kein Menü eine an (nur Tests)"
+    )]
     Heading(SharedString),
 }
 
@@ -248,10 +252,6 @@ impl MenuModel {
     /// Ob die Tastatur zuletzt benutzt wurde (zeigt den Fokusring).
     pub fn keyboard_active(&self) -> bool {
         self.device == Device::Keyboard
-    }
-
-    pub fn items(&self) -> &[MenuItem] {
-        &self.items
     }
 
     /// Einträge der Ebene unter `parent` (leer: Wurzel).
@@ -710,10 +710,12 @@ impl MenuView {
         view
     }
 
+    #[cfg(test)]
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
     }
 
+    #[cfg(test)]
     pub fn model(&self) -> &MenuModel {
         &self.model
     }

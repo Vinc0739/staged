@@ -72,10 +72,6 @@ impl Default for SidebarOptions {
 }
 
 impl SidebarOptions {
-    #[allow(
-        dead_code,
-        reason = "die App liest die Einstellungen erst mit der Einstellungs-UI"
-    )]
     pub fn from_settings(store: &SettingsStore) -> Self {
         SidebarOptions {
             show_counts: store.get_bool("tree.show_counts"),
@@ -579,10 +575,6 @@ impl SidebarView {
         cx.notify();
     }
 
-    #[allow(
-        dead_code,
-        reason = "die Einstellungs-UI schaltet Optionen erst später live um"
-    )]
     /// Liest den Baum neu ein (nach Änderungen am Papierkorb).
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if let Err(e) = self.tree.refresh() {

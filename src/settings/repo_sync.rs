@@ -158,22 +158,9 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// Merkt sich den aktuellen Inhalt von `path` als bekannt. Nach einem
-    /// eigenen Schreibvorgang aufrufen, damit er keinen Neuladen-Aufruf
-    /// auslöst.
-    pub fn acknowledge_own_write(&self, path: &Path) {
-        let hash = hash_file(path);
-        if let Ok(mut known) = self.known.lock() {
-            if let Some(slot) = known.get_mut(path) {
-                *slot = hash;
-            }
-        }
-    }
-}
-
-impl Watcher {
-    /// Wie `acknowledge_own_write`, aber mit den geschriebenen Bytes statt dem
-    /// Stand der Platte, damit ein Schreibvorgang von außen dazwischen nicht
+    /// Merkt sich die geschriebenen Bytes von `path` als bekannt, damit der
+    /// eigene Schreibvorgang kein Neuladen auslöst. Es zählen die Bytes und nicht
+    /// der Stand der Platte, damit ein Schreibvorgang von außen dazwischen nicht
     /// als eigener durchgeht.
     pub fn acknowledge_content(&self, path: &Path, bytes: &[u8]) {
         if let Ok(mut known) = self.known.lock() {

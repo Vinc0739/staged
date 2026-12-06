@@ -100,10 +100,6 @@ impl Default for EditorOptions {
 }
 
 impl EditorOptions {
-    #[allow(
-        dead_code,
-        reason = "die App liest die Einstellungen erst mit der Einstellungs-UI"
-    )]
     pub fn from_settings(store: &SettingsStore) -> Self {
         EditorOptions {
             autosave: Duration::from_millis(store.get_i64("editor.autosave_ms").max(0) as u64),
@@ -1288,10 +1284,6 @@ impl EditorView {
         &self.note
     }
 
-    #[allow(
-        dead_code,
-        reason = "die App gibt geänderte Einstellungen mit der Einstellungs-UI weiter"
-    )]
     pub fn set_options(&mut self, options: EditorOptions, cx: &mut Context<Self>) {
         let autosave = options.autosave;
         self.options = options;

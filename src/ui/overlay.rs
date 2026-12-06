@@ -16,6 +16,10 @@ use std::{cell::RefCell, rc::Rc};
 
 /// Bevorzugte Seite des Ankers, auf der das Overlay erscheint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "`place` kennt alle vier Seiten; die Menüs nutzen bisher unten und rechts (getestet)"
+)]
 pub enum Side {
     Below,
     Above,
@@ -204,6 +208,7 @@ impl OverlayStack {
         self.root_focus = Some(root_focus);
     }
 
+    #[cfg(test)]
     /// Öffnet ein Overlay an seiner natürlichen Layout-Position. Der Fokus
     /// geht auf den Overlay-Rahmen; Inhalt, der selbst Fokus will, setzt ihn
     /// danach.
@@ -324,13 +329,20 @@ impl OverlayStack {
         .detach();
     }
 
+    #[cfg(test)]
     /// Anzahl der Overlays, die gerade ausblenden.
     pub fn closing_len(&self) -> usize {
         self.closing.len()
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Ob `view` gerade offen ist (ausblendende Overlays zählen nicht).
+    pub fn contains(&self, view: gpui::EntityId) -> bool {
+        self.entries.iter().any(|e| e.view.entity_id() == view)
     }
 
     pub fn is_empty(&self) -> bool {

@@ -217,9 +217,9 @@ fn build_registry() -> Vec<SettingDef> {
         def("editor.decimal_comma", EDI, "Dezimalkomma", "In Tabellen das Komma als Dezimaltrenner lesen.", Bool, Value::Boolean(true), Syncable, &["komma", "dezimal", "zahlen", "tabelle"]),
         def("editor.formula_separator", EDI, "Trenner in Formeln", "Zeichen, das Argumente in Tabellenformeln trennt.", Choice(SEPARATOR), s(";"), Syncable, &["formel", "formula", "semikolon"]),
         // Menüs und Navigation
-        def("menus.close_on_leave", MEN, "Beim Verlassen schließen", "Menü schließen, sobald die Maus es verlässt.", Bool, Value::Boolean(false), Syncable, &["menü", "maus", "schließen"]),
-        def("menus.leave_grace_ms", MEN, "Gnadenfrist beim Verlassen", "Wartezeit in Millisekunden, bevor ein verlassenes Menü schließt.", Int { min: 0, max: 1500 }, Value::Integer(300), Syncable, &["verzögerung", "delay", "menü"]),
-        def("menus.submenu_open_delay_ms", MEN, "Verzögerung für Untermenüs", "Wartezeit in Millisekunden, bevor ein Untermenü aufklappt.", Int { min: 0, max: 600 }, Value::Integer(120), Syncable, &["untermenü", "submenu", "verzögerung"]),
+        def("menus.close_on_leave", MEN, "Beim Verlassen schließen", "Menü schließen, sobald die Maus es verlässt.", Bool, Value::Boolean(false), Syncable, &["menü", "maus", "schließen", "hover"]),
+        def("menus.leave_grace_ms", MEN, "Gnadenfrist beim Verlassen", "Wartezeit in Millisekunden, bevor ein verlassenes Menü schließt.", Int { min: 0, max: 1500 }, Value::Integer(300), Syncable, &["verzögerung", "delay", "menü", "hover"]),
+        def("menus.submenu_open_delay_ms", MEN, "Verzögerung für Untermenüs", "Wartezeit in Millisekunden, bevor ein Untermenü aufklappt.", Int { min: 0, max: 600 }, Value::Integer(120), Syncable, &["untermenü", "submenu", "verzögerung", "hover", "mausbewegung"]),
         def("menus.safe_triangle", MEN, "Sicherer Weg zum Untermenü", "Untermenü offen halten, wenn die Maus diagonal darauf zufährt.", Bool, Value::Boolean(true), Syncable, &["dreieck", "triangle", "untermenü"]),
         def("menus.show_shortcuts", MEN, "Kürzel in Menüs zeigen", "Tastenkürzel neben den Einträgen anzeigen.", Bool, Value::Boolean(true), Syncable, &["kürzel", "shortcut", "tastenkürzel"]),
         def("menus.type_ahead", MEN, "Direkt tippen zum Springen", "Tippen springt zum passenden Menüeintrag.", Bool, Value::Boolean(true), Syncable, &["tippen", "suche", "type ahead"]),

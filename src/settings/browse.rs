@@ -1,0 +1,345 @@
+//! Blättern und Suchen in den Einstellungen für den Dialog: Kategorien,
+//! Treffer über Beschriftung, Hilfetext und Suchbegriffe, Herkunftsmarken und
+//! Eingabe von Zahlen. Reine Logik ohne GPUI.
+
+use toml::Value;
+
+use super::schema::{Kind, SettingDef, REGISTRY};
+use super::store::Source;
+
+/// Kategorie ohne Einstellungen aus der Registry: Datei und Zurücksetzen.
+pub const ADVANCED: &str = "Erweitert";
+
+/// Kategorien in der Reihenfolge der Registry, „Erweitert“ zuletzt.
+pub fn categories() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for d in REGISTRY.iter() {
+        if !out.contains(&d.category) {
+            out.push(d.category);
+        }
+    }
+    out.push(ADVANCED);
+    out
+}
+
+pub fn defs_in(category: &str) -> Vec<&'static SettingDef> {
+    REGISTRY.iter().filter(|d| d.category == category).collect()
+}
+
+/// Kleinbuchstaben ohne Umlaute, damit „untermenu“ „Untermenü“ findet.
+fn fold(text: &str) -> String {
+    text.to_lowercase()
+        .replace('ä', "a")
+        .replace('ö', "o")
+        .replace('ü', "u")
+        .replace('ß', "ss")
+}
+
+fn choice_labels(def: &SettingDef) -> String {
+    match def.kind {
+        Kind::Choice(options) => options
+            .iter()
+            .flat_map(|(v, l)| [*v, *l])
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+/// Treffer über alle Kategorien. Jedes Wort der Suche muss vorkommen (Beschriftung,
+/// Suchbegriffe, Hilfetext, Kategorie, Schlüssel, Auswahlwerte); Treffer in der
+/// Beschriftung stehen vor Suchbegriffen vor dem Hilfetext.
+pub fn search(query: &str) -> Vec<&'static SettingDef> {
+    let words: Vec<String> = fold(query).split_whitespace().map(str::to_string).collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<(u32, usize, &'static SettingDef)> = Vec::new();
+    for (ix, def) in REGISTRY.iter().enumerate() {
+        let label = fold(def.label);
+        let keywords = fold(&def.keywords.join(" "));
+        let rest = fold(&format!(
+            "{} {} {} {}",
+            def.help,
+            def.category,
+            def.key,
+            choice_labels(def)
+        ));
+        let mut score = 0;
+        let mut all = true;
+        for w in &words {
+            if label.contains(w.as_str()) {
+                score += 4;
+            } else if keywords.contains(w.as_str()) {
+                score += 2;
+            } else if rest.contains(w.as_str()) {
+                score += 1;
+            } else {
+                all = false;
+                break;
+            }
+        }
+        if all {
+            hits.push((score, ix, def));
+        }
+    }
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    hits.into_iter().map(|(_, _, d)| d).collect()
+}
+
+/// Einstellungen, die der Dialog schon zeigt, die aber noch nichts bewirken,
+/// mit dem Grund. Jede andere Einstellung wirkt sofort (geprüft im Test
+/// `every_non_deferred_setting_changes_what_the_app_reads`).
+pub fn deferred(key: &str) -> Option<&'static str> {
+    match key {
+        "editor.decimal_comma" | "editor.formula_separator" => {
+            Some("Wirkt, sobald Tabellen mit Formeln eingebaut sind.")
+        }
+        "editor.spellcheck" => Some("Die Rechtschreibprüfung ist noch nicht eingebaut."),
+        "keys.chord_timeout_ms" => Some(
+            "Das Fenstersystem legt die Wartezeit für Tastenfolgen fest (eine Sekunde); die Einstellung wirkt noch nicht.",
+        ),
+        "keys.vim_motions" => Some("Die Vim-Bewegungen sind noch nicht eingebaut."),
+        "git.mode" | "git.auto_interval_s" | "git.conflict" | "git.provider"
+        | "git.repo_name" | "git.remote_visibility" => {
+            Some("Wirkt, sobald der Git-Abgleich eingebaut ist.")
+        }
+        _ => None,
+    }
+}
+
+/// Marke der Herkunft eines Werts.
+pub fn origin_label(source: Source) -> &'static str {
+    match source {
+        Source::Default => "Standard",
+        Source::User => "Meine",
+        Source::Repo => "Aus Repo",
+    }
+}
+
+/// Wertebereich für Zahlen als Hilfe neben dem Feld.
+pub fn range_hint(def: &SettingDef) -> Option<String> {
+    match def.kind {
+        Kind::Int { min, max } => Some(format!("{min} bis {max}")),
+        Kind::Float { min, max } => {
+            Some(format!("{} bis {}", format_number(min), format_number(max)))
+        }
+        _ => None,
+    }
+}
+
+fn format_number(n: f64) -> String {
+    let s = format!("{n:.2}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    s.replace('.', ",")
+}
+
+/// Wert als Text für ein Eingabefeld.
+pub fn value_text(value: &Value) -> String {
+    match value {
+        Value::Integer(i) => i.to_string(),
+        Value::Float(f) => format_number(*f),
+        Value::String(s) => s.clone(),
+        Value::Boolean(b) => b.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Liest eine Eingabe als Wert der Art `def.kind`. Fehler sind Text für die
+/// Nutzerin; Werte außerhalb des Bereichs liest das Schema später begrenzt.
+pub fn parse_input(def: &SettingDef, text: &str) -> Result<Value, String> {
+    let t = text.trim();
+    match def.kind {
+        Kind::Int { min, max } => t
+            .parse::<i64>()
+            .map(Value::Integer)
+            .map_err(|_| format!("Bitte eine ganze Zahl von {min} bis {max} eingeben.")),
+        Kind::Float { min, max } => t
+            .replace(',', ".")
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(Value::Float)
+            .ok_or_else(|| {
+                format!(
+                    "Bitte eine Zahl von {} bis {} eingeben.",
+                    format_number(min),
+                    format_number(max)
+                )
+            }),
+        Kind::Font if t.is_empty() => Err("Bitte einen Schriftnamen eingeben.".to_string()),
+        _ => Ok(Value::String(t.to_string())),
+    }
+}
+
+/// Schrittweite der Plus- und Minus-Knöpfe für Zahlen.
+fn step_of(kind: Kind) -> f64 {
+    match kind {
+        Kind::Int { min, max } => match max - min {
+            span if span >= 2000 => 100.,
+            span if span >= 500 => 10.,
+            _ => 1.,
+        },
+        Kind::Float { .. } => 0.1,
+        _ => 0.,
+    }
+}
+
+/// Der Wert einen Schritt weiter (`dir` > 0) oder zurück, begrenzt auf den
+/// Bereich. Auswahl läuft im Kreis, Schalter kippen.
+pub fn step_value(def: &SettingDef, current: &Value, dir: i32) -> Option<Value> {
+    let sign = if dir < 0 { -1. } else { 1. };
+    match (def.kind, current) {
+        (Kind::Bool, Value::Boolean(b)) => Some(Value::Boolean(!b)),
+        (Kind::Choice(options), Value::String(cur)) => {
+            let n = options.len() as i64;
+            let at = options.iter().position(|(v, _)| v == cur).unwrap_or(0) as i64;
+            let next = (at + sign as i64).rem_euclid(n.max(1)) as usize;
+            Some(Value::String(options[next].0.to_string()))
+        }
+        (Kind::Int { min, max }, Value::Integer(i)) => {
+            let v = *i as f64 + sign * step_of(def.kind);
+            Some(Value::Integer((v.round() as i64).clamp(min, max)))
+        }
+        (Kind::Float { min, max }, Value::Float(f)) => {
+            let v = (*f + sign * step_of(def.kind)).clamp(min, max);
+            Some(Value::Float((v * 100.).round() / 100.))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::schema::find;
+
+    fn keys(hits: &[&SettingDef]) -> Vec<&'static str> {
+        hits.iter().map(|d| d.key).collect()
+    }
+
+    #[test]
+    fn categories_follow_the_registry_and_end_with_advanced() {
+        let c = categories();
+        assert_eq!(c.first(), Some(&"Darstellung"));
+        assert_eq!(c.last(), Some(&ADVANCED));
+        for name in ["Editor", "Tastatur", "Git und Sichern", "Fenster"] {
+            assert!(c.contains(&name), "{name}");
+        }
+        let mut sorted = c.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), c.len(), "keine Kategorie doppelt");
+        let total: usize = c.iter().map(|c| defs_in(c).len()).sum();
+        assert_eq!(total, REGISTRY.len(), "jede Einstellung hat eine Kategorie");
+    }
+
+    #[test]
+    fn search_finds_settings_across_categories_by_keyword_label_and_help() {
+        assert!(keys(&search("Hover")).contains(&"menus.submenu_open_delay_ms"));
+        assert!(keys(&search("untermenu")).contains(&"menus.submenu_open_delay_ms"));
+        assert!(keys(&search("papierkorb")).contains(&"files.trash_retention_days"));
+        // Hilfetext
+        assert!(keys(&search("millisekunden")).contains(&"editor.autosave_ms"));
+        // Auswahlwerte
+        assert!(keys(&search("semikolon")).contains(&"editor.formula_separator"));
+        // Mehrere Wörter, alle müssen passen
+        let hits = keys(&search("menü verzögerung"));
+        assert!(hits.contains(&"menus.leave_grace_ms"), "{hits:?}");
+        assert!(!hits.contains(&"editor.wrap"));
+        // Kürzel einer Aktion
+        assert!(keys(&search("neue notiz")).contains(&"keymap.NewNote"));
+        assert!(search("   ").is_empty());
+        assert!(search("qqqqzzzz").is_empty());
+    }
+
+    #[test]
+    fn label_matches_rank_before_keyword_and_help_matches() {
+        let hits = keys(&search("schriftgröße"));
+        assert_eq!(hits.first(), Some(&"appearance.font_size"), "{hits:?}");
+    }
+
+    #[test]
+    fn deferred_settings_exist_and_carry_a_reason() {
+        let deferred: Vec<_> = REGISTRY
+            .iter()
+            .filter(|d| deferred(d.key).is_some())
+            .collect();
+        assert!(deferred.len() >= 8, "{}", deferred.len());
+        assert!(deferred.iter().all(|d| !deferred_reason(d).is_empty()));
+        assert_eq!(super::deferred("editor.wrap"), None);
+        assert_eq!(super::deferred("keymap.NewNote"), None);
+    }
+
+    fn deferred_reason(d: &SettingDef) -> &'static str {
+        deferred(d.key).unwrap_or_default()
+    }
+
+    #[test]
+    fn origin_marks_use_the_german_names() {
+        assert_eq!(origin_label(Source::Default), "Standard");
+        assert_eq!(origin_label(Source::User), "Meine");
+        assert_eq!(origin_label(Source::Repo), "Aus Repo");
+    }
+
+    #[test]
+    fn numbers_parse_with_comma_and_report_what_is_expected() {
+        let size = find("appearance.font_size").unwrap();
+        assert_eq!(parse_input(size, " 16 "), Ok(Value::Integer(16)));
+        assert!(parse_input(size, "sechzehn")
+            .unwrap_err()
+            .contains("12 bis 18"));
+        let spacing = find("appearance.line_spacing").unwrap();
+        assert_eq!(parse_input(spacing, "1,8"), Ok(Value::Float(1.8)));
+        assert!(parse_input(spacing, "abc").is_err());
+        let font = find("appearance.font_ui").unwrap();
+        assert!(parse_input(font, "  ").is_err());
+        assert_eq!(
+            parse_input(font, " Fira Code "),
+            Ok(Value::String("Fira Code".into()))
+        );
+        assert_eq!(range_hint(size).as_deref(), Some("12 bis 18"));
+        assert_eq!(range_hint(spacing).as_deref(), Some("1 bis 2,4"));
+        assert_eq!(value_text(&Value::Float(1.6)), "1,6");
+    }
+
+    #[test]
+    fn stepping_flips_cycles_and_clamps() {
+        let wrap = find("editor.wrap").unwrap();
+        assert_eq!(
+            step_value(wrap, &Value::Boolean(true), 1),
+            Some(Value::Boolean(false))
+        );
+        let theme = find("appearance.theme").unwrap();
+        assert_eq!(
+            step_value(theme, &Value::String("dark".into()), 1),
+            Some(Value::String("system".into())),
+            "umlaufend"
+        );
+        assert_eq!(
+            step_value(theme, &Value::String("system".into()), -1),
+            Some(Value::String("dark".into()))
+        );
+        let size = find("appearance.font_size").unwrap();
+        assert_eq!(
+            step_value(size, &Value::Integer(18), 1),
+            Some(Value::Integer(18))
+        );
+        assert_eq!(
+            step_value(size, &Value::Integer(15), -1),
+            Some(Value::Integer(14))
+        );
+        let width = find("appearance.page_width").unwrap();
+        assert_eq!(
+            step_value(width, &Value::Integer(720), 1),
+            Some(Value::Integer(730))
+        );
+        let spacing = find("appearance.line_spacing").unwrap();
+        assert_eq!(
+            step_value(spacing, &Value::Float(1.6), 1),
+            Some(Value::Float(1.7))
+        );
+        let text = find("git.provider").unwrap();
+        assert_eq!(step_value(text, &Value::String(String::new()), 1), None);
+    }
+}

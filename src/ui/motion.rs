@@ -15,6 +15,7 @@
 use gpui::{px, Animation, AnimationExt as _, AnyElement, App, Global, IntoElement, Styled};
 use std::time::Duration;
 
+#[cfg(test)]
 /// Größte erlaubte Dauer einer Bewegung.
 pub const MAX_MS: u64 = 200;
 /// Verschiebung beim Einblenden von Overlays.
@@ -57,6 +58,7 @@ impl Motion {
         Motion { reduced: true }
     }
 
+    #[cfg(test)]
     pub fn animated() -> Self {
         Motion { reduced: false }
     }
@@ -183,6 +185,7 @@ where
     .into_any_element()
 }
 
+#[cfg(test)]
 /// Höhe beim Auf-/Zuklappen: `t` läuft von 0 nach 1 (auf) bzw. 1 nach 0.
 pub fn expand_height(full: f32, t: f32) -> f32 {
     full * Curve::EaseOut.apply(t)

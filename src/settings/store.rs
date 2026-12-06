@@ -159,6 +159,7 @@ impl SettingsStore {
         notices
     }
 
+    #[cfg(test)]
     pub fn last_reload_changes(&self) -> &[String] {
         &self.changes
     }
@@ -166,6 +167,26 @@ impl SettingsStore {
     /// Hinweise aus `set`/`reset`/`set_repo_sync` (z. B. geklemmte Werte).
     pub fn take_notices(&mut self) -> Vec<SettingsNotice> {
         std::mem::take(&mut self.pending)
+    }
+
+    /// Fehler der Dateien beim letzten Lesen, die noch bestehen (Pfad, Zeile,
+    /// Meldung). Der Einstellungsdialog zeigt sie als Banner, bis die Datei
+    /// wieder gültig ist.
+    pub fn invalid_files(&self) -> Vec<(PathBuf, Option<usize>, String)> {
+        let mut out: Vec<_> = self
+            .reported
+            .iter()
+            .filter_map(|n| match n {
+                SettingsNotice::InvalidFile {
+                    path,
+                    line,
+                    message,
+                } => Some((path.clone(), *line, message.clone())),
+                _ => None,
+            })
+            .collect();
+        out.sort();
+        out
     }
 
     fn effective_snapshot(&self) -> BTreeMap<String, Value> {
@@ -344,6 +365,7 @@ impl SettingsStore {
         }
     }
 
+    #[cfg(test)]
     pub fn set_repo_sync(&mut self, mode: RepoSyncMode) {
         if let Err(e) = self.try_set_repo_sync(mode) {
             self.push_notice(SettingsNotice::InvalidFile {
@@ -626,6 +648,20 @@ mod tests {
         let r = write(d.path(), "r/.staged/settings.toml", repo);
         let (s, n) = SettingsStore::load(u, Some(r));
         (d, s, n)
+    }
+
+    #[test]
+    fn invalid_files_lists_broken_files_until_they_are_fixed() {
+        let d = tempfile::tempdir().unwrap();
+        let u = write(d.path(), "u/settings.toml", "[appearance\ntheme = 1\n");
+        let (mut s, _) = SettingsStore::load(u.clone(), None);
+        let bad = s.invalid_files();
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].0, u);
+        assert!(bad[0].1.is_some(), "mit Zeilennummer");
+        fs::write(&u, "[appearance]\ntheme = \"dark\"\n").unwrap();
+        s.reload();
+        assert!(s.invalid_files().is_empty());
     }
 
     #[test]
