@@ -5571,6 +5571,8 @@ mod tests {
         let w = open_window(cx, d.path());
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
         vcx.run_until_parked();
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
         vcx.simulate_keystrokes("alt-h");
         assert_eq!(bar_state(&mut vcx, w).0, Some(4), "Alt+H öffnet Hilfe");
         vcx.simulate_keystrokes("escape");
