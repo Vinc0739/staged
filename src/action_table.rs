@@ -163,6 +163,7 @@ action_table! {
     ("CopyBreadcrumb", "Pfadanzeige kopieren", NAV, &["ctrl-alt-c"], None, true, &["breadcrumb","pfad","kopieren","ordner"]),
     ("SaveAll", "Alle Notizen speichern", NOTE, &["ctrl-s", "ctrl-alt-s"], None, true, &["speichern","alle","sichern"]),
     ("ToggleFullscreen", "Vollbild ein- oder ausschalten", VIEW, &["f11"], None, true, &["vollbild","fullscreen","fenster"]),
+    ("ToggleViewMode", "Ansicht: Vorschau oder Markdown umschalten", VIEW, &["ctrl-alt-m"], None, true, &["markdown","vorschau","quelltext","ansicht","modus","preview","source"]),
     ("ToggleZen", "Zen-Modus ein- oder ausschalten", VIEW, &["shift-f11"], None, true, &["zen","fokus","ablenkungsfrei","ruhe"]),
     ("EditorZoomIn", "Editor vergrößern", VIEW, &["ctrl-=", "ctrl-shift-=", "ctrl-+"], Some("Editor"), true, &["zoom","schrift","größer","editor"]),
     ("EditorZoomOut", "Editor verkleinern", VIEW, &["ctrl--"], Some("Editor"), true, &["zoom","schrift","kleiner","editor"]),

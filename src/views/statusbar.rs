@@ -6,6 +6,7 @@
 //! links/rechts wählen, `Eingabe` löst aus, `Esc` schließt die Meldung bzw.
 //! kehrt zum Editor zurück.
 
+use crate::editor::viewmode::ViewMode;
 use crate::icons::icon;
 use crate::theme::{Fonts, ThemeExt};
 use crate::ui::motion::{slide_in, slide_out, Motion, MotionKind};
@@ -211,6 +212,8 @@ pub enum StatusBarEvent {
     Notice(NoticeActionKind),
     /// Klick auf den Branch-Namen: das Wechsel-Menü öffnen.
     BranchClicked,
+    /// Klick auf die Ansicht (Vorschau oder Markdown): umschalten.
+    ModeClicked,
     /// `Esc` ohne Meldung: zurück zum Editor.
     Leave,
 }
@@ -220,6 +223,7 @@ pub enum StatusBarEvent {
 enum Control {
     Sync,
     Branch,
+    Mode,
     Action(usize, usize),
     Dismiss(usize),
 }
@@ -228,6 +232,8 @@ pub struct StatusBar {
     sync: SyncState,
     /// Der ausgecheckte Branch (`None`: Git nicht verbunden).
     branch: Option<String>,
+    /// Ansicht der gezeigten Notiz (`None`: keine Notiz).
+    view_mode: Option<ViewMode>,
     words: Option<usize>,
     chars: Option<usize>,
     notices: Vec<Notice>,
@@ -263,6 +269,7 @@ impl StatusBar {
         StatusBar {
             sync: SyncState::Saved,
             branch: None,
+            view_mode: None,
             words: None,
             chars: None,
             notices: Vec::new(),
@@ -282,6 +289,14 @@ impl StatusBar {
     pub fn set_sync(&mut self, sync: SyncState, cx: &mut Context<Self>) {
         if self.sync != sync {
             self.sync = sync;
+            cx.notify();
+        }
+    }
+
+    pub fn set_view_mode(&mut self, mode: Option<ViewMode>, cx: &mut Context<Self>) {
+        if self.view_mode != mode {
+            self.view_mode = mode;
+            self.selected = self.selected.min(self.controls().len() - 1);
             cx.notify();
         }
     }
@@ -387,6 +402,9 @@ impl StatusBar {
         if self.branch.is_some() {
             out.push(Control::Branch);
         }
+        if self.view_mode.is_some() {
+            out.push(Control::Mode);
+        }
         for (n, notice) in self.notices.iter().enumerate() {
             out.extend((0..notice.actions.len()).map(|a| Control::Action(n, a)));
             out.push(Control::Dismiss(n));
@@ -425,6 +443,7 @@ impl StatusBar {
                 }
             }
             Control::Branch => cx.emit(StatusBarEvent::BranchClicked),
+            Control::Mode => cx.emit(StatusBarEvent::ModeClicked),
             Control::Action(n, a) => {
                 if let Some(action) = self.notices.get(n).and_then(|x| x.actions.get(a)) {
                     let kind = action.kind.clone();
@@ -519,6 +538,24 @@ impl Render for StatusBar {
                 .on_click(cx.listener(|this, _, _, cx| this.activate(Control::Branch, cx)))
                 .child(icon("git-branch").size(px(12.)).color(theme.fg_muted))
                 .child(SharedString::from(name))
+        });
+
+        let mode_button = self.view_mode.map(|mode| {
+            let hover = theme.bg_hover;
+            div()
+                .id("status-view-mode")
+                .debug_selector(|| "status-view-mode".into())
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(STATUS_H - 8.))
+                .px_2()
+                .text_color(theme.fg_muted)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(|this, _, _, cx| this.activate(Control::Mode, cx)))
+                .child(icon("eye").size(px(12.)).color(theme.fg_muted))
+                .child(mode.label())
         });
 
         let motion = Motion::of(cx);
@@ -625,6 +662,7 @@ impl Render for StatusBar {
                     .child(ring(Control::Sync).child(sync_button))
                     .children(branch_button.map(|b| ring(Control::Branch).child(b)))
                     .child(div().flex_1())
+                    .children(mode_button.map(|b| ring(Control::Mode).child(b)))
                     .child(div().px_2().text_color(theme.fg_muted).child(words)),
             )
     }

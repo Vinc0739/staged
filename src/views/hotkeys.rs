@@ -43,10 +43,13 @@ pub fn hotkey_groups(overrides: &Overrides, mac: bool, query: &str) -> Vec<Hotke
     let query = query.trim().to_lowercase();
     let mut groups: Vec<HotkeyGroup> = Vec::new();
     for action in ACTIONS {
-        let keys = bindings
+        // Beide Kürzel einer Aktion, getrennt durch „ · “.
+        let all: Vec<String> = bindings
             .iter()
-            .find(|b| b.action.id == action.id)
-            .map(|b| format_keys(&b.keys, mac));
+            .filter(|b| b.action.id == action.id)
+            .map(|b| format_keys(&b.keys, mac))
+            .collect();
+        let keys = (!all.is_empty()).then(|| all.join(" · "));
         let hit = query.is_empty() || {
             let hay = format!(
                 "{} {} {} {}",
@@ -445,7 +448,15 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        assert_eq!(row("OpenPalette").keys.as_deref(), Some("Strg Umschalt P"));
+        // Platz 1 überschrieben, Platz 2 (F1) bleibt: beide stehen in der Zeile.
+        assert_eq!(
+            row("OpenPalette").keys.as_deref(),
+            Some("Strg Umschalt P · F1")
+        );
+        let undo = |row: &HotkeyRow| row.keys.clone().unwrap_or_default();
+        // Rückgängig und Wiederholen stehen mit ihren Kürzeln in der Übersicht.
+        assert_eq!(undo(&row("editor::Undo")), "Strg Z");
+        assert!(undo(&row("editor::Redo")).contains("Strg Y"));
         assert_eq!(row("ToggleSidebar").keys, None);
         assert_eq!(row("NewNote").keys.as_deref(), Some("Strg N"));
         assert_eq!(row("OpenPalette").setting, "keymap.OpenPalette");

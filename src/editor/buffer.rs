@@ -74,6 +74,8 @@ pub struct Buffer {
     revision: u64,
     /// Zeilenumbruch der Datei (`\n` oder `\r\n`), damit neue Zeilen zu ihr passen.
     eol: &'static str,
+    /// Markdown-Ansicht: `:ph-name:` ist Text, der Cursor springt nicht darüber.
+    plain_icons: bool,
 }
 
 impl Buffer {
@@ -87,6 +89,7 @@ impl Buffer {
             txn: None,
             revision: 0,
             eol: detect_eol(text),
+            plain_icons: false,
         }
     }
 
@@ -447,7 +450,7 @@ impl Buffer {
         hit: impl Fn(&Range<usize>) -> bool,
     ) -> Option<Range<usize>> {
         let text = text.trim_end_matches(['\n', '\r']);
-        if !text.contains(":ph-") {
+        if self.plain_icons || !text.contains(":ph-") {
             return None;
         }
         let mut fence = crate::editor::markdown::FenceTracker::default();
@@ -462,6 +465,12 @@ impl Buffer {
             .into_iter()
             .map(|i| i.range)
             .find(|r| hit(r))
+    }
+
+    /// Schaltet um, ob Icon-Syntax als einzelnes Zeichen gilt (Vorschau) oder
+    /// als gewöhnlicher Text (Markdown-Ansicht). Ändert weder Text noch Revision.
+    pub fn set_plain_icons(&mut self, plain: bool) {
+        self.plain_icons = plain;
     }
 
     /// Rückt `offset` aus dem Inneren einer Icon-Syntax an deren Ende

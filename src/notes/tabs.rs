@@ -429,6 +429,7 @@ impl TabModel {
                 .collect(),
             active: self.active.as_deref().and_then(index),
             mru: self.mru.iter().filter_map(|p| index(p)).collect(),
+            modes: BTreeMap::new(),
         }
     }
 
@@ -513,6 +514,10 @@ pub struct WindowSession {
     /// Indizes der Tabs, zuletzt benutzt zuerst.
     #[serde(default)]
     pub mru: Vec<usize>,
+    /// Notizen in der Markdown-Ansicht (Pfad relativ zum Notizordner zu
+    /// Modus); Vorschau ist der Standard und steht nicht darin.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modes: BTreeMap<String, String>,
 }
 
 /// Inhalt von `session.toml`: je Fenster ein Abschnitt.
@@ -877,6 +882,23 @@ mod tests {
         assert!(SessionFile::parse("das ist [[kein toml")
             .window("main")
             .is_none());
+    }
+
+    #[test]
+    fn markdown_modes_roundtrip_through_the_session_file_and_default_is_omitted() {
+        let mut state = WindowSession::default();
+        let plain = SessionFile::with_window("w", state.clone()).to_toml();
+        assert!(
+            !plain.contains("modes"),
+            "Vorschau steht nicht in der Datei"
+        );
+        state.modes.insert("a.md".into(), "markdown".into());
+        let text = SessionFile::with_window("w", state.clone()).to_toml();
+        let back = SessionFile::parse(&text);
+        assert_eq!(back.window("w").unwrap().modes, state.modes);
+        // Alte Dateien ohne `modes` lesen sich weiter.
+        let old = SessionFile::parse("[windows.w]\nroot = \"/n\"\n");
+        assert!(old.window("w").unwrap().modes.is_empty());
     }
 
     #[test]

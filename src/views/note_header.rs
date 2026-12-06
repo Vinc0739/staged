@@ -120,13 +120,6 @@ impl NoteHeader {
         }
     }
 
-    #[cfg(test)]
-    pub fn text_edit(&mut self, s: &str) {
-        if let Some(e) = &mut self.edit {
-            e.insert(s);
-        }
-    }
-
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let m = ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();

@@ -17,7 +17,7 @@ use crate::actions::{
     RestoreFileVersion, RestoreFromTrash, RevealInTree, RevertCommit, SaveAll, ShowAllTabs,
     ShowBacklinks, ShowHistory, ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash,
     SwitchBranch, SyncNow, TabLeft, TabRight, ToggleChanges, ToggleFullscreen, ToggleOutline,
-    ToggleSidebar, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
+    ToggleSidebar, ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
 };
 use crate::actions::{
     SetSyncInterval, SyncModeAuto, SyncModeManual, SyncTriggerInterval, SyncTriggerOnClose,
@@ -27,6 +27,7 @@ use crate::editor::buffer::Selection;
 use crate::editor::view::{
     editor_bindings, notes_moved, notify_disk_changed, EditorOptions, EditorView, NoteBuffer,
 };
+use crate::editor::viewmode::ViewMode;
 use crate::gitsvc::GitSettings;
 use crate::notes::headings::{current_heading, outline};
 use crate::notes::links::{backlinks_in, link_at, resolve, LinkTarget};
@@ -518,6 +519,8 @@ pub struct Workspace {
     tab_views: HashMap<PathBuf, OpenTab>,
     /// Gemerkte Cursor wiederhergestellter Tabs, bis ihre Ansicht entsteht.
     saved_cursors: HashMap<PathBuf, usize>,
+    /// Ansicht je Notiz (Vorschau ist der Standard und steht nicht darin).
+    view_modes: HashMap<PathBuf, ViewMode>,
     tab_bar: Entity<TabBar>,
     titlebar: Entity<TitleBar>,
     /// Icon und bearbeitbarer Titel über dem Text.
@@ -706,6 +709,7 @@ impl Workspace {
             tabs: TabModel::default(),
             tab_views: HashMap::new(),
             saved_cursors: HashMap::new(),
+            view_modes: HashMap::new(),
             tab_bar,
             titlebar,
             note_header,
@@ -1056,6 +1060,22 @@ impl Workspace {
         true
     }
 
+    /// Schaltet die Ansicht der gezeigten Notiz um und merkt sie für den Tab.
+    fn toggle_view_mode(&mut self, cx: &mut Context<Self>) {
+        let (Some(editor), Some(path)) = (self.editor.clone(), self.shown.clone()) else {
+            return;
+        };
+        let mode = editor.read(cx).view_mode().toggled();
+        editor.update(cx, |v, cx| v.set_view_mode(mode, cx));
+        if mode == ViewMode::Preview {
+            self.view_modes.remove(&path);
+        } else {
+            self.view_modes.insert(path, mode);
+        }
+        self.refresh_status(cx);
+        cx.notify();
+    }
+
     fn go_history(&mut self, back: bool, cx: &mut Context<Self>) {
         let start = self.history.pos();
         self.remember_cursor(cx);
@@ -1134,6 +1154,7 @@ impl Workspace {
     }
 
     fn refresh_status(&mut self, cx: &mut Context<Self>) {
+        let mode = self.editor.as_ref().map(|e| e.read(cx).view_mode());
         let (counts, sync) = match &self.editor {
             Some(editor) => {
                 let note = editor.read(cx).note().read(cx);
@@ -1153,6 +1174,7 @@ impl Workspace {
             bar.set_words(counts.map(|c| c.0), cx);
             bar.set_chars(counts.map(|c| c.1), cx);
             bar.set_sync(sync, cx);
+            bar.set_view_mode(mode, cx);
         });
     }
 
@@ -1174,6 +1196,7 @@ impl Workspace {
                 }
             }
             StatusBarEvent::BranchClicked => window.dispatch_action(Box::new(SwitchBranch), cx),
+            StatusBarEvent::ModeClicked => self.toggle_view_mode(cx),
             StatusBarEvent::Notice(kind) => self.run_notice_action(kind, window, cx),
             StatusBarEvent::Leave => {
                 let target = match (&self.editor, &self.sidebar) {
@@ -2005,7 +2028,18 @@ impl Workspace {
         let (Some(file), Some(root)) = (self.session_path.clone(), self.root.clone()) else {
             return;
         };
-        let state = self.tabs.session(&root, &|p| self.cursor_of(p, cx));
+        let mut state = self.tabs.session(&root, &|p| self.cursor_of(p, cx));
+        for (path, mode) in &self.view_modes {
+            let rel = path.strip_prefix(&root).ok().map(|r| {
+                r.components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            });
+            if let Some(rel) = rel.filter(|r| state.tabs.iter().any(|t| t.path == *r)) {
+                state.modes.insert(rel, mode.id().to_string());
+            }
+        }
         let mut doc = std::fs::read_to_string(&file)
             .map(|t| SessionFile::parse(&t))
             .unwrap_or_default();
@@ -2048,6 +2082,12 @@ impl Workspace {
             return;
         };
         let (model, cursors) = TabModel::restore(&state, &root, &|p| p.is_file());
+        self.view_modes = state
+            .modes
+            .iter()
+            .filter_map(|(rel, id)| Some((root.join(rel), ViewMode::from_id(id)?)))
+            .filter(|(p, m)| *m != ViewMode::Preview && model.index_of(p).is_some())
+            .collect();
         self.tabs = model;
         self.saved_cursors = cursors;
         self.show_active_tab(cx);
@@ -2069,6 +2109,9 @@ impl Workspace {
                     b.set_selection(Selection::caret(at));
                 })
             });
+        }
+        if let Some(mode) = self.view_modes.get(path).copied() {
+            view.update(cx, |v, cx| v.set_view_mode(mode, cx));
         }
         let sub = cx.observe(&note, |this, note, cx| this.note_changed(&note, cx));
         // Eine geschriebene Notiz stößt (entprellt) den Abgleich an.
@@ -2260,6 +2303,18 @@ impl Workspace {
             let mut new = key;
             remap(&mut new, from, to);
             self.saved_cursors.insert(new, cursor);
+        }
+        let moved_modes: Vec<(PathBuf, ViewMode)> = self
+            .view_modes
+            .iter()
+            .filter(|(k, _)| k.starts_with(from))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for (key, mode) in moved_modes {
+            self.view_modes.remove(&key);
+            let mut new = key;
+            remap(&mut new, from, to);
+            self.view_modes.insert(new, mode);
         }
         if let Some(shown) = &mut self.shown {
             remap(shown, from, to);
@@ -3156,6 +3211,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &FocusPrevRegion, window, cx| {
                 this.cycle_region(true, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &ToggleViewMode, _, cx| this.toggle_view_mode(cx)))
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go_history(true, cx)))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_history(false, cx)))
             // Maus-Seitentasten: zurück und vor wie `GoBack` und `GoForward`.
@@ -3847,7 +3903,12 @@ mod tests {
             )
         });
         assert_eq!(count, crate::action_table::ACTIONS.len());
-        let expected = crate::keyspec::format_keys("ctrl-shift-p", cfg!(target_os = "macos"));
+        // Platz 1 ist überschrieben, Platz 2 (F1) bleibt.
+        let expected = format!(
+            "{} · {}",
+            crate::keyspec::format_keys("ctrl-shift-p", cfg!(target_os = "macos")),
+            crate::keyspec::format_keys("f1", cfg!(target_os = "macos"))
+        );
         assert_eq!(palette_keys, Some(expected));
         // Eingabe an einer Zeile springt zur Einstellung `keymap.<id>`.
         cx.simulate_input(w.into(), "palette");
@@ -4064,6 +4125,16 @@ mod tests {
                 "FocusSidebar" => {
                     press(cx, id);
                     assert_eq!(focused_region(cx, w), Some(Region::Sidebar));
+                }
+                "ToggleViewMode" => {
+                    let mode = |cx: &mut TestAppContext| {
+                        w.read_with(cx, |s, cx| s.editor.as_ref().unwrap().read(cx).view_mode())
+                            .unwrap()
+                    };
+                    press(cx, id);
+                    assert_eq!(mode(cx), ViewMode::Markdown);
+                    press(cx, id);
+                    assert_eq!(mode(cx), ViewMode::Preview);
                 }
                 "FocusEditor" => {
                     press(cx, id);
@@ -6335,5 +6406,66 @@ mod tests {
         }
         assert!(d.path().join("Zwei.md").exists());
         assert!(d.path().join("Mappe").is_dir());
+    }
+
+    #[gpui::test]
+    fn view_mode_is_per_note_shown_in_the_status_bar_and_survives_the_session(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{Modifiers, VisualTestContext};
+        init(cx);
+        let d = notes_fixture(&["Eins", "Zwei"]);
+        let cfg = tempfile::tempdir().unwrap();
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Eins", 2);
+        click_note(cx, w, "Zwei", 2);
+        let mode_of = |cx: &mut TestAppContext, w: WindowHandle<Workspace>| {
+            w.read_with(cx, |s, cx| {
+                s.editor.as_ref().map(|e| e.read(cx).view_mode())
+            })
+            .unwrap()
+        };
+        assert_eq!(mode_of(cx, w), Some(ViewMode::Preview));
+        // Statusleiste: Klick schaltet um.
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let b = vcx.debug_bounds("status-view-mode").expect("Ansicht");
+        vcx.simulate_click(b.center(), Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(mode_of(&mut vcx, w), Some(ViewMode::Markdown));
+        // Eine andere Notiz bleibt in der Vorschau, die erste merkt sich ihre Ansicht.
+        click_note(&mut vcx, w, "Eins", 2);
+        assert_eq!(mode_of(&mut vcx, w), Some(ViewMode::Preview));
+        click_note(&mut vcx, w, "Zwei", 2);
+        assert_eq!(mode_of(&mut vcx, w), Some(ViewMode::Markdown));
+        // Die Sitzungsdatei merkt die Markdown-Ansicht (relativ zum Ordner).
+        let modes = w
+            .update(&mut vcx, |s, _, cx| {
+                s.save_session(cx);
+                let root = s.root.clone().unwrap();
+                s.stored_session(&root).map(|st| st.modes)
+            })
+            .unwrap()
+            .expect("Sitzung");
+        assert_eq!(modes.get("Zwei.md").map(String::as_str), Some("markdown"));
+        assert!(!modes.contains_key("Eins.md"));
+        // Umbenannte Notizen behalten ihre Ansicht.
+        w.update(&mut vcx, |s, _, cx| {
+            let from = d.path().join("Zwei.md");
+            let to = d.path().join("Drei.md");
+            s.tab_renamed(&from, &to);
+            let _ = cx;
+        })
+        .unwrap();
+        assert_eq!(
+            w.read_with(&vcx, |s, _| s
+                .view_modes
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>())
+                .unwrap(),
+            [d.path().join("Drei.md")]
+        );
     }
 }

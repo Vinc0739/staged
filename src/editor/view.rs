@@ -25,6 +25,7 @@ use crate::editor::markdown::{
 };
 use crate::editor::ops::{self, Edit, Outcome};
 use crate::editor::slash::{self, SlashCommand};
+use crate::editor::viewmode::ViewMode;
 use crate::git::linediff::{self, ChangeKind, LineChange};
 use crate::settings::store::SettingsStore;
 use crate::theme::{Fonts, Theme, ThemeExt};
@@ -513,6 +514,10 @@ struct FlowStyle {
     muted: Hsla,
     accent: Hsla,
     code_bg: Hsla,
+    /// Markdown-Ansicht: Quelltext in einer Schrift und Größe, nur Farben.
+    raw: bool,
+    emphasis: Hsla,
+    code: Hsla,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -582,6 +587,21 @@ fn flags_for(spans: &[&StyledSpan]) -> (Flags, Block, u8) {
     (f, block, heading)
 }
 
+/// Farbe eines Abschnitts in der Markdown-Ansicht (Syntaxhervorhebung).
+fn raw_color(f: &Flags, block: Block, heading: u8, st: &FlowStyle) -> Hsla {
+    if f.marker || (f.muted && !f.code) {
+        st.muted
+    } else if heading > 0 || f.link {
+        st.accent
+    } else if f.bold || f.italic {
+        st.emphasis
+    } else if f.code || block == Block::Code {
+        st.code
+    } else {
+        st.fg
+    }
+}
+
 fn build_flow(
     text: &str,
     spans: &[StyledSpan],
@@ -620,6 +640,7 @@ fn build_flow(
             flags_for(&whole)
         };
         let size = match heading {
+            _ if st.raw => st.body,
             1 => st.headings[0],
             2 => st.headings[1],
             3 => st.headings[2],
@@ -627,7 +648,7 @@ fn build_flow(
         };
         let line_height = size * st.line_spacing;
         // Im Code-Block bleibt `:ph-name:` Text (dieselbe Regel wie im Puffer).
-        let slots = if fence.feed(content) {
+        let slots = if fence.feed(content) || st.raw {
             IconSlots::default()
         } else {
             IconSlots::from_line(content, &crate::assets::icon_exists)
@@ -669,7 +690,9 @@ fn build_flow(
                         .filter(|s| s.range.start <= a && s.range.end >= b)
                         .collect();
                     let (f, blk, h) = flags_for(&on);
-                    let mono = f.code || blk == Block::Code;
+                    let mono = st.raw || f.code || blk == Block::Code;
+                    // Markdown-Ansicht: weder fett noch kursiv, nur Farbe.
+                    let styled = !st.raw;
                     let font = Font {
                         family: if mono {
                             st.mono.clone()
@@ -678,18 +701,20 @@ fn build_flow(
                         },
                         features: FontFeatures::default(),
                         fallbacks: None,
-                        weight: if f.bold || h > 0 {
+                        weight: if styled && (f.bold || h > 0) {
                             FontWeight::BOLD
                         } else {
                             FontWeight::NORMAL
                         },
-                        style: if f.italic {
+                        style: if styled && f.italic {
                             FontStyle::Italic
                         } else {
                             FontStyle::Normal
                         },
                     };
-                    let color = if f.link {
+                    let color = if st.raw {
+                        raw_color(&f, blk, h, st)
+                    } else if f.link {
                         st.accent
                     } else if f.marker || f.muted {
                         st.muted
@@ -1084,14 +1109,14 @@ impl gpui::Element for FlowElement {
                     ),
                     self.style.code_bg,
                 )),
-                Block::Quote => window.paint_quad(fill(
+                Block::Quote if !self.style.raw => window.paint_quad(fill(
                     Bounds::new(
                         point(origin.x - px(10.), origin.y + line.y),
                         size(px(2.), line.height),
                     ),
                     self.bar_color,
                 )),
-                Block::Plain => {}
+                Block::Quote | Block::Plain => {}
             }
         }
         if let Some(g) = &self.gutter {
@@ -1287,6 +1312,8 @@ pub struct EditorView {
     gutter: GutterState,
     gutter_task: Option<Task<()>>,
     gutter_hover_task: Option<Task<()>>,
+    /// Vorschau oder Markdown-Quelltext.
+    mode: ViewMode,
 }
 
 /// Zustand der Änderungsmarken eines Editors.
@@ -1335,6 +1362,23 @@ impl Focusable for EditorView {
 }
 
 impl EditorView {
+    pub fn view_mode(&self) -> ViewMode {
+        self.mode
+    }
+
+    /// Wechselt zwischen Vorschau und Markdown-Quelltext. Text, Auswahl und
+    /// Undo bleiben; nur Gestaltung und Cursor-Sprung über Icons ändern sich.
+    pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.note
+            .update(cx, |n, cx| n.edit(cx, |b| b.set_plain_icons(mode.is_raw())));
+        self.flow = None;
+        cx.notify();
+    }
+
     pub fn new(note: Entity<NoteBuffer>, options: EditorOptions, cx: &mut Context<Self>) -> Self {
         let sub = cx.observe(&note, |this, _, cx| {
             cx.notify();
@@ -1372,6 +1416,7 @@ impl EditorView {
             gutter: GutterState::default(),
             gutter_task: None,
             gutter_hover_task: None,
+            mode: ViewMode::Preview,
         }
     }
 
@@ -1901,7 +1946,7 @@ impl EditorView {
         }
         let plain = !ev.modifiers.shift && !ev.modifiers.alt;
         // Klick auf das Kästchen einer Aufgabe schaltet sie um.
-        if ev.click_count <= 1 && plain {
+        if ev.click_count <= 1 && plain && !self.mode.is_raw() {
             let hit = {
                 let b = self.note.read(cx).buffer();
                 let line = b.line_of(offset);
@@ -3345,7 +3390,7 @@ fn paint_icons(
 
 // --------------------------------------------------------------------- Render
 
-fn style_for(theme: &Theme, fonts: &Fonts, options: &EditorOptions) -> FlowStyle {
+fn style_for(theme: &Theme, fonts: &Fonts, options: &EditorOptions, mode: ViewMode) -> FlowStyle {
     let body = fonts.scale.body;
     FlowStyle {
         editor: fonts.families.editor.clone(),
@@ -3357,13 +3402,21 @@ fn style_for(theme: &Theme, fonts: &Fonts, options: &EditorOptions) -> FlowStyle
         muted: theme.fg_muted,
         accent: theme.accent,
         code_bg: theme.bg_overlay,
+        raw: mode.is_raw(),
+        emphasis: theme.git_modified,
+        code: theme.git_added,
     }
 }
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let style = Rc::new(style_for(&theme, cx.global::<Fonts>(), &self.options));
+        let style = Rc::new(style_for(
+            &theme,
+            cx.global::<Fonts>(),
+            &self.options,
+            self.mode,
+        ));
         let (text, spans) = self.spans(cx);
         let selection = self.selection(cx);
         let page = px(self.options.page_width);
@@ -4127,10 +4180,134 @@ mod tests {
     }
 
     #[gpui::test]
+    fn markdown_mode_shows_the_source_in_one_size_without_icons_or_emphasis(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        let (_d, p) = note_file("# Titel\n**fett** *kursiv* :ph-star:\n- [ ] Aufgabe");
+        let w = open_view(cx, &p, EditorOptions::default());
+        // Vorschau: große Überschrift, Icon als Platzhalter.
+        let (h1, icons) = w
+            .read_with(cx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                (
+                    f.lines[0].wrapped.as_ref().unwrap().font_size(),
+                    f.lines[1].slots.slots.len(),
+                )
+            })
+            .unwrap();
+        assert_eq!(h1, px(28.));
+        assert_eq!(icons, 1);
+        w.update(cx, |v, _, cx| v.set_view_mode(ViewMode::Markdown, cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(w.into(), |_, window, _| window.refresh())
+            .unwrap();
+        cx.run_until_parked();
+        let (h1, icons, shown) = w
+            .read_with(cx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                let heading = f.lines[0].wrapped.as_ref().unwrap();
+                let second = f.lines[1].wrapped.as_ref().unwrap();
+                (
+                    heading.font_size(),
+                    f.lines[1].slots.slots.len(),
+                    format!("{}|{}", heading.text, second.text),
+                )
+            })
+            .unwrap();
+        assert_eq!(h1, px(15.), "Überschrift hat Körpergröße");
+        assert_eq!(icons, 0, "Icon bleibt Text");
+        assert_eq!(
+            shown, "# Titel|**fett** *kursiv* :ph-star:",
+            "alle Syntaxzeichen sichtbar, das Icon als Text"
+        );
+        // Text und Undo bleiben unberührt.
+        assert_eq!(
+            text(&w, cx),
+            "# Titel\n**fett** *kursiv* :ph-star:\n- [ ] Aufgabe"
+        );
+    }
+
+    #[test]
+    fn markdown_colors_follow_one_rule_per_syntax_kind() {
+        let st = FlowStyle {
+            editor: "e".into(),
+            mono: "m".into(),
+            body: px(15.),
+            headings: [px(28.), px(22.), px(18.)],
+            line_spacing: 1.6,
+            fg: gpui::hsla(0., 0., 1., 1.),
+            muted: gpui::hsla(0., 0., 0.5, 1.),
+            accent: gpui::hsla(0.6, 1., 0.5, 1.),
+            code_bg: gpui::hsla(0., 0., 0.1, 1.),
+            raw: true,
+            emphasis: gpui::hsla(0.1, 1., 0.5, 1.),
+            code: gpui::hsla(0.3, 1., 0.5, 1.),
+        };
+        let none = Flags::default();
+        assert_eq!(raw_color(&none, Block::Plain, 0, &st), st.fg);
+        assert_eq!(raw_color(&none, Block::Plain, 2, &st), st.accent);
+        assert_eq!(
+            raw_color(
+                &Flags {
+                    marker: true,
+                    ..none
+                },
+                Block::Plain,
+                1,
+                &st
+            ),
+            st.muted,
+            "Zeichen wie # sind gedämpft"
+        );
+        assert_eq!(
+            raw_color(&Flags { bold: true, ..none }, Block::Plain, 0, &st),
+            st.emphasis
+        );
+        assert_eq!(
+            raw_color(
+                &Flags {
+                    italic: true,
+                    ..none
+                },
+                Block::Plain,
+                0,
+                &st
+            ),
+            st.emphasis
+        );
+        assert_eq!(
+            raw_color(&Flags { code: true, ..none }, Block::Plain, 0, &st),
+            st.code
+        );
+        assert_eq!(raw_color(&none, Block::Code, 0, &st), st.code);
+        assert_eq!(
+            raw_color(&Flags { link: true, ..none }, Block::Plain, 0, &st),
+            st.accent
+        );
+    }
+
+    #[test]
+    fn plain_icons_make_the_cursor_walk_through_icon_syntax() {
+        let mut b = crate::editor::buffer::Buffer::new("a :ph-star: b");
+        assert_eq!(b.next_grapheme(2), 11, "Vorschau: Icon ist ein Zeichen");
+        b.set_plain_icons(true);
+        assert_eq!(b.next_grapheme(2), 3, "Markdown: Zeichen für Zeichen");
+        assert_eq!(b.revision(), 0, "kein Textwechsel");
+    }
+
+    #[gpui::test]
     fn style_uses_the_editor_family_and_scale_from_fonts(cx: &mut TestAppContext) {
         setup(cx);
-        let st =
-            cx.update(|cx| style_for(cx.theme(), cx.global::<Fonts>(), &EditorOptions::default()));
+        let st = cx.update(|cx| {
+            style_for(
+                cx.theme(),
+                cx.global::<Fonts>(),
+                &EditorOptions::default(),
+                ViewMode::Preview,
+            )
+        });
         let fonts = cx.update(|cx| cx.global::<Fonts>().families.clone());
         assert_eq!(st.editor, fonts.editor);
         assert_eq!(st.mono, fonts.mono);

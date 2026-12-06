@@ -185,6 +185,7 @@ const EDIT: &[Entry] = &[
 const VIEW: &[Entry] = &[
     A("ToggleSidebar"),
     A("ToggleOutline"),
+    A("ToggleViewMode"),
     Sep,
     A("SplitRight"),
     A("SplitDown"),
