@@ -174,6 +174,52 @@ fn valid_name(raw: &str) -> Result<String> {
     slug_branch_name(raw).map_err(|e| msg(e.message()))
 }
 
+/// Ein Name, der Git nie als Option erscheint und den Git selbst als
+/// Branch-Namen akzeptiert (`check-ref-format --branch`).
+fn checked_name(git: &Git, name: &str) -> Result<()> {
+    if name.starts_with('-') || name.is_empty() {
+        return Err(msg(format!(
+            "„{name}“ ist als Branch-Name nicht erlaubt. Ein Name darf nicht mit „-“ beginnen."
+        )));
+    }
+    let ok = git
+        .probe(&["check-ref-format", "--branch", name])?
+        .success();
+    if ok {
+        Ok(())
+    } else {
+        Err(msg(format!("„{name}“ ist als Branch-Name nicht erlaubt.")))
+    }
+}
+
+/// Ab Git 2.24 gibt es `--end-of-options`; davor schützt allein die Prüfung in
+/// [`checked_name`] (kein Name beginnt mit „-“).
+fn supports_end_of_options(git: &Git) -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        git.probe(&["--version"])
+            .ok()
+            .map(|o| parse_git_version(&o.text()))
+            .is_some_and(|(maj, min)| (maj, min) >= (2, 24))
+    })
+}
+
+fn parse_git_version(text: &str) -> (u32, u32) {
+    let v = text.split_whitespace().nth(2).unwrap_or("");
+    let mut p = v.split('.').map(|x| x.parse::<u32>().unwrap_or(0));
+    (p.next().unwrap_or(0), p.next().unwrap_or(0))
+}
+
+/// `head` + (wenn möglich) `--end-of-options` + `tail`.
+fn guarded<'a>(git: &Git, head: &[&'a str], tail: &[&'a str]) -> Vec<&'a str> {
+    let mut v = head.to_vec();
+    if supports_end_of_options(git) {
+        v.push("--end-of-options");
+    }
+    v.extend_from_slice(tail);
+    v
+}
+
 fn require_clean_state(git: &Git) -> Result<()> {
     match sync::merge_state(git)? {
         MergeState::Clean => Ok(()),
@@ -256,8 +302,10 @@ pub fn create_branch(
             "Einen Branch „{name}“ gibt es schon. Wähle einen anderen Namen oder wechsle dorthin."
         )));
     }
-    git.run(&["check-ref-format", "--branch", &name])
-        .map_err(|_| msg(format!("„{name}“ ist als Branch-Name nicht erlaubt.")))?;
+    checked_name(git, &name)?;
+    if let Some(f) = from {
+        checked_name(git, f)?;
+    }
     let saved = save_before_leaving(git, include_settings)?;
     let Some(before) = head_id(git)? else {
         return Err(msg(
@@ -265,7 +313,7 @@ pub fn create_branch(
         ));
     };
     let start = from.unwrap_or("HEAD");
-    git.run(&["branch", "--no-track", &name, "--end-of-options", start])?;
+    git.run(&guarded(git, &["branch", "--no-track"], &[&name, start]))?;
     if !switch {
         return Ok(SwitchOutcome {
             branch: name,
@@ -273,7 +321,7 @@ pub fn create_branch(
             ..Default::default()
         });
     }
-    git.run(&["switch", "-q", &name])?;
+    git.run(&guarded(git, &["switch", "-q"], &[&name]))?;
     let after = head_id(git)?;
     Ok(SwitchOutcome {
         changed: changed_files(git, &Some(before), &after),
@@ -292,6 +340,7 @@ pub fn switch_branch(git: &Git, name: &str, include_settings: bool) -> Result<Sw
     if name.is_empty() {
         return Err(msg(NameError::Empty.message()));
     }
+    checked_name(git, name)?;
     let local = local_exists(git, name)?;
     let remote = sync::ref_exists(git, &format!("refs/remotes/origin/{name}"))?;
     if !local && !remote {
@@ -306,16 +355,14 @@ pub fn switch_branch(git: &Git, name: &str, include_settings: bool) -> Result<Sw
     let saved = save_before_leaving(git, include_settings)?;
     let before = head_id(git)?;
     if local {
-        git.run(&["switch", "-q", name])?;
+        git.run(&guarded(git, &["switch", "-q"], &[name]))?;
     } else {
-        git.run(&[
-            "switch",
-            "-q",
-            "-c",
-            name,
-            "--track",
-            &format!("origin/{name}"),
-        ])?;
+        let up = format!("origin/{name}");
+        git.run(&guarded(
+            git,
+            &["switch", "-q", "--track", "-c", name],
+            &[&up],
+        ))?;
     }
     let after = head_id(git)?;
     Ok(SwitchOutcome {
@@ -351,8 +398,7 @@ pub fn rename_branch(git: &Git, old: &str, new: &str) -> Result<Renamed> {
     if local_exists(git, &new)? {
         return Err(msg(format!("Einen Branch „{new}“ gibt es schon.")));
     }
-    git.run(&["check-ref-format", "--branch", &new])
-        .map_err(|_| msg(format!("„{new}“ ist als Branch-Name nicht erlaubt.")))?;
+    checked_name(git, &new)?;
     let remote_keeps_old = sync::ref_exists(git, &format!("refs/remotes/origin/{old}"))?;
     git.run(&["branch", "-m", "--", old, &new])?;
     // Die Verknüpfung zeigte auf den alten Namen beim Remote: lösen, damit der
@@ -378,17 +424,38 @@ pub enum DeleteOutcome {
 }
 
 /// Commits, die nur auf `name` liegen (auf keinem anderen Branch oder Remote-Branch).
+///
+/// Die Verfolgungs-Referenz `origin/<name>` zählt nur, wenn der Branch beim
+/// Remote nachweislich noch existiert. Ist er dort gelöscht (veraltete
+/// Referenz) oder das Remote nicht erreichbar, schützt sie nichts.
 pub fn unique_commits(git: &Git, name: &str) -> Result<usize> {
-    let o = git.run(&[
-        "rev-list",
-        "--count",
-        &format!("refs/heads/{name}"),
-        "--not",
-        &format!("--exclude={name}"),
-        "--branches",
-        "--remotes",
-    ])?;
+    let own_tracking = format!("--exclude=origin/{name}");
+    let own = format!("--exclude={name}");
+    let mut args = vec!["rev-list", "--count"];
+    let head = format!("refs/heads/{name}");
+    args.push(&head);
+    args.extend(["--not", own.as_str(), "--branches"]);
+    if !remote_has_branch(git, name) {
+        args.push(&own_tracking);
+    }
+    args.push("--remotes");
+    let o = git.run(&args)?;
     Ok(o.text().trim().parse().unwrap_or(0))
+}
+
+/// Hat das Remote `origin` den Branch noch? Ohne Antwort (offline, kein Remote): nein.
+fn remote_has_branch(git: &Git, name: &str) -> bool {
+    if !sync::ref_exists(git, &format!("refs/remotes/origin/{name}")).unwrap_or(false) {
+        return false;
+    }
+    let want = format!("refs/heads/{name}");
+    git.run_network(&["ls-remote", "--heads", "origin", &want])
+        .map(|o| {
+            o.text()
+                .lines()
+                .any(|l| l.split('\t').nth(1) == Some(want.as_str()))
+        })
+        .unwrap_or(false)
 }
 
 /// Löscht einen lokalen Branch, nie den aktiven. Ohne eigene Commits
@@ -396,6 +463,7 @@ pub fn unique_commits(git: &Git, name: &str) -> Result<usize> {
 /// `NeedsConfirm` nach, und erst `confirmed = true` löscht, wobei diese
 /// Commits dann unerreichbar werden. Beim Remote wird nichts gelöscht.
 pub fn delete_branch(git: &Git, name: &str, confirmed: bool) -> Result<DeleteOutcome> {
+    checked_name(git, name)?;
     if sync::current_branch(git)?.as_deref() == Some(name) {
         return Err(msg(
             "Der aktive Branch lässt sich nicht löschen. Wechsle zuerst zu einem anderen.",
@@ -437,6 +505,16 @@ pub fn delete_warning(name: &str, commits: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn git_version_is_parsed() {
+        assert_eq!(super::parse_git_version("git version 2.43.0\n"), (2, 43));
+        assert_eq!(
+            super::parse_git_version("git version 2.39.2.windows.1"),
+            (2, 39)
+        );
+        assert_eq!(super::parse_git_version("kaputt"), (0, 0));
+    }
+
     use super::*;
 
     #[test]

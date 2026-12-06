@@ -679,3 +679,52 @@ fn history_and_diff_work_with_paths_that_need_quoting() {
     assert_eq!(hn.len(), 1);
     assert!(head_subject(&dir).starts_with("Staged: 1 Notizen"));
 }
+
+#[test]
+fn hostile_branch_names_are_refused_before_git_sees_them() {
+    let (_d, _dir, g) = local_repo();
+    for bad in ["-x", "--detach", "-D"] {
+        assert!(branches::switch_branch(&g, bad, false).is_err(), "{bad}");
+        assert!(branches::delete_branch(&g, bad, true).is_err(), "{bad}");
+        assert!(branches::rename_branch(&g, "main", bad).is_err() || bad.starts_with('-'));
+    }
+    // Der Start-Punkt eines neuen Branches ist ebenso geprüft.
+    assert!(branches::create_branch(&g, "ok", Some("--orphan"), false, false).is_err());
+    assert!(branches::list_branches(&g)
+        .unwrap()
+        .iter()
+        .all(|b| !b.name.starts_with('-')));
+}
+
+#[test]
+fn a_stale_remote_tracking_ref_does_not_protect_a_branch_from_the_confirm() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path());
+    let a_dir = d.path().join("a");
+    fs::create_dir_all(&a_dir).unwrap();
+    write(&a_dir, "n.md", "Basis\n");
+    let a = sync::open_or_init(&a_dir).unwrap();
+    sync::connect(&a, &remote, &auto()).unwrap();
+    let main = sync::current_branch(&a).unwrap().unwrap();
+    branches::create_branch(&a, "feature", None, true, false).unwrap();
+    write(&a_dir, "n.md", "Feature\n");
+    sync::sync_once(&a, &auto()).unwrap();
+    assert!(plain(&a_dir, &["branch", "-r"]).contains("origin/feature"));
+    branches::switch_branch(&a, &main, false).unwrap();
+    // Solange das Remote den Branch hat, liegen die Commits dort sicher.
+    assert_eq!(
+        branches::delete_branch(&a, "feature", false).unwrap(),
+        DeleteOutcome::Deleted
+    );
+    // Nochmal, diesmal löscht das Remote den Branch hinter Staged's Rücken.
+    branches::switch_branch(&a, "feature", false).unwrap();
+    write(&a_dir, "n.md", "Feature 2\n");
+    sync::sync_once(&a, &auto()).unwrap();
+    branches::switch_branch(&a, &main, false).unwrap();
+    plain(&PathBuf::from(&remote), &["branch", "-D", "feature"]);
+    assert!(plain(&a_dir, &["branch", "-r"]).contains("origin/feature"));
+    assert!(matches!(
+        branches::delete_branch(&a, "feature", false).unwrap(),
+        DeleteOutcome::NeedsConfirm { .. }
+    ));
+}
