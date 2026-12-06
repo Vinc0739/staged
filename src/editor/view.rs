@@ -517,6 +517,9 @@ struct FlowStyle {
     code_bg: Hsla,
     /// Markdown-Ansicht: Quelltext in einer Schrift und Größe, nur Farben.
     raw: bool,
+    /// Render-Ansicht: Syntaxzeichen ausblenden, außer in der Zeile ab `reveal`.
+    hide_syntax: bool,
+    reveal: Option<usize>,
     emphasis: Hsla,
     code: Hsla,
 }
@@ -649,11 +652,22 @@ fn build_flow(
         };
         let line_height = size * st.line_spacing;
         // Im Code-Block bleibt `:ph-name:` Text (dieselbe Regel wie im Puffer).
-        let slots = if fence.feed(content) || st.raw {
+        let in_fence = fence.feed(content);
+        let mut slots = if in_fence || st.raw {
             IconSlots::default()
         } else {
             IconSlots::from_line(content, &crate::assets::icon_exists)
         };
+        if st.hide_syntax && !in_fence && !st.raw && st.reveal != Some(start) {
+            let hidden: Vec<Range<usize>> = covering
+                .iter()
+                .filter(|s| s.kind == SpanKind::Marker)
+                .map(|s| {
+                    s.range.start.clamp(start, end) - start..s.range.end.clamp(start, end) - start
+                })
+                .collect();
+            slots = slots.with_hidden(&hidden);
+        }
         let mut icon_colors: Vec<Hsla> = Vec::new();
         let wrapped = if content.is_empty() {
             None
@@ -683,8 +697,14 @@ fn build_flow(
             cuts.dedup();
             let runs: Vec<TextRun> = cuts
                 .windows(2)
-                .map(|w| {
+                .filter_map(|w| {
                     let (a, b) = (w[0], w[1]);
+                    // Ausgeblendete Syntax hat im gesetzten Text keinen Lauf.
+                    if slots.slots.iter().any(|s| {
+                        s.is_hidden() && start + s.src.start <= a && b <= start + s.src.end
+                    }) {
+                        return None;
+                    }
                     let on: Vec<&StyledSpan> = covering
                         .iter()
                         .copied()
@@ -724,14 +744,13 @@ fn build_flow(
                     };
                     let is_marked =
                         marked.is_some_and(|m| m.start <= a && m.end >= b && !m.is_empty());
-                    let in_icon = slots
-                        .slots
-                        .iter()
-                        .any(|s| start + s.src.start == a && start + s.src.end == b);
+                    let in_icon = slots.slots.iter().any(|s| {
+                        !s.is_hidden() && start + s.src.start == a && start + s.src.end == b
+                    });
                     if in_icon {
                         icon_colors.push(color);
                     }
-                    TextRun {
+                    Some(TextRun {
                         len: if in_icon { ICON_SLOT.len() } else { b - a },
                         font,
                         color,
@@ -742,7 +761,7 @@ fn build_flow(
                             wavy: false,
                         }),
                         strikethrough: None,
-                    }
+                    })
                 })
                 .collect();
             let wrap = width.map(|w| w.max(px(24.)));
@@ -3363,7 +3382,7 @@ fn paint_icons(
     window: &mut Window,
     cx: &mut App,
 ) {
-    for (slot, color) in line.slots.slots.iter().zip(&line.icon_colors) {
+    for (slot, color) in line.slots.icons().zip(&line.icon_colors) {
         let Some(pos) = w.position_for_index(slot.shaped, line.line_height) else {
             continue;
         };
@@ -3393,7 +3412,13 @@ fn paint_icons(
 
 // --------------------------------------------------------------------- Render
 
-fn style_for(theme: &Theme, fonts: &Fonts, options: &EditorOptions, mode: ViewMode) -> FlowStyle {
+fn style_for(
+    theme: &Theme,
+    fonts: &Fonts,
+    options: &EditorOptions,
+    mode: ViewMode,
+    reveal: Option<usize>,
+) -> FlowStyle {
     let body = fonts.scale.body;
     FlowStyle {
         editor: fonts.families.editor.clone(),
@@ -3406,6 +3431,8 @@ fn style_for(theme: &Theme, fonts: &Fonts, options: &EditorOptions, mode: ViewMo
         accent: theme.accent,
         code_bg: theme.bg_overlay,
         raw: mode.is_raw(),
+        hide_syntax: mode.hides_syntax(),
+        reveal,
         emphasis: theme.git_modified,
         code: theme.git_added,
     }
@@ -3414,14 +3441,20 @@ fn style_for(theme: &Theme, fonts: &Fonts, options: &EditorOptions, mode: ViewMo
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let (text, spans) = self.spans(cx);
+        let selection = self.selection(cx);
+        // Render-Ansicht: die Zeile mit dem Cursor zeigt ihre Syntax.
+        let reveal = self.mode.hides_syntax().then(|| {
+            let head = selection.head.min(text.len());
+            text[..head].rfind('\n').map_or(0, |i| i + 1)
+        });
         let style = Rc::new(style_for(
             &theme,
             cx.global::<Fonts>(),
             &self.options,
             self.mode,
+            reveal,
         ));
-        let (text, spans) = self.spans(cx);
-        let selection = self.selection(cx);
         let page = px(self.options.page_width);
         let accent = theme.accent;
         let (highlights, current_highlight) = match &self.find {
@@ -4260,6 +4293,8 @@ mod tests {
             accent: gpui::hsla(0.6, 1., 0.5, 1.),
             code_bg: gpui::hsla(0., 0., 0.1, 1.),
             raw: true,
+            hide_syntax: false,
+            reveal: None,
             emphasis: gpui::hsla(0.1, 1., 0.5, 1.),
             code: gpui::hsla(0.3, 1., 0.5, 1.),
         };
@@ -4316,6 +4351,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn render_mode_hides_syntax_except_on_the_cursor_line(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("# Titel\nText **fett** und `code`\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        // Vorschau: alle Zeichen sichtbar.
+        let hidden = |w: &WindowHandle<EditorView>, cx: &mut TestAppContext| {
+            w.read_with(cx, |v, _| {
+                v.flow
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .map(|l| l.slots.slots.iter().filter(|s| s.is_hidden()).count())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+        };
+        assert_eq!(hidden(&w, cx), [0, 0, 0]);
+        w.update(cx, |v, _, cx| v.set_view_mode(ViewMode::Render, cx))
+            .unwrap();
+        draw(&w, cx);
+        // Der Cursor steht in Zeile 0 (Überschrift): sie bleibt Quelltext.
+        let counts = hidden(&w, cx);
+        assert_eq!(counts[0], 0, "Cursorzeile zeigt ihre Syntax");
+        assert_eq!(counts[1], 4, "fett (2) und Code (2) ausgeblendet");
+        w.update(cx, |v, _, cx| v.set_view_mode(ViewMode::Markdown, cx))
+            .unwrap();
+        draw(&w, cx);
+        assert_eq!(hidden(&w, cx), [0, 0, 0]);
+    }
+
+    #[gpui::test]
     fn style_uses_the_editor_family_and_scale_from_fonts(cx: &mut TestAppContext) {
         setup(cx);
         let st = cx.update(|cx| {
@@ -4324,6 +4391,7 @@ mod tests {
                 cx.global::<Fonts>(),
                 &EditorOptions::default(),
                 ViewMode::Preview,
+                None,
             )
         });
         let fonts = cx.update(|cx| cx.global::<Fonts>().families.clone());

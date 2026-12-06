@@ -4309,6 +4309,8 @@ mod tests {
                     press(cx, id);
                     assert_eq!(mode(cx), ViewMode::Markdown);
                     press(cx, id);
+                    assert_eq!(mode(cx), ViewMode::Render);
+                    press(cx, id);
                     assert_eq!(mode(cx), ViewMode::Preview);
                 }
                 "FocusEditor" => {
