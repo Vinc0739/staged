@@ -417,6 +417,20 @@ impl OverlayStack {
         self.entries.len()
     }
 
+    /// Ändert Platz und Größe eines offenen Overlays (z. B. wenn ein Popover
+    /// wächst, weil Inhalt nachlädt oder aufklappt).
+    pub fn set_placement(
+        &mut self,
+        view: gpui::EntityId,
+        placement: Placement,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.view.entity_id() == view) {
+            e.placement = Some(placement);
+            cx.notify();
+        }
+    }
+
     /// Ob `view` gerade offen ist (ausblendende Overlays zählen nicht).
     pub fn contains(&self, view: gpui::EntityId) -> bool {
         self.entries.iter().any(|e| e.view.entity_id() == view)

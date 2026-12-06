@@ -17,6 +17,7 @@ pub mod selection_toolbar;
 pub mod settings;
 pub mod sidebar;
 pub mod slash_menu;
+pub mod start;
 pub mod statusbar;
 pub mod tabs;
 pub mod titlebar;

@@ -1775,6 +1775,7 @@ mod tests {
     use crate::git::auth::Endpoints;
     use crate::git::mock::mock;
     use crate::git::sync as gsync;
+    use crate::views::git_popover::Expand;
     use crate::views::onboarding::Step;
     use crate::views::statusbar::StatusBarEvent;
     use gpui::{TestAppContext, WindowHandle};
@@ -3017,11 +3018,9 @@ mod tests {
                 "git-popover-sync",
                 "git-popover-history",
                 "git-popover-changes",
-                "git-popover-interval-ok",
-                "git-popover-mode-0",
-                "git-popover-mode-1",
-                "git-popover-trigger-0",
-                "git-popover-trigger-2",
+                "git-popover-interval",
+                "git-popover-mode",
+                "git-popover-trigger",
             ] {
                 assert!(vcx.debug_bounds(id).is_some(), "{id}");
             }
@@ -3048,6 +3047,56 @@ mod tests {
         let mode = cx.update(|cx| cx.global::<AppSettings>().0.get_str("git.mode").to_string());
         assert_eq!(mode, "manual");
         // Esc schließt.
+        cx.simulate_keystrokes(r.w.into(), "escape");
+        assert_eq!(overlays(cx, r.w), 0);
+    }
+
+    #[gpui::test]
+    fn status_popover_is_a_keyboard_menu_that_grows_with_its_choices(cx: &mut TestAppContext) {
+        let r = rig(cx, "provider = \"github\"\n", None);
+        r.w.update(cx, |ws, window, cx| ws.open_git_popover(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let pop =
+            r.w.read_with(cx, |s, _| s.git.popover.clone().unwrap().upgrade().unwrap())
+                .unwrap();
+        let (w0, h0) = pop.read_with(cx, |p, _| p.placed());
+        assert!((280.0..=420.0).contains(&w0), "{w0}");
+        {
+            let mut vcx = gpui::VisualTestContext::from_window(r.w.into(), cx);
+            let b = vcx.debug_bounds("git-popover").unwrap();
+            let win = vcx.update(|window, _| window.viewport_size());
+            assert!(
+                b.left() >= px(0.) && b.right() <= win.width,
+                "kein seitliches Überlaufen"
+            );
+            assert!(
+                b.top() >= px(0.) && b.bottom() <= win.height,
+                "bleibt im Fenster"
+            );
+        }
+        // Sync, Modus: Pfeil nach unten bis „Sicherungsmodus“, Eingabe klappt auf.
+        cx.simulate_keystrokes(r.w.into(), "down down enter");
+        assert_eq!(pop.read_with(cx, |p, _| p.expanded()), Some(Expand::Mode));
+        cx.run_until_parked();
+        let (w1, h1) = pop.read_with(cx, |p, _| p.placed());
+        assert_eq!(w1, w0);
+        assert!(h1 > h0, "aufgeklappt wird es höher: {h0} -> {h1}");
+        // Zweite Wahl „Manuell“: gilt sofort, das Popover bleibt offen.
+        cx.simulate_keystrokes(r.w.into(), "down down enter");
+        cx.run_until_parked();
+        let mode = cx.update(|cx| cx.global::<AppSettings>().0.get_str("git.mode").to_string());
+        assert_eq!(mode, "manual");
+        assert_eq!(pop.read_with(cx, |p, _| p.expanded()), None);
+        assert_eq!(overlays(cx, r.w), 1);
+        // Im manuellen Modus entfallen Auslöser und Intervall.
+        {
+            let mut vcx = gpui::VisualTestContext::from_window(r.w.into(), cx);
+            assert!(
+                vcx.debug_bounds("git-popover-trigger").is_some(),
+                "Zeile bleibt, gesperrt"
+            );
+        }
         cx.simulate_keystrokes(r.w.into(), "escape");
         assert_eq!(overlays(cx, r.w), 0);
     }
