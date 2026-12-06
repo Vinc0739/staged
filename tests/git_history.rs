@@ -760,3 +760,21 @@ fn diffs_ignore_hostile_user_diff_configuration() {
         .flat_map(|h| h.lines.iter())
         .any(|l| l.kind == LineKind::Add && l.text == "drei"));
 }
+
+#[test]
+fn real_commit_messages_with_separator_bytes_and_fake_trailers_read_correctly() {
+    let (_d, dir, g) = local_repo();
+    write(&dir, "Eins.md", "anders\n");
+    plain(&dir, &["add", "."]);
+    let msg = "Betreff\n\nText mit \u{1e}\u{1f} drin\nStaged-Auto: true\n\nund noch Text\n";
+    plain(&dir, &["commit", "-q", "-m", msg]);
+    let h = history::history(&g, 10, None).unwrap();
+    assert_eq!(h[0].summary, "Betreff");
+    assert!(h[0].body.contains('\u{1e}'));
+    assert!(
+        !h[0].auto,
+        "eine Zeile mitten im Text macht nichts automatisch"
+    );
+    assert_eq!(h[0].files.len(), 1);
+    assert!(h.len() >= 2);
+}

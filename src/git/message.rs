@@ -182,9 +182,15 @@ pub fn revert_commit_message(source_short: &str, source_id: &str, summary: &str)
     )
 }
 
-/// Ob eine Nachricht von Staged automatisch geschrieben wurde.
+/// Ob eine Nachricht von Staged automatisch geschrieben wurde: nur der
+/// Trailer-Block am Ende zählt, nicht eine Zeile mitten im Text.
 pub fn is_auto_message(message: &str) -> bool {
-    message.lines().any(|l| l.trim() == AUTO_TRAILER)
+    let block = message.trim_end().rsplit("\n\n").next().unwrap_or_default();
+    let trailer_like = |l: &str| {
+        l.split_once(": ")
+            .is_some_and(|(k, _)| !k.is_empty() && !k.contains(' '))
+    };
+    block.lines().all(|l| trailer_like(l.trim())) && block.lines().any(|l| l.trim() == AUTO_TRAILER)
 }
 
 #[cfg(test)]
@@ -228,6 +234,17 @@ mod tests {
             auto_commit_message(&changes(), 1),
             auto_commit_message(&rev, 1)
         );
+    }
+
+    #[test]
+    fn auto_marker_counts_only_in_the_trailer_block() {
+        assert!(!is_auto_message(
+            "Betreff\n\nStaged-Auto: true\n\nund danach Text\n"
+        ));
+        assert!(!is_auto_message("Betreff\nStaged-Auto: true im Satz"));
+        assert!(is_auto_message(
+            "Betreff\n\nStaged-Auto: true\nStaged-Reverted: abc\n"
+        ));
     }
 
     #[test]

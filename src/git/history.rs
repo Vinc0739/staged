@@ -150,38 +150,82 @@ pub fn parse_decorations(text: &str) -> Vec<RefLabel> {
         .collect()
 }
 
-/// Das Format, mit dem `history` liest.
-pub const LOG_FORMAT: &str = "--format=%x1e%H%x1f%h%x1f%at%x1f%an%x1f%D%x1f%P%x1f%B";
+/// Das Format, mit dem `history` liest: alle Felder NUL-getrennt. Eine
+/// Commit-Nachricht kann jedes Byte außer NUL enthalten (auch 0x1e, 0x1f), NUL
+/// ist also das einzige Zeichen, das nie in einem Feld steht.
+pub const LOG_FORMAT: &str = "--format=%x00%H%x00%h%x00%at%x00%an%x00%D%x00%P%x00%B%x00";
 
-/// Liest die Ausgabe von `git log -z --name-status -M` mit `LOG_FORMAT`.
-pub fn parse_history(bytes: &[u8]) -> Vec<HistoryEntry> {
-    bytes
-        .split(|b| *b == 0x1e)
-        .filter(|r| !r.is_empty())
-        .filter_map(parse_record)
-        .collect()
+/// Ein Statuscode der Dateiliste (`M`, `A`, `D`, `R100`, `C75`, `T`, …).
+fn is_status_token(t: &str) -> bool {
+    let t = t.trim_start_matches('\n');
+    let mut c = t.chars();
+    matches!(
+        c.next(),
+        Some('A' | 'C' | 'D' | 'M' | 'R' | 'T' | 'U' | 'X' | 'B')
+    ) && c.all(|d| d.is_ascii_digit())
 }
 
-fn parse_record(rec: &[u8]) -> Option<HistoryEntry> {
-    let nul = rec.iter().position(|b| *b == 0);
-    let (head, rest) = match nul {
-        Some(i) => (&rec[..i], &rec[i + 1..]),
-        None => (rec, &rec[rec.len()..]),
-    };
-    let head = String::from_utf8_lossy(head);
-    let mut f = head.splitn(7, '\u{1f}');
-    let id = f.next()?.trim().to_string();
-    let short_id = f.next()?.to_string();
-    let at = f.next()?.trim().parse().ok()?;
-    let author = f.next()?.to_string();
-    let refs = parse_decorations(f.next()?);
-    let merge = f.next()?.split_whitespace().count() > 1;
-    let message = f.next().unwrap_or("").to_string();
-    let rest = rest.strip_prefix(b"\n").unwrap_or(rest);
-    let mut tokens = rest
+/// Liest die Ausgabe von `git log -z --name-status -M` mit `LOG_FORMAT`:
+/// je Commit sieben Felder, danach die Dateiliste als Paare aus Code und Pfad.
+/// Die Grenze zum nächsten Commit ergibt sich aus dem Aufbau, nicht aus
+/// Zeichen, die in Nachrichten vorkommen könnten.
+pub fn parse_history(bytes: &[u8]) -> Vec<HistoryEntry> {
+    let tokens: Vec<String> = bytes
         .split(|b| *b == 0)
-        .filter(|t| !t.is_empty())
-        .map(|t| String::from_utf8_lossy(t).into_owned());
+        .map(|t| String::from_utf8_lossy(t).into_owned())
+        .collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        let Some(head) = tokens.get(i..i + 7) else {
+            break;
+        };
+        i += 7;
+        let mut files: Vec<&str> = Vec::new();
+        loop {
+            while tokens.get(i).is_some_and(|t| t.trim().is_empty()) {
+                i += 1;
+            }
+            match tokens.get(i) {
+                Some(code) if is_status_token(code) => {
+                    let n = if code.trim_start_matches('\n').starts_with(['R', 'C']) {
+                        3
+                    } else {
+                        2
+                    };
+                    let Some(group) = tokens
+                        .get(i..i + n)
+                        .filter(|g| g[1..].iter().all(|p| !p.is_empty()))
+                    else {
+                        i = tokens.len();
+                        break;
+                    };
+                    files.extend(group.iter().map(String::as_str));
+                    i += n;
+                }
+                _ => break,
+            }
+        }
+        if let Some(e) = parse_record(head, &files) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+fn parse_record(head: &[String], files_tokens: &[&str]) -> Option<HistoryEntry> {
+    let id = head[0].trim().to_string();
+    let short_id = head[1].clone();
+    let at = head[2].trim().parse().ok()?;
+    let author = head[3].clone();
+    let refs = parse_decorations(&head[4]);
+    let merge = head[5].split_whitespace().count() > 1;
+    let message = head[6].clone();
+    let mut tokens = files_tokens.iter().map(|t| t.trim_start_matches('\n'));
     let mut files = Vec::new();
     let mut renames = Vec::new();
     while let Some(code) = tokens.next() {
@@ -190,9 +234,9 @@ fn parse_record(rec: &[u8]) -> Option<HistoryEntry> {
                 let (Some(old), Some(new)) = (tokens.next(), tokens.next()) else {
                     break;
                 };
-                files.push(FileChange::new(rel_path(&new), ChangeKind::Modified));
+                files.push(FileChange::new(rel_path(new), ChangeKind::Modified));
                 if code.starts_with('R') {
-                    renames.push((rel_path(&old), rel_path(&new)));
+                    renames.push((rel_path(old), rel_path(new)));
                 }
             }
             Some(c) => {
@@ -202,7 +246,7 @@ fn parse_record(rec: &[u8]) -> Option<HistoryEntry> {
                     'D' => ChangeKind::Deleted,
                     _ => ChangeKind::Modified,
                 };
-                files.push(FileChange::new(rel_path(&path), kind));
+                files.push(FileChange::new(rel_path(path), kind));
             }
             None => {}
         }
@@ -447,9 +491,7 @@ mod tests {
         message: &str,
         files: &str,
     ) -> String {
-        format!(
-            "\u{1e}{id}\u{1f}{short}\u{1f}{at}\u{1f}{author}\u{1f}{refs}\u{1f}{parents}\u{1f}{message}\0\n{files}"
-        )
+        format!("\0{id}\0{short}\0{at}\0{author}\0{refs}\0{parents}\0{message}\0\0\n{files}")
     }
 
     #[test]
@@ -533,9 +575,32 @@ mod tests {
     }
 
     #[test]
+    fn separator_bytes_inside_messages_do_not_break_the_parse() {
+        let raw = [
+            rec(
+                "aaa",
+                "aa",
+                2,
+                "x",
+                "",
+                "p",
+                "Betreff\n\nText mit \u{1e} und \u{1f} und \u{1e}bbb\n\nStaged-Auto: false\n",
+                "M\0a.md\0",
+            ),
+            rec("bbb", "bb", 1, "x", "", "", "Erster", "A\0b.md\0"),
+        ]
+        .concat();
+        let e = parse_history(raw.as_bytes());
+        assert_eq!(e.len(), 2);
+        assert!(e[0].body.contains("\u{1e}bbb"));
+        assert_eq!(e[0].files.len(), 1);
+        assert_eq!(e[1].short_id, "bb");
+    }
+
+    #[test]
     fn log_parser_survives_garbage_and_empty_input() {
         assert!(parse_history(b"").is_empty());
-        assert!(parse_history(b"\x1ekaputt").is_empty());
+        assert!(parse_history(b"\0kaputt").is_empty());
         let raw = rec("a", "a", 1, "x", "", "", "Nachricht", "M\0");
         let e = parse_history(raw.as_bytes());
         assert_eq!(e.len(), 1);
