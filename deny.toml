@@ -1,0 +1,51 @@
+# cargo-deny configuration. Run locally: cargo deny check
+[graph]
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+]
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+# Permissive licenses only. Extend the list deliberately when a new dependency needs it.
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "MIT",
+  "MIT-0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "CC0-1.0",
+  "MPL-2.0",
+  "OpenSSL",
+  "BSL-1.0",
+  "0BSD",
+  "CDLA-Permissive-2.0",
+  "OFL-1.1",
+  "Ubuntu-font-1.0",
+]
+confidence-threshold = 0.8
+# The Zed workspace crates carry GPL/AGPL/Apache licenses; first-party crates
+# pulled from the git source are handled via `unused-allowed-license`.
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# GPUI is pinned to a Zed commit (see Cargo.toml).
+allow-git = ["https://github.com/zed-industries/zed"]

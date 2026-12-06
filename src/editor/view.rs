@@ -1,0 +1,6230 @@
+//! Editor-View: eine Notiz als durchgehender Textfluss ohne Blöcke. Der
+//! Text liegt in einem `NoteBuffer`, den sich alle Ansichten derselben Datei
+//! teilen (genau ein Schreiber pro Notiz); `EditorView` hält nur Ansicht,
+//! Fokus und Eingabe.
+
+use crate::actions::editor::{
+    Copy, Cut, DeleteLine, DeleteWordLeft, DeleteWordRight, DuplicateLine, Find, FindNext,
+    FindPrev, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6, Indent, InsertBulletList,
+    InsertCodeBlock, InsertDateTime, InsertDivider, InsertDocumentLink, InsertEmoji, InsertIcon,
+    InsertImage, InsertLink, InsertNumberedList, InsertPageLink, InsertQuote, InsertTable,
+    InsertTaskList, InsertText, MoveDocEnd, MoveDocStart, MoveEnd, MoveHome, MoveLineDown,
+    MoveLineUp, MovePageDown, MovePageUp, MoveWordLeft, MoveWordRight, Outdent, Paste,
+    PasteAsPlainText, Redo, Replace, SelectAll, SelectDocEnd, SelectDocStart, SelectEnd,
+    SelectHome, SelectPageDown, SelectPageUp, SelectWordLeft, SelectWordRight, ToggleBold,
+    ToggleCheckbox, ToggleItalic, Undo,
+};
+use crate::actions::editor::{NextChange, PrevChange, RevertChange, ShowChange};
+use crate::editor::blocks::{self, Block as InsertBlock, Stamp};
+use crate::editor::buffer::{
+    DeletedChoice, DiskState, Document, Resolution, SaveOutcome, Selection,
+};
+use crate::editor::gutter::{self, GutterBase, GutterOptions, LineBox, Shape};
+use crate::editor::markdown::{
+    continue_list, empty_list_marker_len, style_spans, IconSlots, SpanKind, StyledSpan, ICON_SLOT,
+};
+use crate::editor::ops::{self, Edit, Outcome};
+use crate::editor::slash::{self, SlashCommand};
+use crate::editor::viewmode::ViewMode;
+use crate::git::linediff::{self, ChangeKind, LineChange};
+use crate::settings::store::SettingsStore;
+use crate::theme::{Fonts, Theme, ThemeExt};
+use crate::ui::context_menu::{with_context_menu, ContextMenuEnv, ContextMenuProvider};
+use crate::ui::controls::{button, ButtonKind};
+use crate::ui::menu::{MenuAnchor, MenuItem};
+use crate::views::find_bar::{FindBar, FindEvent};
+use crate::views::icon_picker::{IconPick, IconPicker};
+use crate::views::slash_menu::{
+    slash_menu, slash_placement, OnClose, OnPick, SlashHandlers, SlashRow,
+};
+use anyhow::Result;
+use gpui::{
+    actions, anchored, deferred, div, fill, point, prelude::*, px, relative, size, App,
+    AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontFeatures,
+    FontStyle, FontWeight, Global, GlobalElementId, Hsla, InspectorElementId, KeyBinding, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
+    SharedString, Style, Subscription, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
+    WeakEntity, Window, WrappedLine,
+};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+/// Halbe Periode des Cursor-Blinkens.
+pub const BLINK: Duration = Duration::from_millis(530);
+
+/// Eine Pause im Tippen schließt die Undo-Gruppe.
+pub const UNDO_PAUSE: Duration = Duration::from_millis(1000);
+
+// ------------------------------------------------------------------ Optionen
+
+/// Einstellungen, die der Editor liest (`appearance.*`, `editor.*`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditorOptions {
+    pub autosave: Duration,
+    pub page_width: f32,
+    pub line_spacing: f32,
+    pub list_continue: bool,
+    pub tab_width: usize,
+    pub wrap: bool,
+    pub cursor_blink: bool,
+    pub cursor_style: CursorShape,
+    /// „Weniger Bewegung“: der Cursor blinkt nicht.
+    pub reduce_motion: bool,
+    /// Änderungsmarken am Rand (`editor.git_gutter*`).
+    pub gutter: GutterOptions,
+}
+
+/// Form des Textcursors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorShape {
+    Bar,
+    Block,
+    Underline,
+}
+
+impl Default for EditorOptions {
+    fn default() -> Self {
+        EditorOptions {
+            autosave: Duration::from_millis(800),
+            page_width: 720.,
+            line_spacing: 1.6,
+            list_continue: true,
+            tab_width: 4,
+            wrap: true,
+            cursor_blink: true,
+            cursor_style: CursorShape::Bar,
+            reduce_motion: false,
+            gutter: GutterOptions::default(),
+        }
+    }
+}
+
+impl EditorOptions {
+    pub fn from_settings(store: &SettingsStore) -> Self {
+        EditorOptions {
+            autosave: Duration::from_millis(store.get_i64("editor.autosave_ms").max(0) as u64),
+            page_width: store.get_i64("appearance.page_width") as f32,
+            line_spacing: store.get_f64("appearance.line_spacing") as f32,
+            list_continue: store.get_bool("editor.list_continue"),
+            tab_width: store.get_i64("editor.tab_width").clamp(1, 16) as usize,
+            wrap: store.get_bool("editor.wrap"),
+            cursor_blink: store.get_bool("editor.cursor_blink"),
+            cursor_style: match store.get_str("editor.cursor_style") {
+                "block" => CursorShape::Block,
+                "underline" => CursorShape::Underline,
+                _ => CursorShape::Bar,
+            },
+            // „System“ folgt dem Betriebssystem, das GPUI nicht meldet: dann blinkt er.
+            reduce_motion: store.get_str("appearance.reduce_motion") == "on",
+            gutter: GutterOptions::from_settings(store),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- NoteBuffer
+
+/// Meldungen eines Notiz-Puffers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditorEvent {
+    /// Die Datei wurde geschrieben (für den Sync).
+    Changed { path: PathBuf },
+}
+
+/// Der geteilte Zustand einer Notiz: Text, Undo und der einzige Schreiber
+/// der Datei. Mehrere Ansichten (Splitview) öffnen denselben Puffer über
+/// `NoteBuffer::open`.
+pub struct NoteBuffer {
+    doc: Document,
+    autosave: Duration,
+    save_task: Option<Task<()>>,
+    seal_task: Option<Task<()>>,
+    saves: usize,
+    error: Option<String>,
+    _release: Vec<Subscription>,
+}
+
+impl EventEmitter<EditorEvent> for NoteBuffer {}
+
+/// Alle offenen Notizen nach Pfad; schwach, damit geschlossene Puffer
+/// freigegeben werden (und beim Freigeben ungespeicherten Text sichern).
+#[derive(Default)]
+struct OpenNotes(HashMap<PathBuf, WeakEntity<NoteBuffer>>);
+
+impl Global for OpenNotes {}
+
+/// Schlüssel der Registry: der kanonische Pfad, damit verschiedene
+/// Schreibweisen derselben Datei denselben Puffer treffen. Für eine schon
+/// gelöschte Datei zählt der kanonische Ordner mit dem Dateinamen.
+fn canonical_key(path: &Path) -> PathBuf {
+    if let Ok(p) = path.canonicalize() {
+        return p;
+    }
+    match (
+        path.parent().and_then(|d| d.canonicalize().ok()),
+        path.file_name(),
+    ) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+impl NoteBuffer {
+    /// Öffnet die Notiz oder liefert den bereits offenen Puffer.
+    pub fn open(path: &Path, autosave: Duration, cx: &mut App) -> Result<Entity<NoteBuffer>> {
+        let live = cx
+            .try_global::<OpenNotes>()
+            .and_then(|m| m.0.get(&canonical_key(path)))
+            .and_then(|w| w.upgrade());
+        if let Some(existing) = live {
+            existing.update(cx, |nb, _| nb.autosave = autosave);
+            return Ok(existing);
+        }
+        let doc = Document::open(path)?;
+        let entity = cx.new(|cx| {
+            // Ungespeicherter Text geht weder beim Schließen der letzten
+            // Ansicht noch beim Beenden der App verloren.
+            let release = cx.on_release(|this: &mut NoteBuffer, app| {
+                // Hier gibt es keine Oberfläche mehr: der Arbeitsbereich
+                // zeigt die Meldung, sobald er sie abholt.
+                let result = this.doc.flush_for_release();
+                report_flush(this.doc.path(), result, app);
+            });
+            let quit = cx.on_app_quit(|this: &mut NoteBuffer, cx| {
+                this.flush_for_exit(cx);
+                async {}
+            });
+            NoteBuffer {
+                doc,
+                autosave,
+                save_task: None,
+                seal_task: None,
+                saves: 0,
+                error: None,
+                _release: vec![release, quit],
+            }
+        });
+        let map = cx.default_global::<OpenNotes>();
+        map.0.retain(|_, w| w.upgrade().is_some());
+        map.0.insert(canonical_key(path), entity.downgrade());
+        Ok(entity)
+    }
+
+    pub fn buffer(&self) -> &crate::editor::buffer::Buffer {
+        &self.doc.buffer
+    }
+
+    #[allow(dead_code, reason = "die Statusleiste zeigt den Pfad mit Task 13")]
+    pub fn path(&self) -> &Path {
+        self.doc.path()
+    }
+
+    #[allow(
+        dead_code,
+        reason = "die Statusleiste zeigt „Ungespeichert“ mit Task 13"
+    )]
+    pub fn is_dirty(&self) -> bool {
+        self.doc.is_dirty()
+    }
+
+    /// Fremder Dateistand, solange ein Konflikt offen ist.
+    pub fn conflict(&self) -> Option<&str> {
+        self.doc.conflict()
+    }
+
+    /// Letzter Fehler beim Speichern.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Wie oft die Datei geschrieben wurde.
+    #[allow(dead_code, reason = "nur Tests zählen Schreibvorgänge")]
+    pub fn save_count(&self) -> usize {
+        self.saves
+    }
+
+    /// Ändert den Puffer. Ändert sich der Text, startet die Wartezeit bis
+    /// zum Speichern neu.
+    pub fn edit<R>(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut crate::editor::buffer::Buffer) -> R,
+    ) -> R {
+        let before = self.doc.buffer.revision();
+        let out = f(&mut self.doc.buffer);
+        if self.doc.buffer.revision() != before {
+            self.schedule(cx);
+        }
+        cx.notify();
+        out
+    }
+
+    fn schedule(&mut self, cx: &mut Context<Self>) {
+        let wait = self.autosave;
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, cx| this.save_now(cx)).ok();
+        }));
+        self.seal_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UNDO_PAUSE).await;
+            this.update(cx, |this, _| this.doc.buffer.seal()).ok();
+        }));
+    }
+
+    /// Schreibt sofort, wenn etwas zu schreiben ist und kein Konflikt offen ist.
+    pub fn save_now(&mut self, cx: &mut Context<Self>) {
+        if !self.doc.is_dirty() && self.doc.conflict().is_none() {
+            return;
+        }
+        match self.doc.save() {
+            Ok(SaveOutcome::Saved) => {
+                self.saves += 1;
+                self.error = None;
+                cx.emit(EditorEvent::Changed {
+                    path: self.doc.path().to_path_buf(),
+                });
+            }
+            Ok(SaveOutcome::Unchanged) => self.error = None,
+            Ok(SaveOutcome::Conflict | SaveOutcome::Deleted) => {}
+            Err(e) => self.error = Some(e.to_string()),
+        }
+        cx.notify();
+    }
+
+    /// Beim Beenden: speichern, oder bei Konflikt und verschwundener Datei
+    /// eine Kopie daneben; ein Fehlschlag bleibt als Meldung stehen.
+    /// Schreibt den Text als Kopie neben die Datei („Als Kopie speichern“);
+    /// danach gilt er als gesichert.
+    pub fn save_copy(&mut self, cx: &mut Context<Self>) -> anyhow::Result<PathBuf> {
+        let copy = self.doc.recovery_save()?;
+        self.doc.mark_saved_after_copy();
+        self.error = Some(format!("Kopie gesichert unter {}", copy.display()));
+        cx.notify();
+        Ok(copy)
+    }
+
+    pub fn flush_for_exit(&mut self, cx: &mut Context<Self>) {
+        let result = self.doc.flush_for_release();
+        let shown = match &result {
+            Ok(copy) => Ok(copy.clone()),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        };
+        report_flush(self.doc.path(), shown, cx);
+        match result {
+            Ok(Some(copy)) => {
+                self.error = Some(format!("Kopie gesichert unter {}", copy.display()));
+            }
+            Ok(None) => {}
+            Err(e) => self.error = Some(e.to_string()),
+        }
+        cx.notify();
+    }
+
+    /// Der Nutzer entscheidet über eine verschwundene Datei.
+    pub fn resolve_deleted(&mut self, choice: DeletedChoice, cx: &mut Context<Self>) {
+        match self.doc.resolve_deleted(choice) {
+            Ok(()) => {
+                self.error = None;
+                if choice == DeletedChoice::SaveAsNew {
+                    self.saves += 1;
+                    cx.emit(EditorEvent::Changed {
+                        path: self.doc.path().to_path_buf(),
+                    });
+                }
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+        cx.notify();
+    }
+
+    /// Ob die Datei verschwunden ist und Text wartet.
+    pub fn is_deleted(&self) -> bool {
+        self.doc.is_deleted()
+    }
+
+    fn follow(&mut self, to: &Path, cx: &mut Context<Self>) {
+        self.doc.set_path(to);
+        cx.notify();
+    }
+
+    /// Die Datei hat sich geändert (Watcher): neu laden oder Konflikt melden.
+    pub fn disk_changed(&mut self, cx: &mut Context<Self>) {
+        match self.doc.check_disk() {
+            Ok(DiskState::Unchanged) => {}
+            Ok(DiskState::Reloaded | DiskState::Conflict | DiskState::Deleted) => cx.notify(),
+            Err(e) => {
+                self.error = Some(e.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Löst einen offenen Konflikt und speichert, was der Nutzer behalten hat.
+    pub fn resolve(&mut self, how: Resolution, cx: &mut Context<Self>) {
+        self.doc.resolve(how);
+        self.save_now(cx);
+        cx.notify();
+    }
+}
+
+/// Meldet das Ergebnis des Sicherns beim Freigeben oder Beenden: eine Kopie
+/// oder ein Fehler erscheint als Meldung am unteren Rand, nie nur im Log.
+fn report_flush(path: &Path, result: Result<Option<PathBuf>>, cx: &mut App) {
+    use crate::views::statusbar::{report, Notice, NoticeAction, NoticeActionKind};
+    let dir = path.parent().unwrap_or(path).to_path_buf();
+    match result {
+        Ok(Some(copy)) => report(
+            Notice::info(
+                format!(
+                    "Ungespeicherte Änderungen wurden als Kopie gesichert: {}",
+                    copy.display()
+                ),
+                vec![NoticeAction::new(
+                    "Ordner öffnen",
+                    NoticeActionKind::RevealPath(copy.parent().unwrap_or(&dir).to_path_buf()),
+                )],
+            ),
+            cx,
+        ),
+        Ok(None) => {}
+        Err(e) => report(
+            Notice::new(
+                format!(
+                    "Ungespeicherte Änderungen in {} konnten nicht gesichert werden ({e}).",
+                    path.display()
+                ),
+                vec![NoticeAction::new(
+                    "Ordner öffnen",
+                    NoticeActionKind::RevealPath(dir),
+                )],
+            ),
+            cx,
+        ),
+    }
+}
+
+/// Notizen wurden umbenannt oder verschoben (`(alt, neu)`): offene Puffer
+/// schreiben ab jetzt in die neue Datei und die Registry folgt.
+pub fn notes_moved(moves: &[(PathBuf, PathBuf)], cx: &mut App) {
+    for (from, to) in moves {
+        let (from_key, to_key) = (canonical_key(from), canonical_key(to));
+        let Some(note) = cx
+            .try_global::<OpenNotes>()
+            .and_then(|m| m.0.get(&from_key))
+            .and_then(|w| w.upgrade())
+        else {
+            continue;
+        };
+        let map = cx.default_global::<OpenNotes>();
+        map.0.remove(&from_key);
+        map.0.insert(to_key, note.downgrade());
+        note.update(cx, |nb, cx| nb.follow(to, cx));
+    }
+}
+
+/// Meldet allen offenen Notizen, dass sich die Dateien `paths` geändert haben.
+pub fn notify_disk_changed(paths: &[PathBuf], cx: &mut App) {
+    let open: Vec<_> = cx
+        .try_global::<OpenNotes>()
+        .map(|m| {
+            paths
+                .iter()
+                .filter_map(|p| m.0.get(&canonical_key(p)).and_then(|w| w.upgrade()))
+                .collect()
+        })
+        .unwrap_or_default();
+    for note in open {
+        note.update(cx, |nb, cx| nb.disk_changed(cx));
+    }
+}
+
+// ------------------------------------------------------------------- Aktionen
+
+actions!(
+    editor_input,
+    [
+        Backspace,
+        DeleteForward,
+        MoveLeft,
+        MoveRight,
+        MoveUp,
+        MoveDown,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        Enter,
+        SlashClose,
+    ]
+);
+
+/// Feste Kürzel der reinen Texteingabe (Kontext `Editor`): Pfeile,
+/// Rückschritt, Entf, Enter. Alle anderen Editor-Befehle stehen in der
+/// Aktionstabelle (`editor::*`) und sind umbelegbar.
+pub fn editor_bindings() -> Vec<KeyBinding> {
+    let c = Some("Editor");
+    vec![
+        KeyBinding::new("backspace", Backspace, c),
+        KeyBinding::new("shift-backspace", Backspace, c),
+        KeyBinding::new("delete", DeleteForward, c),
+        KeyBinding::new("left", MoveLeft, c),
+        KeyBinding::new("right", MoveRight, c),
+        KeyBinding::new("up", MoveUp, c),
+        KeyBinding::new("down", MoveDown, c),
+        KeyBinding::new("shift-left", SelectLeft, c),
+        KeyBinding::new("shift-right", SelectRight, c),
+        KeyBinding::new("shift-up", SelectUp, c),
+        KeyBinding::new("shift-down", SelectDown, c),
+        KeyBinding::new("enter", Enter, c),
+        KeyBinding::new("shift-enter", Enter, c),
+        KeyBinding::new("escape", SlashClose, c),
+    ]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Motion {
+    Left,
+    Right,
+    Up,
+    Down,
+    WordLeft,
+    WordRight,
+    Home,
+    End,
+    DocStart,
+    DocEnd,
+    PageUp,
+    PageDown,
+}
+
+// ----------------------------------------------------------------- Textfluss
+
+/// Alles, was die Gestaltung des Flusses bestimmt.
+struct FlowStyle {
+    editor: SharedString,
+    mono: SharedString,
+    body: Pixels,
+    headings: [Pixels; 3],
+    line_spacing: f32,
+    fg: Hsla,
+    muted: Hsla,
+    accent: Hsla,
+    code_bg: Hsla,
+    /// Markdown-Ansicht: Quelltext in einer Schrift und Größe, nur Farben.
+    raw: bool,
+    emphasis: Hsla,
+    code: Hsla,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Block {
+    Plain,
+    Code,
+    Quote,
+}
+
+struct FlowLine {
+    /// Byte-Bereich im Text ohne Zeilenumbruch.
+    start: usize,
+    end: usize,
+    y: Pixels,
+    line_height: Pixels,
+    height: Pixels,
+    block: Block,
+    wrapped: Option<WrappedLine>,
+    /// Icons der Zeile (`:ph-name:`), im gesetzten Text je ein Platzhalter.
+    slots: IconSlots,
+    /// Farbe des Textes, in dem das jeweilige Icon steht.
+    icon_colors: Vec<Hsla>,
+    /// Schriftgröße der Zeile (Größe der Icons).
+    font_size: Pixels,
+    /// Anfang jeder sichtbaren Zeile als Byte-Offset in der Zeile.
+    rows: Vec<usize>,
+}
+
+/// Der gesetzte Text: logische Zeilen mit eigener Größe, je nach Breite
+/// umbrochen.
+struct Flow {
+    lines: Vec<FlowLine>,
+    width: Pixels,
+    height: Pixels,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Flags {
+    bold: bool,
+    italic: bool,
+    code: bool,
+    link: bool,
+    marker: bool,
+    muted: bool,
+}
+
+fn flags_for(spans: &[&StyledSpan]) -> (Flags, Block, u8) {
+    let mut f = Flags::default();
+    let mut block = Block::Plain;
+    let mut heading = 0;
+    for s in spans {
+        match s.kind {
+            SpanKind::Heading(l) => heading = l,
+            SpanKind::Bold => f.bold = true,
+            SpanKind::Italic => f.italic = true,
+            SpanKind::Code => f.code = true,
+            SpanKind::Link => f.link = true,
+            SpanKind::Marker => f.marker = true,
+            SpanKind::ListMarker => f.muted = true,
+            SpanKind::CodeBlock => block = Block::Code,
+            SpanKind::Quote => {
+                block = Block::Quote;
+                f.muted = true;
+            }
+        }
+    }
+    (f, block, heading)
+}
+
+/// Farbe eines Abschnitts in der Markdown-Ansicht (Syntaxhervorhebung).
+fn raw_color(f: &Flags, block: Block, heading: u8, st: &FlowStyle) -> Hsla {
+    if f.marker || (f.muted && !f.code) {
+        st.muted
+    } else if heading > 0 || f.link {
+        st.accent
+    } else if f.bold || f.italic {
+        st.emphasis
+    } else if f.code || block == Block::Code {
+        st.code
+    } else {
+        st.fg
+    }
+}
+
+fn build_flow(
+    text: &str,
+    spans: &[StyledSpan],
+    marked: Option<&Range<usize>>,
+    st: &FlowStyle,
+    width: Option<Pixels>,
+    window: &Window,
+) -> Flow {
+    let mut lines = Vec::new();
+    let mut y = px(0.);
+    let mut start = 0;
+    let mut next = 0;
+    let mut active: Vec<&StyledSpan> = Vec::new();
+    let mut widest = px(0.);
+    let mut fence = crate::editor::markdown::FenceTracker::default();
+    for raw in text.split('\n') {
+        let content = raw.strip_suffix('\r').unwrap_or(raw);
+        let end = start + content.len();
+        while next < spans.len() && spans[next].range.start < end {
+            active.push(&spans[next]);
+            next += 1;
+        }
+        active.retain(|s| s.range.end > start);
+        let covering: Vec<&StyledSpan> = active
+            .iter()
+            .copied()
+            .filter(|s| s.range.start < end)
+            .collect();
+        let (_, block, heading) = {
+            // Zeilenstil: was die ganze Zeile deckt (Überschrift, Block).
+            let whole: Vec<&StyledSpan> = covering
+                .iter()
+                .copied()
+                .filter(|s| s.range.start <= start && s.range.end >= end)
+                .collect();
+            flags_for(&whole)
+        };
+        let size = match heading {
+            _ if st.raw => st.body,
+            1 => st.headings[0],
+            2 => st.headings[1],
+            3 => st.headings[2],
+            _ => st.body,
+        };
+        let line_height = size * st.line_spacing;
+        // Im Code-Block bleibt `:ph-name:` Text (dieselbe Regel wie im Puffer).
+        let slots = if fence.feed(content) || st.raw {
+            IconSlots::default()
+        } else {
+            IconSlots::from_line(content, &crate::assets::icon_exists)
+        };
+        let mut icon_colors: Vec<Hsla> = Vec::new();
+        let wrapped = if content.is_empty() {
+            None
+        } else {
+            let mut cuts = vec![start, end];
+            for s in &covering {
+                cuts.extend([
+                    s.range.start.clamp(start, end),
+                    s.range.end.clamp(start, end),
+                ]);
+            }
+            if let Some(m) = marked {
+                cuts.extend([m.start.clamp(start, end), m.end.clamp(start, end)]);
+            }
+            // Icons werden nie geteilt: Schnitte nur davor und dahinter.
+            cuts.retain(|c| {
+                let local = c - start;
+                !slots
+                    .slots
+                    .iter()
+                    .any(|s| s.src.start < local && local < s.src.end)
+            });
+            for s in &slots.slots {
+                cuts.extend([start + s.src.start, start + s.src.end]);
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            let runs: Vec<TextRun> = cuts
+                .windows(2)
+                .map(|w| {
+                    let (a, b) = (w[0], w[1]);
+                    let on: Vec<&StyledSpan> = covering
+                        .iter()
+                        .copied()
+                        .filter(|s| s.range.start <= a && s.range.end >= b)
+                        .collect();
+                    let (f, blk, h) = flags_for(&on);
+                    let mono = st.raw || f.code || blk == Block::Code;
+                    // Markdown-Ansicht: weder fett noch kursiv, nur Farbe.
+                    let styled = !st.raw;
+                    let font = Font {
+                        family: if mono {
+                            st.mono.clone()
+                        } else {
+                            st.editor.clone()
+                        },
+                        features: FontFeatures::default(),
+                        fallbacks: None,
+                        weight: if styled && (f.bold || h > 0) {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::NORMAL
+                        },
+                        style: if styled && f.italic {
+                            FontStyle::Italic
+                        } else {
+                            FontStyle::Normal
+                        },
+                    };
+                    let color = if st.raw {
+                        raw_color(&f, blk, h, st)
+                    } else if f.link {
+                        st.accent
+                    } else if f.marker || f.muted {
+                        st.muted
+                    } else {
+                        st.fg
+                    };
+                    let is_marked =
+                        marked.is_some_and(|m| m.start <= a && m.end >= b && !m.is_empty());
+                    let in_icon = slots
+                        .slots
+                        .iter()
+                        .any(|s| start + s.src.start == a && start + s.src.end == b);
+                    if in_icon {
+                        icon_colors.push(color);
+                    }
+                    TextRun {
+                        len: if in_icon { ICON_SLOT.len() } else { b - a },
+                        font,
+                        color,
+                        background_color: (f.code && blk != Block::Code).then_some(st.code_bg),
+                        underline: (f.link || is_marked).then_some(UnderlineStyle {
+                            thickness: px(1.),
+                            color: Some(color),
+                            wavy: false,
+                        }),
+                        strikethrough: None,
+                    }
+                })
+                .collect();
+            let wrap = width.map(|w| w.max(px(24.)));
+            window
+                .text_system()
+                .shape_text(
+                    SharedString::from(slots.shaped_text(content)),
+                    size,
+                    &runs,
+                    wrap,
+                    None,
+                )
+                .ok()
+                .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)))
+        };
+        let (rows, height) = match &wrapped {
+            Some(w) => {
+                let n = w.wrap_boundaries().len() + 1;
+                let rows: Vec<usize> = (0..n)
+                    .map(|r| {
+                        if r == 0 {
+                            0
+                        } else {
+                            slots.to_source(
+                                w.closest_index_for_position(
+                                    point(px(0.), line_height * r + line_height * 0.5),
+                                    line_height,
+                                )
+                                .unwrap_or_else(|i| i),
+                            )
+                        }
+                    })
+                    .collect();
+                widest = widest.max(w.width());
+                (rows, line_height * n)
+            }
+            None => (vec![0], line_height),
+        };
+        lines.push(FlowLine {
+            start,
+            end,
+            y,
+            line_height,
+            height,
+            block,
+            wrapped,
+            slots,
+            icon_colors,
+            font_size: size,
+            rows,
+        });
+        y += height;
+        start = start + raw.len() + 1;
+    }
+    Flow {
+        lines,
+        width: width.unwrap_or(widest),
+        height: y,
+    }
+}
+
+impl FlowLine {
+    /// x-Lage des Zeichens bei `local` (Zeilenversatz im Quelltext) in der
+    /// ungebrochenen Zeile.
+    fn x_at(&self, w: &WrappedLine, local: usize) -> Pixels {
+        w.unwrapped_layout.x_for_index(self.slots.to_shaped(local))
+    }
+}
+
+impl Flow {
+    fn line_at_offset(&self, offset: usize) -> usize {
+        self.lines
+            .partition_point(|l| l.start <= offset)
+            .saturating_sub(1)
+    }
+
+    fn row_of(line: &FlowLine, local: usize) -> usize {
+        line.rows.partition_point(|s| *s <= local).saturating_sub(1)
+    }
+
+    /// Obere linke Ecke des Zeichens bei `offset` relativ zum Fluss samt
+    /// Zeilenhöhe. Am Umbruch steht der Cursor am Anfang der nächsten Zeile.
+    fn point_for_offset(&self, offset: usize) -> (Point<Pixels>, Pixels) {
+        let line = &self.lines[self.line_at_offset(offset)];
+        let local = offset.saturating_sub(line.start).min(line.end - line.start);
+        let Some(w) = &line.wrapped else {
+            return (point(px(0.), line.y), line.line_height);
+        };
+        let row = Self::row_of(line, local);
+        let x = line.x_at(w, local) - line.x_at(w, line.rows[row]);
+        (point(x, line.y + line.line_height * row), line.line_height)
+    }
+
+    fn offset_for_point(&self, p: Point<Pixels>) -> usize {
+        if p.y < px(0.) {
+            return 0;
+        }
+        if p.y >= self.height {
+            return self.lines.last().map_or(0, |l| l.end);
+        }
+        let ix = self
+            .lines
+            .partition_point(|l| l.y + l.height <= p.y)
+            .min(self.lines.len() - 1);
+        let line = &self.lines[ix];
+        let Some(w) = &line.wrapped else {
+            return line.start;
+        };
+        let row = ((p.y - line.y) / line.line_height).max(0.) as usize;
+        let row = row.min(line.rows.len() - 1);
+        let (rs, last) = (line.rows[row], row + 1 == line.rows.len());
+        let re = if last {
+            line.end - line.start
+        } else {
+            line.rows[row + 1]
+        };
+        let x = p.x + line.x_at(w, rs);
+        let mut local = line
+            .slots
+            .to_source(w.unwrapped_layout.closest_index_for_x(x))
+            .clamp(rs, re);
+        if !last && local >= re {
+            // Nicht auf den Anfang der nächsten sichtbaren Zeile springen.
+            let shaped_re = line.slots.to_shaped(re);
+            local = w.text[..shaped_re]
+                .chars()
+                .next_back()
+                .map_or(rs, |c| line.slots.to_source(shaped_re - c.len_utf8()));
+        }
+        line.start + local
+    }
+
+    /// Bereich der sichtbaren Zeile um `offset`.
+    fn row_range(&self, offset: usize) -> Range<usize> {
+        let line = &self.lines[self.line_at_offset(offset)];
+        let local = offset.saturating_sub(line.start).min(line.end - line.start);
+        let row = Self::row_of(line, local);
+        let end = line.rows.get(row + 1).map_or(line.end, |e| line.start + *e);
+        line.start + line.rows[row]..end
+    }
+
+    /// Rechteck des Cursors relativ zum Fluss; `next` ist das Ende des
+    /// Zeichens hinter dem Cursor (Breite von Block und Unterstrich).
+    fn caret_rect(&self, head: usize, next: usize, shape: CursorShape) -> Bounds<Pixels> {
+        let (p, lh) = self.point_for_offset(head);
+        let width = if next > head {
+            let (p2, _) = self.point_for_offset(next);
+            if p2.y == p.y && p2.x > p.x {
+                p2.x - p.x
+            } else {
+                lh * 0.5
+            }
+        } else {
+            lh * 0.5
+        };
+        match shape {
+            CursorShape::Bar => Bounds::new(p, size(px(2.), lh)),
+            CursorShape::Block => Bounds::new(p, size(width, lh)),
+            CursorShape::Underline => {
+                Bounds::new(point(p.x, p.y + lh - px(2.)), size(width, px(2.)))
+            }
+        }
+    }
+
+    /// Rechtecke für eine Auswahl, relativ zum Fluss.
+    fn selection_rects(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+        let mut out = Vec::new();
+        let first = self.line_at_offset(range.start);
+        for line in &self.lines[first..] {
+            if line.start > range.end {
+                break;
+            }
+            if line.end < range.start {
+                continue;
+            }
+            let a = range.start.max(line.start) - line.start;
+            let b = range.end.min(line.end) - line.start;
+            let past_end = range.end > line.end;
+            let Some(w) = &line.wrapped else {
+                if past_end {
+                    out.push(Bounds::new(
+                        point(px(0.), line.y),
+                        size(line.line_height * 0.4, line.line_height),
+                    ));
+                }
+                continue;
+            };
+            for (r, rs) in line.rows.iter().enumerate() {
+                let last = r + 1 == line.rows.len();
+                let re = if last {
+                    line.end - line.start
+                } else {
+                    line.rows[r + 1]
+                };
+                let (from, to) = (a.max(*rs), b.min(re));
+                if from > to || (from == to && !(past_end && last)) {
+                    continue;
+                }
+                let base = line.x_at(w, *rs);
+                let x0 = line.x_at(w, from) - base;
+                let mut x1 = line.x_at(w, to) - base;
+                if past_end && last {
+                    x1 += line.line_height * 0.4;
+                }
+                out.push(Bounds::new(
+                    point(x0, line.y + line.line_height * r),
+                    size((x1 - x0).max(px(1.)), line.line_height),
+                ));
+            }
+        }
+        out
+    }
+}
+
+// ------------------------------------------------------------ Flow-Element
+
+struct FlowElement {
+    view: Entity<EditorView>,
+    text: SharedString,
+    spans: Rc<Vec<StyledSpan>>,
+    marked: Option<Range<usize>>,
+    style: Rc<FlowStyle>,
+    selection: Selection,
+    selection_color: Hsla,
+    bar_color: Hsla,
+    cache: Rc<RefCell<Option<Rc<Flow>>>>,
+    wrap: bool,
+    cursor_on: bool,
+    shape: CursorShape,
+    /// Ende des Zeichens hinter dem Cursor.
+    caret_end: usize,
+    highlights: Rc<Vec<Range<usize>>>,
+    current_highlight: Option<usize>,
+    highlight_color: Hsla,
+    drop_caret: Option<usize>,
+    gutter: Option<Rc<GutterPaint>>,
+}
+
+/// Was `FlowElement` für die Änderungsmarken braucht.
+struct GutterPaint {
+    changes: Rc<Vec<LineChange>>,
+    options: GutterOptions,
+    added: Hsla,
+    modified: Hsla,
+    deleted: Hsla,
+    /// Die Änderung unter dem Zeiger (kräftiger gezeichnet).
+    hover: Option<usize>,
+}
+
+impl FlowElement {
+    fn flow_for(&self, width: Option<Pixels>, window: &Window) -> Rc<Flow> {
+        if let Some(f) = &*self.cache.borrow() {
+            if width.is_none_or(|w| f.width == w) {
+                return f.clone();
+            }
+        }
+        let flow = Rc::new(build_flow(
+            &self.text,
+            &self.spans,
+            self.marked.as_ref(),
+            &self.style,
+            width,
+            window,
+        ));
+        *self.cache.borrow_mut() = Some(flow.clone());
+        flow
+    }
+}
+
+impl gpui::Element for FlowElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Rc<Flow>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        // Frisch pro Frame: die Messung läuft jedes Mal.
+        self.cache.borrow_mut().take();
+        let probe = FlowElement {
+            view: self.view.clone(),
+            text: self.text.clone(),
+            spans: self.spans.clone(),
+            marked: self.marked.clone(),
+            style: self.style.clone(),
+            selection: self.selection,
+            selection_color: self.selection_color,
+            bar_color: self.bar_color,
+            cache: self.cache.clone(),
+            wrap: self.wrap,
+            cursor_on: self.cursor_on,
+            shape: self.shape,
+            caret_end: self.caret_end,
+            highlights: self.highlights.clone(),
+            current_highlight: self.current_highlight,
+            highlight_color: self.highlight_color,
+            drop_caret: self.drop_caret,
+            gutter: self.gutter.clone(),
+        };
+        let wrap = self.wrap;
+        let mut style = Style::default();
+        if wrap {
+            style.size.width = relative(1.).into();
+        } else {
+            style.flex_shrink = 0.;
+        }
+        let id = window.request_measured_layout(style, move |known, available, window, _| {
+            let width = known.width.or(match available.width {
+                AvailableSpace::Definite(w) => Some(w),
+                _ => None,
+            });
+            let width = if wrap { width } else { None };
+            let flow = probe.flow_for(width, window);
+            size(width.unwrap_or(flow.width), flow.height)
+        });
+        (id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.flow_for(self.wrap.then_some(bounds.size.width), window)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        flow: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focus = self.view.read(cx).focus.clone();
+        window.handle_input(
+            &focus,
+            ElementInputHandler::new(bounds, self.view.clone()),
+            cx,
+        );
+        let origin = bounds.origin;
+        for line in &flow.lines {
+            match line.block {
+                Block::Code => window.paint_quad(fill(
+                    Bounds::new(
+                        point(origin.x - px(8.), origin.y + line.y),
+                        size(bounds.size.width + px(16.), line.height),
+                    ),
+                    self.style.code_bg,
+                )),
+                Block::Quote if !self.style.raw => window.paint_quad(fill(
+                    Bounds::new(
+                        point(origin.x - px(10.), origin.y + line.y),
+                        size(px(2.), line.height),
+                    ),
+                    self.bar_color,
+                )),
+                Block::Quote | Block::Plain => {}
+            }
+        }
+        if let Some(g) = &self.gutter {
+            paint_gutter(g, flow, origin, window);
+        }
+        // Treffer der Suche; nur die sichtbaren werden gezeichnet.
+        let visible = window.content_mask().bounds;
+        for (i, range) in self.highlights.iter().enumerate() {
+            let (p, lh) = flow.point_for_offset(range.start);
+            let y = origin.y + p.y;
+            if y + lh * 40. < visible.top() || y > visible.bottom() + lh * 40. {
+                continue;
+            }
+            let color = if self.current_highlight == Some(i) {
+                self.highlight_color.opacity(0.55)
+            } else {
+                self.highlight_color.opacity(0.25)
+            };
+            for r in flow.selection_rects(range.clone()) {
+                window.paint_quad(fill(Bounds::new(origin + r.origin, r.size), color));
+            }
+        }
+        if !self.selection.is_empty() {
+            for r in flow.selection_rects(self.selection.range()) {
+                window.paint_quad(fill(
+                    Bounds::new(origin + r.origin, r.size),
+                    self.selection_color,
+                ));
+            }
+        }
+        let caret = flow.caret_rect(self.selection.head, self.caret_end, self.shape);
+        let show_caret = self.cursor_on && focus.is_focused(window);
+        if show_caret && self.shape == CursorShape::Block {
+            // Der Block liegt unter dem Text, damit der Buchstabe lesbar bleibt.
+            window.paint_quad(fill(
+                Bounds::new(origin + caret.origin, caret.size),
+                self.style.fg.opacity(0.4),
+            ));
+        }
+        for line in &flow.lines {
+            if let Some(w) = &line.wrapped {
+                let at = point(origin.x, origin.y + line.y);
+                w.paint_background(at, line.line_height, TextAlign::Left, None, window, cx)
+                    .ok();
+                w.paint(at, line.line_height, TextAlign::Left, None, window, cx)
+                    .ok();
+                paint_icons(line, w, at, window, cx);
+            }
+        }
+        if show_caret && self.shape != CursorShape::Block {
+            window.paint_quad(fill(
+                Bounds::new(origin + caret.origin, caret.size),
+                self.style.fg,
+            ));
+        }
+        if let Some(at) = self.drop_caret {
+            let (p, lh) = flow.point_for_offset(at);
+            window.paint_quad(fill(
+                Bounds::new(origin + p, size(px(2.), lh)),
+                self.style.accent,
+            ));
+        }
+        // Maus-Ziehen und -Loslassen gelten auch außerhalb des Textes.
+        let view = self.view.clone();
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+            if phase == gpui::DispatchPhase::Bubble {
+                view.update(cx, |v, cx| v.drag_move(ev, window, cx));
+            }
+        });
+        if self.gutter.is_some() {
+            let view = self.view.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                if phase == gpui::DispatchPhase::Bubble {
+                    view.update(cx, |v, cx| v.gutter_hover(ev.position, cx));
+                }
+            });
+        }
+        let view = self.view.clone();
+        window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+            if phase == gpui::DispatchPhase::Bubble {
+                view.update(cx, |v, cx| v.drag_end(ev, window, cx));
+            }
+        });
+        let view = self.view.clone();
+        window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, _, cx| {
+            if phase == gpui::DispatchPhase::Bubble {
+                view.update(cx, |v, cx| v.shift_wheel(ev, cx));
+            }
+        });
+        let flow = flow.clone();
+        let (hp, lh) = flow.point_for_offset(self.selection.head);
+        let p = origin + hp;
+        self.view.update(cx, |v, cx| {
+            v.flow = Some(flow);
+            v.text_bounds = bounds;
+            v.focus_changed(focus.is_focused(window), cx);
+        });
+        self.view.update(cx, |v, _| v.reveal_cursor(p, lh, window));
+    }
+}
+
+/// Zeichnet die Marken in den Seitenrand links vom Text: Leisten für neue
+/// und geänderte Zeilen, ein Dreieck (Pfad, keine runde Form) für Lücken.
+fn paint_gutter(g: &GutterPaint, flow: &Flow, origin: Point<Pixels>, window: &mut Window) {
+    if g.changes.is_empty() {
+        return;
+    }
+    let boxes: Vec<LineBox> = flow
+        .lines
+        .iter()
+        .map(|l| LineBox {
+            y: f32::from(l.y),
+            height: f32::from(l.height),
+        })
+        .collect();
+    let alpha = g.options.mode.opacity();
+    for m in gutter::marks(&g.changes, &boxes, g.options) {
+        let base = match m.kind {
+            ChangeKind::Added => g.added,
+            ChangeKind::Modified => g.modified,
+            ChangeKind::Deleted => g.deleted,
+        };
+        let color = base.opacity(if g.hover == Some(m.change) {
+            1.0
+        } else {
+            alpha
+        });
+        match m.shape {
+            Shape::Bar { x, y, w, h } => window.paint_quad(fill(
+                Bounds::new(origin + point(px(x), px(y)), size(px(w), px(h))),
+                color,
+            )),
+            Shape::Triangle { pts } => {
+                let mut path = gpui::PathBuilder::fill();
+                for (i, (x, y)) in pts.iter().enumerate() {
+                    let at = origin + point(px(*x), px(*y));
+                    if i == 0 {
+                        path.move_to(at);
+                    } else {
+                        path.line_to(at);
+                    }
+                }
+                path.close();
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- EditorView
+
+pub struct EditorView {
+    note: Entity<NoteBuffer>,
+    focus: FocusHandle,
+    options: EditorOptions,
+    marked: Option<Range<usize>>,
+    flow: Option<Rc<Flow>>,
+    text_bounds: Bounds<Pixels>,
+    scroll: ScrollHandle,
+    /// Auswahl vor dem Öffnen der Suche (Esc ohne Treffer stellt sie wieder her).
+    find_origin: Selection,
+    /// Ausgangsbereich und Körnung (1 Zeichen, 2 Wort, 3 Zeile) eines Ziehens.
+    selecting: Option<(Range<usize>, u8)>,
+    preferred_x: Option<Pixels>,
+    reveal: bool,
+    /// Fokus der Schaltflächen der Konfliktleiste.
+    banner_focus: [FocusHandle; 3],
+    spans: Option<(u64, SharedString, Rc<Vec<StyledSpan>>)>,
+    _note_sub: Subscription,
+    /// Phase des blinkenden Cursors und der Takt dahinter.
+    cursor_on: bool,
+    blink: Option<Task<()>>,
+    /// Ob der Editor beim letzten Zeichnen den Fokus hatte.
+    focused: bool,
+    /// Maus: Stelle des letzten Ereignisses, Ziehen von Text, Auto-Scrollen.
+    last_mouse: Point<Pixels>,
+    drag_text: Option<DragText>,
+    drop_at: Option<usize>,
+    autoscroll: Option<Task<()>>,
+    find: Option<Entity<FindBar>>,
+    /// Gerade ausblendende Suchleiste (Nummer, Leiste); wird nach der
+    /// Ausblend-Dauer verworfen, ohne den Fokus-Rückgang zu verzögern.
+    find_closing: Option<(u64, Entity<FindBar>)>,
+    find_serial: u64,
+    find_fade_task: Option<Task<()>>,
+    find_subs: Vec<Subscription>,
+    /// Offenes Slash-Menü.
+    slash: Option<SlashState>,
+    slash_scroll: ScrollHandle,
+    /// Änderungsmarken: Basis, Treffer, Popover.
+    gutter: GutterState,
+    gutter_task: Option<Task<()>>,
+    gutter_hover_task: Option<Task<()>>,
+    /// Vorschau oder Markdown-Quelltext.
+    mode: ViewMode,
+}
+
+/// Zustand der Änderungsmarken eines Editors.
+#[derive(Default)]
+struct GutterState {
+    base: GutterBase,
+    changes: Rc<Vec<LineChange>>,
+    /// Revision des Textes, zu der `changes` gehört.
+    diffed_rev: Option<u64>,
+    /// Zuletzt gesehene Revision (löst den entprellten Vergleich aus).
+    seen_rev: Option<u64>,
+    hover: Option<usize>,
+    popover: Option<GutterPopover>,
+    popover_hovered: bool,
+}
+
+#[derive(Clone)]
+struct GutterPopover {
+    /// Originaltext der Änderung, einmal beim Öffnen berechnet.
+    original: Rc<str>,
+    /// Zeile, auf die sich Zurücksetzen bezieht.
+    line: usize,
+    /// Vom Tastenkürzel geöffnet: bleibt, bis Esc oder eine Eingabe es schließt.
+    pinned: bool,
+}
+
+/// Das offene Slash-Menü: Ort des `/`, gewählte Zeile und die bisherige
+/// Eingabe (zum Zurücksetzen der Auswahl, wenn sie sich ändert).
+struct SlashState {
+    start: usize,
+    selected: usize,
+    query: String,
+}
+
+/// Markierter Text, der mit der Maus verschoben oder kopiert wird.
+struct DragText {
+    range: Range<usize>,
+    start: Point<Pixels>,
+    moved: bool,
+}
+
+impl Focusable for EditorView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl EditorView {
+    pub fn view_mode(&self) -> ViewMode {
+        self.mode
+    }
+
+    /// Wechselt zwischen Vorschau und Markdown-Quelltext. Text, Auswahl und
+    /// Undo bleiben; nur Gestaltung und Cursor-Sprung über Icons ändern sich.
+    pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.note
+            .update(cx, |n, cx| n.edit(cx, |b| b.set_plain_icons(mode.is_raw())));
+        self.flow = None;
+        cx.notify();
+    }
+
+    pub fn new(note: Entity<NoteBuffer>, options: EditorOptions, cx: &mut Context<Self>) -> Self {
+        let sub = cx.observe(&note, |this, _, cx| {
+            cx.notify();
+            this.gutter_note_changed(cx);
+        });
+        EditorView {
+            note,
+            focus: cx.focus_handle(),
+            options,
+            marked: None,
+            flow: None,
+            text_bounds: Bounds::default(),
+            scroll: ScrollHandle::new(),
+            find_origin: Selection::default(),
+            selecting: None,
+            preferred_x: None,
+            reveal: false,
+            banner_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
+            spans: None,
+            _note_sub: sub,
+            cursor_on: true,
+            blink: None,
+            focused: false,
+            last_mouse: Point::default(),
+            drag_text: None,
+            drop_at: None,
+            autoscroll: None,
+            find: None,
+            find_closing: None,
+            find_serial: 0,
+            find_fade_task: None,
+            find_subs: Vec::new(),
+            slash: None,
+            slash_scroll: ScrollHandle::new(),
+            gutter: GutterState::default(),
+            gutter_task: None,
+            gutter_hover_task: None,
+            mode: ViewMode::Preview,
+        }
+    }
+
+    /// Öffnet die Notiz in einer neuen Ansicht; weitere Ansichten derselben
+    /// Datei teilen den Puffer.
+    pub fn open(path: &Path, options: EditorOptions, cx: &mut App) -> Result<Entity<EditorView>> {
+        let note = NoteBuffer::open(path, options.autosave, cx)?;
+        Ok(cx.new(|cx| EditorView::new(note, options, cx)))
+    }
+
+    #[allow(
+        dead_code,
+        reason = "die Splitview-Gruppe liest den Puffer mit Task 15"
+    )]
+    pub fn note(&self) -> &Entity<NoteBuffer> {
+        &self.note
+    }
+
+    pub fn set_options(&mut self, options: EditorOptions, cx: &mut Context<Self>) {
+        let autosave = options.autosave;
+        let gutter_changed = self.options.gutter != options.gutter;
+        self.options = options;
+        if gutter_changed {
+            self.gutter.popover = None;
+            self.gutter_refresh(Duration::ZERO, cx);
+        }
+        self.note.update(cx, |n, _| n.autosave = autosave);
+        self.restart_blink(cx);
+        cx.notify();
+    }
+
+    fn selection(&self, cx: &App) -> Selection {
+        self.note.read(cx).buffer().selection()
+    }
+
+    /// Wählt `range` aus (Suchtreffer, „Gehe zu“) und scrollt dorthin.
+    pub fn select_range(&mut self, range: Range<usize>, window: &Window, cx: &mut Context<Self>) {
+        let (a, b) = {
+            let buf = self.note.read(cx).buffer();
+            (buf.floor(range.start), buf.floor(range.end))
+        };
+        self.set_selection(
+            Selection {
+                anchor: a.min(b),
+                head: a.max(b),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Der markierte Text, wenn er in eine Zeile passt (Vorbelegung der Suche).
+    pub fn selected_line(&self, cx: &App) -> Option<String> {
+        let note = self.note.read(cx);
+        let range = note.buffer().selection().range();
+        if range.is_empty() || range.len() > 200 {
+            return None;
+        }
+        let text = note.buffer().slice(range);
+        (!text.contains('\n')).then_some(text)
+    }
+
+    fn edit<R>(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut crate::editor::buffer::Buffer) -> R,
+    ) -> R {
+        self.reveal = true;
+        let out = self.note.update(cx, |n, cx| n.edit(cx, f));
+        self.slash_sync(cx);
+        self.restart_blink(cx);
+        out
+    }
+
+    // -------------------------------------------------------------- Cursor
+
+    fn blink_allowed(&self, cx: &App) -> bool {
+        self.options.cursor_blink && !self.options.reduce_motion && self.selection(cx).is_empty()
+    }
+
+    /// Der Cursor ist sichtbar und startet jede Eingabe oder Bewegung als
+    /// „an“; bei Auswahl, „Bewegung reduzieren“ oder ausgeschaltet bleibt er stehen.
+    fn restart_blink(&mut self, cx: &mut Context<Self>) {
+        self.cursor_on = true;
+        self.blink = None;
+        if !self.blink_allowed(cx) || !self.focused {
+            return;
+        }
+        self.blink = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(BLINK).await;
+            let keep = this.update(cx, |v, cx| {
+                if !v.blink_allowed(cx) || !v.focused {
+                    v.cursor_on = true;
+                    cx.notify();
+                    return false;
+                }
+                v.cursor_on = !v.cursor_on;
+                cx.notify();
+                true
+            });
+            if !matches!(keep, Ok(true)) {
+                break;
+            }
+        }));
+    }
+
+    /// Fokuswechsel: im Hintergrund läuft kein Takt, beim Zurückkehren
+    /// beginnt der Cursor als „an“.
+    fn focus_changed(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if self.focused != focused {
+            self.focused = focused;
+            if !focused && self.slash.take().is_some() {
+                cx.notify();
+            }
+            self.restart_blink(cx);
+        }
+    }
+
+    #[cfg(test)]
+    /// Ob der Cursor gerade gezeichnet wird: Phase „an“ und Fokus.
+    pub fn cursor_shown(&self, window: &Window) -> bool {
+        self.cursor_on && self.focus.is_focused(window)
+    }
+
+    /// Rechteck des Cursors in Fensterkoordinaten, sobald der Text gesetzt ist.
+    pub fn caret_bounds(&self, cx: &App) -> Option<Bounds<Pixels>> {
+        let flow = self.flow.as_ref()?;
+        let b = self.note.read(cx).buffer();
+        let head = b.selection().head;
+        let r = flow.caret_rect(head, b.next_grapheme(head), self.options.cursor_style);
+        Some(Bounds::new(self.text_bounds.origin + r.origin, r.size))
+    }
+
+    fn set_selection(&mut self, sel: Selection, window: &Window, cx: &mut Context<Self>) {
+        self.edit(cx, |b| b.set_selection(sel));
+        window.notify_text_selection_changed(&self.focus);
+        cx.notify();
+    }
+
+    fn input_changed(&self, window: &Window) {
+        window.notify_text_input_changed(&self.focus);
+    }
+
+    // ------------------------------------------------------------ Bewegung
+
+    fn row_bounds(&self, offset: usize) -> Option<Range<usize>> {
+        self.flow.as_ref().map(|f| f.row_range(offset))
+    }
+
+    fn vertical_target(&mut self, head: usize, rows: i32, page: bool, cx: &App) -> usize {
+        let buffer = self.note.read(cx).buffer();
+        let Some(flow) = self.flow.clone() else {
+            let line = buffer.line_of(head) as i32 + rows;
+            let line = line.clamp(0, buffer.line_count() as i32 - 1) as usize;
+            let col = head - buffer.line_start(buffer.line_of(head));
+            return buffer.floor((buffer.line_start(line) + col).min(buffer.line_end(line)));
+        };
+        let (p, lh) = flow.point_for_offset(head);
+        let x = *self.preferred_x.get_or_insert(p.x);
+        let dy = if page {
+            self.scroll.bounds().size.height.max(lh) * rows.signum() as f32
+        } else if rows < 0 {
+            -px(1.)
+        } else {
+            lh + px(1.)
+        };
+        let y = p.y + dy;
+        if y < px(0.) {
+            return 0;
+        }
+        if y >= flow.height {
+            return buffer.len();
+        }
+        buffer.floor(flow.offset_for_point(point(x, y)))
+    }
+
+    fn motion(&mut self, m: Motion, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection(cx);
+        let target = {
+            let note = self.note.clone();
+            let b = note.read(cx).buffer();
+            match m {
+                Motion::Left if !extend && !sel.is_empty() => sel.range().start,
+                Motion::Right if !extend && !sel.is_empty() => sel.range().end,
+                Motion::Left => b.prev_grapheme(sel.head),
+                Motion::Right => b.next_grapheme(sel.head),
+                Motion::WordLeft => b.prev_word(sel.head),
+                Motion::WordRight => b.next_word(sel.head),
+                Motion::Home => match self.row_bounds(sel.head) {
+                    Some(r) => r.start,
+                    None => b.line_start(b.line_of(sel.head)),
+                },
+                Motion::End => match self.row_bounds(sel.head) {
+                    Some(r) if r.end < b.line_end(b.line_of(sel.head)) => b.prev_grapheme(r.end),
+                    _ => b.line_end(b.line_of(sel.head)),
+                },
+                Motion::DocStart => 0,
+                Motion::DocEnd => b.len(),
+                Motion::Up | Motion::Down | Motion::PageUp | Motion::PageDown => 0,
+            }
+        };
+        let vertical = matches!(
+            m,
+            Motion::Up | Motion::Down | Motion::PageUp | Motion::PageDown
+        );
+        let target = if vertical {
+            let (rows, page) = match m {
+                Motion::Up => (-1, false),
+                Motion::Down => (1, false),
+                Motion::PageUp => (-1, true),
+                _ => (1, true),
+            };
+            self.vertical_target(sel.head, rows, page, cx)
+        } else {
+            self.preferred_x = None;
+            target
+        };
+        let next = if extend {
+            Selection {
+                anchor: sel.anchor,
+                head: target,
+            }
+        } else {
+            Selection::caret(target)
+        };
+        self.end_composition(cx);
+        self.set_selection(next, window, cx);
+    }
+
+    // ------------------------------------------------------------- Eingabe
+
+    fn replace_range(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.end_composition(cx);
+        self.replace_raw(range, text, window, cx);
+    }
+
+    /// Ersetzt, ohne eine laufende IME-Eingabe zu beenden.
+    fn replace_raw(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preferred_x = None;
+        self.edit(cx, |b| b.replace(range, text));
+        self.input_changed(window);
+        cx.notify();
+    }
+
+    /// Beendet eine IME-Eingabe: Eingabe und Bestätigung sind ein Undo-Schritt.
+    fn end_composition(&mut self, cx: &mut Context<Self>) {
+        if self.marked.take().is_some() {
+            self.edit(cx, |b| b.end_group());
+        }
+    }
+
+    fn delete_selection_or(
+        &mut self,
+        range_for_empty: impl FnOnce(&crate::editor::buffer::Buffer, usize) -> Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sel = self.selection(cx);
+        let range = if sel.is_empty() {
+            let note = self.note.clone();
+            range_for_empty(note.read(cx).buffer(), sel.head)
+        } else {
+            sel.range()
+        };
+        if range.is_empty() {
+            window.play_system_bell();
+            return;
+        }
+        self.replace_range(range, "", window, cx);
+    }
+
+    fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection(cx);
+        let (range, text) = {
+            let note = self.note.clone();
+            let b = note.read(cx).buffer();
+            let eol = b.eol();
+            let line = b.line_of(sel.range().start);
+            let line_start = b.line_start(line);
+            let line_text = b.line_text(line);
+            let col = sel.range().start - line_start;
+            let before = &line_text[..col.min(line_text.len())];
+            let at_end = sel.is_empty() && sel.head == b.line_end(line);
+            if self.options.list_continue && at_end && empty_list_marker_len(&line_text).is_some() {
+                // Leerer Listenpunkt: Enter beendet die Liste.
+                (line_start..b.line_end(line), String::new())
+            } else if let Some(prefix) = self
+                .options
+                .list_continue
+                .then(|| continue_list(before))
+                .flatten()
+            {
+                (sel.range(), format!("{eol}{prefix}"))
+            } else {
+                let indent: String = before
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .collect();
+                (sel.range(), format!("{eol}{indent}"))
+            }
+        };
+        self.replace_range(range, &text, window, cx);
+    }
+
+    /// Rückt die Zeilen der Auswahl um eine Stufe ein oder aus.
+    fn shift_lines(&mut self, out: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection(cx);
+        let width = self.options.tab_width;
+        let note = self.note.clone();
+        let (edits, new_sel) = {
+            let b = note.read(cx).buffer();
+            let r = sel.range();
+            let first = b.line_of(r.start);
+            let mut last = b.line_of(r.end);
+            if last > first && r.end == b.line_start(last) {
+                last -= 1;
+            }
+            let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+            for line in first..=last {
+                let start = b.line_start(line);
+                if out {
+                    let text = b.line_text(line);
+                    let n = text.chars().take(width).take_while(|c| *c == ' ').count();
+                    let n = if n == 0 && text.starts_with('\t') {
+                        1
+                    } else {
+                        n
+                    };
+                    if n > 0 {
+                        edits.push((start..start + n, String::new()));
+                    }
+                } else {
+                    edits.push((start..start, " ".repeat(width)));
+                }
+            }
+            let shift = |off: usize| -> usize {
+                let mut o = off as isize;
+                for (rg, t) in &edits {
+                    if rg.start < off || (rg.start == off && !out) {
+                        let removed = rg.end.min(off).saturating_sub(rg.start) as isize;
+                        o += t.len() as isize - removed;
+                    }
+                }
+                o.max(0) as usize
+            };
+            (
+                edits.clone(),
+                Selection {
+                    anchor: shift(sel.anchor),
+                    head: shift(sel.head),
+                },
+            )
+        };
+        if edits.is_empty() {
+            return;
+        }
+        self.preferred_x = None;
+        self.edit(cx, |b| {
+            b.transaction(|b| {
+                for (rg, t) in edits.iter().rev() {
+                    b.replace(rg.clone(), t);
+                }
+                Some(new_sel)
+            })
+        });
+        self.input_changed(window);
+        cx.notify();
+    }
+
+    fn indent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.note.read(cx).conflict().is_some() || self.note.read(cx).is_deleted() {
+            // Der Tabulator führt aus dem Text zur Konfliktleiste.
+            self.banner_focus[0].focus(window, cx);
+            return;
+        }
+        let sel = self.selection(cx);
+        let note = self.note.clone();
+        let multi_line = {
+            let b = note.read(cx).buffer();
+            let r = sel.range();
+            b.line_of(r.start) != b.line_of(r.end)
+        };
+        let list_line = {
+            let b = note.read(cx).buffer();
+            let text = b.line_text(b.line_of(sel.head));
+            crate::editor::markdown::continue_list(&text).is_some()
+                || empty_list_marker_len(&text).is_some()
+        };
+        if multi_line || list_line {
+            self.shift_lines(false, window, cx);
+        } else {
+            let spaces = " ".repeat(self.options.tab_width);
+            self.replace_range(sel.range(), &spaces, window, cx);
+        }
+    }
+
+    fn copy(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection(cx);
+        let (range, text) = if sel.is_empty() {
+            // Ohne Auswahl gilt die ganze Zeile.
+            ops::line_for_clipboard(self.note.read(cx).buffer(), sel.head)
+        } else {
+            (sel.range(), self.note.read(cx).buffer().slice(sel.range()))
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if cut {
+            self.replace_range(range, "", window, cx);
+        }
+    }
+
+    /// Einfügen; `plain` verzichtet auf die Link-Umwandlung einer Adresse.
+    fn paste(&mut self, plain: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            return;
+        };
+        if !plain {
+            let link = self.with_buffer(cx, |b, s| ops::paste_url_over_selection(b, s, &text));
+            if let Some(o) = link {
+                self.apply_outcome(o, window, cx);
+                self.edit(cx, |b| b.seal());
+                return;
+            }
+        }
+        let text = self.note.read(cx).buffer().normalize_eol(&text);
+        let sel = self.selection(cx);
+        self.replace_range(sel.range(), &text, window, cx);
+        self.edit(cx, |b| b.seal());
+    }
+
+    fn with_buffer<R>(
+        &self,
+        cx: &App,
+        f: impl FnOnce(&crate::editor::buffer::Buffer, Selection) -> R,
+    ) -> R {
+        let b = self.note.read(cx).buffer();
+        f(b, b.selection())
+    }
+
+    /// Wendet die Änderungen eines Textbefehls als eine Undo-Gruppe an.
+    fn apply_outcome(&mut self, o: Outcome, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_composition(cx);
+        self.preferred_x = None;
+        if o.edits.is_empty() {
+            self.set_selection(o.selection, window, cx);
+            return;
+        }
+        self.edit(cx, |b| {
+            b.transaction(|b| {
+                for e in o.edits.iter().rev() {
+                    b.replace(e.range.clone(), &e.text);
+                }
+                Some(o.selection)
+            })
+        });
+        self.input_changed(window);
+        cx.notify();
+    }
+
+    /// Führt einen reinen Textbefehl aus; `None` heißt „nichts zu tun“.
+    fn command(
+        &mut self,
+        f: impl FnOnce(&crate::editor::buffer::Buffer, Selection) -> Option<Outcome>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.with_buffer(cx, f) {
+            Some(o) => self.apply_outcome(o, window, cx),
+            None => window.play_system_bell(),
+        }
+    }
+
+    fn undo(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_composition(cx);
+        self.preferred_x = None;
+        self.edit(cx, |b| if redo { b.redo() } else { b.undo() });
+        self.input_changed(window);
+        cx.notify();
+    }
+
+    // --------------------------------------------------------------- Maus
+
+    fn offset_at(&self, position: Point<Pixels>, cx: &App) -> usize {
+        let b = self.note.read(cx).buffer();
+        match &self.flow {
+            Some(f) => b.floor(f.offset_for_point(position - self.text_bounds.origin)),
+            None => 0,
+        }
+    }
+
+    fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        // Ein Klick in den Text beendet das Menü, auch wenn der Cursor am Befehl bleibt.
+        self.slash = None;
+        self.gutter.popover = None;
+        self.preferred_x = None;
+        self.end_composition(cx);
+        self.last_mouse = ev.position;
+        let offset = self.offset_at(ev.position, cx);
+        let sel = self.selection(cx);
+        // Strg-Klick auf einen Link folgt ihm (wie F12).
+        if ev.click_count <= 1
+            && ev.modifiers.secondary(cx)
+            && !ev.modifiers.shift
+            && !ev.modifiers.alt
+        {
+            let on_link = {
+                let text = self.note.read(cx).buffer().text();
+                crate::notes::links::link_at(&text, offset).is_some()
+            };
+            if on_link {
+                self.set_selection(Selection::caret(offset), window, cx);
+                window.dispatch_action(Box::new(crate::actions::FollowLink), cx);
+                return;
+            }
+        }
+        let plain = !ev.modifiers.shift && !ev.modifiers.alt;
+        // Klick auf das Kästchen einer Aufgabe schaltet sie um.
+        if ev.click_count <= 1 && plain && !self.mode.is_raw() {
+            let hit = {
+                let b = self.note.read(cx).buffer();
+                let line = b.line_of(offset);
+                ops::checkbox_hit(&b.line_text(line), offset - b.line_start(line))
+            };
+            if hit {
+                self.set_selection(Selection::caret(offset), window, cx);
+                if let Some(o) = self.with_buffer(cx, |b, _| ops::toggle_checkbox(b, offset)) {
+                    self.apply_outcome(o, window, cx);
+                }
+                return;
+            }
+        }
+        // Markierten Text anfassen: ziehen verschiebt ihn, Klick setzt den Cursor.
+        if ev.click_count <= 1
+            && !ev.modifiers.shift
+            && !sel.is_empty()
+            && sel.range().start <= offset
+            && offset < sel.range().end
+        {
+            self.drag_text = Some(DragText {
+                range: sel.range(),
+                start: ev.position,
+                moved: false,
+            });
+            self.start_autoscroll(cx);
+            return;
+        }
+        let note = self.note.clone();
+        let (next, origin, grain) = {
+            let b = note.read(cx).buffer();
+            match ev.click_count {
+                0 | 1 => {
+                    if ev.modifiers.shift {
+                        (
+                            Selection {
+                                anchor: sel.anchor,
+                                head: offset,
+                            },
+                            offset..offset,
+                            1,
+                        )
+                    } else {
+                        (Selection::caret(offset), offset..offset, 1)
+                    }
+                }
+                2 => {
+                    let r = b.word_range(offset);
+                    (
+                        Selection {
+                            anchor: r.start,
+                            head: r.end,
+                        },
+                        r,
+                        2,
+                    )
+                }
+                _ => {
+                    let r = b.line_range(offset);
+                    (
+                        Selection {
+                            anchor: r.start,
+                            head: r.end,
+                        },
+                        r,
+                        3,
+                    )
+                }
+            }
+        };
+        self.selecting = Some((origin, grain));
+        self.set_selection(next, window, cx);
+        self.start_autoscroll(cx);
+    }
+
+    /// Selektion folgt der Maus (Zeichen, Wort oder Zeile je nach Klickzahl).
+    fn extend_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> Option<Selection> {
+        let (origin, grain) = self.selecting.clone()?;
+        let t = self.offset_at(position, cx);
+        let note = self.note.clone();
+        let b = note.read(cx).buffer();
+        let snap = |o: usize| match grain {
+            2 => b.word_range(o),
+            3 => b.line_range(o),
+            _ => o..o,
+        };
+        Some(if t < origin.start {
+            Selection {
+                anchor: origin.end,
+                head: snap(t).start,
+            }
+        } else {
+            Selection {
+                anchor: origin.start,
+                head: snap(t).end,
+            }
+        })
+    }
+
+    /// Mausbewegung im ganzen Fenster: Auswahl ziehen, Text ziehen, Griff der
+    /// Scrollleiste.
+    fn drag_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selecting.is_none() && self.drag_text.is_none() {
+            return;
+        }
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.cancel_drag(cx);
+            return;
+        }
+        self.last_mouse = ev.position;
+        if let Some(d) = &mut self.drag_text {
+            let far = (ev.position.x - d.start.x).abs() + (ev.position.y - d.start.y).abs();
+            if far > px(4.) {
+                d.moved = true;
+            }
+            if d.moved {
+                self.drop_at = Some(self.offset_at(ev.position, cx));
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(sel) = self.extend_to(ev.position, cx) {
+            self.set_selection(sel, window, cx);
+        }
+    }
+
+    fn cancel_drag(&mut self, cx: &mut Context<Self>) {
+        self.selecting = None;
+        self.drag_text = None;
+        self.drop_at = None;
+        self.autoscroll = None;
+        cx.notify();
+    }
+
+    fn drag_end(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(d) = self.drag_text.take() {
+            let target = self.offset_at(ev.position, cx);
+            self.drop_at = None;
+            self.autoscroll = None;
+            if !d.moved {
+                self.set_selection(Selection::caret(target), window, cx);
+            } else if target < d.range.start || target > d.range.end {
+                let copy = ev.modifiers.alt;
+                let text = self.note.read(cx).buffer().slice(d.range.clone());
+                let len = text.len();
+                let landed = if copy || target < d.range.start {
+                    target
+                } else {
+                    target - len
+                };
+                self.end_composition(cx);
+                self.edit(cx, |b| {
+                    b.transaction(|b| {
+                        if copy {
+                            b.replace(target..target, &text);
+                        } else if target > d.range.end {
+                            b.replace(target..target, &text);
+                            b.replace(d.range.clone(), "");
+                        } else {
+                            b.replace(d.range.clone(), "");
+                            b.replace(target..target, &text);
+                        }
+                        Some(Selection {
+                            anchor: landed,
+                            head: landed + len,
+                        })
+                    })
+                });
+                self.input_changed(window);
+            }
+            cx.notify();
+        }
+        if self.selecting.is_some() {
+            self.selecting = None;
+            self.autoscroll = None;
+        }
+    }
+
+    /// Hält das Scrollen am Rand in Gang, solange die Maus gedrückt außerhalb
+    /// der Ansicht steht.
+    fn start_autoscroll(&mut self, cx: &mut Context<Self>) {
+        self.autoscroll = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(30))
+                .await;
+            let keep = this.update(cx, |v, cx| v.autoscroll_tick(cx));
+            if !matches!(keep, Ok(true)) {
+                break;
+            }
+        }));
+    }
+
+    fn autoscroll_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.selecting.is_none() && self.drag_text.is_none() {
+            return false;
+        }
+        let view = self.scroll.bounds();
+        let y = self.last_mouse.y;
+        let beyond = if y < view.top() {
+            y - view.top()
+        } else if y > view.bottom() {
+            y - view.bottom()
+        } else {
+            return true;
+        };
+        let step = (beyond * 0.25).clamp(px(-40.), px(40.));
+        let step = if step.abs() < px(4.) {
+            px(4.) * step.signum()
+        } else {
+            step
+        };
+        let max = self.scroll.max_offset().y;
+        let mut offset = self.scroll.offset();
+        let before = offset.y;
+        offset.y = (offset.y - step).clamp(-max, px(0.));
+        self.scroll.set_offset(offset);
+        self.text_bounds.origin.y += offset.y - before;
+        if let Some(sel) = self.extend_to(self.last_mouse, cx) {
+            self.edit(cx, |b| b.set_selection(sel));
+        } else if self.drag_text.as_ref().is_some_and(|d| d.moved) {
+            self.drop_at = Some(self.offset_at(self.last_mouse, cx));
+        }
+        cx.notify();
+        true
+    }
+
+    /// Umschalt+Mausrad scrollt ohne Umbruch seitwärts statt senkrecht.
+    fn shift_wheel(&mut self, ev: &gpui::ScrollEvent, cx: &mut Context<Self>) {
+        if !ev.modifiers.shift || self.options.wrap || !self.scroll.bounds().contains(&ev.position)
+        {
+            return;
+        }
+        let delta = ev.delta.pixel_delta(px(20.));
+        let max = self.scroll.max_offset().x;
+        let mut offset = self.scroll.offset();
+        offset.x = (offset.x + delta.y + delta.x).clamp(-max, px(0.));
+        self.scroll.set_offset(offset);
+        // Das Standard-Scrollen soll nicht zusätzlich senkrecht laufen.
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Scrollt den Cursor ins Bild, sobald er außerhalb liegt.
+    fn reveal_cursor(&mut self, at: Point<Pixels>, line_height: Pixels, window: &mut Window) {
+        if !self.reveal {
+            return;
+        }
+        self.reveal = false;
+        let view = self.scroll.bounds();
+        if view.size.height <= px(0.) {
+            return;
+        }
+        // Der Rand entspricht dem Seitenabstand, damit die erste Zeile ganz oben
+        // auch den Abstand oberhalb des Textes zeigt.
+        let margin = px(24.);
+        let mut offset = self.scroll.offset();
+        let mut moved = false;
+        if at.y - margin < view.top() {
+            offset.y = (offset.y + view.top() - (at.y - margin)).min(px(0.));
+            moved = true;
+        } else if at.y + line_height + margin > view.bottom() {
+            offset.y -= at.y + line_height + margin - view.bottom();
+            moved = true;
+        }
+        if moved {
+            self.scroll.set_offset(offset);
+        }
+        // Ohne Umbruch scrollt der Cursor auch seitlich ins Bild.
+        let col = self.scroll.bounds();
+        if !self.options.wrap && col.size.width > px(0.) {
+            let pad = px(24.).min(col.size.width * 0.25);
+            let mut h = self.scroll.offset();
+            if at.x - pad < col.left() {
+                h.x = (h.x + col.left() - (at.x - pad)).min(px(0.));
+            } else if at.x + pad > col.right() {
+                h.x -= at.x + pad - col.right();
+            } else if !moved {
+                return;
+            }
+            self.scroll.set_offset(h);
+            moved = true;
+        }
+        if moved {
+            window.refresh();
+        }
+    }
+
+    fn spans(&mut self, cx: &App) -> (SharedString, Rc<Vec<StyledSpan>>) {
+        let note = self.note.read(cx);
+        let rev = note.buffer().revision();
+        match &self.spans {
+            Some((r, t, s)) if *r == rev => (t.clone(), s.clone()),
+            _ => {
+                let text: SharedString = note.buffer().text().into();
+                let spans = Rc::new(style_spans(&text));
+                self.spans = Some((rev, text.clone(), spans.clone()));
+                (text, spans)
+            }
+        }
+    }
+
+    fn banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let theme = cx.theme().clone();
+        let note = self.note.read(cx);
+        let deleted = note.is_deleted();
+        if note.conflict().is_none() && !deleted {
+            return note.error().map(|e| {
+                div()
+                    .px_4()
+                    .py_2()
+                    .text_color(theme.danger)
+                    .child(format!("Speichern fehlgeschlagen: {e}"))
+                    .into_any_element()
+            });
+        }
+        let bar = div()
+            .id("conflict-banner")
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border_strong)
+            .bg(theme.bg_overlay);
+        if deleted {
+            let choose = |choice: DeletedChoice| {
+                cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
+                    this.note.update(cx, |n, cx| n.resolve_deleted(choice, cx));
+                    this.focus.focus(window, cx);
+                })
+            };
+            return Some(
+                bar.child(
+                    div()
+                        .flex_1()
+                        .child("Die Datei wurde gelöscht oder verschoben."),
+                )
+                .child(
+                    button(
+                        "deleted-save",
+                        "Als neue Notiz speichern",
+                        ButtonKind::Primary,
+                        cx,
+                    )
+                    .track_focus(&self.banner_focus[0])
+                    .debug_selector(|| "deleted-save".into())
+                    .on_click(choose(DeletedChoice::SaveAsNew)),
+                )
+                .child(
+                    button("deleted-discard", "Verwerfen", ButtonKind::Secondary, cx)
+                        .track_focus(&self.banner_focus[1])
+                        .debug_selector(|| "deleted-discard".into())
+                        .on_click(choose(DeletedChoice::Discard)),
+                )
+                .into_any_element(),
+            );
+        }
+        let pick = |how: Resolution| {
+            cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
+                this.note.update(cx, |n, cx| n.resolve(how, cx));
+                this.focus.focus(window, cx);
+            })
+        };
+        Some(
+            bar.child(
+                div()
+                    .flex_1()
+                    .child("Die Datei wurde außerhalb von Staged geändert."),
+            )
+            .child(
+                button("conflict-mine", "Meine behalten", ButtonKind::Secondary, cx)
+                    .track_focus(&self.banner_focus[0])
+                    .debug_selector(|| "conflict-mine".into())
+                    .on_click(pick(Resolution::KeepMine)),
+            )
+            .child(
+                button("conflict-reload", "Neu laden", ButtonKind::Secondary, cx)
+                    .track_focus(&self.banner_focus[1])
+                    .debug_selector(|| "conflict-reload".into())
+                    .on_click(pick(Resolution::Reload)),
+            )
+            .child(
+                button("conflict-both", "Beide behalten", ButtonKind::Primary, cx)
+                    .track_focus(&self.banner_focus[2])
+                    .debug_selector(|| "conflict-both".into())
+                    .on_click(pick(Resolution::KeepBoth)),
+            )
+            .into_any_element(),
+        )
+    }
+}
+
+// ------------------------------------------------------------- Suchen
+
+impl EditorView {
+    #[cfg(test)]
+    /// Treffer der offenen Suche für die Hervorhebung.
+    pub fn find_highlights(&self, cx: &App) -> Vec<Range<usize>> {
+        self.find
+            .as_ref()
+            .map(|f| f.read(cx).matches().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Öffnet die Suchleiste (oder holt sie in den Vordergrund).
+    fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.slash = None;
+        if self.find.is_none() {
+            let sel = self.selection(cx);
+            self.find_origin = sel;
+            let query = {
+                let b = self.note.read(cx).buffer();
+                let t = b.slice(sel.range());
+                if t.is_empty() || t.contains('\n') {
+                    String::new()
+                } else {
+                    t
+                }
+            };
+            let note = self.note.clone();
+            let anchor = sel.range().start;
+            let bar = cx.new(|cx| FindBar::new(note, replace, query, anchor, cx));
+            let sub = cx.subscribe_in(
+                &bar,
+                window,
+                |this, _, ev: &FindEvent, window, cx| match ev {
+                    FindEvent::Jump(r) => {
+                        this.set_selection(
+                            Selection {
+                                anchor: r.start,
+                                head: r.end,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    FindEvent::Close => this.close_find(window, cx),
+                },
+            );
+            let watch = cx.observe(&bar, |_, _, cx| cx.notify());
+            self.find_subs = vec![sub, watch];
+            self.find = Some(bar);
+        }
+        if let Some(bar) = self.find.clone() {
+            bar.update(cx, |b, cx| {
+                if replace {
+                    b.show_replace(cx);
+                }
+                b.focus_query(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Ohne Treffer kehrt die Auswahl dorthin zurück, wo sie war; sonst
+        // bleibt der zuletzt gefundene Treffer markiert.
+        let found = self
+            .find
+            .as_ref()
+            .is_some_and(|f| f.read(cx).current().is_some());
+        if !found {
+            let origin = self.find_origin;
+            self.set_selection(origin, window, cx);
+        }
+        let closed = self.find.take();
+        self.find_subs.clear();
+        self.focus.focus(window, cx);
+        self.find_closing = None;
+        self.find_fade_task = None;
+        let wait =
+            crate::ui::motion::Motion::of(cx).duration(crate::ui::motion::MotionKind::FadeOut);
+        if let (Some(bar), false) = (closed, wait.is_zero()) {
+            self.find_serial += 1;
+            self.find_closing = Some((self.find_serial, bar));
+            self.find_fade_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                this.update(cx, |this, cx| {
+                    this.find_closing = None;
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+        cx.notify();
+    }
+
+    fn find_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match self.find.clone() {
+            Some(bar) => bar.update(cx, |b, cx| b.step(forward, cx)),
+            None => self.open_find(false, window, cx),
+        }
+    }
+
+    fn set_heading(&mut self, level: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.command(|b, s| Some(ops::set_heading(b, s, level)), window, cx);
+    }
+}
+
+// ------------------------------------------------------- Slash und Einfügen
+
+/// Aktuelle Ortszeit als `Stamp`.
+fn local_stamp() -> Stamp {
+    use chrono::{Datelike, Timelike};
+    let now = chrono::Local::now();
+    Stamp {
+        year: now.year().max(0) as u64,
+        month: u64::from(now.month()),
+        day: u64::from(now.day()),
+        hour: u64::from(now.hour()),
+        minute: u64::from(now.minute()),
+    }
+}
+
+impl EditorView {
+    /// Ob das Slash-Menü offen ist.
+    #[cfg(test)]
+    fn slash_open_now(&self) -> bool {
+        self.slash.is_some()
+    }
+
+    /// Öffnet das Menü, wenn das eben getippte `/` am Zeilenanfang oder nach
+    /// einem Leerzeichen steht (außerhalb von Code-Blöcken).
+    fn slash_open(&mut self, cx: &mut Context<Self>) {
+        let (start, ok) = {
+            let b = self.note.read(cx).buffer();
+            let sel = b.selection();
+            let head = sel.head;
+            let start = head.saturating_sub(1);
+            let before = b.slice(b.line_start(b.line_of(head))..head);
+            // Gerade Zahl Backticks davor: nicht in Inline-Code.
+            let in_inline_code = before[..before.len().saturating_sub(1)]
+                .matches('`')
+                .count()
+                % 2
+                == 1;
+            let ok = sel.is_empty()
+                && head > 0
+                && !in_inline_code
+                && slash::trigger_start(&before) == Some(before.len() - 1);
+            (start, ok)
+        };
+        let in_code = ok && {
+            let (_, spans) = self.spans(cx);
+            spans
+                .iter()
+                .any(|s| s.kind == SpanKind::CodeBlock && s.range.contains(&start))
+        };
+        if ok && !in_code {
+            self.slash = Some(SlashState {
+                start,
+                selected: 0,
+                query: String::new(),
+            });
+            self.slash_scroll.scroll_to_item(0);
+            cx.notify();
+        }
+    }
+
+    /// Eingabe nach dem `/`, solange das Menü passt; sonst `None`.
+    fn slash_query(&self, cx: &App) -> Option<String> {
+        let st = self.slash.as_ref()?;
+        let b = self.note.read(cx).buffer();
+        let sel = b.selection();
+        if !sel.is_empty()
+            || sel.head <= st.start
+            || b.slice(st.start..st.start + 1) != "/"
+            || b.line_of(st.start) != b.line_of(sel.head)
+        {
+            return None;
+        }
+        Some(b.slice(st.start + 1..sel.head))
+    }
+
+    /// Hält das Menü zum Text passend: schließt es, wenn der `/` weg ist oder
+    /// der Cursor ihn verlassen hat, und nach einem Leerzeichen ohne Treffer.
+    fn slash_sync(&mut self, cx: &App) {
+        if self.slash.is_none() {
+            return;
+        }
+        let Some(query) = self.slash_query(cx) else {
+            self.slash = None;
+            return;
+        };
+        // Ein Leerzeichen gleich nach dem `/` (`a / b`), ein weiterer `/`
+        // (`/usr/bin`) oder fehlende Treffer (`1 /2`) beenden das Menü.
+        let hits = slash::filter(&query, &slash::all_commands()).len();
+        if query.starts_with(char::is_whitespace) || query.contains('/') || hits == 0 {
+            self.slash = None;
+            return;
+        }
+        if let Some(st) = self.slash.as_mut() {
+            if st.query != query {
+                st.query = query;
+                st.selected = 0;
+                self.slash_scroll.scroll_to_item(0);
+            }
+        }
+    }
+
+    /// Die Befehle, die zur Eingabe passen, beste zuerst.
+    fn slash_matches(&self) -> Vec<SlashCommand> {
+        let all = slash::all_commands();
+        let query = self.slash.as_ref().map(|s| s.query.as_str()).unwrap_or("");
+        slash::filter(query, &all)
+            .into_iter()
+            .map(|i| all[i].clone())
+            .collect()
+    }
+
+    /// Pfeil im Menü; `false`, wenn keins offen ist (dann bewegt sich der Text).
+    fn slash_step(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        if self.slash.is_none() {
+            return false;
+        }
+        let n = self.slash_matches().len() as isize;
+        if let Some(st) = self.slash.as_mut() {
+            if n > 0 {
+                st.selected = (st.selected as isize + delta).rem_euclid(n) as usize;
+                self.slash_scroll.scroll_to_item(st.selected);
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    /// Enter/Tab im Menü; `false`, wenn keins offen ist oder nichts passt
+    /// (das Menü schließt dann, und die Taste wirkt im Text).
+    fn slash_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(st) = self.slash.as_ref() else {
+            return false;
+        };
+        let selected = st.selected;
+        if self.slash_matches().get(selected).is_none() {
+            self.slash = None;
+            cx.notify();
+            return false;
+        }
+        self.slash_pick(selected, window, cx);
+        true
+    }
+
+    /// Fügt die Zeile `ix` der Trefferliste anstelle des getippten Befehls ein.
+    fn slash_pick(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(command) = self.slash_matches().get(ix).cloned() else {
+            return;
+        };
+        let Some(st) = self.slash.take() else {
+            return;
+        };
+        let head = self.selection(cx).head;
+        self.insert_block(&command.insert, st.start..head.max(st.start), window, cx);
+    }
+
+    /// Fügt den Befehl `id` an der Auswahl ein (Action, Palette, Menüs).
+    fn insert_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(command) = slash::all_commands().into_iter().find(|c| c.id == id) else {
+            return;
+        };
+        self.slash = None;
+        let at = self.selection(cx).range().end;
+        self.insert_block(&command.insert, at..at, window, cx);
+    }
+
+    fn insert_block(
+        &mut self,
+        block: &InsertBlock,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_block_at(block, range, local_stamp(), window, cx);
+    }
+
+    /// Wie `insert_block`, mit vorgegebener Uhrzeit (Tests).
+    fn insert_block_at(
+        &mut self,
+        block: &InsertBlock,
+        range: Range<usize>,
+        now: Stamp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match block {
+            InsertBlock::Icon => self.open_icon_picker(range, window, cx),
+            InsertBlock::Emoji => {
+                if !range.is_empty() {
+                    self.replace_range(range, "", window, cx);
+                    self.edit(cx, |b| b.seal());
+                }
+                window.show_character_palette();
+            }
+            _ => {
+                let outcome = self.with_buffer(cx, |b, _| blocks::insert(b, range, block, &now));
+                if let Some(o) = outcome {
+                    self.apply_outcome(o, window, cx);
+                    self.edit(cx, |b| b.seal());
+                }
+            }
+        }
+    }
+
+    /// Öffnet die Icon-Auswahl und ersetzt danach `range` durch `:ph-<name>:`.
+    fn open_icon_picker(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(overlay) = cx.try_global::<ContextMenuEnv>().map(|e| e.overlay.clone()) else {
+            return;
+        };
+        let anchor = match self.caret_bounds(cx) {
+            Some(b) => MenuAnchor::AtPoint(point(b.origin.x, b.origin.y + b.size.height)),
+            None => MenuAnchor::AtPoint(Point::default()),
+        };
+        let this = cx.entity().downgrade();
+        IconPicker::open(
+            &overlay,
+            None,
+            false,
+            anchor,
+            self.focus.clone(),
+            window,
+            cx,
+            None,
+            move |pick, window, cx| {
+                if let IconPick::Icon(name) = pick {
+                    this.update(cx, |this, cx| this.insert_icon(range, &name, window, cx))
+                        .ok();
+                }
+            },
+        );
+    }
+
+    /// Ersetzt `range` durch die Syntax des Icons `name` (ein Undo-Schritt).
+    fn insert_icon(
+        &mut self,
+        range: Range<usize>,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let b = self.note.read(cx).buffer();
+        let start = b.floor(range.start.min(b.len()));
+        let end = b.floor(range.end.min(b.len())).max(start);
+        let text = crate::editor::markdown::icon_syntax(name);
+        let o = Outcome {
+            selection: Selection::caret(start + text.len()),
+            edits: vec![Edit {
+                range: start..end,
+                text,
+            }],
+        };
+        self.apply_outcome(o, window, cx);
+        self.edit(cx, |b| b.seal());
+    }
+
+    /// Das Menü als Element, wenn es offen ist.
+    fn slash_element(
+        &mut self,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let st = self.slash.as_ref()?;
+        let selected = st.selected;
+        let at = self.caret_bounds(cx)?;
+        let rows: Vec<SlashRow> = self
+            .slash_matches()
+            .iter()
+            .map(|c| SlashRow {
+                label: c.label.into(),
+                icon: c.icon,
+            })
+            .collect();
+        let placement = slash_placement(at, rows.len(), window.viewport_size());
+        let weak = cx.weak_entity();
+        let pick: OnPick = {
+            let weak = weak.clone();
+            Rc::new(move |ix, window, cx| {
+                weak.update(cx, |this, cx| this.slash_pick(ix, window, cx))
+                    .ok();
+            })
+        };
+        let hover: OnPick = {
+            let weak = weak.clone();
+            Rc::new(move |ix, _, cx| {
+                weak.update(cx, |this, cx| {
+                    if let Some(st) = this.slash.as_mut() {
+                        if st.selected != ix {
+                            st.selected = ix;
+                            cx.notify();
+                        }
+                    }
+                })
+                .ok();
+            })
+        };
+        let close: OnClose = Rc::new(move |_, cx| {
+            weak.update(cx, |this, cx| {
+                this.slash = None;
+                cx.notify();
+            })
+            .ok();
+        });
+        let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
+        Some(
+            slash_menu(
+                &rows,
+                selected,
+                placement,
+                theme,
+                ui_size,
+                &self.slash_scroll,
+                SlashHandlers {
+                    on_pick: pick,
+                    on_hover: hover,
+                    on_close: close,
+                    motion: crate::ui::motion::Motion::of(cx),
+                },
+            )
+            .into_any_element(),
+        )
+    }
+}
+
+impl EditorView {
+    // ------------------------------------------------------ Änderungsmarken
+
+    /// Setzt den Basistext (Stand im letzten Commit); `GutterBase::Off`
+    /// löscht die Marken (kein Repo, nicht verbunden).
+    pub fn set_git_base(&mut self, base: GutterBase, cx: &mut Context<Self>) {
+        if self.gutter.base == base {
+            return;
+        }
+        self.gutter.base = base;
+        self.gutter.popover = None;
+        self.gutter_refresh(Duration::ZERO, cx);
+    }
+
+    #[cfg(test)]
+    pub fn gutter_changes(&self) -> Vec<LineChange> {
+        self.gutter.changes.to_vec()
+    }
+
+    #[cfg(test)]
+    pub fn gutter_popover_open(&self) -> bool {
+        self.gutter.popover.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn text_origin(&self) -> Point<Pixels> {
+        self.text_bounds.origin
+    }
+
+    fn gutter_active(&self) -> bool {
+        self.options.gutter.mode != gutter::GutterMode::Off && self.gutter.base != GutterBase::Off
+    }
+
+    /// Vergleicht den Text im Hintergrund mit der Basis (nach `delay`); ein
+    /// neuer Auftrag ersetzt den alten, nie läuft der Vergleich im UI-Thread.
+    fn gutter_refresh(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.gutter_task = None;
+        if !self.gutter_active() {
+            if !self.gutter.changes.is_empty() {
+                self.gutter.changes = Rc::default();
+                cx.notify();
+            }
+            return;
+        }
+        self.gutter_task = Some(cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let Ok((base, text, rev)) = this.update(cx, |v, cx| {
+                let b = v.note.read(cx).buffer();
+                let text = (b.len() <= gutter::MAX_NOTE_BYTES).then(|| b.text());
+                (v.gutter.base.clone(), text, b.revision())
+            }) else {
+                return;
+            };
+            let changes = match text {
+                Some(t) => {
+                    cx.background_spawn(async move { gutter::compute(&base, &t) })
+                        .await
+                }
+                None => Vec::new(),
+            };
+            this.update(cx, |v, cx| {
+                v.gutter.changes = Rc::new(changes);
+                v.gutter.diffed_rev = Some(rev);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn gutter_note_changed(&mut self, cx: &mut Context<Self>) {
+        let rev = self.note.read(cx).buffer().revision();
+        if self.gutter.seen_rev == Some(rev) {
+            return;
+        }
+        self.gutter.seen_rev = Some(rev);
+        self.gutter.popover = None;
+        if self.gutter_active() {
+            self.gutter_refresh(gutter::DIFF_DEBOUNCE, cx);
+        }
+    }
+
+    /// Die Änderung unter dem Zeiger, wenn er im Randstreifen steht.
+    fn gutter_hit(&self, pos: Point<Pixels>) -> Option<usize> {
+        let flow = self.flow.as_ref()?;
+        if self.gutter.changes.is_empty() || !self.gutter_active() {
+            return None;
+        }
+        let local = pos - self.text_bounds.origin;
+        if !gutter::in_hit_strip(f32::from(local.x)) || local.y < px(0.) || local.y >= flow.height {
+            return None;
+        }
+        let line = flow.line_at_offset(flow.offset_for_point(point(px(0.), local.y)));
+        let top = flow.lines.get(line).map_or(px(0.), |l| l.y);
+        self.gutter.changes.iter().position(|c| {
+            c.covers(line)
+                && match c.kind {
+                    ChangeKind::Deleted => {
+                        self.options.gutter.show_deleted
+                            && (local.y - top).abs() <= px(gutter::TRIANGLE)
+                    }
+                    _ => true,
+                }
+        })
+    }
+
+    /// Zeiger bewegt: Hover-Zustand nachführen, Popover nach der Wartezeit öffnen.
+    fn gutter_hover(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let target = self.gutter_hit(pos);
+        if target == self.gutter.hover {
+            return;
+        }
+        self.gutter.hover = target;
+        self.gutter_hover_task = None;
+        cx.notify();
+        match target {
+            Some(ix) => {
+                let line = self.gutter.changes[ix].first_line();
+                let open = self.gutter.popover.as_ref().is_some_and(|p| p.line == line);
+                if !open {
+                    self.gutter_hover_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(gutter::HOVER_DELAY).await;
+                        this.update(cx, |v, cx| {
+                            if v.gutter.hover == Some(ix) {
+                                v.gutter.popover = v.new_popover(ix, false);
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    }));
+                }
+            }
+            None => self.gutter_close_soon(cx),
+        }
+    }
+
+    /// Schließt ein vom Zeiger geöffnetes Popover kurz nach dem Verlassen.
+    fn gutter_close_soon(&mut self, cx: &mut Context<Self>) {
+        if !self.gutter.popover.as_ref().is_some_and(|p| !p.pinned) {
+            return;
+        }
+        self.gutter_hover_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            this.update(cx, |v, cx| {
+                if v.gutter.hover.is_none() && !v.gutter.popover_hovered {
+                    v.gutter.popover = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn new_popover(&self, ix: usize, pinned: bool) -> Option<GutterPopover> {
+        let c = self.gutter.changes.get(ix)?;
+        Some(GutterPopover {
+            original: gutter::original_text(&self.gutter.base, c).into(),
+            line: c.first_line(),
+            pinned,
+        })
+    }
+
+    /// Zeile des Cursors, nur an `\n` gezählt wie Vergleich und Textfluss
+    /// (Ropey zählt auch U+2028, Seitenvorschub u. a.).
+    fn cursor_line(&self, cx: &App) -> usize {
+        let b = self.note.read(cx).buffer();
+        b.slice(0..b.selection().head).matches('\n').count()
+    }
+
+    /// Springt zur nächsten (`forward`) oder vorherigen Änderung.
+    fn gutter_jump(&mut self, forward: bool, window: &Window, cx: &mut Context<Self>) {
+        if !self.gutter_active() {
+            return;
+        }
+        let line = self.cursor_line(cx);
+        let Some(ix) = gutter::step_change(&self.gutter.changes, line, forward) else {
+            return;
+        };
+        let target = self.gutter.changes[ix].first_line();
+        let text = self.note.read(cx).buffer().text();
+        let at = linediff::line_starts(&text)
+            .get(target)
+            .copied()
+            .unwrap_or(text.len());
+        self.set_selection(Selection::caret(at), window, cx);
+        self.reveal = true;
+        cx.notify();
+    }
+
+    /// `alt-F3`: das Popover der Änderung an der Cursorzeile (oder der nächsten).
+    fn gutter_show_at_cursor(&mut self, cx: &mut Context<Self>) {
+        if !self.gutter_active() {
+            return;
+        }
+        let line = self.cursor_line(cx);
+        let ix = gutter::change_at_line(&self.gutter.changes, line)
+            .or_else(|| gutter::step_change(&self.gutter.changes, line, true));
+        if let Some(ix) = ix {
+            self.gutter.popover = self.new_popover(ix, true);
+            cx.notify();
+        }
+    }
+
+    /// Setzt die Änderung an `line` auf den Stand des letzten Commits zurück:
+    /// genau ein Undo-Schritt, nichts außerhalb der Stelle wird berührt. Der
+    /// Vergleich läuft frisch gegen den aktuellen Text.
+    pub fn gutter_revert_line(&mut self, line: usize, cx: &mut Context<Self>) -> bool {
+        let Some(base) = self.gutter.base.text().map(str::to_owned) else {
+            return false;
+        };
+        let text = self.note.read(cx).buffer().text();
+        let changes = linediff::line_changes(&base, &text);
+        let Some(change) = changes.iter().find(|c| c.covers(line)) else {
+            return false;
+        };
+        let (range, replacement) = linediff::revert_edit(&base, &text, change);
+        let caret = Selection::caret(range.start + replacement.len());
+        self.edit(cx, |b| {
+            b.transaction(|b| {
+                b.replace(range, &replacement);
+                Some(caret)
+            })
+        });
+        // Sofort vergleichen statt entprellt: der Rand soll gleich stimmen.
+        self.gutter.seen_rev = Some(self.note.read(cx).buffer().revision());
+        self.gutter.popover = None;
+        self.gutter_refresh(Duration::ZERO, cx);
+        true
+    }
+
+    fn gutter_revert_here(&mut self, cx: &mut Context<Self>) {
+        let line = match &self.gutter.popover {
+            Some(p) => p.line,
+            None => self.cursor_line(cx),
+        };
+        self.gutter_revert_line(line, cx);
+    }
+
+    /// Das Popover einer Änderung: Wort und Zahl, Originaltext, zwei Handlungen.
+    fn gutter_popover_element(
+        &mut self,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let pop = self.gutter.popover.clone()?;
+        let ix = gutter::change_at_line(&self.gutter.changes, pop.line)?;
+        let change = self.gutter.changes[ix].clone();
+        let flow = self.flow.clone()?;
+        let line = flow
+            .lines
+            .get(change.first_line().min(flow.lines.len().checked_sub(1)?))?;
+        let top = self.text_bounds.origin.y + line.y;
+        let anchor = Bounds::new(
+            point(self.text_bounds.origin.x - px(gutter::BAR_OFFSET), top),
+            size(px(gutter::TRIANGLE), line.height),
+        );
+        let original = pop.original.to_string();
+        let can_revert = self.gutter.base.text().is_some();
+        let n_lines = original.lines().count().max(1) as f32;
+        let height =
+            40. + if original.is_empty() {
+                0.
+            } else {
+                12. + 18. * n_lines
+            } + 48.;
+        let placement = crate::ui::overlay::place(
+            anchor,
+            size(px(360.), px(height)),
+            Bounds::new(point(px(0.), px(0.)), window.viewport_size()),
+            crate::ui::overlay::Side::Below,
+            px(8.),
+        );
+        let (ui, mono) = {
+            let f = cx.global::<Fonts>();
+            (f.scale.ui, f.families.mono.clone())
+        };
+        let motion = crate::ui::motion::Motion::of(cx);
+        let title = gutter::label(&change);
+        let revert = button(
+            "gutter-revert",
+            "Änderung zurücksetzen",
+            ButtonKind::Secondary,
+            cx,
+        )
+        .debug_selector(|| "gutter-revert".into())
+        .on_click(cx.listener(|this, _, _, cx| this.gutter_revert_here(cx)));
+        let open_diff = button("gutter-diff", "Diff öffnen", ButtonKind::Secondary, cx)
+            .debug_selector(|| "gutter-diff".into())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.gutter.popover = None;
+                cx.notify();
+                window.dispatch_action(Box::new(crate::actions::OpenFileDiff), cx);
+            }));
+        Some(
+            deferred(
+                anchored()
+                    .position(placement.origin)
+                    .child(crate::ui::motion::fade_in(
+                        div()
+                            .id("gutter-popover")
+                            .debug_selector(|| "gutter-popover".into())
+                            .w(placement.size.width)
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .bg(theme.bg_overlay)
+                            .border_1()
+                            .border_color(theme.border_default)
+                            .shadow(theme.popover_shadow())
+                            .text_size(ui)
+                            .text_color(theme.fg_default)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                this.gutter.popover_hovered = *hovered;
+                                if !*hovered && this.gutter.hover.is_none() {
+                                    this.gutter_close_soon(cx);
+                                }
+                            }))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                            .when(!original.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id("gutter-original")
+                                        .px_2()
+                                        .py_1()
+                                        .bg(theme.bg_hover)
+                                        .text_color(theme.fg_muted)
+                                        .font_family(mono)
+                                        .whitespace_nowrap()
+                                        .overflow_x_hidden()
+                                        .child(original),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .when(can_revert, |d| d.child(revert))
+                                    .child(open_diff),
+                            ),
+                        "gutter-popover-in",
+                        &motion,
+                    )),
+            )
+            .into_any_element(),
+        )
+    }
+}
+
+impl ContextMenuProvider for EditorView {
+    fn context_menu(&self, _target: &dyn std::any::Any, cx: &App) -> Vec<MenuItem> {
+        let (mac, overrides) = match cx.try_global::<ContextMenuEnv>() {
+            Some(env) => (env.mac, env.overrides.clone()),
+            None => (
+                false,
+                Rc::new(|_: &str| None) as crate::ui::context_menu::KeyOverrides,
+            ),
+        };
+        let item = |id: &'static str| {
+            MenuItem::from_action(id, &*overrides, mac)
+                .unwrap_or_else(|| unreachable!("{id} steht in der Aktionstabelle"))
+        };
+        vec![
+            item("editor::Cut"),
+            item("editor::Copy"),
+            item("editor::Paste"),
+            item("editor::PasteAsPlainText"),
+            item("editor::SelectAll"),
+            MenuItem::Separator,
+            MenuItem::Submenu {
+                label: "Formatieren".into(),
+                icon: None,
+                items: vec![
+                    item("editor::ToggleBold"),
+                    item("editor::ToggleItalic"),
+                    item("editor::InsertLink"),
+                    item("editor::ToggleCheckbox"),
+                    MenuItem::Separator,
+                    item("editor::Heading1"),
+                    item("editor::Heading2"),
+                    item("editor::Heading3"),
+                    item("editor::Heading4"),
+                    item("editor::Heading5"),
+                    item("editor::Heading6"),
+                ],
+            },
+            MenuItem::Submenu {
+                label: "Einfügen".into(),
+                icon: None,
+                items: slash::all_commands()
+                    .iter()
+                    .filter_map(|c| {
+                        MenuItem::from_action(c.action, &*overrides, mac).map(|i| match i {
+                            MenuItem::Action {
+                                action,
+                                keys,
+                                disabled,
+                                ..
+                            } => MenuItem::Action {
+                                action,
+                                label: c.label.into(),
+                                icon: Some(c.icon),
+                                keys,
+                                disabled,
+                            },
+                            other => other,
+                        })
+                    })
+                    .collect(),
+            },
+            item("editor::InsertIcon"),
+            MenuItem::Separator,
+            item("editor::Find"),
+            item("editor::Replace"),
+        ]
+    }
+}
+
+// ------------------------------------------------------- Eingabemethode (IME)
+
+impl EntityInputHandler for EditorView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        actual: &mut Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let b = self.note.read(cx).buffer();
+        let r = b.offset_from_utf16(range.start)..b.offset_from_utf16(range.end);
+        actual.replace(b.offset_to_utf16(r.start)..b.offset_to_utf16(r.end));
+        Some(b.slice(r))
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let b = self.note.read(cx).buffer();
+        let sel = b.selection();
+        let r = sel.range();
+        Some(UTF16Selection {
+            range: b.offset_to_utf16(r.start)..b.offset_to_utf16(r.end),
+            reversed: sel.reversed(),
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, cx: &mut Context<Self>) -> Option<Range<usize>> {
+        let b = self.note.read(cx).buffer();
+        self.marked
+            .as_ref()
+            .map(|r| b.offset_to_utf16(r.start)..b.offset_to_utf16(r.end))
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_composition(cx);
+        self.input_changed(window);
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let plain = range.is_none();
+        let r = {
+            let b = self.note.read(cx).buffer();
+            range
+                .map(|r| b.offset_from_utf16(r.start)..b.offset_from_utf16(r.end))
+                .or(self.marked.clone())
+                .unwrap_or_else(|| b.selection().range())
+        };
+        let composing = self.marked.take().is_some();
+        // Ein getipptes Zeichen kann Auswahl umschließen, Klammern schließen oder überschreiben.
+        if !composing && plain {
+            let mut chars = text.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                let typed = self.with_buffer(cx, |b, s| {
+                    ops::wrap_selection(b, s, ch).or_else(|| ops::type_char(b, s, ch))
+                });
+                if let Some(o) = typed {
+                    self.apply_outcome(o, window, cx);
+                    return;
+                }
+            }
+        }
+        self.replace_raw(r, text, window, cx);
+        if composing {
+            self.edit(cx, |b| b.end_group());
+        } else if plain && text == "/" {
+            self.slash_open(cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        new_selection: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let r = {
+            let b = self.note.read(cx).buffer();
+            range
+                .map(|r| b.offset_from_utf16(r.start)..b.offset_from_utf16(r.end))
+                .or(self.marked.clone())
+                .unwrap_or_else(|| b.selection().range())
+        };
+        let start = r.start.min(self.note.read(cx).buffer().len());
+        if self.marked.is_none() {
+            self.edit(cx, |b| b.begin_group());
+        }
+        self.replace_raw(r, text, window, cx);
+        self.marked = (!text.is_empty()).then(|| start..start + text.len());
+        if self.marked.is_none() {
+            self.edit(cx, |b| b.end_group());
+        }
+        if let Some(sel) = new_selection {
+            let b = self.note.read(cx).buffer();
+            let base = b.offset_to_utf16(start);
+            let sel = Selection {
+                anchor: b.offset_from_utf16(base + sel.start),
+                head: b.offset_from_utf16(base + sel.end),
+            };
+            self.edit(cx, |b| b.set_selection(sel));
+        }
+        self.input_changed(window);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range: Range<usize>,
+        _element_bounds: Bounds<Pixels>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let flow = self.flow.clone()?;
+        let b = self.note.read(cx).buffer();
+        let (s, e) = (
+            b.offset_from_utf16(range.start),
+            b.offset_from_utf16(range.end),
+        );
+        let (p0, lh) = flow.point_for_offset(s);
+        let (p1, _) = flow.point_for_offset(e);
+        let width = if p1.y == p0.y {
+            (p1.x - p0.x).max(px(1.))
+        } else {
+            px(1.)
+        };
+        Some(Bounds::new(self.text_bounds.origin + p0, size(width, lh)))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        position: Point<Pixels>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.flow.as_ref()?;
+        let offset = self.offset_at(position, cx);
+        Some(self.note.read(cx).buffer().offset_to_utf16(offset))
+    }
+}
+
+/// Zeichnet die Icons einer Zeile über ihre Platzhalter, in Textgröße und in
+/// der Farbe des umgebenden Textes.
+fn paint_icons(
+    line: &FlowLine,
+    w: &WrappedLine,
+    at: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for (slot, color) in line.slots.slots.iter().zip(&line.icon_colors) {
+        let Some(pos) = w.position_for_index(slot.shaped, line.line_height) else {
+            continue;
+        };
+        let slot_w = w
+            .unwrapped_layout
+            .x_for_index(slot.shaped + ICON_SLOT.len())
+            - w.unwrapped_layout.x_for_index(slot.shaped);
+        let side = if slot_w > px(1.) {
+            slot_w.min(line.font_size)
+        } else {
+            line.font_size
+        };
+        let x = at.x + pos.x + (slot_w.max(side) - side) / 2.;
+        let y = at.y + pos.y + (line.line_height - side) / 2.;
+        window
+            .paint_svg(
+                Bounds::new(point(x, y), size(side, side)),
+                format!("icons/{}.svg", slot.name).into(),
+                None,
+                gpui::TransformationMatrix::unit(),
+                *color,
+                cx,
+            )
+            .ok();
+    }
+}
+
+// --------------------------------------------------------------------- Render
+
+fn style_for(theme: &Theme, fonts: &Fonts, options: &EditorOptions, mode: ViewMode) -> FlowStyle {
+    let body = fonts.scale.body;
+    FlowStyle {
+        editor: fonts.families.editor.clone(),
+        mono: fonts.families.mono.clone(),
+        body,
+        headings: [fonts.scale.h1, fonts.scale.h2, body * 1.2],
+        line_spacing: options.line_spacing,
+        fg: theme.fg_default,
+        muted: theme.fg_muted,
+        accent: theme.accent,
+        code_bg: theme.bg_overlay,
+        raw: mode.is_raw(),
+        emphasis: theme.git_modified,
+        code: theme.git_added,
+    }
+}
+
+impl Render for EditorView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let style = Rc::new(style_for(
+            &theme,
+            cx.global::<Fonts>(),
+            &self.options,
+            self.mode,
+        ));
+        let (text, spans) = self.spans(cx);
+        let selection = self.selection(cx);
+        let page = px(self.options.page_width);
+        let accent = theme.accent;
+        let (highlights, current_highlight) = match &self.find {
+            Some(f) => {
+                let f = f.read(cx);
+                (Rc::new(f.matches().to_vec()), f.current())
+            }
+            None => (Rc::default(), None),
+        };
+        let caret_end = {
+            let b = self.note.read(cx).buffer();
+            b.next_grapheme(selection.head)
+        };
+        let wrap = self.options.wrap;
+        let flow = FlowElement {
+            view: cx.entity(),
+            text,
+            spans,
+            marked: self.marked.clone(),
+            style,
+            selection,
+            selection_color: theme.selection,
+            bar_color: theme.border_strong,
+            cache: Rc::default(),
+            wrap,
+            cursor_on: self.cursor_on,
+            shape: self.options.cursor_style,
+            caret_end,
+            highlights,
+            current_highlight,
+            highlight_color: theme.accent,
+            drop_caret: self.drop_at,
+            gutter: (self.gutter_active() && !self.gutter.changes.is_empty()).then(|| {
+                Rc::new(GutterPaint {
+                    changes: self.gutter.changes.clone(),
+                    options: self.options.gutter,
+                    added: theme.git_added,
+                    modified: theme.git_modified,
+                    deleted: theme.git_deleted,
+                    hover: self.gutter.hover,
+                })
+            }),
+        };
+        let slash = self.slash_element(&theme, window, cx);
+        let gutter_popover = self.gutter_popover_element(&theme, window, cx);
+        let banner = self.banner(cx);
+        let motion = crate::ui::motion::Motion::of(cx);
+        let find_bar = match (&self.find, &self.find_closing) {
+            (Some(bar), _) => Some(crate::ui::motion::fade_in(
+                div().child(bar.clone()),
+                "find-bar-in",
+                &motion,
+            )),
+            (None, Some((serial, bar))) => Some(crate::ui::motion::fade_out(
+                div().child(bar.clone()).occlude(),
+                ("find-bar-out", *serial),
+                &motion,
+            )),
+            (None, None) => None,
+        };
+        let weak = cx.weak_entity();
+        let editor = div()
+            .id("editor")
+            .key_context("Editor Editing")
+            .track_focus(&self.focus)
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .focus_visible(move |s| s.border_color(accent))
+            .cursor(CursorStyle::IBeam)
+            .on_action(cx.listener(|this, _: &Backspace, w, cx| {
+                if let Some(r) = this.with_buffer(cx, ops::backspace_pair) {
+                    this.replace_range(r, "", w, cx);
+                    return;
+                }
+                this.delete_selection_or(|b, h| b.prev_grapheme(h)..h, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &DeleteForward, w, cx| {
+                this.delete_selection_or(|b, h| h..b.next_grapheme(h), w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &DeleteWordLeft, w, cx| {
+                this.delete_selection_or(|b, h| b.prev_word(h)..h, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &DeleteWordRight, w, cx| {
+                this.delete_selection_or(|b, h| h..b.next_word(h), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &MoveLeft, w, cx| t.motion(Motion::Left, false, w, cx)))
+            .on_action(cx.listener(|t, _: &MoveRight, w, cx| t.motion(Motion::Right, false, w, cx)))
+            .on_action(cx.listener(|t, _: &MoveUp, w, cx| {
+                if !t.slash_step(-1, cx) {
+                    t.motion(Motion::Up, false, w, cx)
+                }
+            }))
+            .on_action(cx.listener(|t, _: &MoveDown, w, cx| {
+                if !t.slash_step(1, cx) {
+                    t.motion(Motion::Down, false, w, cx)
+                }
+            }))
+            .on_action(
+                cx.listener(|t, _: &MoveWordLeft, w, cx| t.motion(Motion::WordLeft, false, w, cx)),
+            )
+            .on_action(
+                cx.listener(|t, _: &MoveWordRight, w, cx| {
+                    t.motion(Motion::WordRight, false, w, cx)
+                }),
+            )
+            .on_action(cx.listener(|t, _: &MoveHome, w, cx| t.motion(Motion::Home, false, w, cx)))
+            .on_action(cx.listener(|t, _: &MoveEnd, w, cx| t.motion(Motion::End, false, w, cx)))
+            .on_action(
+                cx.listener(|t, _: &MoveDocStart, w, cx| t.motion(Motion::DocStart, false, w, cx)),
+            )
+            .on_action(
+                cx.listener(|t, _: &MoveDocEnd, w, cx| t.motion(Motion::DocEnd, false, w, cx)),
+            )
+            .on_action(
+                cx.listener(|t, _: &MovePageUp, w, cx| t.motion(Motion::PageUp, false, w, cx)),
+            )
+            .on_action(
+                cx.listener(|t, _: &MovePageDown, w, cx| t.motion(Motion::PageDown, false, w, cx)),
+            )
+            .on_action(cx.listener(|t, _: &SelectLeft, w, cx| t.motion(Motion::Left, true, w, cx)))
+            .on_action(
+                cx.listener(|t, _: &SelectRight, w, cx| t.motion(Motion::Right, true, w, cx)),
+            )
+            .on_action(cx.listener(|t, _: &SelectUp, w, cx| t.motion(Motion::Up, true, w, cx)))
+            .on_action(cx.listener(|t, _: &SelectDown, w, cx| t.motion(Motion::Down, true, w, cx)))
+            .on_action(
+                cx.listener(|t, _: &SelectWordLeft, w, cx| t.motion(Motion::WordLeft, true, w, cx)),
+            )
+            .on_action(
+                cx.listener(|t, _: &SelectWordRight, w, cx| {
+                    t.motion(Motion::WordRight, true, w, cx)
+                }),
+            )
+            .on_action(cx.listener(|t, _: &SelectHome, w, cx| t.motion(Motion::Home, true, w, cx)))
+            .on_action(cx.listener(|t, _: &SelectEnd, w, cx| t.motion(Motion::End, true, w, cx)))
+            .on_action(
+                cx.listener(|t, _: &SelectDocStart, w, cx| t.motion(Motion::DocStart, true, w, cx)),
+            )
+            .on_action(
+                cx.listener(|t, _: &SelectDocEnd, w, cx| t.motion(Motion::DocEnd, true, w, cx)),
+            )
+            .on_action(
+                cx.listener(|t, _: &SelectPageUp, w, cx| t.motion(Motion::PageUp, true, w, cx)),
+            )
+            .on_action(
+                cx.listener(|t, _: &SelectPageDown, w, cx| t.motion(Motion::PageDown, true, w, cx)),
+            )
+            .on_action(cx.listener(|this, _: &SelectAll, w, cx| {
+                let len = this.note.read(cx).buffer().len();
+                this.set_selection(
+                    Selection {
+                        anchor: 0,
+                        head: len,
+                    },
+                    w,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|t, _: &Copy, w, cx| t.copy(false, w, cx)))
+            .on_action(cx.listener(|t, _: &Cut, w, cx| t.copy(true, w, cx)))
+            .on_action(cx.listener(|t, _: &Paste, w, cx| t.paste(false, w, cx)))
+            .on_action(cx.listener(|t, _: &PasteAsPlainText, w, cx| t.paste(true, w, cx)))
+            .on_action(cx.listener(|t, _: &MoveLineUp, w, cx| {
+                t.command(|b, s| ops::move_lines(b, s, true), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &MoveLineDown, w, cx| {
+                t.command(|b, s| ops::move_lines(b, s, false), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &DuplicateLine, w, cx| {
+                t.command(|b, s| Some(ops::duplicate_lines(b, s)), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &DeleteLine, w, cx| {
+                t.command(|b, s| Some(ops::delete_lines(b, s)), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &ToggleBold, w, cx| {
+                t.command(|b, s| Some(ops::toggle_inline(b, s, "**")), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &ToggleItalic, w, cx| {
+                t.command(|b, s| Some(ops::toggle_inline(b, s, "*")), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &InsertLink, w, cx| {
+                t.command(|b, s| Some(ops::insert_link(b, s)), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &ToggleCheckbox, w, cx| {
+                t.command(|b, s| ops::toggle_checkbox(b, s.head), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &Heading1, w, cx| t.set_heading(1, w, cx)))
+            .on_action(cx.listener(|t, _: &Heading2, w, cx| t.set_heading(2, w, cx)))
+            .on_action(cx.listener(|t, _: &Heading3, w, cx| t.set_heading(3, w, cx)))
+            .on_action(cx.listener(|t, _: &Heading4, w, cx| t.set_heading(4, w, cx)))
+            .on_action(cx.listener(|t, _: &Heading5, w, cx| t.set_heading(5, w, cx)))
+            .on_action(cx.listener(|t, _: &Heading6, w, cx| t.set_heading(6, w, cx)))
+            .on_action(cx.listener(|t, _: &Find, w, cx| t.open_find(false, w, cx)))
+            .on_action(cx.listener(|t, _: &Replace, w, cx| t.open_find(true, w, cx)))
+            .on_action(cx.listener(|t, _: &FindNext, w, cx| t.find_step(true, w, cx)))
+            .on_action(cx.listener(|t, _: &FindPrev, w, cx| t.find_step(false, w, cx)))
+            .on_action(cx.listener(|t, _: &NextChange, w, cx| t.gutter_jump(true, w, cx)))
+            .on_action(cx.listener(|t, _: &PrevChange, w, cx| t.gutter_jump(false, w, cx)))
+            .on_action(cx.listener(|t, _: &ShowChange, _, cx| t.gutter_show_at_cursor(cx)))
+            .on_action(cx.listener(|t, _: &RevertChange, _, cx| t.gutter_revert_here(cx)))
+            .on_action(cx.listener(|t, _: &Undo, w, cx| t.undo(false, w, cx)))
+            .on_action(cx.listener(|t, _: &Redo, w, cx| t.undo(true, w, cx)))
+            .on_action(cx.listener(|t, _: &Enter, w, cx| {
+                if !t.slash_confirm(w, cx) {
+                    t.enter(w, cx)
+                }
+            }))
+            .on_action(cx.listener(|t, _: &Indent, w, cx| {
+                if !t.slash_confirm(w, cx) {
+                    t.indent(w, cx)
+                }
+            }))
+            .on_action(cx.listener(|t, _: &Outdent, w, cx| {
+                if !t.slash_step(-1, cx) {
+                    t.shift_lines(true, w, cx)
+                }
+            }))
+            .on_action(cx.listener(|t, _: &SlashClose, _, cx| {
+                if t.slash.is_some() {
+                    t.slash = None;
+                    cx.notify();
+                } else if t.gutter.popover.take().is_some() {
+                    cx.notify();
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|t, _: &InsertText, w, cx| t.insert_command("text", w, cx)))
+            .on_action(
+                cx.listener(|t, _: &InsertBulletList, w, cx| t.insert_command("bullet", w, cx)),
+            )
+            .on_action(
+                cx.listener(|t, _: &InsertNumberedList, w, cx| t.insert_command("numbered", w, cx)),
+            )
+            .on_action(cx.listener(|t, _: &InsertTaskList, w, cx| t.insert_command("task", w, cx)))
+            .on_action(cx.listener(|t, _: &InsertQuote, w, cx| t.insert_command("quote", w, cx)))
+            .on_action(cx.listener(|t, _: &InsertCodeBlock, w, cx| t.insert_command("code", w, cx)))
+            .on_action(
+                cx.listener(|t, _: &InsertDivider, w, cx| t.insert_command("divider", w, cx)),
+            )
+            .on_action(cx.listener(|t, _: &InsertTable, w, cx| t.insert_command("table", w, cx)))
+            .on_action(cx.listener(|t, _: &InsertImage, w, cx| t.insert_command("image", w, cx)))
+            .on_action(
+                cx.listener(|t, _: &InsertDocumentLink, w, cx| t.insert_command("document", w, cx)),
+            )
+            .on_action(cx.listener(|t, _: &InsertPageLink, w, cx| t.insert_command("page", w, cx)))
+            .on_action(cx.listener(|t, _: &InsertIcon, w, cx| t.insert_command("icon", w, cx)))
+            .on_action(cx.listener(|t, _: &InsertEmoji, w, cx| t.insert_command("emoji", w, cx)))
+            .on_action(
+                cx.listener(|t, _: &InsertDateTime, w, cx| t.insert_command("datetime", w, cx)),
+            )
+            .child(
+                with_context_menu(
+                    div().relative().flex_1().min_h_0().flex().flex_col(),
+                    "editor-menu",
+                    weak,
+                    || Box::new(()),
+                )
+                .child(
+                    div()
+                        .id("editor-scroll")
+                        .flex_1()
+                        .when(wrap, |d| d.overflow_y_scroll())
+                        .when(!wrap, |d| d.overflow_scroll().flex().items_start())
+                        .track_scroll(&self.scroll)
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_center()
+                                .px_6()
+                                .py_6()
+                                .when(wrap, |d| d.w_full())
+                                // Ohne Umbruch ist die Zeile so breit wie der Text, damit
+                                // die Scrollfläche mitwächst.
+                                .when(!wrap, |d| d.flex_none().min_w_full())
+                                .child(
+                                    div()
+                                        .id("editor-column")
+                                        .min_h(px(240.))
+                                        .when(wrap, |d| d.w_full().max_w(page))
+                                        // Ohne Umbruch bestimmt der längste Text die Breite;
+                                        // der Rand `auto` zentriert, solange er hineinpasst.
+                                        .when(!wrap, |d| d.flex_none().min_w(page).mx_auto())
+                                        .child(flow),
+                                ),
+                        ),
+                )
+                .child(crate::ui::scrollbar::scrollbar(
+                    "editor-scrollbar",
+                    &self.scroll,
+                )),
+            );
+        // Die Leiste liegt außerhalb des Kontexts `Editor`, damit Enter und
+        // Tab dort Schaltflächen bedienen statt Text einzufügen.
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .children(banner)
+            .children(find_bar)
+            .child(editor)
+            .children(slash)
+            .children(gutter_popover)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{init_fonts, ActiveTheme};
+    use gpui::{TestAppContext, VisualTestContext, WindowHandle};
+    use std::cell::Cell;
+
+    fn setup(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(ActiveTheme(Theme::dark()));
+            init_fonts(cx);
+            let (bindings, conflicts) = crate::keymap::build_keymap(&|_| None, cx);
+            assert!(conflicts.is_empty(), "{conflicts:?}");
+            cx.bind_keys(bindings);
+            cx.bind_keys(editor_bindings());
+        });
+    }
+
+    fn note_file(text: &str) -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("n.md");
+        std::fs::write(&p, text).unwrap();
+        (d, p)
+    }
+
+    fn open_view(
+        cx: &mut TestAppContext,
+        path: &Path,
+        options: EditorOptions,
+    ) -> WindowHandle<EditorView> {
+        let path = path.to_path_buf();
+        let window = cx.add_window(move |window, cx| {
+            let note = NoteBuffer::open(&path, options.autosave, cx).unwrap();
+            let view = EditorView::new(note, options, cx);
+            window.focus(&view.focus, cx);
+            view
+        });
+        cx.run_until_parked();
+        window
+    }
+
+    fn text(window: &WindowHandle<EditorView>, cx: &mut TestAppContext) -> String {
+        window
+            .read_with(cx, |v, cx| v.note.read(cx).buffer().text())
+            .unwrap()
+    }
+
+    fn selection(window: &WindowHandle<EditorView>, cx: &mut TestAppContext) -> Selection {
+        window
+            .read_with(cx, |v, cx| v.note.read(cx).buffer().selection())
+            .unwrap()
+    }
+
+    fn put(window: &WindowHandle<EditorView>, text: &str, cx: &mut TestAppContext) {
+        window
+            .update(cx, |v, _, cx| {
+                v.note.update(cx, |n, cx| n.edit(cx, |b| b.insert(0, text)))
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn disk(p: &Path) -> String {
+        std::fs::read_to_string(p).unwrap()
+    }
+
+    #[gpui::test]
+    fn autosave_fires_once_after_quiet_period(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("x");
+        let note = cx.update(|cx| NoteBuffer::open(&p, Duration::from_millis(500), cx).unwrap());
+        let events = Rc::new(Cell::new(0));
+        let seen = events.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&note, move |_, ev: &EditorEvent, _| {
+                assert!(matches!(ev, EditorEvent::Changed { .. }));
+                seen.set(seen.get() + 1);
+            })
+        });
+        note.update(cx, |n, cx| n.edit(cx, |b| b.insert(1, "a")));
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        assert_eq!(disk(&p), "x", "noch in der Wartezeit");
+        note.update(cx, |n, cx| n.edit(cx, |b| b.insert(2, "b")));
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        assert_eq!(disk(&p), "x", "neue Eingabe startet die Wartezeit neu");
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        assert_eq!(disk(&p), "xab");
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        assert_eq!(note.read_with(cx, |n, _| n.save_count()), 1);
+        assert_eq!(events.get(), 1, "ein Changed pro Schreibvorgang");
+    }
+
+    #[gpui::test]
+    fn views_of_the_same_note_share_one_buffer_and_one_writer(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let (a, b) = cx.update(|cx| {
+            (
+                NoteBuffer::open(&p, Duration::from_millis(200), cx).unwrap(),
+                NoteBuffer::open(&p, Duration::from_millis(200), cx).unwrap(),
+            )
+        });
+        assert_eq!(a, b, "ein Puffer pro Datei");
+        let left =
+            cx.update(|cx| cx.new(|cx| EditorView::new(a.clone(), EditorOptions::default(), cx)));
+        let right =
+            cx.update(|cx| cx.new(|cx| EditorView::new(b.clone(), EditorOptions::default(), cx)));
+        a.update(cx, |n, cx| n.edit(cx, |b| b.insert(0, "geteilt")));
+        for v in [&left, &right] {
+            let t = v.read_with(cx, |v, cx| v.note.read(cx).buffer().text());
+            assert_eq!(t, "geteilt");
+        }
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(a.read_with(cx, |n, _| n.save_count()), 1);
+        assert_eq!(disk(&p), "geteilt");
+        // Ist der letzte Halter weg, wird ungespeicherter Text gesichert.
+        a.update(cx, |n, cx| n.edit(cx, |b| b.insert(7, "!")));
+        drop((a, b, left, right));
+        cx.update(|_| {});
+        cx.run_until_parked();
+        assert_eq!(disk(&p), "geteilt!");
+    }
+
+    #[gpui::test]
+    fn a_pause_in_typing_splits_undo_groups(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let note = cx.update(|cx| NoteBuffer::open(&p, Duration::from_secs(60), cx).unwrap());
+        let type_text = |cx: &mut TestAppContext, s: &str| {
+            for c in s.chars() {
+                note.update(cx, |n, cx| {
+                    n.edit(cx, |b| {
+                        let at = b.len();
+                        b.insert(at, &c.to_string())
+                    })
+                });
+            }
+        };
+        type_text(cx, "ab");
+        cx.executor()
+            .advance_clock(UNDO_PAUSE + Duration::from_millis(10));
+        cx.run_until_parked();
+        type_text(cx, "cd");
+        note.update(cx, |n, cx| n.edit(cx, |b| b.undo()));
+        assert_eq!(note.read_with(cx, |n, _| n.buffer().text()), "ab");
+    }
+
+    #[gpui::test]
+    fn typing_through_the_input_handler_with_undo_redo(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "hallo");
+        assert_eq!(text(&w, cx), "hallo");
+        cx.simulate_keystrokes(w.into(), "backspace");
+        assert_eq!(text(&w, cx), "hall");
+        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        assert_eq!(text(&w, cx), "hallo", "Rückwärtslöschen ist eigene Gruppe");
+        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        assert_eq!(text(&w, cx), "");
+        cx.simulate_keystrokes(w.into(), "ctrl-y");
+        assert_eq!(text(&w, cx), "hallo");
+        cx.simulate_keystrokes(w.into(), "ctrl-y ctrl-y");
+        assert_eq!(text(&w, cx), "hall", "Redo bis zum Ende, dann nichts mehr");
+    }
+
+    #[gpui::test]
+    fn cursor_moves_by_character_word_line_and_document(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "ein zwei\ndrei äö", cx);
+        let head = |cx: &mut TestAppContext| selection(&w, cx).head;
+        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        assert_eq!(head(cx), 0);
+        cx.simulate_keystrokes(w.into(), "ctrl-right");
+        assert_eq!(head(cx), 4);
+        cx.simulate_keystrokes(w.into(), "ctrl-right ctrl-left");
+        assert_eq!(head(cx), 4);
+        cx.simulate_keystrokes(w.into(), "end");
+        assert_eq!(head(cx), 8);
+        cx.simulate_keystrokes(w.into(), "right");
+        assert_eq!(head(cx), 9, "über den Zeilenumbruch");
+        cx.simulate_keystrokes(w.into(), "ctrl-end left");
+        assert_eq!(head(cx), "ein zwei\ndrei ä".len());
+        cx.simulate_keystrokes(w.into(), "home");
+        assert_eq!(head(cx), 9);
+        cx.simulate_keystrokes(w.into(), "shift-right shift-right");
+        assert_eq!(
+            selection(&w, cx),
+            Selection {
+                anchor: 9,
+                head: 11
+            }
+        );
+        cx.simulate_keystrokes(w.into(), "left");
+        assert_eq!(
+            selection(&w, cx),
+            Selection::caret(9),
+            "Links löst die Auswahl am Anfang"
+        );
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-right");
+        assert_eq!(selection(&w, cx).range(), 9..14);
+    }
+
+    #[gpui::test]
+    fn up_and_down_keep_the_column_across_lines(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "abcd\nx\nefgh", cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-home right right right");
+        assert_eq!(selection(&w, cx).head, 3);
+        cx.simulate_keystrokes(w.into(), "down");
+        assert_eq!(selection(&w, cx).head, 6, "kurze Zeile: ans Ende");
+        cx.simulate_keystrokes(w.into(), "down");
+        assert_eq!(selection(&w, cx).head, 10, "Spalte 3 bleibt erhalten");
+        cx.simulate_keystrokes(w.into(), "down");
+        assert_eq!(selection(&w, cx).head, 11, "unterhalb: Dokumentende");
+        cx.simulate_keystrokes(w.into(), "up up up");
+        assert_eq!(selection(&w, cx).head, 0, "oberhalb: Dokumentanfang");
+    }
+
+    #[gpui::test]
+    fn delete_keys_remove_characters_words_and_selection(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "eins zwei drei", cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-backspace");
+        assert_eq!(text(&w, cx), "eins zwei ");
+        cx.simulate_keystrokes(w.into(), "ctrl-left ctrl-delete");
+        assert_eq!(text(&w, cx), "eins ");
+        cx.simulate_keystrokes(w.into(), "ctrl-home delete");
+        assert_eq!(text(&w, cx), "ins ");
+        cx.simulate_keystrokes(w.into(), "ctrl-a backspace");
+        assert_eq!(text(&w, cx), "");
+        cx.simulate_keystrokes(w.into(), "backspace delete");
+        assert_eq!(text(&w, cx), "");
+    }
+
+    #[gpui::test]
+    fn clipboard_copy_cut_and_paste(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "alpha beta", cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-a ctrl-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("alpha beta")
+        );
+        cx.simulate_keystrokes(w.into(), "ctrl-x");
+        assert_eq!(text(&w, cx), "");
+        cx.write_to_clipboard(ClipboardItem::new_string("a\r\nb".into()));
+        cx.simulate_keystrokes(w.into(), "ctrl-v");
+        assert_eq!(
+            text(&w, cx),
+            "a\nb",
+            "Windows-Zeilenenden werden normalisiert"
+        );
+        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        assert_eq!(text(&w, cx), "", "Einfügen ist eine Gruppe");
+    }
+
+    #[gpui::test]
+    fn enter_continues_lists_and_empty_item_ends_them(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "- a", cx);
+        cx.simulate_keystrokes(w.into(), "enter");
+        assert_eq!(text(&w, cx), "- a\n- ");
+        cx.simulate_input(w.into(), "b");
+        cx.simulate_keystrokes(w.into(), "enter enter");
+        assert_eq!(text(&w, cx), "- a\n- b\n");
+        assert_eq!(selection(&w, cx), Selection::caret(8));
+        cx.simulate_keystrokes(w.into(), "enter");
+        assert_eq!(text(&w, cx), "- a\n- b\n\n", "ohne Liste plain");
+    }
+
+    #[gpui::test]
+    fn enter_in_a_plain_line_keeps_indent_and_respects_the_setting(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "  eingerückt", cx);
+        cx.simulate_keystrokes(w.into(), "enter");
+        assert_eq!(text(&w, cx), "  eingerückt\n  ");
+        let (_d2, p2) = note_file("");
+        let off = EditorOptions {
+            list_continue: false,
+            ..EditorOptions::default()
+        };
+        let w2 = open_view(cx, &p2, off);
+        put(&w2, "1. x", cx);
+        cx.simulate_keystrokes(w2.into(), "enter");
+        assert_eq!(text(&w2, cx), "1. x\n");
+    }
+
+    #[gpui::test]
+    fn tab_indents_lists_and_selected_lines_shift_tab_outdents(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "text", cx);
+        cx.simulate_keystrokes(w.into(), "tab");
+        assert_eq!(text(&w, cx), "text    ");
+        cx.simulate_keystrokes(w.into(), "ctrl-a backspace");
+        put(&w, "- a\nb", cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-a tab");
+        assert_eq!(text(&w, cx), "    - a\n    b");
+        cx.simulate_keystrokes(w.into(), "shift-tab");
+        assert_eq!(text(&w, cx), "- a\nb");
+        assert_eq!(selection(&w, cx).range(), 0..5, "Auswahl wandert mit");
+        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        assert_eq!(text(&w, cx), "    - a\n    b", "Ausrücken war eine Gruppe");
+        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        assert_eq!(text(&w, cx), "- a\nb");
+    }
+
+    #[gpui::test]
+    fn ime_composition_marks_replaces_and_commits(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "a😀", cx);
+        w.update(cx, |v, window, cx| {
+            v.replace_and_mark_text_in_range(Some(3..3), "ke", Some(1..2), window, cx);
+        })
+        .unwrap();
+        assert_eq!(text(&w, cx), "a😀ke");
+        let (marked, sel) = w
+            .update(cx, |v, window, cx| {
+                (
+                    v.marked_text_range(window, cx),
+                    v.selected_text_range(false, window, cx),
+                )
+            })
+            .unwrap();
+        assert_eq!(marked, Some(3..5), "UTF-16: 😀 zählt doppelt");
+        let sel = sel.unwrap();
+        assert_eq!(sel.range, 4..5);
+        w.update(cx, |v, window, cx| {
+            v.replace_and_mark_text_in_range(None, "ké", None, window, cx);
+        })
+        .unwrap();
+        assert_eq!(text(&w, cx), "a😀ké");
+        w.update(cx, |v, window, cx| {
+            v.replace_text_in_range(None, "ké!", window, cx);
+        })
+        .unwrap();
+        assert_eq!(text(&w, cx), "a😀ké!");
+        assert_eq!(
+            w.update(cx, |v, window, cx| v.marked_text_range(window, cx))
+                .unwrap(),
+            None
+        );
+        let mut actual = None;
+        let t = w
+            .update(cx, |v, window, cx| {
+                v.text_for_range(1..3, &mut actual, window, cx)
+            })
+            .unwrap();
+        assert_eq!(t.as_deref(), Some("😀"));
+        assert_eq!(actual, Some(1..3));
+    }
+
+    #[gpui::test]
+    fn mouse_click_double_and_triple_click_select(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "hallo welt\nzweite", cx);
+        cx.run_until_parked();
+        let origin = w.read_with(cx, |v, _| v.text_bounds.origin).unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        let click = |vcx: &mut VisualTestContext, at: Point<Pixels>, n: usize, shift: bool| {
+            vcx.simulate_event(MouseDownEvent {
+                position: at,
+                modifiers: gpui::Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+                button: MouseButton::Left,
+                click_count: n,
+                first_mouse: false,
+            });
+            vcx.simulate_event(MouseUpEvent {
+                position: at,
+                modifiers: Default::default(),
+                button: MouseButton::Left,
+                click_count: n,
+            });
+        };
+        let in_first_word = origin + point(px(10.), px(8.));
+        click(&mut vcx, in_first_word, 1, false);
+        assert_eq!(selection(&w, &mut vcx).head, 1);
+        click(&mut vcx, in_first_word, 2, false);
+        assert_eq!(selection(&w, &mut vcx).range(), 0..5);
+        click(&mut vcx, in_first_word, 3, false);
+        assert_eq!(selection(&w, &mut vcx).range(), 0..11);
+        let below = origin + point(px(10.), px(400.));
+        click(&mut vcx, below, 1, false);
+        assert_eq!(selection(&w, &mut vcx).head, 17, "unterhalb: ans Ende");
+        click(&mut vcx, in_first_word, 1, true);
+        assert_eq!(
+            selection(&w, &mut vcx),
+            Selection {
+                anchor: 17,
+                head: 1
+            }
+        );
+    }
+
+    #[gpui::test]
+    fn text_column_is_at_most_page_width_and_body_is_15px(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("Zeile eins\n\n# Titel");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let width = w.read_with(cx, |v, _| v.text_bounds.size.width).unwrap();
+        assert_eq!(width, px(720.), "Fenster ist breiter: genau page-w");
+        let narrow = EditorOptions {
+            page_width: 300.,
+            ..EditorOptions::default()
+        };
+        let w2 = open_view(cx, &p, narrow);
+        let width = w2.read_with(cx, |v, _| v.text_bounds.size.width).unwrap();
+        assert_eq!(width, px(300.));
+        let (size_body, h1, line_h) = w
+            .read_with(cx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                (
+                    f.lines[0].wrapped.as_ref().unwrap().font_size(),
+                    f.lines[2].wrapped.as_ref().unwrap().font_size(),
+                    f.lines[0].line_height,
+                )
+            })
+            .unwrap();
+        assert_eq!(size_body, px(15.));
+        assert_eq!(h1, px(28.), "Überschrift 1");
+        assert_eq!(line_h, px(15.) * 1.6, "Zeilenabstand aus den Einstellungen");
+    }
+
+    #[gpui::test]
+    fn markdown_mode_shows_the_source_in_one_size_without_icons_or_emphasis(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        let (_d, p) = note_file("# Titel\n**fett** *kursiv* :ph-star:\n- [ ] Aufgabe");
+        let w = open_view(cx, &p, EditorOptions::default());
+        // Vorschau: große Überschrift, Icon als Platzhalter.
+        let (h1, icons) = w
+            .read_with(cx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                (
+                    f.lines[0].wrapped.as_ref().unwrap().font_size(),
+                    f.lines[1].slots.slots.len(),
+                )
+            })
+            .unwrap();
+        assert_eq!(h1, px(28.));
+        assert_eq!(icons, 1);
+        w.update(cx, |v, _, cx| v.set_view_mode(ViewMode::Markdown, cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(w.into(), |_, window, _| window.refresh())
+            .unwrap();
+        cx.run_until_parked();
+        let (h1, icons, shown) = w
+            .read_with(cx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                let heading = f.lines[0].wrapped.as_ref().unwrap();
+                let second = f.lines[1].wrapped.as_ref().unwrap();
+                (
+                    heading.font_size(),
+                    f.lines[1].slots.slots.len(),
+                    format!("{}|{}", heading.text, second.text),
+                )
+            })
+            .unwrap();
+        assert_eq!(h1, px(15.), "Überschrift hat Körpergröße");
+        assert_eq!(icons, 0, "Icon bleibt Text");
+        assert_eq!(
+            shown, "# Titel|**fett** *kursiv* :ph-star:",
+            "alle Syntaxzeichen sichtbar, das Icon als Text"
+        );
+        // Text und Undo bleiben unberührt.
+        assert_eq!(
+            text(&w, cx),
+            "# Titel\n**fett** *kursiv* :ph-star:\n- [ ] Aufgabe"
+        );
+    }
+
+    #[test]
+    fn markdown_colors_follow_one_rule_per_syntax_kind() {
+        let st = FlowStyle {
+            editor: "e".into(),
+            mono: "m".into(),
+            body: px(15.),
+            headings: [px(28.), px(22.), px(18.)],
+            line_spacing: 1.6,
+            fg: gpui::hsla(0., 0., 1., 1.),
+            muted: gpui::hsla(0., 0., 0.5, 1.),
+            accent: gpui::hsla(0.6, 1., 0.5, 1.),
+            code_bg: gpui::hsla(0., 0., 0.1, 1.),
+            raw: true,
+            emphasis: gpui::hsla(0.1, 1., 0.5, 1.),
+            code: gpui::hsla(0.3, 1., 0.5, 1.),
+        };
+        let none = Flags::default();
+        assert_eq!(raw_color(&none, Block::Plain, 0, &st), st.fg);
+        assert_eq!(raw_color(&none, Block::Plain, 2, &st), st.accent);
+        assert_eq!(
+            raw_color(
+                &Flags {
+                    marker: true,
+                    ..none
+                },
+                Block::Plain,
+                1,
+                &st
+            ),
+            st.muted,
+            "Zeichen wie # sind gedämpft"
+        );
+        assert_eq!(
+            raw_color(&Flags { bold: true, ..none }, Block::Plain, 0, &st),
+            st.emphasis
+        );
+        assert_eq!(
+            raw_color(
+                &Flags {
+                    italic: true,
+                    ..none
+                },
+                Block::Plain,
+                0,
+                &st
+            ),
+            st.emphasis
+        );
+        assert_eq!(
+            raw_color(&Flags { code: true, ..none }, Block::Plain, 0, &st),
+            st.code
+        );
+        assert_eq!(raw_color(&none, Block::Code, 0, &st), st.code);
+        assert_eq!(
+            raw_color(&Flags { link: true, ..none }, Block::Plain, 0, &st),
+            st.accent
+        );
+    }
+
+    #[test]
+    fn plain_icons_make_the_cursor_walk_through_icon_syntax() {
+        let mut b = crate::editor::buffer::Buffer::new("a :ph-star: b");
+        assert_eq!(b.next_grapheme(2), 11, "Vorschau: Icon ist ein Zeichen");
+        b.set_plain_icons(true);
+        assert_eq!(b.next_grapheme(2), 3, "Markdown: Zeichen für Zeichen");
+        assert_eq!(b.revision(), 0, "kein Textwechsel");
+    }
+
+    #[gpui::test]
+    fn style_uses_the_editor_family_and_scale_from_fonts(cx: &mut TestAppContext) {
+        setup(cx);
+        let st = cx.update(|cx| {
+            style_for(
+                cx.theme(),
+                cx.global::<Fonts>(),
+                &EditorOptions::default(),
+                ViewMode::Preview,
+            )
+        });
+        let fonts = cx.update(|cx| cx.global::<Fonts>().families.clone());
+        assert_eq!(st.editor, fonts.editor);
+        assert_eq!(st.mono, fonts.mono);
+        assert_eq!(st.body, px(15.));
+    }
+
+    #[gpui::test]
+    fn very_long_line_and_empty_file_render_without_panic(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let flow_lines = w
+            .read_with(cx, |v, _| v.flow.as_ref().map(|f| f.lines.len()))
+            .unwrap();
+        assert_eq!(flow_lines, Some(1), "leere Datei hat eine Zeile");
+        cx.simulate_keystrokes(
+            w.into(),
+            "up down left right home end pageup pagedown backspace delete enter ctrl-z ctrl-y",
+        );
+        let (_d2, p2) = note_file(&format!("{}\n# ä😀 **x**", "wort ".repeat(8_000)));
+        let w2 = open_view(cx, &p2, EditorOptions::default());
+        let rows = w2
+            .read_with(cx, |v, _| v.flow.as_ref().unwrap().lines[0].rows.len())
+            .unwrap();
+        assert!(rows > 100, "lange Zeile bricht um: {rows}");
+        cx.simulate_keystrokes(w2.into(), "ctrl-end up pageup ctrl-home pagedown");
+        assert!(selection(&w2, cx).head > 0);
+    }
+
+    #[gpui::test]
+    fn wrapped_lines_move_home_end_and_down_by_visual_row(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let narrow = EditorOptions {
+            page_width: 120.,
+            ..EditorOptions::default()
+        };
+        let w = open_view(cx, &p, narrow);
+        put(&w, "aaa bbb ccc ddd eee fff ggg hhh", cx);
+        cx.run_until_parked();
+        let rows = w
+            .read_with(cx, |v, _| v.flow.as_ref().unwrap().lines[0].rows.clone())
+            .unwrap();
+        assert!(rows.len() > 2, "bricht um: {rows:?}");
+        cx.simulate_keystrokes(w.into(), "ctrl-home down home");
+        assert_eq!(
+            selection(&w, cx).head,
+            rows[1],
+            "Pos1 der zweiten sichtbaren Zeile"
+        );
+        cx.simulate_keystrokes(w.into(), "end");
+        assert!(selection(&w, cx).head < rows[2], "Ende bleibt in der Zeile");
+        cx.simulate_keystrokes(w.into(), "up");
+        assert!(selection(&w, cx).head < rows[1]);
+    }
+
+    #[gpui::test]
+    fn external_edit_with_unsaved_changes_shows_the_conflict_banner(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("basis");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "!");
+        std::fs::write(&p, "basis extern").unwrap();
+        cx.update(|cx| notify_disk_changed(std::slice::from_ref(&p), cx));
+        cx.run_until_parked();
+        let note = w.read_with(cx, |v, _| v.note.clone()).unwrap();
+        assert_eq!(
+            note.read_with(cx, |n, _| n.conflict().map(String::from)),
+            Some("basis extern".into())
+        );
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(disk(&p), "basis extern", "Autosave überschreibt nie");
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        for id in ["conflict-mine", "conflict-reload", "conflict-both"] {
+            assert!(vcx.debug_bounds(id).is_some(), "{id} fehlt");
+        }
+    }
+
+    #[gpui::test]
+    fn conflict_banner_is_keyboard_operable(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("basis");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "!");
+        std::fs::write(&p, "extern").unwrap();
+        cx.update(|cx| notify_disk_changed(std::slice::from_ref(&p), cx));
+        cx.run_until_parked();
+        // Tab verlässt den Text zur Leiste; Enter wählt „Meine behalten“.
+        cx.simulate_keystrokes(w.into(), "tab");
+        cx.update_window(w.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        // Die Schaltfläche klickt bei Enter-Loslassen nach Enter-Drücken.
+        let enter = gpui::Keystroke::parse("enter").unwrap();
+        cx.update_window(w.into(), |_, window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: enter.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke: enter }),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(disk(&p), "!basis");
+        assert_eq!(text(&w, cx), "!basis");
+    }
+
+    #[gpui::test]
+    fn conflict_resolution_buttons_reload_or_keep_both(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "b");
+        std::fs::write(&p, "a extern").unwrap();
+        cx.update(|cx| notify_disk_changed(std::slice::from_ref(&p), cx));
+        cx.run_until_parked();
+        let note = w.read_with(cx, |v, _| v.note.clone()).unwrap();
+        note.update(cx, |n, cx| n.resolve(Resolution::KeepBoth, cx));
+        assert_eq!(disk(&p), "ba\n\na extern");
+        assert!(note.read_with(cx, |n, _| n.conflict().is_none()));
+    }
+
+    #[gpui::test]
+    fn external_edit_without_changes_reloads_silently(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("alt");
+        let w = open_view(cx, &p, EditorOptions::default());
+        std::fs::write(&p, "neu").unwrap();
+        cx.update(|cx| notify_disk_changed(std::slice::from_ref(&p), cx));
+        cx.run_until_parked();
+        assert_eq!(text(&w, cx), "neu");
+    }
+
+    fn recovery_copies(dir: &Path) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(".konflikt-"))
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn conflicted(
+        cx: &mut TestAppContext,
+    ) -> (tempfile::TempDir, PathBuf, WindowHandle<EditorView>) {
+        let (d, p) = note_file("basis");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "!");
+        std::fs::write(&p, "extern").unwrap();
+        cx.update(|cx| notify_disk_changed(std::slice::from_ref(&p), cx));
+        cx.run_until_parked();
+        let c = w
+            .read_with(cx, |v, cx| v.note.read(cx).conflict().is_some())
+            .unwrap();
+        assert!(c, "Konflikt ist offen");
+        (d, p, w)
+    }
+
+    #[gpui::test]
+    fn releasing_a_note_in_conflict_keeps_my_text_as_a_visible_copy(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p, w) = conflicted(cx);
+        // Das Fenster schließt, der letzte Halter des Puffers verschwindet.
+        cx.update_window(w.into(), |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|_| {});
+        cx.run_until_parked();
+        assert_eq!(disk(&p), "extern", "das Original bleibt");
+        let copies = recovery_copies(d.path());
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(disk(&copies[0]), "!basis");
+    }
+
+    #[gpui::test]
+    fn quitting_with_a_conflict_keeps_my_text_as_a_copy(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p, w) = conflicted(cx);
+        let note = w.read_with(cx, |v, _| v.note.clone()).unwrap();
+        cx.update(|cx| cx.shutdown());
+        cx.run_until_parked();
+        assert_eq!(disk(&p), "extern");
+        let copies = recovery_copies(d.path());
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(disk(&copies[0]), "!basis");
+        assert!(
+            note.read_with(cx, |n, _| n.error().is_some_and(|e| e.contains("konflikt"))),
+            "die Kopie wird gemeldet"
+        );
+    }
+
+    #[gpui::test]
+    fn quitting_reports_when_even_the_copy_fails(cx: &mut TestAppContext) {
+        setup(cx);
+        let d = tempfile::tempdir().unwrap();
+        let sub = d.path().join("o");
+        std::fs::create_dir(&sub).unwrap();
+        let p = sub.join("n.md");
+        std::fs::write(&p, "a").unwrap();
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "!");
+        std::fs::remove_dir_all(&sub).unwrap();
+        let note = w.read_with(cx, |v, _| v.note.clone()).unwrap();
+        cx.update(|cx| cx.shutdown());
+        cx.run_until_parked();
+        assert!(note.read_with(cx, |n, _| n.error().is_some()));
+        assert!(!sub.exists(), "nichts wird neu angelegt");
+    }
+
+    #[gpui::test]
+    fn deleting_a_dirty_note_offers_save_as_new_and_never_recreates_it(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "b");
+        std::fs::remove_file(&p).unwrap();
+        cx.update(|cx| notify_disk_changed(std::slice::from_ref(&p), cx));
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert!(!p.exists(), "Autosave legt die Datei nicht neu an");
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        for id in ["deleted-save", "deleted-discard"] {
+            assert!(vcx.debug_bounds(id).is_some(), "{id} fehlt");
+        }
+        let note = w.read_with(&vcx, |v, _| v.note.clone()).unwrap();
+        note.update(&mut vcx, |n, cx| {
+            n.resolve_deleted(DeletedChoice::SaveAsNew, cx)
+        });
+        assert_eq!(disk(&p), "ba");
+        assert!(!note.read_with(&vcx, |n, _| n.is_deleted()));
+    }
+
+    #[gpui::test]
+    fn a_rename_is_followed_so_typing_goes_to_the_new_file(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p) = note_file("a");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let q = d.path().join("neu.md");
+        std::fs::rename(&p, &q).unwrap();
+        cx.update(|cx| notes_moved(&[(p.clone(), q.clone())], cx));
+        cx.update(|cx| notify_disk_changed(std::slice::from_ref(&p), cx));
+        cx.simulate_input(w.into(), "x");
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(disk(&q), "xa");
+        assert!(!p.exists(), "die alte Datei kommt nicht zurück");
+        let again = cx.update(|cx| NoteBuffer::open(&q, Duration::from_secs(1), cx).unwrap());
+        let note = w.read_with(cx, |v, _| v.note.clone()).unwrap();
+        assert_eq!(again, note, "die Registry folgt dem neuen Pfad");
+    }
+
+    #[gpui::test]
+    fn different_spellings_of_a_path_share_one_buffer(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p) = note_file("a");
+        std::fs::create_dir(d.path().join("x")).unwrap();
+        let q = d.path().join("x").join("..").join("n.md");
+        let (a, b) = cx.update(|cx| {
+            (
+                NoteBuffer::open(&p, Duration::from_secs(1), cx).unwrap(),
+                NoteBuffer::open(&q, Duration::from_secs(1), cx).unwrap(),
+            )
+        });
+        assert_eq!(a, b);
+    }
+
+    #[gpui::test]
+    fn an_ime_composition_and_its_commit_are_one_undo_step(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "a");
+        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        assert_eq!(text(&w, cx), "");
+        cx.simulate_input(w.into(), "a");
+        w.update(cx, |v, window, cx| {
+            v.replace_and_mark_text_in_range(None, "k", None, window, cx);
+            v.replace_and_mark_text_in_range(None, "ke", None, window, cx);
+            v.replace_and_mark_text_in_range(None, "ké", None, window, cx);
+            v.replace_text_in_range(None, "ké", window, cx);
+        })
+        .unwrap();
+        assert_eq!(text(&w, cx), "aké");
+        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        assert_eq!(text(&w, cx), "a", "Eingabe und Bestätigung zusammen");
+        cx.simulate_keystrokes(w.into(), "ctrl-y");
+        assert_eq!(text(&w, cx), "aké");
+    }
+
+    #[gpui::test]
+    fn registered_editor_commands_work_through_the_action_registry(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "eins zwei", cx);
+        for id in ["editor::SelectAll", "editor::Copy", "editor::MoveDocStart"] {
+            let action = crate::actions::action_by_id(id).unwrap();
+            w.update(cx, |_, window, cx| window.dispatch_action(action, cx))
+                .unwrap();
+        }
+        assert_eq!(selection(&w, cx), Selection::caret(0));
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("eins zwei")
+        );
+    }
+
+    #[gpui::test]
+    fn the_cursor_is_scrolled_into_view(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, &"zeile\n".repeat(300), cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.run_until_parked();
+        let offset = w.read_with(cx, |v, _| v.scroll.offset()).unwrap();
+        assert!(offset.y < px(-100.), "nach unten gescrollt: {offset:?}");
+        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.run_until_parked();
+        let offset = w.read_with(cx, |v, _| v.scroll.offset()).unwrap();
+        assert_eq!(offset.y, px(0.), "und wieder nach oben");
+    }
+
+    #[gpui::test]
+    fn the_editor_has_a_focus_ring_style_and_editing_context(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("x");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let focused = w
+            .update(cx, |v, window, _| v.focus.is_focused(window))
+            .unwrap();
+        assert!(focused);
+        // Eine einzelne Taste ohne Modifikator löst keine globale Aktion aus.
+        cx.simulate_input(w.into(), "n");
+        assert_eq!(text(&w, cx), "nx");
+    }
+
+    // ------------------------------------------------- Task 23: Editor-Reife
+
+    fn options(f: impl FnOnce(&mut EditorOptions)) -> EditorOptions {
+        let mut o = EditorOptions::default();
+        f(&mut o);
+        o
+    }
+
+    fn cursor_on(w: &WindowHandle<EditorView>, cx: &mut TestAppContext) -> bool {
+        w.update(cx, |v, window, _| v.cursor_shown(window)).unwrap()
+    }
+
+    fn tick(cx: &mut TestAppContext, ms: u64) {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+    }
+
+    fn mouse(
+        vcx: &mut VisualTestContext,
+        kind: &str,
+        at: Point<Pixels>,
+        n: usize,
+        mods: gpui::Modifiers,
+    ) {
+        match kind {
+            "down" => vcx.simulate_event(MouseDownEvent {
+                position: at,
+                modifiers: mods,
+                button: MouseButton::Left,
+                click_count: n,
+                first_mouse: false,
+            }),
+            "move" => vcx.simulate_event(MouseMoveEvent {
+                position: at,
+                modifiers: mods,
+                pressed_button: Some(MouseButton::Left),
+            }),
+            _ => vcx.simulate_event(MouseUpEvent {
+                position: at,
+                modifiers: mods,
+                button: MouseButton::Left,
+                click_count: n,
+            }),
+        }
+    }
+
+    #[gpui::test]
+    fn cursor_blinks_and_resets_on_input(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("abc");
+        let w = open_view(cx, &p, EditorOptions::default());
+        assert!(cursor_on(&w, cx), "startet an");
+        tick(cx, 540);
+        assert!(!cursor_on(&w, cx), "nach 530 ms aus");
+        tick(cx, 530);
+        assert!(cursor_on(&w, cx), "wieder an");
+        tick(cx, 530);
+        assert!(!cursor_on(&w, cx));
+        cx.simulate_input(w.into(), "x");
+        assert!(cursor_on(&w, cx), "Eingabe setzt auf „an“ zurück");
+        tick(cx, 300);
+        assert!(cursor_on(&w, cx), "volle Periode ab der Eingabe");
+        cx.simulate_keystrokes(w.into(), "left");
+        tick(cx, 300);
+        assert!(cursor_on(&w, cx), "Bewegung setzt zurück");
+        tick(cx, 300);
+        assert!(!cursor_on(&w, cx));
+    }
+
+    #[gpui::test]
+    fn cursor_stays_solid_during_selection_reduced_motion_and_when_switched_off(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        let (_d, p) = note_file("abc def");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_keystrokes(w.into(), "shift-right");
+        for _ in 0..3 {
+            tick(cx, 530);
+            assert!(cursor_on(&w, cx), "steht still während der Auswahl");
+        }
+        let (_d, p) = note_file("abc");
+        let calm = open_view(cx, &p, options(|o| o.reduce_motion = true));
+        for _ in 0..3 {
+            tick(cx, 530);
+            assert!(cursor_on(&calm, cx), "Bewegung reduzieren");
+        }
+        let (_d, p) = note_file("abc");
+        let off = open_view(cx, &p, options(|o| o.cursor_blink = false));
+        for _ in 0..3 {
+            tick(cx, 530);
+            assert!(cursor_on(&off, cx), "Einstellung aus");
+        }
+    }
+
+    #[gpui::test]
+    fn losing_focus_hides_the_cursor_and_the_empty_document_has_a_caret(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, options(|o| o.cursor_blink = false));
+        let caret = w.update(cx, |v, _, cx| v.caret_bounds(cx)).unwrap();
+        let caret = caret.expect("auch im leeren Dokument gibt es einen Caret");
+        assert!(caret.size.height > px(10.) && caret.size.width >= px(1.));
+        assert!(cursor_on(&w, cx));
+        w.update(cx, |_, window, cx| {
+            let other = cx.focus_handle();
+            window.focus(&other, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!cursor_on(&w, cx), "ohne Fokus kein Cursor");
+    }
+
+    #[gpui::test]
+    fn cursor_shape_follows_the_setting(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("abc");
+        let shape = |cx: &mut TestAppContext, s: CursorShape| {
+            let w = open_view(cx, &p, options(|o| o.cursor_style = s));
+            w.update(cx, |v, _, cx| v.caret_bounds(cx).unwrap())
+                .unwrap()
+        };
+        let bar = shape(cx, CursorShape::Bar);
+        let block = shape(cx, CursorShape::Block);
+        let under = shape(cx, CursorShape::Underline);
+        assert!(bar.size.width <= px(2.5));
+        assert!(block.size.width > px(5.) && block.size.height == bar.size.height);
+        assert!(under.size.height <= px(2.5) && under.size.width > px(5.));
+    }
+
+    #[gpui::test]
+    fn drag_selects_across_lines_and_beyond_the_editor(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "eins zwei\ndrei vier\nfünf sechs", cx);
+        let origin = w.read_with(cx, |v, _| v.text_bounds.origin).unwrap();
+        let lh = w
+            .read_with(cx, |v, _| v.flow.as_ref().unwrap().lines[0].line_height)
+            .unwrap();
+        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        let m = gpui::Modifiers::default();
+        mouse(&mut vcx, "down", origin + point(px(10.), lh * 0.5), 1, m);
+        mouse(&mut vcx, "move", origin + point(px(30.), lh * 2.5), 1, m);
+        mouse(&mut vcx, "up", origin + point(px(30.), lh * 2.5), 1, m);
+        let sel = selection(&w, &mut vcx);
+        assert_eq!(sel.anchor, 1);
+        assert!(sel.head > 20, "bis in die dritte Zeile: {sel:?}");
+        // Ziehen weit außerhalb des Fensters behält die Auswahl bei.
+        vcx.simulate_keystrokes("ctrl-home");
+        let len = text(&w, &mut vcx).len();
+        mouse(&mut vcx, "down", origin + point(px(10.), lh * 0.5), 1, m);
+        mouse(&mut vcx, "move", point(px(5000.), px(5000.)), 1, m);
+        assert_eq!(selection(&w, &mut vcx).head, len, "bis ans Textende");
+        mouse(&mut vcx, "up", point(px(5000.), px(5000.)), 1, m);
+        mouse(&mut vcx, "move", origin + point(px(10.), lh * 0.5), 1, m);
+        assert_eq!(
+            selection(&w, &mut vcx).head,
+            len,
+            "nach dem Loslassen still"
+        );
+    }
+
+    #[gpui::test]
+    fn dragging_at_the_edge_scrolls_automatically(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, &"zeile\n".repeat(300), cx);
+        let origin = w.read_with(cx, |v, _| v.text_bounds.origin).unwrap();
+        let view_h = w
+            .read_with(cx, |v, _| v.scroll.bounds().size.height)
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        let m = gpui::Modifiers::default();
+        mouse(&mut vcx, "down", origin + point(px(10.), px(8.)), 1, m);
+        mouse(
+            &mut vcx,
+            "move",
+            origin + point(px(10.), view_h + px(40.)),
+            1,
+            m,
+        );
+        let before = selection(&w, &mut vcx).head;
+        for _ in 0..10 {
+            tick(&mut vcx, 40);
+        }
+        let after = selection(&w, &mut vcx).head;
+        assert!(
+            after > before + 30,
+            "scrollt und markiert weiter: {before} -> {after}"
+        );
+        let y = w.read_with(&vcx, |v, _| v.scroll.offset().y).unwrap();
+        assert!(y < px(-50.));
+        mouse(&mut vcx, "up", origin, 1, m);
+    }
+
+    #[gpui::test]
+    fn dragging_selected_text_moves_it_and_alt_copies(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "eins zwei drei", cx);
+        let origin = w.read_with(cx, |v, _| v.text_bounds.origin).unwrap();
+        let (x_of, lh) = w
+            .read_with(cx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                (
+                    [0usize, 5, 9, 14].map(|o| f.point_for_offset(o).0.x),
+                    f.lines[0].line_height,
+                )
+            })
+            .unwrap();
+        let y = lh * 0.5;
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        let none = gpui::Modifiers::default();
+        // „zwei “ (5..9) hinter „drei“ ziehen.
+        w.update(&mut vcx, |v, _, cx| {
+            v.edit(cx, |b| b.set_selection(Selection { anchor: 5, head: 9 }))
+        })
+        .unwrap();
+        let grab = origin + point(x_of[1] + px(3.), y);
+        let drop = origin + point(x_of[3] + px(1.), y);
+        mouse(&mut vcx, "down", grab, 1, none);
+        mouse(&mut vcx, "move", drop, 1, none);
+        mouse(&mut vcx, "up", drop, 1, none);
+        assert_eq!(text(&w, &mut vcx), "eins  dreizwei");
+        vcx.simulate_keystrokes("ctrl-z");
+        assert_eq!(text(&w, &mut vcx), "eins zwei drei", "ein Undo-Schritt");
+        w.update(&mut vcx, |v, _, cx| {
+            v.edit(cx, |b| b.set_selection(Selection { anchor: 5, head: 9 }))
+        })
+        .unwrap();
+        let alt = gpui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        mouse(&mut vcx, "down", grab, 1, alt);
+        mouse(&mut vcx, "move", drop, 1, alt);
+        mouse(&mut vcx, "up", drop, 1, alt);
+        assert_eq!(text(&w, &mut vcx), "eins zwei dreizwei", "Alt kopiert");
+        // Klick in die Auswahl ohne Ziehen setzt nur den Cursor.
+        w.update(&mut vcx, |v, _, cx| {
+            v.edit(cx, |b| b.set_selection(Selection { anchor: 0, head: 4 }))
+        })
+        .unwrap();
+        let inside = origin + point(x_of[0] + px(10.), y);
+        mouse(&mut vcx, "down", inside, 1, none);
+        mouse(&mut vcx, "up", inside, 1, none);
+        assert!(selection(&w, &mut vcx).is_empty());
+    }
+
+    #[gpui::test]
+    fn mouse_wheel_scrolls(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, &"zeile\n".repeat(300), cx);
+        let origin = w.read_with(cx, |v, _| v.text_bounds.origin).unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: origin + point(px(20.), px(20.)),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-120.))),
+            modifiers: Default::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        let y = w.read_with(&vcx, |v, _| v.scroll.offset().y).unwrap();
+        assert!(y <= px(-100.), "Mausrad scrollt: {y:?}");
+    }
+
+    #[gpui::test]
+    fn copy_and_cut_without_selection_take_the_line(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "eins\nzwei\ndrei", cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-home down ctrl-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("zwei\n")
+        );
+        assert_eq!(text(&w, cx), "eins\nzwei\ndrei");
+        cx.simulate_keystrokes(w.into(), "ctrl-x");
+        assert_eq!(text(&w, cx), "eins\ndrei");
+        cx.simulate_keystrokes(w.into(), "ctrl-v");
+        assert_eq!(
+            text(&w, cx),
+            "eins\nzwei\ndrei",
+            "Einfügen ergibt wieder eine Zeile"
+        );
+    }
+
+    #[gpui::test]
+    fn move_line_up_down_duplicate_and_delete_keep_the_cursor(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "eins\nzwei\ndrei", cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-home down right alt-up");
+        assert_eq!(text(&w, cx), "zwei\neins\ndrei");
+        assert_eq!(selection(&w, cx), Selection::caret(1));
+        cx.simulate_keystrokes(w.into(), "alt-down alt-down");
+        assert_eq!(text(&w, cx), "eins\ndrei\nzwei");
+        assert_eq!(selection(&w, cx), Selection::caret(11));
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-d");
+        assert_eq!(text(&w, cx), "eins\ndrei\nzwei\nzwei");
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-k");
+        assert_eq!(text(&w, cx), "eins\ndrei\nzwei");
+        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        assert_eq!(
+            text(&w, cx),
+            "eins\ndrei\nzwei\nzwei",
+            "Löschen ist ein Undo-Schritt"
+        );
+    }
+
+    #[gpui::test]
+    fn typing_open_bracket_wraps_selection(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "ein wort", cx);
+        cx.simulate_keystrokes(
+            w.into(),
+            "ctrl-end shift-left shift-left shift-left shift-left",
+        );
+        cx.simulate_input(w.into(), "[");
+        assert_eq!(text(&w, cx), "ein [wort]");
+        cx.simulate_input(w.into(), "*");
+        assert_eq!(
+            text(&w, cx),
+            "ein [*wort*]",
+            "Auswahl bleibt für die nächste Hülle"
+        );
+        cx.simulate_keystrokes(w.into(), "ctrl-z ctrl-z");
+        assert_eq!(text(&w, cx), "ein wort");
+    }
+
+    #[gpui::test]
+    fn auto_close_overtypes(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "(a");
+        assert_eq!(text(&w, cx), "(a)");
+        cx.simulate_input(w.into(), ")");
+        assert_eq!(
+            text(&w, cx),
+            "(a)",
+            "schließende Klammer wird überschrieben"
+        );
+        assert_eq!(selection(&w, cx), Selection::caret(3));
+        cx.simulate_input(w.into(), " \"");
+        assert_eq!(text(&w, cx), "(a) \"\"");
+        cx.simulate_keystrokes(w.into(), "backspace");
+        assert_eq!(text(&w, cx), "(a) ", "Rücktaste entfernt das leere Paar");
+        cx.simulate_input(w.into(), "@{[");
+        assert_eq!(text(&w, cx), "(a) @{[]}", "AltGr-Zeichen werden getippt");
+    }
+
+    #[gpui::test]
+    fn paste_url_over_selection_makes_link(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "siehe Doku", cx);
+        cx.write_to_clipboard(ClipboardItem::new_string("https://example.org/a".into()));
+        cx.simulate_keystrokes(
+            w.into(),
+            "ctrl-end shift-left shift-left shift-left shift-left ctrl-v",
+        );
+        assert_eq!(text(&w, cx), "siehe [Doku](https://example.org/a)");
+        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        assert_eq!(text(&w, cx), "siehe Doku");
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-v");
+        assert_eq!(
+            text(&w, cx),
+            "siehe https://example.org/a",
+            "ohne Formatierung"
+        );
+    }
+
+    #[gpui::test]
+    fn checkbox_toggle(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "- [ ] eins\n- [x] zwei", cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-home ctrl-enter");
+        assert_eq!(text(&w, cx), "- [x] eins\n- [x] zwei");
+        cx.simulate_keystrokes(w.into(), "down ctrl-enter");
+        assert_eq!(text(&w, cx), "- [x] eins\n- [ ] zwei");
+        // Klick auf das Kästchen schaltet ebenfalls um.
+        let origin = w.read_with(cx, |v, _| v.text_bounds.origin).unwrap();
+        let (x, lh) = w
+            .read_with(cx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                (f.point_for_offset(3).0.x, f.lines[0].line_height)
+            })
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        let none = gpui::Modifiers::default();
+        let at = origin + point(x + px(2.), lh * 0.5);
+        mouse(&mut vcx, "down", at, 1, none);
+        mouse(&mut vcx, "up", at, 1, none);
+        assert_eq!(text(&w, &mut vcx), "- [ ] eins\n- [ ] zwei");
+    }
+
+    #[gpui::test]
+    fn markdown_shortcuts_bold_italic_link_and_headings(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "wort", cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-a ctrl-shift-b");
+        assert_eq!(text(&w, cx), "**wort**");
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-b ctrl-i");
+        assert_eq!(text(&w, cx), "*wort*");
+        cx.simulate_keystrokes(w.into(), "ctrl-i ctrl-shift-l");
+        assert_eq!(text(&w, cx), "[wort]()");
+        assert_eq!(selection(&w, cx), Selection::caret(7));
+        let action = crate::actions::action_by_id("editor::Heading2").unwrap();
+        w.update(cx, |_, window, cx| window.dispatch_action(action, cx))
+            .unwrap();
+        assert_eq!(text(&w, cx), "## [wort]()");
+    }
+
+    #[gpui::test]
+    fn wrap_setting_changes_layout(cx: &mut TestAppContext) {
+        setup(cx);
+        let long = "wort ".repeat(120);
+        let (_d, p) = note_file(&long);
+        let on = open_view(cx, &p, EditorOptions::default());
+        let rows_on = on
+            .read_with(cx, |v, _| v.flow.as_ref().unwrap().lines[0].rows.len())
+            .unwrap();
+        assert!(rows_on > 3, "umbrochen");
+        let (_d, p) = note_file(&long);
+        let off = open_view(cx, &p, options(|o| o.wrap = false));
+        let (rows_off, flow_w, col_w) = off
+            .read_with(cx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                (f.lines[0].rows.len(), f.width, v.text_bounds.size.width)
+            })
+            .unwrap();
+        assert_eq!(rows_off, 1, "eine Zeile bleibt eine Zeile");
+        assert!(
+            flow_w > px(720.),
+            "Fluss ist breiter als die Seite: {flow_w:?}"
+        );
+        assert!(
+            col_w >= flow_w,
+            "Element ist so breit wie der Fluss: {col_w:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn crlf_files_round_trip_and_new_lines_keep_crlf(cx: &mut TestAppContext) {
+        setup(cx);
+        let src = "# Titel\r\n\r\n- eins\r\n- zwei\r\n";
+        let (_d, p) = note_file(src);
+        let w = open_view(cx, &p, EditorOptions::default());
+        let note = w.read_with(cx, |v, _| v.note.clone()).unwrap();
+        note.update(cx, |n, cx| n.save_now(cx));
+        assert_eq!(
+            std::fs::read(&p).unwrap(),
+            src.as_bytes(),
+            "unverändert gespeichert"
+        );
+        cx.simulate_keystrokes(w.into(), "ctrl-end up end enter");
+        cx.simulate_input(w.into(), "drei");
+        cx.write_to_clipboard(ClipboardItem::new_string("a\nb".into()));
+        cx.simulate_keystrokes(w.into(), "ctrl-end ctrl-v");
+        let t = text(&w, cx);
+        assert_eq!(
+            t.matches('\n').count(),
+            t.matches("\r\n").count(),
+            "kein einzelnes LF: {t:?}"
+        );
+        assert!(t.contains("- drei\r\n"));
+        // Cursor-Bewegung über CRLF zählt ein Zeichen.
+        cx.simulate_keystrokes(w.into(), "ctrl-home down right");
+        assert_eq!(
+            selection(&w, cx),
+            Selection::caret(9 + 2),
+            "ein Zeichen pro CRLF"
+        );
+    }
+
+    #[gpui::test]
+    fn altgr_characters_never_trigger_commands(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "zeile", cx);
+        cx.update(|cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new(
+                    "ctrl-alt-q",
+                    crate::actions::editor::DeleteLine,
+                    Some("Editor"),
+                ),
+                gpui::KeyBinding::new(
+                    "ctrl-alt-7",
+                    crate::actions::editor::DuplicateLine,
+                    Some("Editor"),
+                ),
+                gpui::KeyBinding::new(
+                    "ctrl-alt-8",
+                    crate::actions::editor::ToggleBold,
+                    Some("Editor"),
+                ),
+            ]);
+        });
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        // Windows meldet AltGr als Strg+Alt und bevorzugt die Zeicheneingabe;
+        // die Plattform reicht das Zeichen danach an den Eingabe-Handler.
+        for (keys, ch) in [
+            ("ctrl-alt-q", "@"),
+            ("ctrl-alt-7", "{"),
+            ("ctrl-alt-8", "["),
+        ] {
+            let result = vcx.update(|window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke {
+                            key_char: Some(ch.into()),
+                            ..gpui::Keystroke::parse(keys).unwrap()
+                        },
+                        is_held: false,
+                        prefer_character_input: true,
+                    }),
+                    cx,
+                )
+            });
+            assert!(result.propagate, "{keys}: Zeichen geht an die Texteingabe");
+            assert_eq!(text(&w, &mut vcx), format!("zeile{}", expected_so_far(ch)));
+            w.update(&mut vcx, |v, window, cx| {
+                v.replace_text_in_range(None, ch, window, cx)
+            })
+            .unwrap();
+        }
+        // `{` und `[` schließen sich selbst: Text ist `zeile@{[]}`.
+        assert_eq!(text(&w, &mut vcx), "zeile@{[]}");
+    }
+
+    /// Text, der vor dem jeweiligen AltGr-Zeichen schon stehen muss.
+    fn expected_so_far(ch: &str) -> &'static str {
+        match ch {
+            "@" => "",
+            "{" => "@",
+            _ => "@{}",
+        }
+    }
+
+    #[gpui::test]
+    fn find_highlights_all_and_counts(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "Haus und haus und HAUS", cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-f");
+        cx.simulate_input(w.into(), "haus");
+        cx.run_until_parked();
+        let (count, label, hl) = w
+            .read_with(cx, |v, cx| {
+                let fb = v.find.as_ref().unwrap().read(cx);
+                (
+                    fb.match_count(),
+                    fb.counter_label(cx),
+                    v.find_highlights(cx).len(),
+                )
+            })
+            .unwrap();
+        assert_eq!((count, hl), (3, 3));
+        assert_eq!(label, "1 von 3");
+        assert_eq!(
+            selection(&w, cx).range(),
+            0..4,
+            "Tippen markiert schon Treffer 1"
+        );
+        cx.simulate_keystrokes(w.into(), "f3");
+        assert_eq!(selection(&w, cx).range(), 9..13);
+        cx.simulate_keystrokes(w.into(), "shift-f3 shift-f3");
+        assert_eq!(selection(&w, cx).range(), 18..22, "rückwärts mit Umbruch");
+        cx.simulate_keystrokes(w.into(), "escape");
+        assert!(w.read_with(cx, |v, _| v.find.is_none()).unwrap());
+        let focused = w
+            .update(cx, |v, window, _| v.focus.is_focused(window))
+            .unwrap();
+        assert!(focused, "Esc gibt den Fokus zurück");
+    }
+
+    #[gpui::test]
+    fn replace_all_is_one_undo_step(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "a b a b a", cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-h");
+        cx.simulate_input(w.into(), "a");
+        w.update(cx, |v, _, cx| {
+            let fb = v.find.clone().unwrap();
+            fb.update(cx, |fb, cx| {
+                fb.set_replacement("xyz", cx);
+                fb.replace_all(cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(text(&w, cx), "xyz b xyz b xyz");
+        cx.simulate_keystrokes(w.into(), "escape ctrl-z");
+        assert_eq!(text(&w, cx), "a b a b a", "ein einziger Undo-Schritt");
+    }
+
+    #[gpui::test]
+    fn regex_find_invalid_pattern_shows_message_not_panic(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "a(b", cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-f");
+        w.update(cx, |v, _, cx| {
+            let fb = v.find.clone().unwrap();
+            fb.update(cx, |fb, cx| {
+                fb.set_regex(true, cx);
+                fb.set_query("(", cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (err, n) = w
+            .read_with(cx, |v, cx| {
+                let fb = v.find.as_ref().unwrap().read(cx);
+                (fb.error().map(str::to_string), fb.match_count())
+            })
+            .unwrap();
+        assert_eq!(err.as_deref(), Some("Ungültiger Ausdruck."));
+        assert_eq!(n, 0);
+    }
+
+    #[gpui::test]
+    fn the_editor_context_menu_offers_clipboard_format_and_find(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("x");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let labels = w
+            .read_with(cx, |v, cx| {
+                v.context_menu(&(), cx)
+                    .iter()
+                    .map(|i| match i {
+                        MenuItem::Action { label, .. } | MenuItem::Submenu { label, .. } => {
+                            label.to_string()
+                        }
+                        _ => String::new(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        for want in [
+            "Ausschneiden",
+            "Kopieren",
+            "Einfügen",
+            "Alles auswählen",
+            "Formatieren",
+            "Suchen",
+        ] {
+            assert!(labels.iter().any(|l| l == want), "{want} fehlt: {labels:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn find_starts_at_the_caret_goes_on_with_enter_and_escape_restores(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "ab ab ab", cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-home right right right right ctrl-f");
+        cx.simulate_input(w.into(), "ab");
+        assert_eq!(
+            selection(&w, cx).range(),
+            6..8,
+            "erster Treffer ab dem Cursor"
+        );
+        cx.simulate_keystrokes(w.into(), "enter");
+        assert_eq!(selection(&w, cx).range(), 0..2, "weiter mit Umbruch");
+        cx.simulate_keystrokes(w.into(), "enter shift-enter");
+        assert_eq!(selection(&w, cx).range(), 0..2);
+        // Ein Suchwort ohne Treffer: Esc stellt den alten Cursor wieder her.
+        cx.simulate_keystrokes(w.into(), "escape");
+        assert_eq!(selection(&w, cx).range(), 0..2, "mit Treffer bleibt er");
+        cx.simulate_keystrokes(w.into(), "ctrl-end ctrl-f");
+        cx.simulate_input(w.into(), "zzz");
+        cx.simulate_keystrokes(w.into(), "escape");
+        assert_eq!(
+            selection(&w, cx),
+            Selection::caret(8),
+            "ohne Treffer zurück an die alte Stelle"
+        );
+    }
+
+    #[gpui::test]
+    fn find_fields_edit_like_text_fields(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let query = |w: &WindowHandle<EditorView>, cx: &mut TestAppContext| {
+            w.read_with(cx, |v, cx| {
+                v.find.as_ref().unwrap().read(cx).counter_label(cx);
+                let fb = v.find.as_ref().unwrap().read(cx);
+                fb.query_text(cx)
+            })
+            .unwrap()
+        };
+        cx.simulate_keystrokes(w.into(), "ctrl-f");
+        cx.simulate_input(w.into(), "hello wor");
+        cx.simulate_keystrokes(w.into(), "ctrl-backspace");
+        assert_eq!(
+            query(&w, cx),
+            "hello ",
+            "nur das Wort, nicht die ganze Suche"
+        );
+        cx.simulate_keystrokes(w.into(), "left left");
+        cx.simulate_input(w.into(), "X");
+        assert_eq!(query(&w, cx), "hellXo ");
+        cx.simulate_keystrokes(w.into(), "home delete");
+        assert_eq!(query(&w, cx), "ellXo ");
+        cx.simulate_keystrokes(w.into(), "end shift-left shift-left");
+        cx.simulate_input(w.into(), "!");
+        assert_eq!(query(&w, cx), "ellX!");
+        cx.write_to_clipboard(ClipboardItem::new_string("AB\nCD".into()));
+        cx.simulate_keystrokes(w.into(), "home right ctrl-v");
+        assert_eq!(query(&w, cx), "eABllX!", "erste Zeile, am Cursor");
+        cx.simulate_keystrokes(w.into(), "ctrl-a");
+        cx.simulate_input(w.into(), "ü");
+        assert_eq!(query(&w, cx), "ü");
+        cx.simulate_keystrokes(w.into(), "ctrl-left ctrl-right ctrl-a ctrl-x");
+        assert_eq!(query(&w, cx), "");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("ü")
+        );
+    }
+
+    #[gpui::test]
+    fn without_wrap_the_cursor_scrolls_sideways_into_view(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, options(|o| o.wrap = false));
+        put(&w, &"wort ".repeat(80), cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.run_until_parked();
+        let x = w.read_with(cx, |v, _| v.scroll.offset().x).unwrap();
+        assert!(x < px(-200.), "seitlich gescrollt: {x:?}");
+        cx.simulate_input(w.into(), "weiter");
+        cx.run_until_parked();
+        let x2 = w.read_with(cx, |v, _| v.scroll.offset().x).unwrap();
+        assert!(
+            x2 < x,
+            "tippen über den rechten Rand hinaus folgt dem Cursor"
+        );
+        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.run_until_parked();
+        assert_eq!(w.read_with(cx, |v, _| v.scroll.offset().x).unwrap(), px(0.));
+        // Umschalt+Mausrad und waagerechtes Rad scrollen seitwärts.
+        let origin = w.read_with(cx, |v, _| v.scroll.bounds().origin).unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: origin + point(px(20.), px(20.)),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-100.))),
+            modifiers: gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        let x = w.read_with(&vcx, |v, _| v.scroll.offset().x).unwrap();
+        assert!(x <= px(-90.), "Umschalt+Rad: {x:?}");
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: origin + point(px(20.), px(20.)),
+            delta: gpui::ScrollDelta::Pixels(point(px(-100.), px(0.))),
+            modifiers: Default::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        let x2 = w.read_with(&vcx, |v, _| v.scroll.offset().x).unwrap();
+        assert!(x2 < x, "waagerechtes Rad: {x2:?}");
+    }
+
+    #[gpui::test]
+    fn the_blink_timer_stops_without_focus(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("abc");
+        let w = open_view(cx, &p, EditorOptions::default());
+        assert!(w.read_with(cx, |v, _| v.blink.is_some()).unwrap());
+        w.update(cx, |_, window, cx| {
+            let other = cx.focus_handle();
+            window.focus(&other, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        tick(cx, 600);
+        assert!(
+            w.read_with(cx, |v, _| v.blink.is_none()).unwrap(),
+            "kein Takt im Hintergrund"
+        );
+        w.update(cx, |v, window, cx| window.focus(&v.focus, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            w.read_with(cx, |v, _| v.blink.is_some()).unwrap(),
+            "läuft nach der Rückkehr"
+        );
+        assert!(cursor_on(&w, cx));
+    }
+
+    #[gpui::test]
+    fn replace_all_keeps_crlf_multibyte_text_and_leaves_the_caret_behind_the_last_change(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "äx\r\nüx€\r\nx", cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-h");
+        w.update(cx, |v, _, cx| {
+            let fb = v.find.clone().unwrap();
+            fb.update(cx, |fb, cx| {
+                fb.set_regex(true, cx);
+                fb.set_query("x", cx);
+                fb.set_replacement(r"1\n2", cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |v, _, cx| {
+            let fb = v.find.clone().unwrap();
+            fb.update(cx, |fb, cx| fb.replace_all(cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(text(&w, cx), "ä1\r\n2\r\nü1\r\n2€\r\n1\r\n2");
+        assert_eq!(selection(&w, cx), Selection::caret(text(&w, cx).len()));
+        cx.simulate_keystrokes(w.into(), "escape ctrl-z");
+        assert_eq!(text(&w, cx), "äx\r\nüx€\r\nx");
+    }
+
+    #[gpui::test]
+    fn page_up_and_down_move_by_one_viewport(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, &"zeile\n".repeat(300), cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        let (view_h, lh) = w
+            .read_with(cx, |v, _| {
+                (
+                    v.scroll.bounds().size.height,
+                    v.flow.as_ref().unwrap().lines[0].line_height,
+                )
+            })
+            .unwrap();
+        let rows = (view_h / lh) as usize;
+        cx.simulate_keystrokes(w.into(), "pagedown");
+        let line = selection(&w, cx).head / 6;
+        assert!(line.abs_diff(rows) <= 2, "{line} Zeilen statt etwa {rows}");
+        cx.simulate_keystrokes(w.into(), "pagedown pageup");
+        let line2 = selection(&w, cx).head / 6;
+        assert!(
+            line2.abs_diff(line) <= 2,
+            "Seite hoch kehrt zurück: {line2}"
+        );
+        cx.simulate_keystrokes(w.into(), "pageup pageup pageup");
+        assert_eq!(selection(&w, cx).head, 0);
+    }
+
+    fn slash_open(w: &WindowHandle<EditorView>, cx: &mut TestAppContext) -> bool {
+        w.read_with(cx, |v, _| v.slash_open_now()).unwrap()
+    }
+
+    fn slash_labels(w: &WindowHandle<EditorView>, cx: &mut TestAppContext) -> Vec<String> {
+        w.read_with(cx, |v, _| {
+            v.slash_matches()
+                .iter()
+                .map(|c| c.label.to_string())
+                .collect()
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn slash_menu_opens_at_line_start_not_inside_word(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "/");
+        assert!(slash_open(&w, cx), "am Zeilenanfang");
+        cx.simulate_keystrokes(w.into(), "escape");
+        assert!(!slash_open(&w, cx));
+        cx.simulate_input(w.into(), " /");
+        assert!(slash_open(&w, cx), "nach einem Leerzeichen");
+        cx.simulate_keystrokes(w.into(), "escape");
+        cx.simulate_input(w.into(), "a/");
+        assert!(!slash_open(&w, cx), "mitten im Wort nicht");
+        assert_eq!(text(&w, cx), "/ /a/");
+        cx.simulate_keystrokes(w.into(), "enter");
+        cx.simulate_input(w.into(), "```\n/");
+        assert!(!slash_open(&w, cx), "nicht im Code-Block");
+    }
+
+    #[gpui::test]
+    fn slash_menu_filters_while_typing_and_closes_on_backspace_over_the_slash(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "/");
+        assert!(slash_labels(&w, cx).len() >= 17, "alle Befehle");
+        cx.simulate_input(w.into(), "ueber");
+        let labels = slash_labels(&w, cx);
+        assert!(labels[0].starts_with("Überschrift"), "{labels:?}");
+        assert!(slash_open(&w, cx));
+        cx.simulate_keystrokes(
+            w.into(),
+            "backspace backspace backspace backspace backspace",
+        );
+        assert!(slash_open(&w, cx), "nur der Schrägstrich bleibt");
+        cx.simulate_keystrokes(w.into(), "backspace");
+        assert!(
+            !slash_open(&w, cx),
+            "Rückschritt über den Schrägstrich schließt"
+        );
+        // Ohne Treffer schließt das Menü sofort.
+        cx.simulate_input(w.into(), "/qqq");
+        assert!(!slash_open(&w, cx));
+        cx.simulate_input(w.into(), " /x");
+        cx.simulate_keystrokes(w.into(), "left left");
+        assert!(!slash_open(&w, cx), "Cursor vor dem Schrägstrich schließt");
+    }
+
+    #[gpui::test]
+    fn slash_enter_inserts_block_replacing_typed_text(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "/tabelle");
+        cx.simulate_keystrokes(w.into(), "enter");
+        let t = text(&w, cx);
+        assert!(
+            t.starts_with("| Spalte 1 | Spalte 2 | Spalte 3 |\n| --- |"),
+            "{t}"
+        );
+        assert!(!t.contains("/tabelle"));
+        assert!(!slash_open(&w, cx));
+        // Überschrift mit Tab, im Satz nach einem Leerzeichen.
+        let (_d2, p2) = note_file("");
+        let w2 = open_view(cx, &p2, EditorOptions::default());
+        cx.simulate_input(w2.into(), "/ueberschrift 2");
+        cx.simulate_keystrokes(w2.into(), "tab");
+        assert_eq!(text(&w2, cx), "## ");
+        assert_eq!(selection(&w2, cx), Selection::caret(3));
+        cx.simulate_input(w2.into(), "Titel");
+        assert_eq!(text(&w2, cx), "## Titel");
+    }
+
+    #[gpui::test]
+    fn slash_insert_is_single_undo(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "/code");
+        cx.simulate_keystrokes(w.into(), "enter");
+        assert_eq!(text(&w, cx), "```\n\n```");
+        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        assert_eq!(
+            text(&w, cx),
+            "/code",
+            "ein Schritt macht das Einfügen rückgängig"
+        );
+        cx.simulate_keystrokes(w.into(), "ctrl-y");
+        assert_eq!(text(&w, cx), "```\n\n```");
+    }
+
+    fn index_of(id: &str) -> usize {
+        slash::all_commands()
+            .iter()
+            .position(|c| c.id == id)
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn slash_menu_fully_keyboard_operable(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        // Pfeil runter bis „Überschrift 2“ (Reihenfolge der Registry egal).
+        cx.simulate_input(w.into(), "/");
+        let downs = vec!["down"; index_of("h2")].join(" ");
+        cx.simulate_keystrokes(w.into(), &format!("{downs} enter"));
+        assert_eq!(text(&w, cx), "## ");
+        cx.simulate_keystrokes(w.into(), "enter");
+        assert_eq!(
+            text(&w, cx),
+            "## \n",
+            "ohne Menü ist Enter ein normaler Umbruch"
+        );
+        // Hoch vom ersten Eintrag springt zum letzten.
+        cx.simulate_input(w.into(), "/");
+        let last = slash::all_commands().len() - 1;
+        cx.simulate_keystrokes(w.into(), "up enter");
+        let expect_last = slash::all_commands()[last].id;
+        assert_eq!(expect_last, "datetime", "Reihenfolge: Datum zuletzt");
+        let t = text(&w, cx);
+        let stamp = t.strip_prefix("## \n").unwrap();
+        assert!(stamp.len() == 16 && stamp.contains(':'), "{t:?}");
+        // Esc schließt, ohne etwas einzufügen.
+        let (_d2, p2) = note_file("");
+        let w2 = open_view(cx, &p2, EditorOptions::default());
+        cx.simulate_input(w2.into(), "/ab");
+        cx.simulate_keystrokes(w2.into(), "escape");
+        assert!(!slash_open(&w2, cx));
+        assert_eq!(text(&w2, cx), "/ab");
+        cx.simulate_keystrokes(w2.into(), "left");
+        assert_eq!(selection(&w2, cx), Selection::caret(2));
+        // Shift+Tab geht im Menü einen Eintrag zurück.
+        let (_d3, p3) = note_file("");
+        let w3 = open_view(cx, &p3, EditorOptions::default());
+        cx.simulate_input(w3.into(), "/");
+        cx.simulate_keystrokes(w3.into(), "down shift-tab tab");
+        assert_eq!(text(&w3, cx), "", "zurück auf den ersten Eintrag „Text“");
+    }
+
+    #[gpui::test]
+    fn slash_is_not_triggered_by_ordinary_slashes(cx: &mut TestAppContext) {
+        setup(cx);
+        for (typed, note) in [
+            ("1/2", "Bruch"),
+            ("1 /2", "Leerzeichen davor, aber keine Treffer"),
+            ("a / b", "Leerzeichen nach dem Schrägstrich"),
+            ("/usr/bin", "Pfad"),
+            ("`/", "Inline-Code"),
+            ("x `a /", "Inline-Code nach Text"),
+        ] {
+            let (_d, p) = note_file("");
+            let w = open_view(cx, &p, EditorOptions::default());
+            cx.simulate_input(w.into(), typed);
+            assert!(!slash_open(&w, cx), "{note}: {typed}");
+            cx.simulate_keystrokes(w.into(), "enter");
+            if !typed.contains('`') {
+                // (Backticks schließen sich selbst und stehen dann hinter dem Umbruch.)
+                assert_eq!(
+                    text(&w, cx),
+                    format!("{typed}\n"),
+                    "{note}: Enter ist ein Umbruch"
+                );
+            }
+        }
+        // Im Code-Block.
+        let (_d, p) = note_file("```\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.simulate_input(w.into(), "/");
+        assert!(!slash_open(&w, cx), "Code-Block");
+        // Ein normaler Fall bleibt ein Menü: Befehl, dann Text dahinter.
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "/t");
+        assert!(slash_open(&w, cx));
+    }
+
+    #[gpui::test]
+    fn slash_menu_closes_on_blur_mouse_down_find_and_caret_moves(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "/ta");
+        assert!(slash_open(&w, cx));
+        w.update(cx, |v, window, cx| v.open_find(false, window, cx))
+            .unwrap();
+        assert!(!slash_open(&w, cx), "Suchleiste");
+        w.update(cx, |v, window, cx| v.close_find(window, cx))
+            .unwrap();
+        cx.simulate_keystrokes(w.into(), "enter");
+        cx.simulate_input(w.into(), "/b");
+        assert!(slash_open(&w, cx));
+        w.update(cx, |_, window, cx| window.blur(cx)).unwrap();
+        cx.run_until_parked();
+        assert!(!slash_open(&w, cx), "Fokusverlust");
+        w.update(cx, |v, window, cx| window.focus(&v.focus.clone(), cx))
+            .unwrap();
+        cx.simulate_keystrokes(w.into(), "enter");
+        cx.simulate_input(w.into(), "/");
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        assert!(slash_open(&w, &mut vcx));
+        mouse(
+            &mut vcx,
+            "down",
+            point(px(60.), px(40.)),
+            1,
+            Default::default(),
+        );
+        assert!(!slash_open(&w, &mut vcx), "Mausklick");
+    }
+
+    #[gpui::test]
+    fn datetime_uses_the_injected_local_components(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "/");
+        w.update(cx, |v, window, cx| {
+            let b = InsertBlock::DateTime;
+            let at = v.selection(cx).head - 1;
+            v.slash = None;
+            let now = Stamp {
+                year: 2026,
+                month: 12,
+                day: 5,
+                hour: 9,
+                minute: 7,
+            };
+            v.insert_block_at(&b, at..at + 1, now, window, cx);
+        })
+        .unwrap();
+        assert_eq!(text(&w, cx), "05.12.2026 09:07");
+    }
+
+    #[gpui::test]
+    fn icons_in_code_blocks_render_as_text_and_backspace_deletes_one_character(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        let (_d, p) = note_file("```\n:ph-star:\n```");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let n = w
+            .read_with(cx, |v, _| {
+                v.flow.as_ref().unwrap().lines[1].slots.slots.len()
+            })
+            .unwrap();
+        assert_eq!(n, 0, "im Code-Block kein Icon");
+        cx.simulate_keystrokes(w.into(), "ctrl-home down end backspace");
+        assert_eq!(text(&w, cx), "```\n:ph-star\n```", "nur ein Zeichen");
+    }
+
+    #[gpui::test]
+    fn slash_menu_keeps_altgr_and_dead_key_input_working(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "/");
+        // AltGr-Zeichen (Q → @) und eine Tottaste (´ + e → é) landen im Text.
+        w.update(cx, |v, window, cx| {
+            v.replace_text_in_range(None, "@", window, cx);
+            v.replace_and_mark_text_in_range(None, "´", Some(1..1), window, cx);
+            v.replace_text_in_range(None, "é", window, cx);
+        })
+        .unwrap();
+        assert_eq!(text(&w, cx), "/@é");
+        assert!(
+            !slash_open(&w, cx),
+            "ohne Treffer zu, der Text bleibt unberührt"
+        );
+        // Umschalt+7 liefert „/“ als Text; der Tastencode spielt keine Rolle.
+        let (_d2, p2) = note_file("");
+        let w2 = open_view(cx, &p2, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w2.into(), cx);
+        vcx.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke {
+                        key_char: Some("/".into()),
+                        ..gpui::Keystroke::parse("shift-7").unwrap()
+                    },
+                    is_held: false,
+                    prefer_character_input: true,
+                }),
+                cx,
+            )
+        });
+        w2.update(&mut vcx, |v, window, cx| {
+            v.replace_text_in_range(None, "/", window, cx)
+        })
+        .unwrap();
+        assert!(slash_open(&w2, &mut vcx));
+    }
+
+    #[gpui::test]
+    fn insert_actions_work_through_the_registry_and_leave_a_selection_alone(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        put(&w, "Text", cx);
+        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        let action = crate::actions::action_by_id("editor::InsertTable").unwrap();
+        w.update(cx, |_, window, cx| window.dispatch_action(action, cx))
+            .unwrap();
+        let t = text(&w, cx);
+        assert!(t.starts_with("Text\n| Spalte 1 |"), "{t}");
+        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        assert_eq!(text(&w, cx), "Text");
+        let action = crate::actions::action_by_id("editor::InsertDateTime").unwrap();
+        w.update(cx, |_, window, cx| window.dispatch_action(action, cx))
+            .unwrap();
+        assert!(text(&w, cx).len() > "Text".len() + 10);
+    }
+
+    #[gpui::test]
+    fn context_menu_insert_submenu_has_same_entries(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("x");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let items = w.read_with(cx, |v, cx| v.context_menu(&(), cx)).unwrap();
+        let sub = items
+            .iter()
+            .find_map(|i| match i {
+                MenuItem::Submenu { label, items, .. } if label == "Einfügen" => Some(items),
+                _ => None,
+            })
+            .expect("Untermenü Einfügen");
+        let actions: Vec<&str> = sub
+            .iter()
+            .filter_map(|i| match i {
+                MenuItem::Action { action, .. } => Some(*action),
+                _ => None,
+            })
+            .collect();
+        let want: Vec<&str> = slash::all_commands().iter().map(|c| c.action).collect();
+        assert_eq!(actions, want, "dieselben Einträge wie im Slash-Menü");
+        let labels: Vec<String> = sub
+            .iter()
+            .filter_map(|i| match i {
+                MenuItem::Action { label, .. } => Some(label.to_string()),
+                _ => None,
+            })
+            .collect();
+        let slash_labels: Vec<String> = slash::all_commands()
+            .iter()
+            .map(|c| c.label.to_string())
+            .collect();
+        assert_eq!(labels, slash_labels);
+        assert!(items.iter().any(|i| matches!(
+            i,
+            MenuItem::Action {
+                action: "editor::InsertIcon",
+                label,
+                ..
+            } if label == "Icon einfügen…"
+        )));
+    }
+
+    fn line_slots(w: &WindowHandle<EditorView>, cx: &mut TestAppContext) -> (usize, String) {
+        w.read_with(cx, |v, _| {
+            let l = &v.flow.as_ref().unwrap().lines[0];
+            (
+                l.slots.slots.len(),
+                l.wrapped
+                    .as_ref()
+                    .map(|w| w.text.to_string())
+                    .unwrap_or_default(),
+            )
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn icon_syntax_renders_as_icon_and_cursor_skips_it(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file(":ph-star: Stern");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let (n, shaped) = line_slots(&w, cx);
+        assert_eq!(n, 1);
+        assert_eq!(
+            shaped, "\u{2003} Stern",
+            "der Platzhalter ersetzt die Syntax"
+        );
+        cx.simulate_keystrokes(w.into(), "ctrl-home right");
+        assert_eq!(selection(&w, cx), Selection::caret(9), "ein Zeichen");
+        cx.simulate_keystrokes(w.into(), "left");
+        assert_eq!(selection(&w, cx), Selection::caret(0));
+        cx.simulate_keystrokes(w.into(), "right backspace");
+        assert_eq!(text(&w, cx), " Stern", "Rückschritt löscht das ganze Icon");
+        // Klick hinter das Icon setzt den Cursor nie ins Innere der Syntax.
+        let (_d2, p2) = note_file("a :ph-star: b");
+        let w2 = open_view(cx, &p2, EditorOptions::default());
+        let caret = w2
+            .update(cx, |v, _, cx| v.caret_bounds(cx).unwrap())
+            .unwrap();
+        assert!(caret.size.height > px(0.));
+        let x_after = w2
+            .read_with(cx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                let (a, _) = f.point_for_offset(2);
+                let (b, _) = f.point_for_offset(11);
+                (a.x, b.x)
+            })
+            .unwrap();
+        assert!(x_after.1 > x_after.0, "das Icon hat Breite");
+        assert!(
+            x_after.1 - x_after.0 < px(30.),
+            "und ist kein neun Zeichen breiter Text: {:?}",
+            x_after
+        );
+    }
+
+    #[gpui::test]
+    fn copy_icon_yields_syntax_text(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("x :ph-star: y");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_keystrokes(w.into(), "ctrl-home right right shift-right");
+        assert_eq!(
+            selection(&w, cx).range(),
+            2..11,
+            "Umschalt+Rechts wählt das Icon"
+        );
+        cx.simulate_keystrokes(w.into(), "ctrl-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some(":ph-star:")
+        );
+    }
+
+    #[gpui::test]
+    fn unknown_icon_name_stays_text(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file(":ph-gibtesnicht: x");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let (n, shaped) = line_slots(&w, cx);
+        assert_eq!(n, 0);
+        assert_eq!(shaped, ":ph-gibtesnicht: x");
+        cx.simulate_keystrokes(w.into(), "ctrl-home right");
+        assert_eq!(selection(&w, cx), Selection::caret(1));
+    }
+
+    #[gpui::test]
+    fn insert_icon_opens_the_picker_and_inserts_the_syntax_as_one_undo_step(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::overlay::OverlayStack;
+        setup(cx);
+        let overlay = cx.new(|_| OverlayStack::new());
+        cx.update(|cx| {
+            cx.set_global(ContextMenuEnv {
+                overlay: overlay.clone(),
+                options: crate::ui::menu::MenuOptions::default(),
+                mac: false,
+                overrides: Rc::new(|_| None),
+            })
+        });
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "a /icon");
+        cx.simulate_keystrokes(w.into(), "enter");
+        assert_eq!(
+            overlay.read_with(cx, |o, _| o.len()),
+            1,
+            "Icon-Auswahl offen"
+        );
+        assert_eq!(
+            text(&w, cx),
+            "a /icon",
+            "der Befehl bleibt bis zur Wahl stehen"
+        );
+        w.update(cx, |v, window, cx| v.insert_icon(2..7, "star", window, cx))
+            .unwrap();
+        assert_eq!(text(&w, cx), "a :ph-star:");
+        assert_eq!(selection(&w, cx), Selection::caret(11));
+        w.update(cx, |v, window, cx| v.undo(false, window, cx))
+            .unwrap();
+        assert_eq!(text(&w, cx), "a /icon");
+    }
+
+    // ---------------------------------------------------- Änderungsmarken
+
+    fn set_base(w: &WindowHandle<EditorView>, base: GutterBase, cx: &mut TestAppContext) {
+        w.update(cx, |v, _, cx| v.set_git_base(base, cx)).unwrap();
+        cx.run_until_parked();
+    }
+
+    fn changes(
+        w: &WindowHandle<EditorView>,
+        cx: &mut TestAppContext,
+    ) -> Vec<(ChangeKind, Range<usize>)> {
+        w.read_with(cx, |v, _| v.gutter_changes())
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.kind, c.range))
+            .collect()
+    }
+
+    fn draw(w: &WindowHandle<EditorView>, cx: &mut TestAppContext) {
+        cx.update_window((*w).into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn gutter_updates_after_edit_debounced(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\nb\nc\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        set_base(&w, GutterBase::Text("a\nb\nc\n".into()), cx);
+        assert!(changes(&w, cx).is_empty());
+        w.update(cx, |v, _, cx| {
+            v.note
+                .update(cx, |n, cx| n.edit(cx, |b| b.replace(2..3, "BB")))
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        assert!(changes(&w, cx).is_empty(), "noch in der Wartezeit");
+        w.update(cx, |v, _, cx| {
+            v.note
+                .update(cx, |n, cx| n.edit(cx, |b| b.replace(0..1, "A")))
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        assert!(
+            changes(&w, cx).is_empty(),
+            "neue Eingabe startet die Wartezeit neu"
+        );
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(changes(&w, cx), vec![(ChangeKind::Modified, 0..2)]);
+    }
+
+    #[gpui::test]
+    fn gutter_clears_after_commit(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\nb\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        set_base(&w, GutterBase::Text("a\n".into()), cx);
+        assert_eq!(changes(&w, cx), vec![(ChangeKind::Added, 1..2)]);
+        // Nach dem Commit ist der neue Text die Basis.
+        set_base(&w, GutterBase::Text("a\nb\n".into()), cx);
+        assert!(changes(&w, cx).is_empty());
+        // Kein Repo mehr: keine Marken.
+        set_base(&w, GutterBase::Text("x\n".into()), cx);
+        assert!(!changes(&w, cx).is_empty());
+        set_base(&w, GutterBase::Off, cx);
+        assert!(changes(&w, cx).is_empty());
+        set_base(&w, GutterBase::Unversioned, cx);
+        assert_eq!(changes(&w, cx), vec![(ChangeKind::Added, 0..2)]);
+    }
+
+    #[gpui::test]
+    fn gutter_is_off_with_the_setting_and_does_not_shift_text(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\nb\nc\n");
+        let off = open_view(
+            &mut *cx,
+            &p,
+            options(|o| o.gutter.mode = gutter::GutterMode::Off),
+        );
+        set_base(&off, GutterBase::Text("a\nx\nc\n".into()), cx);
+        assert!(changes(&off, cx).is_empty(), "Aus: nichts zu vergleichen");
+        draw(&off, cx);
+        let origin_off = off.read_with(cx, |v, _| v.text_origin()).unwrap();
+        let caret_off = off.update(cx, |v, _, cx| v.caret_bounds(cx)).unwrap();
+        let on = open_view(cx, &p, EditorOptions::default());
+        set_base(&on, GutterBase::Text("a\nx\nc\n".into()), cx);
+        assert_eq!(changes(&on, cx).len(), 1);
+        draw(&on, cx);
+        let origin_on = on.read_with(cx, |v, _| v.text_origin()).unwrap();
+        let caret_on = on.update(cx, |v, _, cx| v.caret_bounds(cx)).unwrap();
+        assert_eq!(
+            origin_on, origin_off,
+            "die Marken verschieben den Text nicht"
+        );
+        assert_eq!(caret_on, caret_off);
+    }
+
+    #[gpui::test]
+    fn next_change_jumps(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("1\nX\n3\n4\nY\n6\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        set_base(&w, GutterBase::Text("1\n2\n3\n4\n5\n6\n".into()), cx);
+        let line = |cx: &mut TestAppContext| w.read_with(cx, |v, cx| v.cursor_line(cx)).unwrap();
+        w.update(cx, |_, window, cx| {
+            window.dispatch_action(Box::new(NextChange), cx)
+        })
+        .unwrap();
+        assert_eq!(line(cx), 1);
+        cx.simulate_keystrokes(w.into(), "alt-f5");
+        assert_eq!(line(cx), 4);
+        cx.simulate_keystrokes(w.into(), "alt-f5");
+        assert_eq!(line(cx), 1, "Umlauf");
+        cx.simulate_keystrokes(w.into(), "shift-alt-f5");
+        assert_eq!(line(cx), 4, "rückwärts mit Umlauf");
+    }
+
+    #[gpui::test]
+    fn revert_hunk_is_one_undo_step(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\nB\nc\nd\nE\nf\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        set_base(&w, GutterBase::Text("a\nb\nc\nd\ne\nf\n".into()), cx);
+        assert_eq!(changes(&w, cx).len(), 2);
+        w.update(cx, |v, _, cx| assert!(v.gutter_revert_line(1, cx)))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(text(&w, cx), "a\nb\nc\nd\nE\nf\n", "nur diese Stelle");
+        assert_eq!(changes(&w, cx).len(), 1);
+        w.update(cx, |v, window, cx| v.undo(false, window, cx))
+            .unwrap();
+        assert_eq!(
+            text(&w, cx),
+            "a\nB\nc\nd\nE\nf\n",
+            "ein einziges Rückgängig stellt die Stelle wieder her"
+        );
+        // Eine unversionierte Notiz lässt sich nicht „zurücksetzen“.
+        set_base(&w, GutterBase::Unversioned, cx);
+        w.update(cx, |v, _, cx| assert!(!v.gutter_revert_line(0, cx)))
+            .unwrap();
+        assert_eq!(text(&w, cx), "a\nB\nc\nd\nE\nf\n");
+    }
+
+    #[gpui::test]
+    fn hover_popover_shows_original_text(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\nNEU\nc\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        set_base(&w, GutterBase::Text("a\nALT\nc\n".into()), cx);
+        draw(&w, cx);
+        let (origin, lh) = w
+            .read_with(cx, |v, _| {
+                let flow = v.flow.clone().unwrap();
+                (
+                    v.text_origin(),
+                    flow.lines[1].y + flow.lines[1].height * 0.5,
+                )
+            })
+            .unwrap();
+        let on_bar = origin + point(px(-gutter::BAR_OFFSET + 1.), lh);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.simulate_mouse_move(on_bar, None, gpui::Modifiers::default());
+        assert!(!w.read_with(&vcx, |v, _| v.gutter_popover_open()).unwrap());
+        vcx.executor().advance_clock(Duration::from_millis(600));
+        vcx.run_until_parked();
+        assert!(
+            w.read_with(&vcx, |v, _| v.gutter_popover_open()).unwrap(),
+            "nach 500 ms erscheint das Popover"
+        );
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        for id in ["gutter-popover", "gutter-revert", "gutter-diff"] {
+            assert!(vcx.debug_bounds(id).is_some(), "{id} fehlt");
+        }
+        w.update(&mut vcx, |v, _, cx| {
+            let ix = gutter::change_at_line(&v.gutter.changes, 1).unwrap();
+            let c = v.gutter.changes[ix].clone();
+            assert_eq!(gutter::label(&c), "Geändert: 1 Zeile");
+            assert_eq!(gutter::original_text(&v.gutter.base, &c), "ALT");
+            let _ = cx;
+        })
+        .unwrap();
+        // Esc schließt es.
+        vcx.simulate_keystrokes("escape");
+        assert!(!w.read_with(&vcx, |v, _| v.gutter_popover_open()).unwrap());
+        // alt-F3 öffnet es an der Cursorzeile ohne Zeiger.
+        vcx.simulate_keystrokes("down alt-f3");
+        assert!(w.read_with(&vcx, |v, _| v.gutter_popover_open()).unwrap());
+    }
+}

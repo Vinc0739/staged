@@ -3,7 +3,43 @@ name = "staged"
 version = "0.1.0"
 edition = "2021"
 description = "Staged: Notiz-Desktop-App mit Git-Integration"
+license = "Apache-2.0"
+repository = "https://github.com/Vinc0739/staged"
 
 [dependencies]
-# GPUI kommt aus dem Zed-Repository. Für reproduzierbare Builds später auf einen festen Commit (rev) setzen.
-gpui = { git = "https://github.com/zed-industries/zed" }
+# GPUI kommt aus dem Zed-Repository, auf festen Commit gepinnt.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "9ad6cc90cd3f943561d02b7221e1ccd1321a97a6" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "9ad6cc90cd3f943561d02b7221e1ccd1321a97a6" }
+rust-embed = { version = "8", features = ["include-exclude"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+toml_edit = "0.22"
+notify = "6"
+ropey = "1"
+unicode-segmentation = "1"
+pulldown-cmark = "0.12"
+fuzzy-matcher = "0.3"
+keyring = "3"
+ureq = "2"
+pdfium-render = "0.8"
+zip = "2"
+quick-xml = "0.37"
+trash = "5"
+regex = "1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+
+# keyring braucht pro Plattform ihren nativen Speicher (ohne Feature nur ein
+# Mock im Arbeitsspeicher). Windows: Anmeldeinformationsverwaltung.
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["linux-native"] }
+
+[dev-dependencies]
+ttf-parser = "0.25"
+gpui = { git = "https://github.com/zed-industries/zed", rev = "9ad6cc90cd3f943561d02b7221e1ccd1321a97a6", features = ["test-support"] }
+tempfile = "3"

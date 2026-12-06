@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Staged
+Comment=Notes that commit.
+Exec=staged
+Icon=staged
+Categories=Office;TextEditor;Utility;
+Terminal=false
+StartupWMClass=staged

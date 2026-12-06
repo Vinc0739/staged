@@ -1,0 +1,1039 @@
+//! Platzierung von Overlays (Menüs, Picker) und Fokus-Rückgabe.
+//!
+//! `place` und `place_at_point` sind reine Geometrie (nur Zahlentypen aus
+//! gpui, kein Fenster- oder Entity-Zustand). `OverlayStack` hält die offenen
+//! Overlays und gibt beim Schließen den Fokus zurück.
+
+use crate::actions::menu;
+use crate::theme::ThemeExt;
+use crate::ui::motion::{self, Motion, MotionKind};
+use gpui::{
+    anchored, deferred, div, point, px, AnyView, Bounds, Context, FocusHandle, InteractiveElement,
+    IntoElement, MouseDownEvent, ParentElement, Pixels, Point, Render, Size,
+    StatefulInteractiveElement, Styled, WeakFocusHandle, Window,
+};
+use std::{cell::RefCell, rc::Rc};
+
+/// Bevorzugte Seite des Ankers, auf der das Overlay erscheint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "`place` kennt alle vier Seiten; die Menüs nutzen bisher unten und rechts (getestet)"
+)]
+pub enum Side {
+    Below,
+    Above,
+    Right,
+    Left,
+}
+
+/// Ergebnis der Platzierung in Fensterkoordinaten.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    pub origin: Point<Pixels>,
+    pub size: Size<Pixels>,
+    pub flipped_x: bool,
+    pub flipped_y: bool,
+    /// Inhalt ist höher als der verfügbare Platz und muss scrollen.
+    pub scrolls: bool,
+}
+
+/// Hauptachse: bevorzugt `prefer_after` (unter/rechts vom Anker), klappt zur
+/// Gegenseite, wenn dort mehr Platz ist, und hält das Ergebnis im Fenster.
+/// Rückgabe: Startposition und ob umgeklappt wurde.
+fn place_main_axis(
+    (anchor_lo, anchor_hi): (f32, f32),
+    len: f32,
+    (win_lo, win_hi): (f32, f32),
+    margin: f32,
+    prefer_after: bool,
+) -> (f32, bool) {
+    let (lo_lim, hi_lim) = (win_lo + margin, win_hi - margin);
+    let space_after = hi_lim - anchor_hi;
+    let space_before = anchor_lo - lo_lim;
+    let (pref_space, other_space) = if prefer_after {
+        (space_after, space_before)
+    } else {
+        (space_before, space_after)
+    };
+    let use_pref = pref_space >= len || pref_space >= other_space;
+    let after = if use_pref {
+        prefer_after
+    } else {
+        !prefer_after
+    };
+    let pos = if after { anchor_hi } else { anchor_lo - len };
+    (pos.clamp(lo_lim, (hi_lim - len).max(lo_lim)), !use_pref)
+}
+
+/// Nebenachse: Kante am Anker ausrichten, im Fenster halten.
+fn place_cross_axis(anchor_lo: f32, len: f32, (win_lo, win_hi): (f32, f32), margin: f32) -> f32 {
+    let (lo_lim, hi_lim) = (win_lo + margin, win_hi - margin);
+    anchor_lo.clamp(lo_lim, (hi_lim - len).max(lo_lim))
+}
+
+/// Größe auf `Fenster − 2·margin` begrenzen; `true`, wenn die Höhe gekürzt wurde.
+fn clamp_size(
+    desired: Size<Pixels>,
+    window: Bounds<Pixels>,
+    margin: Pixels,
+) -> (Size<Pixels>, bool) {
+    let max_w = (window.size.width - margin * 2.).max(px(0.));
+    let max_h = (window.size.height - margin * 2.).max(px(0.));
+    let size = Size {
+        width: desired.width.min(max_w),
+        height: desired.height.min(max_h),
+    };
+    (size, desired.height > max_h)
+}
+
+fn xs(b: Bounds<Pixels>) -> (f32, f32) {
+    (f32::from(b.left()), f32::from(b.right()))
+}
+
+fn ys(b: Bounds<Pixels>) -> (f32, f32) {
+    (f32::from(b.top()), f32::from(b.bottom()))
+}
+
+/// Platziert ein Overlay neben `anchor` auf `side`; ohne Platz dort klappt es
+/// zur Gegenseite, sofern diese mehr Platz bietet. Größe und Position bleiben
+/// innerhalb von `window` abzüglich `margin`.
+pub fn place(
+    anchor: Bounds<Pixels>,
+    desired: Size<Pixels>,
+    window: Bounds<Pixels>,
+    side: Side,
+    margin: Pixels,
+) -> Placement {
+    let (size, scrolls) = clamp_size(desired, window, margin);
+    let m = f32::from(margin);
+    let (w, h) = (f32::from(size.width), f32::from(size.height));
+    let (x, y, flipped_x, flipped_y) = match side {
+        Side::Below | Side::Above => {
+            let (y, fy) = place_main_axis(ys(anchor), h, ys(window), m, side == Side::Below);
+            (
+                place_cross_axis(f32::from(anchor.left()), w, xs(window), m),
+                y,
+                false,
+                fy,
+            )
+        }
+        Side::Right | Side::Left => {
+            let (x, fx) = place_main_axis(xs(anchor), w, xs(window), m, side == Side::Right);
+            (
+                x,
+                place_cross_axis(f32::from(anchor.top()), h, ys(window), m),
+                fx,
+                false,
+            )
+        }
+    };
+    Placement {
+        origin: point(px(x), px(y)),
+        size,
+        flipped_x,
+        flipped_y,
+        scrolls,
+    }
+}
+
+/// Platziert ein Kontextmenü an einem Punkt (Maus oder Textcursor): bevorzugt
+/// rechts unterhalb, klappt pro Achse um, wenn dort weniger Platz ist.
+pub fn place_at_point(
+    point_: Point<Pixels>,
+    desired: Size<Pixels>,
+    window: Bounds<Pixels>,
+    margin: Pixels,
+) -> Placement {
+    let (size, scrolls) = clamp_size(desired, window, margin);
+    let m = f32::from(margin);
+    let (px_, py_) = (f32::from(point_.x), f32::from(point_.y));
+    let (x, flipped_x) = place_main_axis((px_, px_), f32::from(size.width), xs(window), m, true);
+    let (y, flipped_y) = place_main_axis((py_, py_), f32::from(size.height), ys(window), m, true);
+    Placement {
+        origin: point(px(x), px(y)),
+        size,
+        flipped_x,
+        flipped_y,
+        scrolls,
+    }
+}
+
+/// Hält eine Platzierung im Fenster: Größe höchstens `Fenster − 2·margin`,
+/// Position so, dass nichts über den Rand ragt. Gilt bei jedem Zeichnen, damit
+/// auch ein verkleinertes Fenster nichts abschneidet.
+pub fn fit_placement(p: Placement, viewport: Size<Pixels>, margin: Pixels) -> Placement {
+    let max_w = (viewport.width - margin * 2.).max(px(0.));
+    let max_h = (viewport.height - margin * 2.).max(px(0.));
+    let size = Size {
+        width: p.size.width.min(max_w),
+        height: p.size.height.min(max_h),
+    };
+    let clamp = |v: Pixels, len: Pixels, total: Pixels| {
+        v.max(margin).min((total - margin - len).max(margin))
+    };
+    Placement {
+        origin: point(
+            clamp(p.origin.x, size.width, viewport.width),
+            clamp(p.origin.y, size.height, viewport.height),
+        ),
+        size,
+        scrolls: p.scrolls || size.height < p.size.height,
+        ..p
+    }
+}
+
+/// Rand zum Fenster, den Overlays einhalten.
+const FIT_MARGIN: f32 = 8.;
+
+/// Ein offenes Overlay mit dem Fokusziel, das beim Schließen den Fokus erhält.
+struct Entry {
+    /// Laufende Nummer, damit Animationszustand nie zwischen Overlays wandert.
+    serial: u64,
+    view: AnyView,
+    placement: Option<Placement>,
+    /// Schwach: gibt der Besitzer den Handle frei, greift der Fallback.
+    restore_focus: WeakFocusHandle,
+    /// Fokussierbarer Rahmen, damit `Esc` immer beim Stack ankommt.
+    panel_focus: FocusHandle,
+    /// Flächen außerhalb des Rahmens (z. B. Untermenüs), die als „innen“ gelten.
+    areas: Option<HitAreas>,
+    /// Zeigt oben rechts einen Schließen-Knopf (X) zusätzlich zu `Esc`.
+    closable: bool,
+    /// Kräftiger Rand, damit sich die Fläche klar vom Grund abhebt.
+    strong_border: bool,
+}
+
+/// Vom Overlay-Inhalt gepflegte Flächen, die zum Overlay gehören, obwohl sie
+/// außerhalb des Rahmens liegen. Ein Klick darauf schließt das Overlay nicht.
+pub type HitAreas = Rc<RefCell<Vec<Bounds<Pixels>>>>;
+
+/// Offene Overlays, das oberste zuletzt. `Esc` (`menu::Close`) und ein Klick
+/// außerhalb schließen nur das oberste; der Fokus geht an dessen
+/// `restore_focus` zurück.
+#[derive(Default)]
+pub struct OverlayStack {
+    entries: Vec<Entry>,
+    /// Letzter Fallback der Fokus-Rückgabe (Fenster-Wurzel).
+    root_focus: Option<FocusHandle>,
+    /// Schon geschlossene Overlays, die noch ausblenden. Sie nehmen weder
+    /// Eingaben noch Fokus an und zählen nicht zu `len()`.
+    closing: Vec<Closing>,
+    next_serial: u64,
+    /// Gilt für das nächste `push_*`: kräftiger Rand.
+    next_strong: bool,
+}
+
+/// Ein ausblendendes Overlay.
+struct Closing {
+    serial: u64,
+    view: AnyView,
+    placement: Option<Placement>,
+}
+
+impl OverlayStack {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fokusziel, wenn weder `restore_focus` noch ein tieferes Overlay taugt.
+    pub fn set_root_focus(&mut self, root_focus: FocusHandle) {
+        self.root_focus = Some(root_focus);
+    }
+
+    #[cfg(test)]
+    /// Öffnet ein Overlay an seiner natürlichen Layout-Position. Der Fokus
+    /// geht auf den Overlay-Rahmen; Inhalt, der selbst Fokus will, setzt ihn
+    /// danach.
+    pub fn push(
+        &mut self,
+        view: impl Into<AnyView>,
+        restore_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_entry(view.into(), None, None, true, restore_focus, window, cx);
+    }
+
+    /// Öffnet ein Overlay an einer mit `place`/`place_at_point` berechneten
+    /// Stelle, mit Schließen-Knopf (Dialoge, Paletten, Übersichten).
+    pub fn push_placed(
+        &mut self,
+        view: impl Into<AnyView>,
+        placement: Placement,
+        restore_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_entry(
+            view.into(),
+            Some(placement),
+            None,
+            true,
+            restore_focus,
+            window,
+            cx,
+        );
+    }
+
+    /// Wie `push_placed`, mit kräftigem Rand: für Auswahlflächen, die sich
+    /// deutlich vom Grund abheben sollen (Icon-Auswahl).
+    pub fn push_placed_surface(
+        &mut self,
+        view: impl Into<AnyView>,
+        placement: Placement,
+        restore_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.next_strong = true;
+        self.push_placed(view, placement, restore_focus, window, cx);
+    }
+
+    /// Wie `push_placed`, aber ohne Schließen-Knopf: für kleine Auswahllisten,
+    /// die sich bei Auswahl oder Klick daneben schließen.
+    pub fn push_placed_popover(
+        &mut self,
+        view: impl Into<AnyView>,
+        placement: Placement,
+        restore_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_entry(
+            view.into(),
+            Some(placement),
+            None,
+            false,
+            restore_focus,
+            window,
+            cx,
+        );
+    }
+
+    /// Wie `push_placed`, aber für Menüs: ohne Schließen-Knopf; Klicks in
+    /// `areas` zählen als Klicks ins Overlay.
+    pub fn push_placed_with_areas(
+        &mut self,
+        view: impl Into<AnyView>,
+        placement: Placement,
+        areas: HitAreas,
+        restore_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_entry(
+            view.into(),
+            Some(placement),
+            Some(areas),
+            false,
+            restore_focus,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_entry(
+        &mut self,
+        view: AnyView,
+        placement: Option<Placement>,
+        areas: Option<HitAreas>,
+        closable: bool,
+        restore_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel_focus = cx.focus_handle();
+        window.focus(&panel_focus, cx);
+        self.next_serial += 1;
+        self.entries.push(Entry {
+            serial: self.next_serial,
+            view,
+            placement,
+            restore_focus: restore_focus.downgrade(),
+            panel_focus,
+            areas,
+            closable,
+            strong_border: self.next_strong,
+        });
+        self.next_strong = false;
+        cx.notify();
+    }
+
+    /// Schließt das oberste Overlay und gibt den Fokus zurück: an
+    /// `restore_focus`, sonst an das nächsttiefere Overlay, sonst an den
+    /// Wurzel-Fokus. `false`, wenn nichts offen war.
+    pub fn pop(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(entry) = self.entries.pop() else {
+            return false;
+        };
+        let target = entry
+            .restore_focus
+            .upgrade()
+            .or_else(|| self.entries.last().map(|e| e.panel_focus.clone()))
+            .or_else(|| self.root_focus.clone());
+        match target {
+            Some(handle) => handle.focus(window, cx),
+            None => window.blur(cx),
+        }
+        self.start_fade_out(entry, cx);
+        cx.notify();
+        true
+    }
+
+    /// Lässt das geschlossene Overlay ausblenden und entfernt es danach.
+    /// Der Fokus ist zu diesem Zeitpunkt schon zurückgegeben.
+    fn start_fade_out(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        let wait = Motion::of(cx).duration(MotionKind::FadeOut);
+        if wait.is_zero() {
+            return;
+        }
+        let serial = entry.serial;
+        self.closing.push(Closing {
+            serial,
+            view: entry.view,
+            placement: entry.placement,
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, cx| {
+                this.closing.retain(|c| c.serial != serial);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    #[cfg(test)]
+    /// Anzahl der Overlays, die gerade ausblenden.
+    pub fn closing_len(&self) -> usize {
+        self.closing.len()
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Ob `view` gerade offen ist (ausblendende Overlays zählen nicht).
+    pub fn contains(&self, view: gpui::EntityId) -> bool {
+        self.entries.iter().any(|e| e.view.entity_id() == view)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Größe des Schließen-Knopfs.
+pub const CLOSE_SIZE: f32 = 24.;
+/// Platz, den ein Kopfbereich rechts für den Schließen-Knopf freihält.
+pub const CLOSE_RESERVE: f32 = CLOSE_SIZE + 12.;
+
+/// X oben rechts in einem Overlay; schließt das Overlay wie `Esc`.
+fn close_button(
+    ix: usize,
+    theme: &crate::theme::Theme,
+    cx: &mut Context<OverlayStack>,
+) -> impl IntoElement {
+    let (hover, active, accent) = (theme.bg_hover, theme.bg_active, theme.accent);
+    div()
+        .id(("overlay-close", ix))
+        .debug_selector(move || format!("overlay-close-{ix}"))
+        .absolute()
+        .top(px(4.))
+        .right(px(4.))
+        .size(px(CLOSE_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tab_stop(true)
+        .cursor_pointer()
+        .text_color(theme.fg_muted)
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(active))
+        .focus_visible(move |s| s.border_2().border_color(accent))
+        .tooltip(crate::ui::controls::text_tooltip("Schließen (Esc)"))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.pop(window, cx);
+        }))
+        .child(crate::icons::icon("x").size(px(14.)).color(theme.fg_muted))
+}
+
+impl Render for OverlayStack {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let motion = Motion::of(cx);
+        let viewport = window.viewport_size();
+        let fit = |p: Option<Placement>| p.map(|p| fit_placement(p, viewport, px(FIT_MARGIN)));
+        let top = self.entries.len().saturating_sub(1);
+        let closing = self.closing.iter().map(|c| {
+            let mut panel = div()
+                .id(("overlay-closing", c.serial))
+                .relative()
+                .bg(theme.bg_overlay)
+                .border_1()
+                .border_color(theme.border_default)
+                .shadow(theme.popover_shadow())
+                .child(c.view.clone())
+                // Fängt jede Mausbewegung ab: das ausblendende Overlay ist inert.
+                .child(div().absolute().top_0().left_0().size_full().occlude());
+            let mut layer = anchored();
+            if let Some(p) = fit(c.placement) {
+                panel = panel.w(p.size.width).h(p.size.height);
+                if p.scrolls {
+                    panel = panel.overflow_y_scroll();
+                }
+                layer = layer.position(p.origin).snap_to_window();
+            }
+            deferred(layer.child(motion::fade_out(panel, ("overlay-out", c.serial), &motion)))
+        });
+        div()
+            .children(closing)
+            .children(self.entries.iter().enumerate().map(|(ix, entry)| {
+                let mut panel = div()
+                    .id(("overlay", ix))
+                    // Mausrad und Klicks gehören dem Overlay, nicht der Seite dahinter.
+                    .occlude()
+                    .key_context("Menu")
+                    .track_focus(&entry.panel_focus)
+                    .bg(theme.bg_overlay)
+                    .border_1()
+                    .border_color(if entry.strong_border {
+                        theme.border_strong
+                    } else {
+                        theme.border_default
+                    })
+                    .shadow(theme.popover_shadow())
+                    .child(entry.view.clone());
+                if entry.closable {
+                    panel = panel.relative().child(close_button(ix, &theme, cx));
+                }
+                let mut layer = anchored();
+                if let Some(p) = fit(entry.placement) {
+                    panel = panel.w(p.size.width).h(p.size.height);
+                    if p.scrolls {
+                        panel = panel.overflow_y_scroll();
+                    }
+                    layer = layer.position(p.origin).snap_to_window();
+                }
+                let areas = entry.areas.clone();
+                if ix == top {
+                    panel = panel
+                        .on_action(cx.listener(|this, _: &menu::Close, window, cx| {
+                            this.pop(window, cx);
+                        }))
+                        .on_mouse_down_out(cx.listener(
+                            move |this, ev: &MouseDownEvent, window, cx| {
+                                let inside = areas.as_ref().is_some_and(|a| {
+                                    a.borrow().iter().any(|b| b.contains(&ev.position))
+                                });
+                                if !inside {
+                                    this.pop(window, cx);
+                                }
+                            },
+                        ));
+                }
+                let panel = motion::fade_in(panel, ("overlay-in", entry.serial), &motion);
+                deferred(layer.child(panel))
+            }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{
+        div, Context, FocusHandle, InteractiveElement, IntoElement, ParentElement, Render, Styled,
+        Window,
+    };
+    use gpui::{size, AppContext as _};
+    use std::time::Duration;
+
+    const M: f32 = 8.;
+
+    fn win(w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(0.), px(0.)), size(px(w), px(h)))
+    }
+
+    fn inside(p: &Placement, window: Bounds<Pixels>, margin: f32) -> bool {
+        p.origin.x >= window.left() + px(margin)
+            && p.origin.y >= window.top() + px(margin)
+            && p.origin.x + p.size.width <= window.right() - px(margin)
+            && p.origin.y + p.size.height <= window.bottom() - px(margin)
+    }
+
+    #[test]
+    fn fit_placement_shrinks_and_moves_into_the_window() {
+        let vp = size(px(400.), px(300.));
+        let big = Placement {
+            origin: point(px(20.), px(250.)),
+            size: size(px(600.), px(500.)),
+            flipped_x: false,
+            flipped_y: false,
+            scrolls: false,
+        };
+        let p = fit_placement(big, vp, px(8.));
+        assert_eq!(p.size, size(px(384.), px(284.)));
+        assert_eq!(p.origin, point(px(8.), px(8.)));
+        assert!(p.scrolls);
+        // Passt schon: bleibt unverändert.
+        let ok = Placement {
+            origin: point(px(50.), px(40.)),
+            size: size(px(200.), px(100.)),
+            ..big
+        };
+        assert_eq!(fit_placement(ok, vp, px(8.)), ok);
+        // Ragt unten heraus: wird hochgeschoben, nicht gekürzt.
+        let low = Placement {
+            origin: point(px(50.), px(250.)),
+            ..ok
+        };
+        let p = fit_placement(low, vp, px(8.));
+        assert_eq!(p.size, ok.size);
+        assert_eq!(p.origin.y, px(300. - 8. - 100.));
+    }
+
+    #[test]
+    fn menu_flips_up_when_no_room_below() {
+        let window = win(800., 600.);
+        let anchor = Bounds::new(point(px(100.), px(560.)), size(px(80.), px(20.)));
+        let p = place(anchor, size(px(200.), px(200.)), window, Side::Below, px(M));
+        assert!(p.flipped_y);
+        assert!(!p.scrolls);
+        assert_eq!(p.origin.y + p.size.height, anchor.top());
+        assert!(inside(&p, window, M));
+    }
+
+    #[test]
+    fn menu_stays_below_when_it_fits() {
+        let window = win(800., 600.);
+        let anchor = Bounds::new(point(px(100.), px(100.)), size(px(80.), px(20.)));
+        let p = place(anchor, size(px(200.), px(200.)), window, Side::Below, px(M));
+        assert!(!p.flipped_y);
+        assert_eq!(p.origin.y, anchor.bottom());
+        assert_eq!(p.origin.x, anchor.left());
+    }
+
+    #[test]
+    fn menu_larger_than_window_is_clamped_and_scrolls() {
+        let window = win(400., 300.);
+        let anchor = Bounds::new(point(px(100.), px(100.)), size(px(80.), px(20.)));
+        let p = place(anchor, size(px(200.), px(900.)), window, Side::Below, px(M));
+        assert_eq!(p.size.height, px(300. - 2. * M));
+        assert!(p.scrolls);
+        assert!(inside(&p, window, M));
+    }
+
+    #[test]
+    fn submenu_falls_back_to_left_at_right_edge() {
+        let window = win(800., 600.);
+        let anchor = Bounds::new(point(px(600.), px(100.)), size(px(190.), px(28.)));
+        let p = place(anchor, size(px(200.), px(150.)), window, Side::Right, px(M));
+        assert!(p.flipped_x);
+        assert_eq!(p.origin.x + p.size.width, anchor.left());
+        assert!(inside(&p, window, M));
+    }
+
+    #[test]
+    fn submenu_opens_right_when_it_fits() {
+        let window = win(800., 600.);
+        let anchor = Bounds::new(point(px(100.), px(100.)), size(px(190.), px(28.)));
+        let p = place(anchor, size(px(200.), px(150.)), window, Side::Right, px(M));
+        assert!(!p.flipped_x);
+        assert_eq!(p.origin.x, anchor.right());
+        assert_eq!(p.origin.y, anchor.top());
+    }
+
+    #[test]
+    fn submenu_near_bottom_shifts_up_instead_of_clipping() {
+        let window = win(800., 600.);
+        let anchor = Bounds::new(point(px(100.), px(580.)), size(px(190.), px(28.)));
+        let p = place(anchor, size(px(200.), px(150.)), window, Side::Right, px(M));
+        assert!(inside(&p, window, M));
+    }
+
+    #[test]
+    fn side_above_is_preferred_and_flips_down_without_room() {
+        let window = win(800., 600.);
+        let anchor = Bounds::new(point(px(100.), px(300.)), size(px(80.), px(20.)));
+        let p = place(anchor, size(px(200.), px(100.)), window, Side::Above, px(M));
+        assert!(!p.flipped_y);
+        assert_eq!(p.origin.y + p.size.height, anchor.top());
+        let low = Bounds::new(point(px(100.), px(40.)), size(px(80.), px(20.)));
+        let p = place(low, size(px(200.), px(100.)), window, Side::Above, px(M));
+        assert!(p.flipped_y);
+        assert_eq!(p.origin.y, low.bottom());
+    }
+
+    #[test]
+    fn side_left_is_preferred_and_flips_right_without_room() {
+        let window = win(800., 600.);
+        let anchor = Bounds::new(point(px(400.), px(100.)), size(px(100.), px(28.)));
+        let p = place(anchor, size(px(200.), px(100.)), window, Side::Left, px(M));
+        assert!(!p.flipped_x);
+        assert_eq!(p.origin.x + p.size.width, anchor.left());
+        let near = Bounds::new(point(px(20.), px(100.)), size(px(100.), px(28.)));
+        let p = place(near, size(px(200.), px(100.)), window, Side::Left, px(M));
+        assert!(p.flipped_x);
+        assert_eq!(p.origin.x, near.right());
+    }
+
+    #[test]
+    fn tie_keeps_preferred_side() {
+        // Anker mittig: oben und unten gleich viel Platz, beides zu wenig.
+        let window = win(800., 300.);
+        let anchor = Bounds::new(point(px(100.), px(140.)), size(px(80.), px(20.)));
+        let p = place(anchor, size(px(200.), px(250.)), window, Side::Below, px(M));
+        assert!(!p.flipped_y);
+        let p = place(anchor, size(px(200.), px(250.)), window, Side::Above, px(M));
+        assert!(!p.flipped_y);
+        assert!(inside(&p, window, M));
+    }
+
+    #[test]
+    fn zero_size_desired_sits_at_anchor_edge() {
+        let window = win(800., 600.);
+        let anchor = Bounds::new(point(px(100.), px(100.)), size(px(80.), px(20.)));
+        let p = place(anchor, size(px(0.), px(0.)), window, Side::Below, px(M));
+        assert_eq!(p.size, size(px(0.), px(0.)));
+        assert!(!p.scrolls && !p.flipped_y);
+        assert_eq!(p.origin, point(anchor.left(), anchor.bottom()));
+    }
+
+    #[test]
+    fn anchor_outside_window_still_yields_placement_inside() {
+        let window = win(800., 600.);
+        for (x, y) in [
+            (-500., -500.),
+            (2000., 2000.),
+            (-500., 2000.),
+            (2000., -500.),
+        ] {
+            let anchor = Bounds::new(point(px(x), px(y)), size(px(80.), px(20.)));
+            for side in [Side::Below, Side::Above, Side::Right, Side::Left] {
+                let p = place(anchor, size(px(200.), px(150.)), window, side, px(M));
+                assert!(inside(&p, window, M), "{x},{y} {side:?}: {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn point_menu_never_leaves_window_even_in_corner() {
+        let window = win(800., 600.);
+        for (x, y) in [(0., 0.), (800., 0.), (0., 600.), (800., 600.), (799., 599.)] {
+            let p = place_at_point(point(px(x), px(y)), size(px(200.), px(150.)), window, px(M));
+            assert!(inside(&p, window, M), "corner {x},{y}: {p:?}");
+        }
+    }
+
+    #[test]
+    fn point_menu_flips_at_bottom_right() {
+        let window = win(800., 600.);
+        let p = place_at_point(
+            point(px(790.), px(590.)),
+            size(px(200.), px(150.)),
+            window,
+            px(M),
+        );
+        assert!(p.flipped_x && p.flipped_y);
+        assert_eq!(p.origin.x + p.size.width, px(790.));
+        assert_eq!(p.origin.y + p.size.height, px(590.));
+    }
+
+    #[test]
+    fn point_menu_in_tiny_window_is_clamped() {
+        let window = win(100., 80.);
+        let p = place_at_point(
+            point(px(50.), px(40.)),
+            size(px(300.), px(300.)),
+            window,
+            px(M),
+        );
+        assert_eq!(p.size, size(px(100. - 2. * M), px(80. - 2. * M)));
+        assert!(p.scrolls);
+        assert!(inside(&p, window, M));
+    }
+
+    struct Content {
+        focus: FocusHandle,
+    }
+
+    impl Render for Content {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().track_focus(&self.focus).size_full()
+        }
+    }
+
+    struct Host {
+        base: FocusHandle,
+        stack: gpui::Entity<OverlayStack>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(div().track_focus(&self.base).w(px(10.)).h(px(10.)))
+                .child(self.stack.clone())
+        }
+    }
+
+    type HostWindow = gpui::WindowHandle<Host>;
+
+    fn setup(
+        cx: &mut gpui::TestAppContext,
+    ) -> (HostWindow, FocusHandle, gpui::Entity<OverlayStack>) {
+        cx.update(|cx| cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark())));
+        let window = cx.add_window(|window, cx| {
+            let base = cx.focus_handle();
+            window.focus(&base, cx);
+            Host {
+                base,
+                stack: cx.new(|_| OverlayStack::new()),
+            }
+        });
+        let (base, stack) = window
+            .read_with(cx, |host, _| (host.base.clone(), host.stack.clone()))
+            .unwrap();
+        (window, base, stack)
+    }
+
+    fn content(cx: &mut gpui::App) -> (gpui::Entity<Content>, FocusHandle) {
+        let view = cx.new(|cx| Content {
+            focus: cx.focus_handle(),
+        });
+        let focus = view.read(cx).focus.clone();
+        (view, focus)
+    }
+
+    fn placement_at(x: f32, y: f32) -> Placement {
+        Placement {
+            origin: point(px(x), px(y)),
+            size: size(px(100.), px(100.)),
+            flipped_x: false,
+            flipped_y: false,
+            scrolls: false,
+        }
+    }
+
+    fn focused_in(window: HostWindow, cx: &mut gpui::TestAppContext, h: &FocusHandle) -> bool {
+        window.update(cx, |_, w, _| h.is_focused(w)).unwrap()
+    }
+
+    #[gpui::test]
+    fn esc_closes_only_topmost_and_restores_focus(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        let (first, second) = window
+            .update(cx, |_, window, cx| {
+                let (first, first_focus) = content(cx);
+                let (second, second_focus) = content(cx);
+                stack.update(cx, |s, cx| s.push(first, base.clone(), window, cx));
+                first_focus.focus(window, cx);
+                stack.update(cx, |s, cx| s.push(second, first_focus.clone(), window, cx));
+                second_focus.focus(window, cx);
+                (first_focus, second_focus)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(focused_in(window, cx, &second));
+
+        cx.dispatch_action(window.into(), menu::Close);
+        assert_eq!(stack.read_with(cx, |s, _| s.len()), 1);
+        assert!(focused_in(window, cx, &first));
+
+        cx.dispatch_action(window.into(), menu::Close);
+        assert_eq!(stack.read_with(cx, |s, _| s.len()), 0);
+        assert!(focused_in(window, cx, &base));
+    }
+
+    #[gpui::test]
+    fn esc_works_when_content_never_takes_focus(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        window
+            .update(cx, |_, window, cx| {
+                let (view, _) = content(cx);
+                stack.update(cx, |s, cx| s.push(view, base.clone(), window, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.dispatch_action(window.into(), menu::Close);
+        assert!(stack.read_with(cx, |s, _| s.is_empty()));
+        assert!(focused_in(window, cx, &base));
+    }
+
+    #[gpui::test]
+    fn click_outside_closes_only_topmost_and_restores_focus(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        let first_focus = window
+            .update(cx, |_, window, cx| {
+                let (first, first_focus) = content(cx);
+                let (second, _) = content(cx);
+                stack.update(cx, |s, cx| {
+                    s.push_placed(first, placement_at(300., 300.), base.clone(), window, cx);
+                    s.push_placed(
+                        second,
+                        placement_at(500., 300.),
+                        first_focus.clone(),
+                        window,
+                        cx,
+                    );
+                });
+                first_focus
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(stack.read_with(cx, |s, _| s.len()), 2);
+
+        gpui::VisualTestContext::from_window(window.into(), cx)
+            .simulate_click(point(px(700.), px(700.)), Default::default());
+        assert_eq!(stack.read_with(cx, |s, _| s.len()), 1);
+        assert!(focused_in(window, cx, &first_focus));
+
+        gpui::VisualTestContext::from_window(window.into(), cx)
+            .simulate_click(point(px(700.), px(700.)), Default::default());
+        assert_eq!(stack.read_with(cx, |s, _| s.len()), 0);
+        assert!(focused_in(window, cx, &base));
+    }
+
+    #[gpui::test]
+    fn dropped_restore_target_falls_back_to_lower_overlay_then_root(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        window
+            .update(cx, |_, window, cx| {
+                stack.update(cx, |s, _| s.set_root_focus(base.clone()));
+                let (first, _) = content(cx);
+                let (second, _) = content(cx);
+                stack.update(cx, |s, cx| s.push(first, base.clone(), window, cx));
+                // Besitzer des Fokusziels verschwindet, bevor das Overlay schließt.
+                let gone = cx.focus_handle();
+                stack.update(cx, |s, cx| s.push(second, gone.clone(), window, cx));
+                drop(gone);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let lower_panel = stack.read_with(cx, |s, _| s.entries[0].panel_focus.clone());
+        cx.dispatch_action(window.into(), menu::Close);
+        assert!(focused_in(window, cx, &lower_panel));
+
+        cx.dispatch_action(window.into(), menu::Close);
+        assert!(focused_in(window, cx, &base));
+    }
+
+    #[gpui::test]
+    fn pop_on_empty_stack_is_a_noop(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        let popped = window
+            .update(cx, |_, window, cx| {
+                stack.update(cx, |s, cx| s.pop(window, cx))
+            })
+            .unwrap();
+        assert!(!popped);
+        assert!(focused_in(window, cx, &base));
+    }
+
+    #[gpui::test]
+    fn click_in_registered_area_outside_panel_keeps_overlay_open(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        let areas: HitAreas = Rc::new(RefCell::new(vec![Bounds::new(
+            point(px(500.), px(300.)),
+            size(px(100.), px(100.)),
+        )]));
+        window
+            .update(cx, |_, window, cx| {
+                let (view, _) = content(cx);
+                stack.update(cx, |s, cx| {
+                    s.push_placed_with_areas(
+                        view,
+                        placement_at(300., 300.),
+                        areas.clone(),
+                        base.clone(),
+                        window,
+                        cx,
+                    )
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        gpui::VisualTestContext::from_window(window.into(), cx)
+            .simulate_click(point(px(550.), px(350.)), Default::default());
+        assert_eq!(stack.read_with(cx, |s, _| s.len()), 1);
+        gpui::VisualTestContext::from_window(window.into(), cx)
+            .simulate_click(point(px(700.), px(700.)), Default::default());
+        assert_eq!(stack.read_with(cx, |s, _| s.len()), 0);
+    }
+
+    #[gpui::test]
+    fn overlay_closes_after_fade_out_but_focus_returns_immediately(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        cx.update(|cx| Motion::animated().install(cx));
+        window
+            .update(cx, |_, window, cx| {
+                let (view, _) = content(cx);
+                stack.update(cx, |s, cx| s.push(view, base.clone(), window, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.dispatch_action(window.into(), menu::Close);
+        // Sofort: Fokus zurück, kein offenes Overlay mehr, aber noch sichtbar.
+        assert!(focused_in(window, cx, &base));
+        assert_eq!(
+            stack.read_with(cx, |s, _| (s.len(), s.closing_len())),
+            (0, 1)
+        );
+        // Ein weiteres Esc trifft nichts mehr.
+        assert!(!window
+            .update(cx, |_, w, cx| stack.update(cx, |s, cx| s.pop(w, cx)))
+            .unwrap());
+
+        cx.executor().advance_clock(Duration::from_millis(50));
+        assert_eq!(stack.read_with(cx, |s, _| s.closing_len()), 1);
+        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
+        assert_eq!(stack.read_with(cx, |s, _| s.closing_len()), 0);
+    }
+
+    #[gpui::test]
+    fn menu_open_uses_fade_in_unless_reduced(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        cx.update(|cx| Motion::animated().install(cx));
+        window
+            .update(cx, |_, window, cx| {
+                let (view, _) = content(cx);
+                stack.update(cx, |s, cx| {
+                    s.push_placed(view, placement_at(300., 300.), base.clone(), window, cx)
+                });
+            })
+            .unwrap();
+        // Das Overlay ist sofort offen und nimmt Eingaben an; das Einblenden
+        // läuft über Frames, ohne die Daten zu verzögern.
+        assert_eq!(stack.read_with(cx, |s, _| s.len()), 1);
+        cx.executor().advance_clock(Duration::from_millis(150));
+        cx.run_until_parked();
+        assert_eq!(stack.read_with(cx, |s, _| s.len()), 1);
+        // Reduziert: gar kein Animationselement, nur die Dauer 0.
+        let reduced = Motion::instant();
+        assert_eq!(reduced.duration(MotionKind::FadeIn), Duration::ZERO);
+        assert!(Motion::animated().duration(MotionKind::FadeIn) > Duration::ZERO);
+    }
+
+    #[gpui::test]
+    fn without_motion_nothing_lingers(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        window
+            .update(cx, |_, window, cx| {
+                let (view, _) = content(cx);
+                stack.update(cx, |s, cx| s.push(view, base.clone(), window, cx));
+            })
+            .unwrap();
+        cx.dispatch_action(window.into(), menu::Close);
+        assert_eq!(
+            stack.read_with(cx, |s, _| (s.len(), s.closing_len())),
+            (0, 0)
+        );
+    }
+}

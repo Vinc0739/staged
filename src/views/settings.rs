@@ -1,0 +1,4046 @@
+//! Einstellungsdialog (`Strg ,`): links Kategorien, oben eine Suche über alle
+//! Einstellungen, rechts Zeilen aus Beschriftung und Steuerung. Jede Änderung
+//! wirkt sofort und wird über `SettingsEvent` an den Arbeitsbereich gemeldet,
+//! der Datei-Watcher und Anwendung der Werte übernimmt.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::{
+    canvas, div, point, prelude::*, px, size, uniform_list, AnyElement, App, ClickEvent, Context,
+    Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, PathPromptOptions, Render,
+    ScrollHandle, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle,
+    WeakEntity, Window,
+};
+use toml::Value;
+
+use crate::actions::{menu, OpenSettings};
+use crate::app::{keymap_overrides, AppSettings};
+use crate::keymap::{conflict_with_slot, effective_keys_at};
+use crate::keyspec::{format_keys, keys_from_press};
+use crate::settings::browse::{self, ABOUT, GENERAL, KEYS_TAB};
+use crate::settings::repo_sync::{self, EnableChoice, RepoSyncPlan};
+use crate::settings::schema::{find, Kind, Scope, SettingDef, REGISTRY};
+use crate::settings::transfer::{self, ImportPlan};
+use crate::settings::{SettingsNotice, SettingsStore, Source};
+use crate::theme::{FontFamilies, FontRole, ThemeExt};
+use crate::ui::controls::{button, segmented, switch, tag, ButtonKind, OnSelect, CONTROL_H};
+use crate::ui::overlay::{OverlayStack, Placement};
+use crate::ui::text_field::{TextField, TextFieldEvent};
+
+const DIALOG_W: f32 = 960.;
+const NAV_W: f32 = 208.;
+const FONT_ROW_H: f32 = 28.;
+const KEY_CELL_W: f32 = 168.;
+const GITHUB_URL: &str = "https://github.com/Vinc0739/staged";
+const GITHUB_URL_LABEL: &str = "github.com/Vinc0739/staged";
+const FONT_LIST_ROWS: f32 = 8.;
+/// So lange bleibt die angesprungene Zeile hervorgehoben.
+const HIGHLIGHT_FOR: Duration = Duration::from_millis(1600);
+const SAMPLE_TEXT: &str = "Aa Bb Cc 0123 – Franz jagt im Taxi quer durch Köln";
+
+/// Was der Dialog dem Arbeitsbereich meldet.
+#[derive(Clone, Debug)]
+pub enum SettingsEvent {
+    /// Der Speicher hat geschrieben: Dateien (für den Watcher) und Hinweise.
+    Changed {
+        written: Vec<(PathBuf, Vec<u8>)>,
+        notices: Vec<SettingsNotice>,
+    },
+    /// „Datei neu laden“.
+    Reload,
+    /// Reiter „Über“: die Lizenzen Dritter zeigen.
+    ShowLicenses,
+}
+
+impl EventEmitter<SettingsEvent> for SettingsView {}
+
+/// Läuft gerade eine Aufnahme eines Tastenkürzels.
+struct Recording {
+    key: &'static str,
+}
+
+/// Aufgenommene Tasten, die schon eine andere Aktion belegt.
+struct Swap {
+    key: &'static str,
+    keys: String,
+    other: &'static str,
+}
+
+/// Plan für „Einstellungen im Repo speichern“, bevor etwas geschrieben wird.
+struct PlanState {
+    plan: RepoSyncPlan,
+    error: Option<String>,
+}
+
+enum Confirm {
+    ResetAll,
+    ResetKeys,
+    DisableRepo,
+}
+
+/// Der Platz eines Kürzels (0 = erstes, 1 = zweites) nach dem Schlüssel.
+fn slot_of(key: &str) -> usize {
+    usize::from(key.starts_with("keymap2."))
+}
+
+/// Der Schlüssel des Kürzels `slot` der Aktion `action`.
+fn slot_key(action: &str, slot: usize) -> Option<&'static str> {
+    let ix = crate::action_table::ACTIONS
+        .iter()
+        .position(|a| a.id == action)?;
+    Some(if slot == 0 {
+        crate::action_table::KEYMAP_KEYS[ix]
+    } else {
+        crate::action_table::KEYMAP2_KEYS[ix]
+    })
+}
+
+struct FontList {
+    key: &'static str,
+    selected: usize,
+}
+
+pub struct SettingsView {
+    focus: FocusHandle,
+    search: Entity<TextField>,
+    category: &'static str,
+    categories: Vec<&'static str>,
+    query: String,
+    scroll: ScrollHandle,
+    row_focus: HashMap<&'static str, FocusHandle>,
+    cat_focus: Vec<FocusHandle>,
+    fields: HashMap<&'static str, Entity<TextField>>,
+    field_errors: HashMap<&'static str, String>,
+    highlight: Option<&'static str>,
+    /// Zeile, zu der noch zu scrollen ist, sobald die Liste einmal gesetzt wurde.
+    pending_scroll: Option<(&'static str, bool)>,
+    _highlight_task: Option<Task<()>>,
+    recording: Option<Recording>,
+    swap: Option<Swap>,
+    plan: Option<PlanState>,
+    confirm: Option<Confirm>,
+    font_list: Option<FontList>,
+    font_scroll: UniformListScrollHandle,
+    installed: Rc<Vec<SharedString>>,
+    note: Option<String>,
+    key_filter: Entity<TextField>,
+    key_query: String,
+    /// Geplanter Import, bis der Nutzer ihn bestätigt oder verwirft.
+    import: Option<ImportPlan>,
+    /// Zeilen der Kürzel-Tabelle im letzten Bild (für Sprünge und Fokus).
+    table_cache: Vec<&'static crate::action_table::ActionInfo>,
+    /// Spur und Ziehen der Schieberegler.
+    slider_bounds: HashMap<&'static str, Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>>,
+    slider_drag: Option<&'static str>,
+    overlay: WeakEntity<OverlayStack>,
+    _subs: Vec<Subscription>,
+}
+
+fn settings(cx: &App) -> &SettingsStore {
+    &cx.global::<AppSettings>().0
+}
+
+fn font_role(key: &str) -> Option<FontRole> {
+    match key {
+        "appearance.font_ui" => Some(FontRole::Ui),
+        "appearance.font_editor" => Some(FontRole::Editor),
+        "appearance.font_display" => Some(FontRole::Display),
+        "appearance.font_mono" => Some(FontRole::Mono),
+        _ => None,
+    }
+}
+
+/// Die Familie, die für `requested` tatsächlich gezeichnet wird, und ob die
+/// gewünschte fehlt.
+fn resolve_font(
+    role: FontRole,
+    requested: &str,
+    installed: &dyn Fn(&str) -> bool,
+) -> (SharedString, bool) {
+    let mut families = FontFamilies::default();
+    match role {
+        FontRole::Ui => families.ui = requested.to_string().into(),
+        FontRole::Editor => families.editor = requested.to_string().into(),
+        FontRole::Display => families.display = requested.to_string().into(),
+        FontRole::Mono => families.mono = requested.to_string().into(),
+    }
+    let (resolved, missing) = families.resolve(installed);
+    (resolved.get(role).clone(), !missing.is_empty())
+}
+
+/// Wert für Menschen: Auswahl mit Anzeigename, Schalter als An/Aus.
+fn display_value(def: &SettingDef, value: &Value) -> String {
+    match (def.kind, value) {
+        (Kind::Bool, Value::Boolean(b)) => if *b { "An" } else { "Aus" }.to_string(),
+        (Kind::Choice(options), Value::String(s)) => options
+            .iter()
+            .find(|(v, _)| v == s)
+            .map_or_else(|| s.clone(), |(_, l)| (*l).to_string()),
+        (Kind::Keybinding(_), Value::String(s)) if s.is_empty() => "Kein Kürzel".to_string(),
+        (Kind::Keybinding(_), Value::String(s)) => format_keys(s, cfg!(target_os = "macos")),
+        _ => browse::value_text(value),
+    }
+}
+
+impl SettingsView {
+    /// Öffnet den Dialog im Overlay-Stack, optional an der Zeile `key`.
+    pub fn open(
+        overlay: &Entity<OverlayStack>,
+        key: Option<&str>,
+        restore_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<SettingsView> {
+        let vp = window.viewport_size();
+        let width = px(DIALOG_W).min(vp.width - px(16.));
+        let height = (vp.height - px(96.)).max(px(240.));
+        let placement = Placement {
+            origin: point((vp.width - width) / 2., px(48.).min(vp.height / 8.)),
+            size: size(width, height),
+            flipped_x: false,
+            flipped_y: false,
+            scrolls: false,
+        };
+        let installed: Vec<SharedString> = cx
+            .text_system()
+            .all_font_names()
+            .into_iter()
+            .map(SharedString::from)
+            .collect();
+        let overlay_weak = overlay.downgrade();
+        let view = cx.new(|cx| {
+            let search =
+                cx.new(|cx| TextField::new("settings-search", "Einstellungen suchen …", cx));
+            let categories = browse::categories();
+            let key_filter =
+                cx.new(|cx| TextField::new("keys-filter", "Tastenkürzel filtern …", cx));
+            let mut subs = vec![
+                cx.subscribe(&search, |this: &mut Self, field, _: &TextFieldEvent, cx| {
+                    this.query = field.read(cx).text().to_string();
+                    cx.notify();
+                }),
+                cx.subscribe(
+                    &key_filter,
+                    |this: &mut Self, field, _: &TextFieldEvent, cx| {
+                        this.key_query = field.read(cx).text().to_string();
+                        cx.notify();
+                    },
+                ),
+            ];
+            subs.push(cx.observe_global::<AppSettings>(|_, cx| cx.notify()));
+            // Aufnahme eines Kürzels: vor allen Kürzeln und Aktionen.
+            let me = cx.weak_entity();
+            subs.push(cx.intercept_keystrokes(move |ev, _, cx| {
+                let Some(me) = me.upgrade() else { return };
+                let consumed = me.update(cx, |this, cx| this.intercept(&ev.keystroke, cx));
+                if consumed {
+                    cx.stop_propagation();
+                }
+            }));
+            let cat_focus = categories.iter().map(|_| cx.focus_handle()).collect();
+            SettingsView {
+                focus: cx.focus_handle(),
+                search,
+                category: categories[0],
+                categories,
+                query: String::new(),
+                scroll: ScrollHandle::new(),
+                row_focus: HashMap::new(),
+                cat_focus,
+                fields: HashMap::new(),
+                field_errors: HashMap::new(),
+                highlight: None,
+                pending_scroll: None,
+                _highlight_task: None,
+                recording: None,
+                swap: None,
+                plan: None,
+                confirm: None,
+                font_list: None,
+                font_scroll: UniformListScrollHandle::new(),
+                installed: Rc::new(installed),
+                note: None,
+                key_filter,
+                key_query: String::new(),
+                import: None,
+                table_cache: Vec::new(),
+                slider_bounds: HashMap::new(),
+                slider_drag: None,
+                overlay: overlay_weak,
+                _subs: subs,
+            }
+        });
+        overlay.update(cx, |stack, cx| {
+            stack.push_placed(view.clone(), placement, restore_focus, window, cx)
+        });
+        view.update(cx, |this, cx| match key {
+            Some(key) => this.go_to(key, window, cx),
+            None => {
+                let focus = this.search.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+        });
+        view
+    }
+
+    // ------------------------------------------------------------- Zustand
+
+    /// Fokusziel des Suchfeldes.
+    pub fn search_focus(&self, cx: &App) -> FocusHandle {
+        self.search.read(cx).focus_handle(cx)
+    }
+
+    #[cfg(test)]
+    pub fn category(&self) -> &'static str {
+        self.category
+    }
+
+    #[cfg(test)]
+    fn scroll_to_bottom(&self) {
+        self.scroll.scroll_to_bottom();
+    }
+
+    #[cfg(test)]
+    pub fn highlighted(&self) -> Option<&'static str> {
+        self.highlight
+    }
+
+    /// Die Zeilen, die gerade zu sehen sind: Treffer der Suche über alle
+    /// Kategorien, sonst die der gewählten Kategorie.
+    pub fn visible(&self) -> Vec<&'static SettingDef> {
+        if self.query.trim().is_empty() {
+            browse::defs_in(self.category)
+        } else {
+            browse::search(&self.query)
+        }
+    }
+
+    fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    /// Die Aktionen der Kürzel-Tabelle, die der Filter durchlässt.
+    fn table_actions(&self, cx: &App) -> Vec<&'static crate::action_table::ActionInfo> {
+        let overrides = self.keymap_lookup(cx);
+        let lookup = |id: &str| overrides.get(id).cloned();
+        browse::keymap_rows(&self.key_query, &|a| {
+            [0, 1]
+                .iter()
+                .filter_map(|slot| effective_keys_at(&lookup, a.id, *slot))
+                .map(|k| format_keys(&k, cfg!(target_os = "macos")))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+    }
+
+    /// Index der Zeile unter den Kindern der Liste (die Kopfzeile zählt mit).
+    fn child_index(&self, key: &str) -> Option<usize> {
+        let header = usize::from(!self.searching());
+        if key.starts_with("keymap") && !self.searching() {
+            // Kopfzeile, Einstellungen des Reiters, Spaltenkopf, Tabelle.
+            let id = key.split_once('.').map(|(_, id)| id)?;
+            let before = header + browse::defs_in(self.category).len() + 1;
+            return self
+                .table_cache
+                .iter()
+                .position(|a| a.id == id)
+                .map(|ix| ix + before);
+        }
+        self.visible()
+            .iter()
+            .position(|d| d.key == key)
+            .map(|ix| ix + header)
+    }
+
+    /// Springt zur Zeile `key`, hebt sie kurz hervor und fokussiert sie.
+    pub fn go_to(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(def) = find(key) else {
+            return;
+        };
+        self.category = def.category;
+        self.query.clear();
+        self.search.update(cx, |f, cx| f.set_text("", cx));
+        if key.starts_with("keymap") {
+            self.key_query.clear();
+            self.key_filter.update(cx, |f, cx| f.set_text("", cx));
+        }
+        self.refresh_table(cx);
+        self.highlight = Some(def.key);
+        self.font_list = None;
+        let handle = self.focus_of(def.key, cx);
+        window.focus(&handle, cx);
+        self.pending_scroll = Some((def.key, true));
+        self._highlight_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HIGHLIGHT_FOR).await;
+            this.update(cx, |this, cx| {
+                this.highlight = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn refresh_table(&mut self, cx: &App) {
+        self.table_cache = self.table_actions(cx);
+    }
+
+    fn focus_of(&mut self, key: &'static str, cx: &mut Context<Self>) -> FocusHandle {
+        self.row_focus
+            .entry(key)
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
+    fn select_category(&mut self, category: &'static str, cx: &mut Context<Self>) {
+        self.category = category;
+        self.query.clear();
+        self.search.update(cx, |f, cx| f.set_text("", cx));
+        self.font_list = None;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay
+            .update(cx, |stack, cx| stack.pop(window, cx))
+            .ok();
+    }
+
+    // ------------------------------------------------------------ Schreiben
+
+    /// Führt `f` auf dem Speicher aus und meldet danach, was geschrieben wurde.
+    fn with_store<R>(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut SettingsStore) -> R,
+    ) -> Option<R> {
+        cx.try_global::<AppSettings>()?;
+        let (result, written, notices) = cx.update_global::<AppSettings, _>(|s, _| {
+            let result = f(&mut s.0);
+            (result, s.0.take_written(), s.0.take_notices())
+        });
+        cx.emit(SettingsEvent::Changed { written, notices });
+        cx.notify();
+        Some(result)
+    }
+
+    pub(crate) fn set_value(&mut self, key: &'static str, value: Value, cx: &mut Context<Self>) {
+        let result = self.with_store(cx, |s| s.set(key, value));
+        match result {
+            Some(Err(e)) => {
+                self.field_errors.insert(key, e.to_string());
+            }
+            _ => {
+                self.field_errors.remove(key);
+            }
+        }
+        self.sync_field(key, cx);
+    }
+
+    fn reset_key(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        self.field_errors.remove(key);
+        self.swap = self.swap.take().filter(|s| s.key != key);
+        if key == "git.settings_in_repo" {
+            self.plan = None;
+        }
+        self.with_store(cx, |s| s.reset(key));
+        self.sync_field(key, cx);
+    }
+
+    /// Setzt alle Einstellungen einer Kategorie auf den Standard.
+    fn reset_category(&mut self, category: &'static str, cx: &mut Context<Self>) {
+        let keys: Vec<&'static str> = browse::defs_in(category)
+            .iter()
+            .map(|d| d.key)
+            .filter(|k| settings(cx).source(k) != Source::Default)
+            .collect();
+        for key in keys {
+            self.reset_key(key, cx);
+        }
+    }
+
+    fn reset_everything(&mut self, cx: &mut Context<Self>) {
+        self.confirm = None;
+        self.with_store(cx, |s| {
+            for def in REGISTRY.iter() {
+                if def.key != "git.settings_in_repo" {
+                    s.reset(def.key);
+                }
+            }
+            s.reset("git.settings_in_repo");
+            s.reload();
+        });
+        let keys: Vec<&'static str> = self.fields.keys().copied().collect();
+        for key in keys {
+            self.sync_field(key, cx);
+        }
+        self.field_errors.clear();
+        self.note = Some("Alle Einstellungen stehen wieder auf Standard.".to_string());
+    }
+
+    /// Setzt alle Tastenkürzel (beide Plätze) auf den Standard.
+    fn reset_all_keys(&mut self, cx: &mut Context<Self>) {
+        self.confirm = None;
+        self.swap = None;
+        self.recording = None;
+        self.with_store(cx, |s| {
+            for key in crate::action_table::KEYMAP_KEYS
+                .iter()
+                .chain(crate::action_table::KEYMAP2_KEYS)
+            {
+                s.reset(key);
+            }
+        });
+        self.note = Some("Alle Tastenkürzel stehen wieder auf Standard.".to_string());
+        cx.notify();
+    }
+
+    /// Setzt beide Kürzel einer Aktion zurück.
+    fn reset_action_keys(&mut self, action: &'static str, cx: &mut Context<Self>) {
+        for slot in 0..2 {
+            if let Some(key) = slot_key(action, slot) {
+                self.reset_key(key, cx);
+            }
+        }
+    }
+
+    // ------------------------------------------------------ Export und Import
+
+    /// Schreibt die eigenen Einstellungen als TOML nach `path`.
+    pub(crate) fn export_to(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let text = transfer::export_toml(settings(cx));
+        self.note = Some(match std::fs::write(path, text) {
+            Ok(()) => format!("Einstellungen exportiert nach {}.", path.display()),
+            Err(e) => format!("Der Export ist fehlgeschlagen ({e})."),
+        });
+        cx.notify();
+    }
+
+    fn pick_export(&mut self, cx: &mut Context<Self>) {
+        let dir = settings(cx)
+            .user_path()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default();
+        let rx = cx.prompt_for_new_path(&dir, Some("staged-einstellungen.toml"));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                this.update(cx, |this, cx| this.export_to(&path, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn pick_import(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.first() {
+                    let path = path.clone();
+                    this.update(cx, |this, cx| this.begin_import(&path, cx))
+                        .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Liest die Datei und zeigt, was sich änderte, bevor etwas geschrieben wird.
+    pub(crate) fn begin_import(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let result = std::fs::read_to_string(path)
+            .map_err(|e| format!("Die Datei ließ sich nicht lesen ({e})."))
+            .and_then(|text| transfer::plan_import(settings(cx), &text));
+        match result {
+            Ok(plan) => {
+                self.import = Some(plan);
+                self.note = None;
+            }
+            Err(message) => {
+                self.import = None;
+                self.note = Some(message);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Übernimmt den geplanten Import.
+    pub(crate) fn apply_import(&mut self, cx: &mut Context<Self>) {
+        let Some(plan) = self.import.take() else {
+            return;
+        };
+        let failed = self
+            .with_store(cx, |s| transfer::apply_import(s, &plan))
+            .unwrap_or_default();
+        self.note = Some(if failed.is_empty() {
+            format!("{} Einstellungen importiert.", plan.changes.len())
+        } else {
+            format!(
+                "{} importiert, {} nicht übernommen.",
+                plan.changes.len() - failed.len(),
+                failed.len()
+            )
+        });
+        let keys: Vec<&'static str> = self.fields.keys().copied().collect();
+        for key in keys {
+            self.sync_field(key, cx);
+        }
+        cx.notify();
+    }
+
+    // ----------------------------------------------------------------- Felder
+
+    fn ensure_field(
+        &mut self,
+        def: &'static SettingDef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextField> {
+        if let Some(f) = self.fields.get(def.key) {
+            return f.clone();
+        }
+        let key = def.key;
+        let text = browse::value_text(settings(cx).get(key));
+        let field = cx.new(|cx| {
+            let mut f = TextField::new(format!("field-{key}"), "", cx);
+            f.set_text(&text, cx);
+            f
+        });
+        let handle = field.read(cx).focus_handle(cx);
+        // Verlässt der Fokus das Feld, gilt die Eingabe.
+        self._subs
+            .push(cx.on_focus_out(&handle, window, move |this, _, _, cx| {
+                this.commit_field(key, cx)
+            }));
+        self._subs.push(
+            cx.subscribe(&field, move |this: &mut Self, _, _: &TextFieldEvent, cx| {
+                this.field_errors.remove(key);
+                cx.notify();
+            }),
+        );
+        self.fields.insert(key, field.clone());
+        field
+    }
+
+    /// Zeigt den gespeicherten Wert im Feld, wenn es nicht gerade bearbeitet wird.
+    fn sync_field(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        let Some(field) = self.fields.get(key).cloned() else {
+            return;
+        };
+        let text = browse::value_text(settings(cx).get(key));
+        if field.read(cx).text() != text {
+            field.update(cx, |f, cx| f.set_text(&text, cx));
+        }
+    }
+
+    fn commit_field(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        let (Some(def), Some(field)) = (find(key), self.fields.get(key).cloned()) else {
+            return;
+        };
+        let text = field.read(cx).text().to_string();
+        if text == browse::value_text(settings(cx).get(key)) {
+            self.field_errors.remove(key);
+            return;
+        }
+        match browse::parse_input(def, &text) {
+            Ok(value) => self.set_value(key, value, cx),
+            Err(message) => {
+                self.field_errors.insert(key, message);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Das Feld, das gerade den Fokus hat.
+    fn focused_field(&self, window: &Window, cx: &App) -> Option<&'static str> {
+        self.fields
+            .iter()
+            .find(|(_, f)| f.read(cx).focus_handle(cx).is_focused(window))
+            .map(|(k, _)| *k)
+    }
+
+    // ------------------------------------------------------------- Bedienung
+
+    /// Ein Schritt weiter oder zurück (Pfeile links und rechts auf der Zeile).
+    fn step(&mut self, key: &'static str, dir: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(def) = find(key) else { return };
+        if key == "git.settings_in_repo" {
+            self.toggle_repo(window, cx);
+            return;
+        }
+        if let Some(next) = browse::step_value(def, settings(cx).get(key), dir) {
+            self.set_value(key, next, cx);
+        }
+    }
+
+    /// Eingabe oder Leertaste auf der Zeile: je nach Art schalten, wählen,
+    /// aufnehmen oder ins Feld springen.
+    fn activate(&mut self, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(def) = find(key) else { return };
+        match def.kind {
+            Kind::Bool | Kind::Choice(_) => self.step(key, 1, window, cx),
+            Kind::Keybinding(_) => self.start_recording(key, cx),
+            Kind::Int { .. }
+            | Kind::Float { .. }
+            | Kind::Text
+            | Kind::Path
+            | Kind::Color
+            | Kind::Font => {
+                let field = self.ensure_field(def, window, cx);
+                let handle = field.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            }
+        }
+    }
+
+    /// Alle Fokusziele in Lesereihenfolge: Suche, dann die sichtbaren Zeilen.
+    fn nav_order(&mut self, cx: &mut Context<Self>) -> Vec<(Option<&'static str>, FocusHandle)> {
+        let mut out = vec![(None, self.search.read(cx).focus_handle(cx))];
+        for def in self.visible() {
+            out.push((Some(def.key), self.focus_of(def.key, cx)));
+        }
+        if self.category == KEYS_TAB && !self.searching() {
+            self.refresh_table(cx);
+            for action in self.table_cache.clone() {
+                for slot in 0..2 {
+                    if let Some(key) = slot_key(action.id, slot) {
+                        out.push((Some(key), self.focus_of(key, cx)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn move_focus(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        // In der Kategorienliste wechseln die Pfeile die Kategorie.
+        if let Some(ix) = self
+            .cat_focus
+            .iter()
+            .position(|h| h.contains_focused(window, cx))
+        {
+            let n = self.categories.len() as isize;
+            let next = (ix as isize + delta).clamp(0, n - 1) as usize;
+            if next != ix {
+                self.select_category(self.categories[next], cx);
+                window.focus(&self.cat_focus[next], cx);
+            }
+            return;
+        }
+        let order = self.nav_order(cx);
+        let at = order
+            .iter()
+            .position(|(_, h)| h.contains_focused(window, cx))
+            .unwrap_or(0);
+        let next = (at as isize + delta).clamp(0, order.len() as isize - 1) as usize;
+        let (key, handle) = &order[next];
+        window.focus(handle, cx);
+        if let Some(ix) = key.and_then(|k| self.child_index(k)) {
+            self.scroll.scroll_to_item(ix);
+        }
+    }
+
+    fn row_with_focus(&self, window: &Window, cx: &App) -> Option<&'static str> {
+        self.row_focus
+            .iter()
+            .find(|(_, h)| h.contains_focused(window, cx))
+            .map(|(k, _)| *k)
+    }
+
+    /// `Eingabe`: im Feld übernehmen, in der Schriftliste wählen, sonst die
+    /// Zeile auslösen. `false`, wenn sie nichts zu tun hat.
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(list) = &self.font_list {
+            let (key, ix) = (list.key, list.selected);
+            if self.row_with_focus(window, cx) == Some(key) {
+                self.pick_font(key, ix, window, cx);
+                return true;
+            }
+        }
+        if let Some(key) = self.focused_field(window, cx) {
+            self.commit_field(key, cx);
+            if let Some(row) = self.row_focus.get(key).cloned() {
+                window.focus(&row, cx);
+            }
+            return true;
+        }
+        if let Some(cat) = self
+            .cat_focus
+            .iter()
+            .position(|h| h.contains_focused(window, cx))
+        {
+            let _ = cat;
+            if let Some(first) = self.visible().first().map(|d| d.key) {
+                let h = self.focus_of(first, cx);
+                window.focus(&h, cx);
+            }
+            return true;
+        }
+        if let Some(key) = self.row_with_focus(window, cx) {
+            // Auf einer Schaltfläche in der Zeile löst `Eingabe` diese aus.
+            let on_row = self
+                .row_focus
+                .get(key)
+                .is_some_and(|h| h.is_focused(window));
+            if on_row {
+                self.activate(key, window, cx);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `Esc`: erst Aufnahme, Plan, Rückfrage, Schriftliste oder Feld
+    /// abbrechen, danach schließt der Dialog.
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.recording.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if self.swap.take().is_some()
+            || self.plan.take().is_some()
+            || self.confirm.take().is_some()
+            || self.import.take().is_some()
+        {
+            cx.notify();
+            return true;
+        }
+        if self.font_list.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if let Some(key) = self.focused_field(window, cx) {
+            self.field_errors.remove(key);
+            self.sync_field(key, cx);
+            if let Some(row) = self.row_focus.get(key).cloned() {
+                window.focus(&row, cx);
+            }
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    // ------------------------------------------------------------ Kürzel
+
+    fn start_recording(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        self.swap = None;
+        self.field_errors.remove(key);
+        self.recording = Some(Recording { key });
+        cx.notify();
+    }
+
+    /// Vor allen Kürzeln: während der Aufnahme gehört jeder Tastendruck hierher.
+    fn intercept(&mut self, ev: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
+        let Some(rec) = &self.recording else {
+            return false;
+        };
+        let key = rec.key;
+        let m = ev.modifiers;
+        if ev.is_modifier_key() {
+            return false;
+        }
+        if ev.key == "escape" && !m.control && !m.alt && !m.shift && !m.platform {
+            self.recording = None;
+            cx.notify();
+            return true;
+        }
+        let Some(keys) =
+            keys_from_press((m.control, m.alt, m.shift, m.platform, m.function), &ev.key)
+        else {
+            return true;
+        };
+        self.recording = None;
+        self.apply_recorded(key, keys, cx);
+        true
+    }
+
+    fn keymap_lookup(&self, cx: &App) -> HashMap<String, String> {
+        keymap_overrides(settings(cx))
+    }
+
+    fn apply_recorded(&mut self, key: &'static str, keys: String, cx: &mut Context<Self>) {
+        let Some(Kind::Keybinding(action)) = find(key).map(|d| d.kind) else {
+            return;
+        };
+        let overrides = self.keymap_lookup(cx);
+        let lookup = |id: &str| overrides.get(id).cloned();
+        match conflict_with_slot(&lookup, action, slot_of(key), &keys) {
+            Some(other) => {
+                self.swap = Some(Swap {
+                    key,
+                    keys,
+                    other: other.id,
+                });
+            }
+            None => self.store_keys(key, action, &keys, cx),
+        }
+        // Die Zeile wächst um die Rückfrage; sie soll ganz zu sehen sein.
+        self.pending_scroll = Some((key, false));
+        cx.notify();
+    }
+
+    /// Schreibt das Kürzel; entspricht es dem Standard, wird der Eintrag entfernt.
+    fn store_keys(&mut self, key: &'static str, action: &str, keys: &str, cx: &mut Context<Self>) {
+        let default = crate::action_table::find(action)
+            .and_then(|a| a.default_keys.get(slot_of(key)).copied())
+            .unwrap_or("");
+        if keys == default {
+            self.reset_key(key, cx);
+        } else {
+            self.set_value(key, Value::String(keys.to_string()), cx);
+        }
+    }
+
+    /// „Tauschen“: die aufgenommenen Tasten gehören der gewählten Aktion, die
+    /// andere bekommt deren bisherige.
+    fn do_swap(&mut self, cx: &mut Context<Self>) {
+        let Some(swap) = self.swap.take() else { return };
+        let Some(Kind::Keybinding(action)) = find(swap.key).map(|d| d.kind) else {
+            return;
+        };
+        let overrides = self.keymap_lookup(cx);
+        let lookup = |id: &str| overrides.get(id).cloned();
+        let old = effective_keys_at(&lookup, action, slot_of(swap.key)).unwrap_or_default();
+        // Der Platz der anderen Aktion, auf dem die Tasten lagen.
+        let taken = crate::keyspec::parse_keys(&swap.keys)
+            .map(|k| crate::keyspec::canonical_keys(&k))
+            .unwrap_or_else(|| swap.keys.clone());
+        let other_slot = (0..2)
+            .find(|slot| effective_keys_at(&lookup, swap.other, *slot).as_deref() == Some(&taken))
+            .unwrap_or(0);
+        self.store_keys(swap.key, action, &swap.keys, cx);
+        if let Some(other_key) = slot_key(swap.other, other_slot) {
+            self.store_keys(other_key, swap.other, &old, cx);
+        }
+        cx.notify();
+    }
+
+    /// Entfernt das Kürzel der Aktion, sie bleibt ohne Tasten auf diesem Platz.
+    fn clear_keys(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        self.swap = None;
+        match find(key).map(|d| d.kind) {
+            Some(Kind::Keybinding(action)) => self.store_keys(key, action, "", cx),
+            _ => self.set_value(key, Value::String(String::new()), cx),
+        }
+    }
+
+    // ------------------------------------------------------- Repo speichern
+
+    /// Schalter „Einstellungen im Repo speichern“: einschalten zeigt zuerst
+    /// den Plan, ausschalten fragt, ob die Werte als Kopie bleiben.
+    fn toggle_repo(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let on = settings(cx).get_bool("git.settings_in_repo");
+        if on {
+            self.plan = None;
+            self.confirm = Some(Confirm::DisableRepo);
+        } else {
+            self.confirm = None;
+            let plan = repo_sync::plan_enable(settings(cx));
+            let error = settings(cx)
+                .repo_path()
+                .is_none()
+                .then(|| "Es ist kein Notizordner geöffnet.".to_string());
+            self.plan = Some(PlanState { plan, error });
+        }
+        cx.notify();
+    }
+
+    fn enable_repo(&mut self, choice: EnableChoice, cx: &mut Context<Self>) {
+        let result = self.with_store(cx, |s| repo_sync::enable(s, choice));
+        match result {
+            Some(Err(e)) => {
+                if let Some(p) = &mut self.plan {
+                    p.error = Some(e.to_string());
+                }
+            }
+            _ => self.plan = None,
+        }
+        cx.notify();
+    }
+
+    fn disable_repo(&mut self, keep_copy: bool, cx: &mut Context<Self>) {
+        self.confirm = None;
+        self.with_store(cx, |s| repo_sync::disable(s, keep_copy));
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------- Schriften
+
+    fn toggle_font_list(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        if self.font_list.as_ref().is_some_and(|l| l.key == key) {
+            self.font_list = None;
+        } else {
+            let names = self.font_names(key, cx);
+            let current = settings(cx).get_str(key).to_string();
+            let selected = names.iter().position(|n| *n == current).unwrap_or(0);
+            self.font_list = Some(FontList { key, selected });
+            self.font_scroll
+                .scroll_to_item(selected, ScrollStrategy::Center);
+        }
+        cx.notify();
+    }
+
+    /// Einträge der Schriftliste: „Standard“ zuerst, dann jede installierte
+    /// Familie; ein geändertes Feld filtert sie.
+    fn font_names(&self, key: &'static str, cx: &App) -> Vec<String> {
+        let default = find(key)
+            .map(|d| browse::value_text(&d.default))
+            .unwrap_or_default();
+        let filter = self
+            .fields
+            .get(key)
+            .map(|f| f.read(cx).text().trim().to_lowercase())
+            .filter(|t| !t.is_empty() && *t != settings(cx).get_str(key).to_lowercase())
+            .unwrap_or_default();
+        let mut out = vec![default];
+        out.extend(
+            self.installed
+                .iter()
+                .filter(|n| filter.is_empty() || n.to_lowercase().contains(&filter))
+                .map(|n| n.to_string()),
+        );
+        out
+    }
+
+    fn pick_font(
+        &mut self,
+        key: &'static str,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let names = self.font_names(key, cx);
+        self.font_list = None;
+        if ix == 0 {
+            self.reset_key(key, cx);
+        } else if let Some(name) = names.get(ix) {
+            self.set_value(key, Value::String(name.clone()), cx);
+        }
+        if let Some(row) = self.row_focus.get(key).cloned() {
+            window.focus(&row, cx);
+        }
+        cx.notify();
+    }
+
+    fn step_font_list(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(list) = &self.font_list else {
+            return false;
+        };
+        let key = list.key;
+        if self.row_with_focus(window, cx) != Some(key) {
+            return false;
+        }
+        let n = self.font_names(key, cx).len() as isize;
+        if let Some(list) = &mut self.font_list {
+            list.selected = (list.selected as isize + delta).clamp(0, n - 1) as usize;
+            self.font_scroll
+                .scroll_to_item(list.selected, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+        true
+    }
+
+    // ---------------------------------------------------------------- Datei
+
+    fn reveal_settings_file(&mut self, cx: &mut Context<Self>) {
+        let path = settings(cx).user_path().to_path_buf();
+        self.note = Some(match crate::reveal::reveal(&path) {
+            Ok(()) => "Der Dateimanager zeigt die Einstellungsdatei.".to_string(),
+            Err(e) => format!("Der Dateimanager ließ sich nicht öffnen ({e})."),
+        });
+        cx.notify();
+    }
+
+    fn pick_folder(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.first() {
+                    let text = path.display().to_string();
+                    this.update(cx, |this, cx| this.set_value(key, Value::String(text), cx))
+                        .ok();
+                }
+            }
+        })
+        .detach();
+    }
+}
+
+impl Focusable for SettingsView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+// ------------------------------------------------------------------ Zeichnen
+
+/// Zeilenhöhe der Schriftliste in Pixeln.
+fn font_list_height() -> f32 {
+    FONT_ROW_H * FONT_LIST_ROWS
+}
+
+impl SettingsView {
+    fn banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let problems = settings(cx).invalid_files();
+        if problems.is_empty() {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let rows: Vec<AnyElement> = problems
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (path, line, message))| {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let at = line.map(|l| format!(" (Zeile {l})")).unwrap_or_default();
+                let target = path.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div().flex_1().min_w_0().child(format!(
+                            "Die Datei {name} ist fehlerhaft{at}: {message}. Die letzten gültigen Werte bleiben."
+                        )),
+                    )
+                    .child(
+                        button(
+                            SharedString::from(format!("banner-open-{ix}")),
+                            "Datei öffnen",
+                            ButtonKind::Secondary,
+                            cx,
+                        )
+                        .debug_selector(move || format!("banner-open-{ix}"))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if let Err(e) = crate::reveal::open(&target) {
+                                this.note = Some(format!("Die Datei ließ sich nicht öffnen ({e})."));
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .id("settings-banner")
+                .debug_selector(|| "settings-banner".into())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(theme.danger)
+                .text_color(theme.danger)
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    fn nav(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let selected = self.category;
+        let searching = self.searching();
+        let items: Vec<AnyElement> = self
+            .categories
+            .clone()
+            .into_iter()
+            .enumerate()
+            .map(|(ix, name)| {
+                let active = name == selected && !searching;
+                let accent = theme.accent;
+                div()
+                    .id(SharedString::from(format!("cat-{ix}")))
+                    .debug_selector(move || format!("cat-{ix}"))
+                    .track_focus(&self.cat_focus[ix])
+                    .tab_stop(true)
+                    .flex()
+                    .items_center()
+                    .h(px(CONTROL_H))
+                    .px_3()
+                    .border_2()
+                    .border_color(gpui::transparent_black())
+                    .focus_visible(move |s| s.border_color(accent))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(theme.accent_subtle).text_color(theme.accent)
+                    })
+                    .when(!active, |d| d.hover(|s| s.bg(theme.bg_hover)))
+                    .child(name)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.select_category(name, cx)
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .w(px(NAV_W))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .py_2()
+            .bg(theme.bg_sidebar)
+            .border_r_1()
+            .border_color(theme.border_default)
+            .children(items)
+            .into_any_element()
+    }
+
+    fn category_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let category = self.category;
+        let changed = browse::defs_in(category)
+            .iter()
+            .filter(|d| settings(cx).source(d.key) != Source::Default)
+            .count();
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .h(px(44.))
+            .px_3()
+            .child(
+                div()
+                    .flex_1()
+                    .text_color(theme.fg_muted)
+                    .child(format!("{category} · {changed} geändert")),
+            )
+            .when(changed > 0, |d| {
+                d.child(
+                    button(
+                        SharedString::from("reset-category"),
+                        "Alle zurücksetzen",
+                        ButtonKind::Ghost,
+                        cx,
+                    )
+                    .debug_selector(|| "reset-category".into())
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| this.reset_category(category, cx),
+                    )),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_row(
+        &mut self,
+        def: &'static SettingDef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let key = def.key;
+        let (value, source, repo_on) = {
+            let s = settings(cx);
+            (
+                s.get(key).clone(),
+                s.source(key),
+                s.get_bool("git.settings_in_repo") && s.repo_path().is_some(),
+            )
+        };
+        let handle = self.focus_of(key, cx);
+        let highlighted = self.highlight == Some(key);
+        let accent = theme.accent;
+        let mut tags = div().flex().items_center().gap_2().flex_none();
+        tags = tags.child(
+            tag(browse::origin_label(source), cx).debug_selector(move || format!("origin-{key}")),
+        );
+        if repo_on && def.scope == Scope::Syncable {
+            tags = tags.child(tag("Im Repo", cx).debug_selector(move || format!("in-repo-{key}")));
+        }
+        let deferred = browse::deferred(key);
+        if deferred.is_some() {
+            tags = tags.child(
+                tag("Noch ohne Wirkung", cx).debug_selector(move || format!("deferred-{key}")),
+            );
+        }
+        let control = self.control(def, &value, window, cx);
+        let reset = (source != Source::Default).then(|| {
+            button(
+                SharedString::from(format!("reset-{key}")),
+                "Zurücksetzen",
+                ButtonKind::Ghost,
+                cx,
+            )
+            .debug_selector(move || format!("reset-{key}"))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reset_key(key, cx)))
+        });
+        let error = self.field_errors.get(key).cloned();
+        let small = cx
+            .try_global::<crate::theme::Fonts>()
+            .map_or(px(12.), |f| f.scale.ui_small);
+        let row = div()
+            .id(SharedString::from(format!("setting-{key}")))
+            .debug_selector(move || format!("row-{key}"))
+            .track_focus(&handle)
+            .tab_stop(true)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .focus_visible(move |s| s.border_color(accent))
+            .when(highlighted, |d| d.bg(theme.accent_subtle))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                let m = ev.keystroke.modifiers;
+                // AltGr (Strg+Alt) und Befehle gehören nie dem Dialog.
+                if m.control || m.alt || m.platform || m.function {
+                    return;
+                }
+                if !this
+                    .row_focus
+                    .get(key)
+                    .is_some_and(|h| h.is_focused(window))
+                {
+                    return;
+                }
+                match ev.keystroke.key.as_str() {
+                    "left" => this.step(key, -1, window, cx),
+                    "right" => this.step(key, 1, window, cx),
+                    "space" => this.activate(key, window, cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(def.label))
+                    .child(tags)
+                    .children(reset),
+            )
+            .child(
+                div()
+                    .text_size(small)
+                    .text_color(theme.fg_muted)
+                    .child(def.help),
+            )
+            .children(deferred.map(|reason| {
+                div()
+                    .text_size(small)
+                    .text_color(theme.git_modified)
+                    .child(reason)
+            }))
+            .child(control)
+            .children(error.map(|e| {
+                div()
+                    .text_size(small)
+                    .text_color(theme.danger)
+                    .debug_selector(move || format!("error-{key}"))
+                    .child(e)
+            }));
+        div()
+            .border_b_1()
+            .border_color(theme.border_default)
+            .child(row)
+            .into_any_element()
+    }
+
+    fn control(
+        &mut self,
+        def: &'static SettingDef,
+        value: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = def.key;
+        match def.kind {
+            Kind::Bool => {
+                let on = matches!(value, Value::Boolean(true));
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        switch(SharedString::from(format!("switch-{key}")), on, cx)
+                            .tab_stop(false)
+                            .debug_selector(move || format!("switch-{key}"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.step(key, 1, window, cx)
+                            })),
+                    )
+                    .child(if on { "An" } else { "Aus" })
+                    .into_any_element()
+            }
+            Kind::Choice(options) => {
+                let current = value.as_str().unwrap_or_default();
+                let selected = options.iter().position(|(v, _)| *v == current).unwrap_or(0);
+                let labels: Vec<&str> = options.iter().map(|(_, l)| *l).collect();
+                let me = cx.weak_entity();
+                let on_select: OnSelect = Rc::new(move |ix, _, cx| {
+                    let value = Value::String(options[ix].0.to_string());
+                    me.update(cx, |this, cx| this.set_value(key, value, cx))
+                        .ok();
+                });
+                segmented(
+                    SharedString::from(format!("seg-{key}")),
+                    &labels,
+                    selected,
+                    Some(on_select),
+                    cx,
+                )
+                .into_any_element()
+            }
+            Kind::Color => self.color_control(def, value, window, cx),
+            Kind::Path if key == "background.image" => self.image_control(def, value, cx),
+            Kind::Int { .. } | Kind::Float { .. } => {
+                let theme = cx.theme().clone();
+                let field_entity = self.ensure_field(def, window, cx);
+                let focus = field_entity.read(cx).focus_handle(cx);
+                let hint = browse::range_hint(def)
+                    .map(|h| match browse::unit_label(key) {
+                        Some(unit) => format!("{unit}, {h}"),
+                        None => h,
+                    })
+                    .unwrap_or_default();
+                let stepper = |id: &str, label: &'static str, dir: i32, cx: &mut Context<Self>| {
+                    button(
+                        SharedString::from(format!("{id}-{key}")),
+                        label,
+                        ButtonKind::Secondary,
+                        cx,
+                    )
+                    .debug_selector({
+                        let id = format!("{id}-{key}");
+                        move || id.clone()
+                    })
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| this.step(key, dir, window, cx),
+                    ))
+                };
+                let _ = focus;
+                let slider = browse::is_slider(key)
+                    .then(|| self.slider(def, value, cx))
+                    .flatten();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(slider)
+                    .child(stepper("minus", "−", -1, cx))
+                    .child(div().w(px(120.)).flex().child(field_entity))
+                    .child(stepper("plus", "+", 1, cx))
+                    .child(div().text_color(theme.fg_muted).child(hint))
+                    .into_any_element()
+            }
+            Kind::Text | Kind::Path => {
+                let field_entity = self.ensure_field(def, window, cx);
+                let pick = matches!(def.kind, Kind::Path).then(|| {
+                    button(
+                        SharedString::from(format!("pick-{key}")),
+                        "Ordner wählen …",
+                        ButtonKind::Secondary,
+                        cx,
+                    )
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_folder(key, cx)),
+                    )
+                });
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().flex().child(field_entity))
+                    .children(pick)
+                    .into_any_element()
+            }
+            Kind::Font => self.font_control(def, value, window, cx),
+            Kind::Keybinding(action) => self.key_control(def, action, value, cx),
+        }
+    }
+
+    /// Schieberegler für ganze Zahlen: ein Klick oder Ziehen setzt den Wert.
+    fn slider(
+        &mut self,
+        def: &'static SettingDef,
+        value: &Value,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let Kind::Int { min, max } = def.kind else {
+            return None;
+        };
+        let key = def.key;
+        let theme = cx.theme().clone();
+        let bounds = self.slider_bounds.entry(key).or_default().clone();
+        let current = value.as_integer().unwrap_or(min).clamp(min, max);
+        let share = (current - min) as f32 / (max - min).max(1) as f32;
+        let set = {
+            let bounds = bounds.clone();
+            move |this: &mut Self, x: gpui::Pixels, cx: &mut Context<Self>| {
+                let b = bounds.get();
+                let v = browse::slider_value(
+                    f32::from(x),
+                    f32::from(b.origin.x),
+                    f32::from(b.size.width),
+                    min,
+                    max,
+                );
+                if find(key).is_some() {
+                    this.set_value(key, Value::Integer(v), cx);
+                }
+            }
+        };
+        let set_move = set.clone();
+        Some(
+            div()
+                .id(SharedString::from(format!("slider-{key}")))
+                .debug_selector(move || format!("slider-{key}"))
+                .relative()
+                .w(px(200.))
+                .h(px(CONTROL_H))
+                .flex_none()
+                .border_1()
+                .border_color(theme.border_strong)
+                .bg(theme.bg_overlay)
+                .cursor_pointer()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .bottom_0()
+                        .w(gpui::relative(share))
+                        .bg(theme.accent_subtle),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(gpui::relative(share))
+                        .w(px(2.))
+                        .bg(theme.accent),
+                )
+                .child(
+                    canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                        .absolute()
+                        .size_full(),
+                )
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        this.slider_drag = Some(key);
+                        set(this, ev.position.x, cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
+                    if this.slider_drag == Some(key) && ev.dragging() {
+                        set_move(this, ev.position.x, cx);
+                    }
+                }))
+                .on_mouse_up(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.slider_drag = None),
+                )
+                .on_mouse_up_out(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.slider_drag = None),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Die Farbe, die gerade wirkt: die eigene oder die des Farbschemas.
+    fn effective_color(&self, key: &str, value: &Value, cx: &App) -> gpui::Hsla {
+        let own = value
+            .as_str()
+            .and_then(crate::appearance::parse_color)
+            .map(crate::theme::hsla_of);
+        own.unwrap_or_else(|| match crate::appearance::color_token(key) {
+            Some(t) => cx.theme().color_of(t.name).unwrap_or(cx.theme().fg_default),
+            None => cx.theme().fg_muted,
+        })
+    }
+
+    /// Farbfeld: Farbfläche, Hex-Feld und eine Reihe fester Farben.
+    fn color_control(
+        &mut self,
+        def: &'static SettingDef,
+        value: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = def.key;
+        let theme = cx.theme().clone();
+        let field = self.ensure_field(def, window, cx);
+        let shown = self.effective_color(key, value, cx);
+        let swatches = crate::appearance::SWATCHES
+            .iter()
+            .enumerate()
+            .map(|(ix, hex)| {
+                let color = crate::appearance::parse_color(hex)
+                    .map(crate::theme::hsla_of)
+                    .unwrap_or(theme.fg_default);
+                div()
+                    .id(SharedString::from(format!("swatch-{key}-{ix}")))
+                    .debug_selector(move || format!("swatch-{key}-{ix}"))
+                    .size(px(20.))
+                    .flex_none()
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .bg(color)
+                    .cursor_pointer()
+                    .hover({
+                        let accent = theme.accent;
+                        move |s| s.border_color(accent)
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.set_value(key, Value::String((*hex).to_string()), cx)
+                    }))
+            });
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .debug_selector(move || format!("color-{key}"))
+                    .size(px(CONTROL_H))
+                    .flex_none()
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .bg(shown),
+            )
+            .child(div().w(px(120.)).flex().child(field))
+            .child(div().flex().flex_wrap().gap_1().children(swatches))
+            .into_any_element()
+    }
+
+    /// Hintergrundbild: Datei wählen (wird in den App-Ordner kopiert) oder entfernen.
+    fn image_control(
+        &mut self,
+        def: &'static SettingDef,
+        value: &Value,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let current = value.as_str().unwrap_or_default().to_string();
+        let name = std::path::Path::new(&current)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string());
+        let key = def.key;
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                button(
+                    SharedString::from("pick-background-image"),
+                    "Bild wählen …",
+                    ButtonKind::Secondary,
+                    cx,
+                )
+                .debug_selector(|| "pick-background-image".into())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_image(cx))),
+            )
+            .when(!current.is_empty(), |d| {
+                d.child(
+                    button(
+                        SharedString::from("remove-background-image"),
+                        "Entfernen",
+                        ButtonKind::Ghost,
+                        cx,
+                    )
+                    .debug_selector(|| "remove-background-image".into())
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_image(key, cx)),
+                    ),
+                )
+            })
+            .child(
+                div()
+                    .text_color(theme.fg_muted)
+                    .child(name.unwrap_or_else(|| "Kein Bild gewählt".to_string())),
+            )
+            .into_any_element()
+    }
+
+    /// Der Ordner der App-Daten neben der Einstellungsdatei, in den Bilder kopiert werden.
+    fn data_dir(cx: &App) -> Option<PathBuf> {
+        Some(settings(cx).user_path().parent()?.join("backgrounds"))
+    }
+
+    fn pick_image(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    this.update(cx, |this, cx| this.import_image(path, cx)).ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Prüft das Bild, kopiert es in den App-Ordner und merkt sich den Pfad.
+    pub(crate) fn import_image(&mut self, source: PathBuf, cx: &mut Context<Self>) {
+        let Some(dir) = Self::data_dir(cx) else {
+            self.field_errors.insert(
+                "background.image",
+                "Es gibt keinen Ordner für App-Daten.".into(),
+            );
+            cx.notify();
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { crate::appearance::import_image(&source, &dir) })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(target) => {
+                    // Gleicher Pfad bei neuem Inhalt: erst leeren, damit die Anzeige neu lädt.
+                    this.set_value(
+                        "background.image",
+                        Value::String(target.display().to_string()),
+                        cx,
+                    );
+                    cx.refresh_windows();
+                }
+                Err(e) => {
+                    this.field_errors.insert("background.image", e);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn remove_image(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        let current = settings(cx).get_str(key).to_string();
+        self.reset_key(key, cx);
+        // Die kopierte Datei gehört der App und wird mit entfernt.
+        if let Some(dir) = Self::data_dir(cx) {
+            let p = PathBuf::from(&current);
+            if p.parent() == Some(dir.as_path()) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    /// Setzt alle eigenen Farben zurück.
+    fn reset_colors(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<&'static str> = crate::appearance::COLOR_TOKENS
+            .iter()
+            .map(|t| t.key)
+            .filter(|k| settings(cx).source(k) != Source::Default)
+            .collect();
+        for key in keys {
+            self.reset_key(key, cx);
+        }
+    }
+
+    /// Überschrift eines Abschnitts im Reiter „Aussehen“; vor den Farben mit
+    /// „Alle Farben zurücksetzen“.
+    fn section_header(
+        &self,
+        title: &'static str,
+        first_color: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let changed = crate::appearance::COLOR_TOKENS
+            .iter()
+            .filter(|t| settings(cx).source(t.key) != Source::Default)
+            .count();
+        div()
+            .flex()
+            .flex_col()
+            .when(first_color, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .h(px(44.))
+                        .px_3()
+                        .mt_3()
+                        .child(div().flex_1().child(format!("Farben · {changed} geändert")))
+                        .when(changed > 0, |d| {
+                            d.child(
+                                button(
+                                    SharedString::from("reset-colors"),
+                                    "Alle Farben zurücksetzen",
+                                    ButtonKind::Ghost,
+                                    cx,
+                                )
+                                .debug_selector(|| "reset-colors".into())
+                                .on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.reset_colors(cx)
+                                    }),
+                                ),
+                            )
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .id(SharedString::from(format!("section-{title}")))
+                    .debug_selector(move || format!("section-{title}"))
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(theme.border_default)
+                    .text_color(theme.fg_muted)
+                    .child(title),
+            )
+            .into_any_element()
+    }
+
+    fn font_control(
+        &mut self,
+        def: &'static SettingDef,
+        value: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = def.key;
+        let theme = cx.theme().clone();
+        let field_entity = self.ensure_field(def, window, cx);
+        let name = value.as_str().unwrap_or_default().to_string();
+        let installed = self.installed.clone();
+        let is_installed = |n: &str| installed.iter().any(|x| x.as_ref() == n);
+        let role = font_role(key).unwrap_or(FontRole::Ui);
+        let (shown, missing) = resolve_font(role, &name, &is_installed);
+        let open = self.font_list.as_ref().is_some_and(|l| l.key == key);
+        let default_name = browse::value_text(&def.default);
+        let small = cx
+            .try_global::<crate::theme::Fonts>()
+            .map_or(px(12.), |f| f.scale.ui_small);
+        let preview = div()
+            .debug_selector(move || format!("preview-{key}"))
+            .font_family(shown.clone())
+            .px_2()
+            .py_1()
+            .border_1()
+            .border_color(theme.border_default)
+            .child(SAMPLE_TEXT);
+        let warning = missing.then(|| {
+            div()
+                .debug_selector(move || format!("warn-{key}"))
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(small)
+                .text_color(theme.git_modified)
+                .child(div().flex_1().min_w_0().child(format!(
+                    "Die Schrift „{name}“ ist nicht installiert. Es wird „{shown}“ verwendet."
+                )))
+                .child(
+                    button(
+                        SharedString::from(format!("use-default-{key}")),
+                        "Standard verwenden",
+                        ButtonKind::Secondary,
+                        cx,
+                    )
+                    .debug_selector(move || format!("use-default-{key}"))
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.reset_key(key, cx)),
+                    ),
+                )
+        });
+        let list = open.then(|| self.font_list_view(key, &default_name, &name, cx));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().flex().child(field_entity))
+                    .child(
+                        button(
+                            SharedString::from(format!("fonts-{key}")),
+                            if open {
+                                "Liste schließen"
+                            } else {
+                                "Liste öffnen"
+                            },
+                            ButtonKind::Secondary,
+                            cx,
+                        )
+                        .debug_selector(move || format!("fonts-{key}"))
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| this.toggle_font_list(key, cx),
+                        )),
+                    ),
+            )
+            .child(preview)
+            .children(warning)
+            .children(list)
+            .into_any_element()
+    }
+
+    fn font_list_view(
+        &mut self,
+        key: &'static str,
+        default_name: &str,
+        current: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let count = self.font_names(key, cx).len();
+        let default_name = default_name.to_string();
+        let current = current.to_string();
+        let list = uniform_list(
+            SharedString::from(format!("font-list-{key}")),
+            count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                let names = this.font_names(key, cx);
+                let selected = this.font_list.as_ref().map_or(0, |l| l.selected);
+                let theme = cx.theme().clone();
+                range
+                    .filter_map(|ix| names.get(ix).cloned().map(|n| (ix, n)))
+                    .map(|(ix, name)| {
+                        let label = if ix == 0 {
+                            format!("Standard ({default_name})")
+                        } else {
+                            name.clone()
+                        };
+                        let mark =
+                            if name == current && ix > 0 || ix == 0 && current == default_name {
+                                "✓"
+                            } else {
+                                ""
+                            };
+                        div()
+                            .id(("font-row", ix))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .h(px(FONT_ROW_H))
+                            .px_2()
+                            .cursor_pointer()
+                            .when(ix == selected, |d| d.bg(theme.bg_hover))
+                            .font_family(SharedString::from(name))
+                            .child(div().w(px(16.)).flex_none().child(mark))
+                            .child(div().flex_1().truncate().child(label))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.pick_font(key, ix, window, cx)
+                            }))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.font_scroll)
+        .h(px(font_list_height()));
+        // Das Mausrad gehört der Liste, solange sie scrollen kann; die
+        // Einstellungsseite dahinter bleibt stehen.
+        let guard = self.font_scroll.clone();
+        div()
+            .id(SharedString::from(format!("font-list-box-{key}")))
+            .debug_selector(move || format!("font-list-{key}"))
+            .relative()
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.bg_overlay)
+            .on_scroll(move |_, _, cx| {
+                if guard.is_scrollable() {
+                    cx.stop_propagation();
+                }
+            })
+            .child(list)
+            .child(crate::ui::scrollbar::list_scrollbar(
+                SharedString::from(format!("font-scrollbar-{key}")),
+                &self.font_scroll,
+            ))
+            .into_any_element()
+    }
+
+    fn key_control(
+        &mut self,
+        def: &'static SettingDef,
+        action: &'static str,
+        value: &Value,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = def.key;
+        let theme = cx.theme().clone();
+        let small = cx
+            .try_global::<crate::theme::Fonts>()
+            .map_or(px(12.), |f| f.scale.ui_small);
+        let overrides = self.keymap_lookup(cx);
+        let lookup = |id: &str| overrides.get(id).cloned();
+        let keys = effective_keys_at(&lookup, action, 0);
+        let recording = self.recording.as_ref().is_some_and(|r| r.key == key);
+        let shown = match (&keys, recording) {
+            (_, true) => "Taste drücken … (Esc bricht ab)".to_string(),
+            (Some(k), _) => format_keys(k, cfg!(target_os = "macos")),
+            (None, _) => "Kein Kürzel".to_string(),
+        };
+        let _ = value;
+        let mono = cx
+            .try_global::<crate::theme::Fonts>()
+            .map(|f| f.families.mono.clone());
+        let keys_box = {
+            let b = div()
+                .debug_selector(move || format!("keys-{key}"))
+                .flex()
+                .items_center()
+                .h(px(CONTROL_H))
+                .px_3()
+                .border_1()
+                .border_color(if recording {
+                    theme.accent
+                } else {
+                    theme.border_strong
+                })
+                .bg(theme.bg_overlay)
+                .child(shown);
+            match mono {
+                Some(f) => b.font_family(f),
+                None => b,
+            }
+        };
+        let swap = self.swap.as_ref().filter(|s| s.key == key).map(|s| {
+            let other_label = crate::action_table::find(s.other).map_or(s.other, |a| a.label);
+            let text = format!(
+                "{} gehört schon zu „{other_label}“. Tauschen gibt dieser Aktion Ihr bisheriges Kürzel.",
+                format_keys(&s.keys, cfg!(target_os = "macos"))
+            );
+            div()
+                .debug_selector(move || format!("swap-{key}"))
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(small)
+                        .text_color(theme.git_modified)
+                        .child(text),
+                )
+                .child(
+                    button(
+                        SharedString::from(format!("swap-yes-{key}")),
+                        "Tauschen",
+                        ButtonKind::Primary,
+                        cx,
+                    )
+                    .debug_selector(move || format!("swap-yes-{key}"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.do_swap(cx))),
+                )
+                .child(
+                    button(
+                        SharedString::from(format!("swap-no-{key}")),
+                        "Abbrechen",
+                        ButtonKind::Secondary,
+                        cx,
+                    )
+                    .debug_selector(move || format!("swap-no-{key}"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.swap = None;
+                        cx.notify();
+                    })),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(keys_box)
+                    .child(
+                        button(
+                            SharedString::from(format!("record-{key}")),
+                            if recording { "Abbrechen" } else { "Aufnehmen" },
+                            ButtonKind::Secondary,
+                            cx,
+                        )
+                        .debug_selector(move || format!("record-{key}"))
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                if this.recording.is_some() {
+                                    this.recording = None;
+                                    cx.notify();
+                                } else {
+                                    this.start_recording(key, cx);
+                                }
+                            },
+                        )),
+                    )
+                    .when(keys.is_some(), |d| {
+                        d.child(
+                            button(
+                                SharedString::from(format!("clear-{key}")),
+                                "Entfernen",
+                                ButtonKind::Ghost,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| this.clear_keys(key, cx),
+                            )),
+                        )
+                    }),
+            )
+            .children(swap)
+            .into_any_element()
+    }
+
+    /// Werkzeugleiste, Spaltenkopf und eine Zeile je Aktion: Name, erstes und
+    /// zweites Kürzel. Jede Zeile ist ein eigenes Kind der Liste.
+    fn key_toolbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let confirm = matches!(self.confirm, Some(Confirm::ResetKeys));
+        let any_changed = crate::action_table::KEYMAP_KEYS
+            .iter()
+            .chain(crate::action_table::KEYMAP2_KEYS)
+            .any(|k| settings(cx).source(k) != Source::Default);
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border_default)
+            .child(div().flex_1().flex().child(self.key_filter.clone()))
+            .child(if confirm {
+                div()
+                    .debug_selector(|| "confirm-reset-keys".into())
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child("Alle Tastenkürzel zurücksetzen?")
+                    .child(
+                        button("reset-keys-yes", "Zurücksetzen", ButtonKind::Danger, cx)
+                            .debug_selector(|| "reset-keys-yes".into())
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.reset_all_keys(cx)),
+                            ),
+                    )
+                    .child(
+                        button("reset-keys-no", "Abbrechen", ButtonKind::Secondary, cx).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.confirm = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+            } else {
+                div().flex().child(
+                    button(
+                        "reset-keys",
+                        "Alle Tastenkürzel zurücksetzen …",
+                        ButtonKind::Secondary,
+                        cx,
+                    )
+                    .debug_selector(|| "reset-keys".into())
+                    .when(!any_changed, |b| b.opacity(0.5))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.confirm = Some(Confirm::ResetKeys);
+                        cx.notify();
+                    })),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn key_table(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        let small = cx
+            .try_global::<crate::theme::Fonts>()
+            .map_or(px(12.), |f| f.scale.ui_small);
+        let head = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .h(px(28.))
+            .text_size(small)
+            .text_color(theme.fg_muted)
+            .child(div().flex_1().child("Aktion"))
+            .child(div().w(px(KEY_CELL_W)).child("Kürzel"))
+            .child(div().w(px(KEY_CELL_W)).child("Zweites Kürzel"))
+            .child(div().w(px(96.)))
+            .into_any_element();
+        let mut out = vec![head];
+        let actions = self.table_cache.clone();
+        if actions.is_empty() {
+            out.push(
+                div()
+                    .p_3()
+                    .text_color(theme.fg_muted)
+                    .child(format!("Kein Kürzel zu „{}“.", self.key_query.trim()))
+                    .into_any_element(),
+            );
+        }
+        for action in actions {
+            out.push(self.key_row(action, cx));
+        }
+        out
+    }
+
+    fn key_row(
+        &mut self,
+        action: &'static crate::action_table::ActionInfo,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let small = cx
+            .try_global::<crate::theme::Fonts>()
+            .map_or(px(12.), |f| f.scale.ui_small);
+        let id = action.id;
+        let primary = slot_key(id, 0).expect("Schlüssel");
+        let secondary = slot_key(id, 1).expect("Schlüssel");
+        let changed = settings(cx).source(primary) != Source::Default
+            || settings(cx).source(secondary) != Source::Default;
+        let highlighted = self.highlight == Some(primary) || self.highlight == Some(secondary);
+        let cells = [primary, secondary].map(|k| self.key_cell(k, id, cx));
+        let swap = self
+            .swap
+            .as_ref()
+            .filter(|s| s.key == primary || s.key == secondary)
+            .map(|s| (s.key, s.keys.clone(), s.other));
+        let swap_bar = swap.map(|(key, keys, other)| {
+            let other_label = crate::action_table::find(other).map_or(other, |a| a.label);
+            let text = format!(
+                "{} gehört schon zu „{other_label}“. Tauschen gibt dieser Aktion deren bisheriges Kürzel.",
+                format_keys(&keys, cfg!(target_os = "macos"))
+            );
+            div()
+                .debug_selector(move || format!("swap-{key}"))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .pb_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(small)
+                        .text_color(theme.git_modified)
+                        .child(text),
+                )
+                .child(
+                    button(
+                        SharedString::from(format!("swap-yes-{key}")),
+                        "Tauschen",
+                        ButtonKind::Primary,
+                        cx,
+                    )
+                    .debug_selector(move || format!("swap-yes-{key}"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.do_swap(cx))),
+                )
+                .child(
+                    button(
+                        SharedString::from(format!("swap-no-{key}")),
+                        "Abbrechen",
+                        ButtonKind::Secondary,
+                        cx,
+                    )
+                    .debug_selector(move || format!("swap-no-{key}"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.swap = None;
+                        cx.notify();
+                    })),
+                )
+        });
+        div()
+            .debug_selector(move || format!("row-{primary}"))
+            .border_b_1()
+            .border_color(theme.border_default)
+            .when(highlighted, |d| d.bg(theme.accent_subtle))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .child(
+                        div().flex_1().min_w_0().child(action.label).child(
+                            div()
+                                .text_size(small)
+                                .text_color(theme.fg_muted)
+                                .child(action.category),
+                        ),
+                    )
+                    .children(cells)
+                    .child(
+                        div()
+                            .w(px(96.))
+                            .flex()
+                            .justify_end()
+                            .children(changed.then(|| {
+                                button(
+                                    SharedString::from(format!("reset-{primary}")),
+                                    "Zurücksetzen",
+                                    ButtonKind::Ghost,
+                                    cx,
+                                )
+                                .debug_selector(move || format!("reset-{primary}"))
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.reset_action_keys(id, cx)
+                                    },
+                                ))
+                            })),
+                    ),
+            )
+            .children(swap_bar)
+            .into_any_element()
+    }
+
+    /// Ein Kürzel-Feld: Klick oder `Eingabe` nimmt auf, `Entf` löscht.
+    fn key_cell(
+        &mut self,
+        key: &'static str,
+        action: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let accent = theme.accent;
+        let overrides = self.keymap_lookup(cx);
+        let lookup = |id: &str| overrides.get(id).cloned();
+        let keys = effective_keys_at(&lookup, action, slot_of(key));
+        let recording = self.recording.as_ref().is_some_and(|r| r.key == key);
+        let handle = self.focus_of(key, cx);
+        let shown = match (&keys, recording) {
+            (_, true) => "Taste drücken …".to_string(),
+            (Some(k), _) => format_keys(k, cfg!(target_os = "macos")),
+            (None, _) => "–".to_string(),
+        };
+        let mono = cx
+            .try_global::<crate::theme::Fonts>()
+            .map(|f| f.families.mono.clone());
+        let boxed = div()
+            .id(SharedString::from(format!("cell-{key}")))
+            .debug_selector(move || format!("keys-{key}"))
+            .track_focus(&handle)
+            .tab_stop(true)
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .h(px(CONTROL_H))
+            .px_2()
+            .border_2()
+            .border_color(if recording {
+                theme.accent
+            } else {
+                theme.border_strong
+            })
+            .focus_visible(move |s| s.border_color(accent))
+            .bg(theme.bg_overlay)
+            .when(keys.is_none() && !recording, |d| {
+                d.text_color(theme.fg_muted)
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if this.recording.as_ref().is_some_and(|r| r.key == key) {
+                    this.recording = None;
+                    cx.notify();
+                } else {
+                    this.start_recording(key, cx);
+                }
+            }))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                let m = ev.keystroke.modifiers;
+                if m.control || m.alt || m.platform || m.function || this.recording.is_some() {
+                    return;
+                }
+                let focused = this
+                    .row_focus
+                    .get(key)
+                    .is_some_and(|h| h.is_focused(window));
+                if focused && matches!(ev.keystroke.key.as_str(), "delete" | "backspace") {
+                    this.clear_keys(key, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(shown);
+        let boxed = match mono {
+            Some(f) => boxed.font_family(f),
+            None => boxed,
+        };
+        div()
+            .w(px(KEY_CELL_W))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(boxed)
+            .children(keys.is_some().then(|| {
+                button(
+                    SharedString::from(format!("clear-{key}")),
+                    "×",
+                    ButtonKind::Ghost,
+                    cx,
+                )
+                .debug_selector(move || format!("clear-{key}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.clear_keys(key, cx)))
+            }))
+            .into_any_element()
+    }
+
+    /// Reiter „Über“: Version, Link, Lizenz und Roadmap.
+    fn about_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let small = cx
+            .try_global::<crate::theme::Fonts>()
+            .map_or(px(12.), |f| f.scale.ui_small);
+        let sections: Vec<AnyElement> = crate::roadmap::sections()
+            .into_iter()
+            .map(|section| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_color(theme.fg_default).child(section.title))
+                    .children(section.items.into_iter().map(|item| {
+                        div()
+                            .flex()
+                            .gap_2()
+                            .text_size(small)
+                            .text_color(theme.fg_muted)
+                            .child("•")
+                            .child(div().flex_1().min_w_0().child(item))
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .debug_selector(|| "about".into())
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .child(div().child(format!("Staged {}", env!("CARGO_PKG_VERSION"))))
+            .child(
+                div()
+                    .text_size(small)
+                    .text_color(theme.fg_muted)
+                    .child("Notizen mit Git-Sicherung."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        button("about-github", GITHUB_URL_LABEL, ButtonKind::Secondary, cx)
+                            .debug_selector(|| "about-github".into())
+                            .on_click(
+                                cx.listener(|_, _: &ClickEvent, _, cx| cx.open_url(GITHUB_URL)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(small)
+                            .text_color(theme.fg_muted)
+                            .child("Öffnet den Browser."),
+                    ),
+            )
+            .child(div().pt_3().child("Lizenz"))
+            .child(
+                div()
+                    .text_size(small)
+                    .text_color(theme.fg_muted)
+                    .child("Staged steht unter der Apache-License 2.0."),
+            )
+            .child(
+                div().flex().child(
+                    button(
+                        "about-licenses",
+                        "Lizenzen Dritter anzeigen",
+                        ButtonKind::Secondary,
+                        cx,
+                    )
+                    .debug_selector(|| "about-licenses".into())
+                    .on_click(
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.emit(SettingsEvent::ShowLicenses)
+                        }),
+                    ),
+                ),
+            )
+            .child(div().pt_3().child("Roadmap"))
+            .children(sections)
+            .into_any_element()
+    }
+
+    /// Plan und Rückfragen zum Speichern im Repo, über der Liste.
+    fn repo_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme().clone();
+        let small = cx
+            .try_global::<crate::theme::Fonts>()
+            .map_or(px(12.), |f| f.scale.ui_small);
+        if let Some(state) = &self.plan {
+            let repo = settings(cx)
+                .repo_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let label_of = |k: &str| find(k).map_or(k.to_string(), |d| d.label.to_string());
+            let show = |k: &str, v: &Value| {
+                find(k).map_or_else(|| browse::value_text(v), |d| display_value(d, v))
+            };
+            let mut lines: Vec<String> = vec![
+                format!("Ziel: {repo}"),
+                if state.plan.repo_file_exists {
+                    "Im Repo liegt schon eine Einstellungsdatei.".to_string()
+                } else {
+                    "Im Repo gibt es noch keine Einstellungsdatei; sie wird angelegt.".to_string()
+                },
+                format!(
+                    "„Meine hochladen“ schreibt {} Einstellungen in diese Datei.",
+                    state.plan.will_write.len()
+                ),
+            ];
+            if !state.plan.will_write.is_empty() {
+                let names: Vec<String> = state
+                    .plan
+                    .will_write
+                    .iter()
+                    .take(6)
+                    .map(|k| label_of(k))
+                    .collect();
+                let more = state.plan.will_write.len().saturating_sub(6);
+                lines.push(format!(
+                    "Darunter: {}{}",
+                    names.join(", "),
+                    if more > 0 {
+                        format!(" und {more} weitere")
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+            lines.push("Geräte-spezifische Einstellungen bleiben in meiner Datei.".to_string());
+            for (k, mine, theirs) in state.plan.differing.iter().take(8) {
+                lines.push(format!(
+                    "Unterschied bei „{}“: meine {}, im Repo {}",
+                    label_of(k),
+                    show(k, mine),
+                    show(k, theirs)
+                ));
+            }
+            let error = state.error.clone();
+            return Some(
+                div()
+                    .id("repo-plan")
+                    .debug_selector(|| "repo-plan".into())
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .m_3()
+                    .p_3()
+                    .border_1()
+                    .border_color(theme.accent)
+                    .bg(theme.bg_overlay)
+                    .child("Einstellungen im Repo speichern")
+                    .children(
+                        lines
+                            .into_iter()
+                            .map(|l| div().text_size(small).text_color(theme.fg_muted).child(l)),
+                    )
+                    .children(error.map(|e| div().text_color(theme.danger).child(e)))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .pt_2()
+                            .child(
+                                button("plan-upload", "Meine hochladen", ButtonKind::Primary, cx)
+                                    .debug_selector(|| "plan-upload".into())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.enable_repo(EnableChoice::UploadMine, cx)
+                                    })),
+                            )
+                            .child(
+                                button("plan-adopt", "Repo übernehmen", ButtonKind::Secondary, cx)
+                                    .debug_selector(|| "plan-adopt".into())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.enable_repo(EnableChoice::AdoptRepo, cx)
+                                    })),
+                            )
+                            .child(
+                                button("plan-cancel", "Abbrechen", ButtonKind::Ghost, cx)
+                                    .debug_selector(|| "plan-cancel".into())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.plan = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if matches!(self.confirm, Some(Confirm::DisableRepo)) {
+            return Some(
+                div()
+                    .id("repo-disable")
+                    .debug_selector(|| "repo-disable".into())
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .m_3()
+                    .p_3()
+                    .border_1()
+                    .border_color(theme.accent)
+                    .bg(theme.bg_overlay)
+                    .child("Nicht mehr im Repo speichern")
+                    .child(
+                        div().text_size(small).text_color(theme.fg_muted).child(
+                            "Die Repo-Datei bleibt unverändert. Sollen die Werte, die jetzt aus dem Repo kommen, als Kopie in meine Datei?",
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .pt_2()
+                            .child(
+                                button("disable-keep", "Kopie behalten", ButtonKind::Primary, cx)
+                                    .debug_selector(|| "disable-keep".into())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.disable_repo(true, cx)
+                                    })),
+                            )
+                            .child(
+                                button("disable-drop", "Meine Werte behalten", ButtonKind::Secondary, cx)
+                                    .debug_selector(|| "disable-drop".into())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.disable_repo(false, cx)
+                                    })),
+                            )
+                            .child(
+                                button("disable-cancel", "Abbrechen", ButtonKind::Ghost, cx)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.confirm = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        None
+    }
+
+    fn advanced_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let small = cx
+            .try_global::<crate::theme::Fonts>()
+            .map_or(px(12.), |f| f.scale.ui_small);
+        let user = settings(cx).user_path().display().to_string();
+        let repo = settings(cx).repo_path().map(|p| p.display().to_string());
+        let repo_on = settings(cx).get_bool("git.settings_in_repo");
+        let confirm = matches!(self.confirm, Some(Confirm::ResetAll));
+        let mono = cx
+            .try_global::<crate::theme::Fonts>()
+            .map(|f| f.families.mono.clone());
+        let path_line = |label: &str, path: String| {
+            let value = div().debug_selector(|| "settings-path".into()).child(path);
+            let value = match &mono {
+                Some(f) => value.font_family(f.clone()),
+                None => value,
+            };
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(small)
+                        .text_color(theme.fg_muted)
+                        .child(label.to_string()),
+                )
+                .child(value)
+        };
+        let import_card = self.import.clone().map(|plan| {
+            let fmt = |v: &Value| {
+                let t = browse::value_text(v);
+                if t.is_empty() {
+                    "leer".to_string()
+                } else {
+                    t
+                }
+            };
+            let lines: Vec<AnyElement> = plan
+                .changes
+                .iter()
+                .map(|c| {
+                    div()
+                        .text_size(small)
+                        .child(format!("{}: {} → {}", c.label, fmt(&c.old), fmt(&c.new)))
+                        .into_any_element()
+                })
+                .collect();
+            let skipped = (!plan.skipped.is_empty()).then(|| {
+                div()
+                    .text_size(small)
+                    .text_color(theme.fg_muted)
+                    .child(format!(
+                        "Nicht übernommen: {}",
+                        plan.skipped
+                            .iter()
+                            .map(|(k, why)| format!("{k} ({why})"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+            });
+            let n = plan.changes.len();
+            div()
+                .debug_selector(|| "import-plan".into())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .border_1()
+                .border_color(theme.border_strong)
+                .child(div().child(if n == 0 {
+                    "Nichts zu ändern: alles gilt schon so.".to_string()
+                } else {
+                    format!("{n} Änderungen:")
+                }))
+                .children(lines)
+                .children(skipped)
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .pt_1()
+                        .when(n > 0, |d| {
+                            d.child(
+                                button("import-yes", "Importieren", ButtonKind::Primary, cx)
+                                    .debug_selector(|| "import-yes".into())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.apply_import(cx)
+                                    })),
+                            )
+                        })
+                        .child(
+                            button(
+                                "import-no",
+                                if n > 0 { "Abbrechen" } else { "Schließen" },
+                                ButtonKind::Secondary,
+                                cx,
+                            )
+                            .debug_selector(|| "import-no".into())
+                            .on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
+                                    this.import = None;
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .child(div().child("Einstellungsdatei"))
+            .child(path_line("Meine Datei", user))
+            .children(
+                repo.filter(|_| repo_on)
+                    .map(|r| path_line("Repo-Datei (gilt für alle Geräte)", r)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        button("reveal-file", "Im Dateimanager zeigen", ButtonKind::Secondary, cx)
+                            .debug_selector(|| "reveal-file".into())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.reveal_settings_file(cx)
+                            })),
+                    )
+                    .child(
+                        button("reload-file", "Datei neu laden", ButtonKind::Secondary, cx)
+                            .debug_selector(|| "reload-file".into())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                cx.emit(SettingsEvent::Reload);
+                                this.note = Some("Die Einstellungsdatei wurde neu geladen.".to_string());
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(small)
+                    .text_color(theme.fg_muted)
+                    .child("Änderungen von außen (Editor, git pull) lädt Staged von selbst. Neu laden ist für den Fall, dass das nicht greift."),
+            )
+            .child(div().pt_3().child("Export und Import"))
+            .child(
+                div()
+                    .text_size(small)
+                    .text_color(theme.fg_muted)
+                    .child("Exportiert deine geänderten Einstellungen als TOML-Datei. Beim Import siehst du vorab, was sich ändert. Zugangsdaten und gerätegebundene Werte (Pfade, Fenstergröße) sind nie dabei."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        button("export-settings", "Exportieren …", ButtonKind::Secondary, cx)
+                            .debug_selector(|| "export-settings".into())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_export(cx))),
+                    )
+                    .child(
+                        button("import-settings", "Importieren …", ButtonKind::Secondary, cx)
+                            .debug_selector(|| "import-settings".into())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_import(cx))),
+                    ),
+            )
+            .children(import_card)
+            .child(div().pt_3().child("Alles zurücksetzen"))
+            .child(
+                div()
+                    .text_size(small)
+                    .text_color(theme.fg_muted)
+                    .child(if repo_on {
+                        "Setzt jede Einstellung auf Standard, auch die Werte in der Repo-Datei. Notizen bleiben unberührt."
+                    } else {
+                        "Setzt jede Einstellung auf Standard. Notizen bleiben unberührt."
+                    }),
+            )
+            .child(if confirm {
+                div()
+                    .debug_selector(|| "confirm-reset-all".into())
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child("Wirklich alles zurücksetzen?")
+                    .child(
+                        button("reset-all-yes", "Alles zurücksetzen", ButtonKind::Danger, cx)
+                            .debug_selector(|| "reset-all-yes".into())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.reset_everything(cx)
+                            })),
+                    )
+                    .child(
+                        button("reset-all-no", "Abbrechen", ButtonKind::Secondary, cx)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.confirm = None;
+                                cx.notify();
+                            })),
+                    )
+            } else {
+                div().flex().child(
+                    button("reset-all", "Alles zurücksetzen …", ButtonKind::Danger, cx)
+                        .debug_selector(|| "reset-all".into())
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.confirm = Some(Confirm::ResetAll);
+                            cx.notify();
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let (ui, small) = cx
+            .try_global::<crate::theme::Fonts>()
+            .map_or((px(14.), px(12.)), |f| (f.scale.ui, f.scale.ui_small));
+        // Felder zeigen Änderungen von außen, solange niemand darin tippt.
+        let keys: Vec<&'static str> = self.fields.keys().copied().collect();
+        for key in keys {
+            if self.focused_field(window, cx) != Some(key) && !self.field_errors.contains_key(key) {
+                self.sync_field(key, cx);
+            }
+        }
+        if let Some((ix, top)) = self
+            .pending_scroll
+            .and_then(|(k, top)| self.child_index(k).map(|ix| (ix, top)))
+        {
+            // Die Maße der Zeilen gibt es erst nach dem ersten Bild; bis dahin nochmal.
+            if top {
+                self.scroll.scroll_to_top_of_item(ix);
+            } else {
+                self.scroll.scroll_to_item(ix);
+            }
+            if self.scroll.bounds_for_item(ix).is_some() {
+                self.pending_scroll = None;
+            }
+            cx.notify();
+        } else {
+            self.pending_scroll = None;
+        }
+        let about = self.category == ABOUT && !self.searching();
+        let keys_tab = self.category == KEYS_TAB && !self.searching();
+        let general = self.category == GENERAL && !self.searching();
+        let mut children: Vec<AnyElement> = Vec::new();
+        self.refresh_table(cx);
+        if !about {
+            if !self.searching() {
+                children.push(self.category_header(cx));
+            }
+            let rows = self.visible();
+            if rows.is_empty() && !keys_tab && !general {
+                children.push(
+                    div()
+                        .p_3()
+                        .text_color(theme.fg_muted)
+                        .child(format!("Keine Einstellung zu „{}“.", self.query.trim()))
+                        .into_any_element(),
+                );
+            }
+            // Modus, Auslöser und Intervall der automatischen Sicherung stehen
+            // nebeneinander.
+            let mut group: Vec<AnyElement> = Vec::new();
+            let mut last_section: Option<&'static str> = None;
+            for def in rows {
+                if !self.searching() {
+                    if let Some(section) = browse::section_of(def.key) {
+                        if last_section != Some(section) {
+                            last_section = Some(section);
+                            let first_color =
+                                crate::appearance::COLOR_GROUPS.first() == Some(&section);
+                            children.push(self.section_header(section, first_color, cx));
+                        }
+                    }
+                }
+                let el = self.render_row(def, window, cx);
+                if browse::SYNC_OPTIONS.contains(&def.key) {
+                    group.push(el);
+                } else {
+                    children.extend(sync_options_row(std::mem::take(&mut group)));
+                    children.push(el);
+                }
+            }
+            children.extend(sync_options_row(group));
+            if keys_tab {
+                children.extend(self.key_table(window, cx));
+            }
+        }
+        let toolbar = keys_tab.then(|| self.key_toolbar(cx));
+        let banner = self.banner(cx);
+        let repo_panel = self.repo_panel(cx);
+        let nav = self.nav(cx);
+        let note = self.note.clone();
+        let body = if about {
+            self.about_panel(cx)
+        } else if general {
+            self.advanced_panel(cx)
+        } else {
+            div().into_any_element()
+        };
+        div()
+            .id("settings")
+            .debug_selector(|| "settings".into())
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_size(ui)
+            .text_color(theme.fg_default)
+            .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
+                if !this.step_font_list(1, window, cx) {
+                    this.move_focus(1, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &menu::SelectPrev, window, cx| {
+                if !this.step_font_list(-1, window, cx) {
+                    this.move_focus(-1, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                if !this.confirm(window, cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &menu::Close, window, cx| {
+                if !this.cancel(window, cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.close(window, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .h(px(52.))
+                    .flex_none()
+                    .pl_3()
+                    .pr(px(crate::ui::overlay::CLOSE_RESERVE))
+                    .border_b_1()
+                    .border_color(theme.border_default)
+                    .child("Einstellungen")
+                    .child(div().flex_1().flex().child(self.search.clone())),
+            )
+            .children(banner)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(nav)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .children(repo_panel)
+                            .children(toolbar)
+                            .children(note.map(|n| {
+                                div()
+                                    .px_3()
+                                    .py_1()
+                                    .text_size(small)
+                                    .text_color(theme.fg_muted)
+                                    .child(n)
+                            }))
+                            .child(crate::ui::scrollbar::scroll_pane(
+                                "settings-scrollbar",
+                                &self.scroll,
+                                div()
+                                    .id("settings-list")
+                                    .debug_selector(|| "settings-list".into())
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll)
+                                    .children(children)
+                                    .child(body),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(28.))
+                    .flex_none()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(theme.border_default)
+                    .text_size(small)
+                    .text_color(theme.fg_muted)
+                    .child("Änderungen wirken sofort · ↑↓ Zeilen · ←→ ändern · Eingabe wählt · Esc schließt"),
+            )
+    }
+}
+
+/// Die Zeilen der Sync-Optionen in einer Reihe; umbrochen, wenn der Platz fehlt.
+fn sync_options_row(group: Vec<AnyElement>) -> Option<AnyElement> {
+    match group.len() {
+        0 => None,
+        1 => group.into_iter().next(),
+        _ => Some(
+            div()
+                .id("sync-options")
+                .debug_selector(|| "sync-options".into())
+                .flex()
+                .flex_wrap()
+                .children(
+                    group
+                        .into_iter()
+                        .map(|el| div().flex_1().min_w(px(300.)).child(el)),
+                )
+                .into_any_element(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::OpenPalette;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowHandle};
+    use std::cell::Cell;
+
+    struct Host {
+        base: FocusHandle,
+        stack: Entity<OverlayStack>,
+        palettes: Rc<Cell<u32>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .on_action(cx.listener(|this, _: &OpenPalette, _, _| {
+                    this.palettes.set(this.palettes.get() + 1)
+                }))
+                .child(div().track_focus(&self.base).w(px(10.)).h(px(10.)))
+                .child(self.stack.clone())
+        }
+    }
+
+    struct Fx {
+        window: WindowHandle<Host>,
+        stack: Entity<OverlayStack>,
+        base: FocusHandle,
+        palettes: Rc<Cell<u32>>,
+        dir: tempfile::TempDir,
+    }
+
+    impl Fx {
+        fn user_file(&self) -> PathBuf {
+            self.dir.path().join("cfg").join("settings.toml")
+        }
+
+        fn repo_file(&self) -> PathBuf {
+            self.dir.path().join("notes/.staged/settings.toml")
+        }
+    }
+
+    fn fixture(cx: &mut TestAppContext, user_toml: &str) -> Fx {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("cfg").join("settings.toml");
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        std::fs::write(&user, user_toml).unwrap();
+        let repo = dir.path().join("notes/.staged/settings.toml");
+        std::fs::create_dir_all(repo.parent().unwrap()).unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::register_fonts(cx).unwrap();
+            crate::theme::init_fonts(cx);
+            let (bindings, _) = crate::keymap::build_keymap(&|_| None, cx);
+            cx.bind_keys(bindings);
+            let (store, _) = SettingsStore::load(user.clone(), Some(repo.clone()));
+            cx.set_global(AppSettings(store));
+        });
+        let palettes = Rc::new(Cell::new(0));
+        let counter = palettes.clone();
+        let window = cx.add_window(move |window, cx| {
+            let base = cx.focus_handle();
+            window.focus(&base, cx);
+            Host {
+                base,
+                stack: cx.new(|_| OverlayStack::new()),
+                palettes: counter,
+            }
+        });
+        let (base, stack) = window
+            .read_with(cx, |h, _| (h.base.clone(), h.stack.clone()))
+            .unwrap();
+        Fx {
+            window,
+            stack,
+            base,
+            palettes,
+            dir,
+        }
+    }
+
+    fn open(fx: &Fx, cx: &mut TestAppContext, key: Option<&str>) -> Entity<SettingsView> {
+        let view = fx
+            .window
+            .update(cx, |_, window, cx| {
+                SettingsView::open(&fx.stack, key, fx.base.clone(), window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        // Das Springen zur Zeile braucht ein zweites Bild.
+        for _ in 0..3 {
+            fx.window
+                .update(cx, |_, window, _| window.refresh())
+                .unwrap();
+            cx.run_until_parked();
+        }
+        view
+    }
+
+    /// Im Test kennt das Textsystem keine Schriften; der Dialog bekommt eine Liste.
+    fn install_fonts(view: &Entity<SettingsView>, cx: &mut TestAppContext, names: &[&str]) {
+        let names: Vec<SharedString> = names
+            .iter()
+            .map(|n| SharedString::from(n.to_string()))
+            .collect();
+        view.update(cx, |v, cx| {
+            v.installed = Rc::new(names);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    fn goto(view: &Entity<SettingsView>, cx: &mut VisualTestContext, key: &str) {
+        view.update_in(cx, |v, window, cx| v.go_to(key, window, cx));
+        for _ in 0..3 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+    }
+
+    fn store<R>(cx: &mut VisualTestContext, f: impl FnOnce(&SettingsStore) -> R) -> R {
+        cx.update(|_, cx| f(&cx.global::<AppSettings>().0))
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let b = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} nicht zu sehen"));
+        cx.simulate_click(b.center(), Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn change_applies_immediately_and_reset_restores_default(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("editor.wrap"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("origin-editor.wrap").is_some());
+        assert!(
+            vcx.debug_bounds("reset-editor.wrap").is_none(),
+            "Zurücksetzen nur bei Abweichung vom Standard"
+        );
+        assert!(store(&mut vcx, |s| s.get_bool("editor.wrap")));
+        click(&mut vcx, "switch-editor.wrap");
+        assert!(
+            !store(&mut vcx, |s| s.get_bool("editor.wrap")),
+            "sofort geändert"
+        );
+        assert_eq!(store(&mut vcx, |s| s.source("editor.wrap")), Source::User);
+        let on_disk = std::fs::read_to_string(fx.user_file()).unwrap();
+        assert!(on_disk.contains("wrap = false"), "{on_disk}");
+        click(&mut vcx, "reset-editor.wrap");
+        assert!(store(&mut vcx, |s| s.get_bool("editor.wrap")));
+        assert_eq!(
+            store(&mut vcx, |s| s.source("editor.wrap")),
+            Source::Default
+        );
+        assert!(vcx.debug_bounds("reset-editor.wrap").is_none());
+        // Auswahl: ein Klick auf ein Segment schreibt den Wert.
+        goto(&view, &mut vcx, "appearance.theme");
+        click(&mut vcx, "seg-appearance.theme-2");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("appearance.theme").to_string()),
+            "dark"
+        );
+        // Zahl: Plus schreibt sofort, begrenzt auf den Bereich.
+        goto(&view, &mut vcx, "appearance.font_size");
+        click(&mut vcx, "plus-appearance.font_size");
+        assert_eq!(store(&mut vcx, |s| s.get_i64("appearance.font_size")), 16);
+        for _ in 0..5 {
+            click(&mut vcx, "plus-appearance.font_size");
+        }
+        assert_eq!(store(&mut vcx, |s| s.get_i64("appearance.font_size")), 18);
+    }
+
+    #[gpui::test]
+    fn interval_setting_sits_next_to_mode_and_is_clamped(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("git.mode"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        vcx.run_until_parked();
+        let mode = vcx.debug_bounds("row-git.mode").expect("Modus");
+        let trigger = vcx.debug_bounds("row-git.auto_trigger").expect("Auslöser");
+        let interval = vcx
+            .debug_bounds("row-git.auto_interval_s")
+            .expect("Intervall");
+        // Nebeneinander: Modus links, direkt daneben das Intervall (gleiche Reihe).
+        assert!(
+            mode.right() <= interval.left() + px(1.),
+            "{mode:?} {interval:?}"
+        );
+        assert!((mode.top() - interval.top()).abs() < px(2.));
+        assert!(trigger.top() >= mode.bottom() - px(1.), "Auslöser darunter");
+        // Der Auslöser wählt sich per Klick; Zahlen werden auf 5 bis 3600 begrenzt.
+        goto(&view, &mut vcx, "git.auto_trigger");
+        click(&mut vcx, "seg-git.auto_trigger-2");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("git.auto_trigger").to_string()),
+            "on_close"
+        );
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.activate("git.auto_interval_s", window, cx)
+        });
+        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_input("99999");
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(store(&mut vcx, |s| s.get_i64("git.auto_interval_s")), 3600);
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.activate("git.auto_interval_s", window, cx)
+        });
+        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_input("1");
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(store(&mut vcx, |s| s.get_i64("git.auto_interval_s")), 5);
+    }
+
+    #[gpui::test]
+    fn typed_numbers_apply_on_enter_and_bad_input_shows_an_error(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("appearance.page_width"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.activate("appearance.page_width", window, cx)
+        });
+        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_input("900");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_i64("appearance.page_width")),
+            720,
+            "während des Tippens bleibt der alte Wert"
+        );
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(store(&mut vcx, |s| s.get_i64("appearance.page_width")), 900);
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.activate("appearance.page_width", window, cx)
+        });
+        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_input("breit");
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(store(&mut vcx, |s| s.get_i64("appearance.page_width")), 900);
+        assert!(vcx.debug_bounds("error-appearance.page_width").is_some());
+    }
+
+    #[gpui::test]
+    fn search_finds_setting_by_keyword_across_categories(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        vcx.simulate_input("Hover");
+        vcx.run_until_parked();
+        let keys: Vec<_> = view.read_with(&vcx, |v, _| v.visible().iter().map(|d| d.key).collect());
+        assert!(keys.contains(&"menus.submenu_open_delay_ms"), "{keys:?}");
+        assert!(vcx
+            .debug_bounds("row-menus.submenu_open_delay_ms")
+            .is_some());
+        assert!(
+            vcx.debug_bounds("row-appearance.theme").is_none(),
+            "nur Treffer"
+        );
+        // Treffer aus mehreren Kategorien stehen zusammen.
+        let cats: std::collections::HashSet<_> = view.read_with(&vcx, |v, _| {
+            v.visible().iter().map(|d| d.category).collect()
+        });
+        assert!(!cats.is_empty());
+        vcx.simulate_keystrokes("ctrl-a backspace");
+        vcx.simulate_input("keine ahnung wonach");
+        vcx.run_until_parked();
+        assert!(view.read_with(&vcx, |v, _| v.visible().is_empty()));
+    }
+
+    #[gpui::test]
+    fn open_settings_at_scrolls_to_and_highlights_row(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.go_to("keymap.ToggleZen", window, cx)
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        assert_eq!(view.read_with(&vcx, |v, _| v.category()), "Tastenkürzel");
+        assert_eq!(
+            view.read_with(&vcx, |v, _| v.highlighted()),
+            Some("keymap.ToggleZen")
+        );
+        let row = vcx.debug_bounds("row-keymap.ToggleZen").expect("Zeile");
+        let list = vcx.debug_bounds("settings-list").expect("Liste");
+        assert!(
+            row.top() >= list.top() && row.bottom() <= list.bottom(),
+            "Zeile {row:?} liegt in der Liste {list:?}"
+        );
+        // Die Hervorhebung verschwindet nach kurzer Zeit.
+        vcx.executor().advance_clock(Duration::from_secs(3));
+        vcx.run_until_parked();
+        assert_eq!(view.read_with(&vcx, |v, _| v.highlighted()), None);
+    }
+
+    #[gpui::test]
+    fn recording_a_conflicting_shortcut_offers_swap_without_applying(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let _view = open(&fx, cx, Some("keymap.NewNote"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        click(&mut vcx, "keys-keymap.NewNote");
+        vcx.simulate_keystrokes("ctrl-k");
+        vcx.run_until_parked();
+        assert_eq!(
+            fx.palettes.get(),
+            0,
+            "während der Aufnahme löst Strg K nichts aus"
+        );
+        assert!(
+            vcx.debug_bounds("swap-keymap.NewNote").is_some(),
+            "Konflikt sofort sichtbar"
+        );
+        assert_eq!(
+            store(&mut vcx, |s| s.source("keymap.NewNote")),
+            Source::Default,
+            "noch nichts angewendet"
+        );
+        // Abbrechen lässt alles beim Alten.
+        click(&mut vcx, "swap-no-keymap.NewNote");
+        assert!(vcx.debug_bounds("swap-keymap.NewNote").is_none());
+        assert_eq!(
+            store(&mut vcx, |s| s.source("keymap.NewNote")),
+            Source::Default
+        );
+        // Tauschen: NewNote bekommt Strg K, die Palette Strg N.
+        click(&mut vcx, "keys-keymap.NewNote");
+        vcx.simulate_keystrokes("ctrl-k");
+        click(&mut vcx, "swap-yes-keymap.NewNote");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("keymap.NewNote").to_string()),
+            "ctrl-k"
+        );
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("keymap.OpenPalette").to_string()),
+            "ctrl-n"
+        );
+        // Ein freies Kürzel gilt sofort; Esc bricht eine Aufnahme ab, ohne den Dialog zu schließen.
+        click(&mut vcx, "keys-keymap.NewTree");
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(fx.stack.read_with(&vcx, |s, _| s.len()), 1, "Dialog bleibt");
+        assert_eq!(
+            store(&mut vcx, |s| s.source("keymap.NewTree")),
+            Source::Default
+        );
+        click(&mut vcx, "keys-keymap.NewTree");
+        vcx.simulate_keystrokes("ctrl-alt-shift-9");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("keymap.NewTree").to_string()),
+            "ctrl-alt-shift-9"
+        );
+        assert!(vcx.debug_bounds("swap-keymap.NewTree").is_none());
+    }
+
+    #[gpui::test]
+    fn shortcut_table_has_two_slots_per_action_and_resets_per_row_and_all(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("keymap2.NewNote"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        // Zweites Kürzel aufnehmen: gilt sofort, das erste bleibt.
+        click(&mut vcx, "keys-keymap2.NewNote");
+        vcx.simulate_keystrokes("ctrl-alt-shift-8");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("keymap2.NewNote").to_string()),
+            "ctrl-alt-shift-8"
+        );
+        assert_eq!(
+            store(&mut vcx, |s| s.source("keymap.NewNote")),
+            Source::Default
+        );
+        let overrides = store(&mut vcx, keymap_overrides);
+        assert_eq!(
+            overrides.get("NewNote#2").map(String::as_str),
+            Some("ctrl-alt-shift-8")
+        );
+        // Zeilen-Zurücksetzen holt beide Plätze zurück.
+        goto(&view, &mut vcx, "keymap.NewNote");
+        click(&mut vcx, "keys-keymap.NewNote");
+        vcx.simulate_keystrokes("ctrl-alt-shift-7");
+        click(&mut vcx, "reset-keymap.NewNote");
+        for key in ["keymap.NewNote", "keymap2.NewNote"] {
+            assert_eq!(store(&mut vcx, |s| s.source(key)), Source::Default, "{key}");
+        }
+        // Löschen: ein Standard-Zweitkürzel (F1) bleibt gelöst, bis zurückgesetzt.
+        goto(&view, &mut vcx, "keymap2.OpenPalette");
+        click(&mut vcx, "clear-keymap2.OpenPalette");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("keymap2.OpenPalette").to_string()),
+            ""
+        );
+        assert!(vcx.debug_bounds("clear-keymap2.OpenPalette").is_none());
+        // „Alle Tastenkürzel zurücksetzen“ fragt erst nach.
+        goto(&view, &mut vcx, "keymap.NewTree");
+        click(&mut vcx, "keys-keymap.NewTree");
+        vcx.simulate_keystrokes("ctrl-alt-shift-6");
+        click(&mut vcx, "reset-keys");
+        assert_ne!(
+            store(&mut vcx, |s| s.source("keymap.NewTree")),
+            Source::Default,
+            "erst bestätigen"
+        );
+        click(&mut vcx, "reset-keys-yes");
+        for key in ["keymap.NewTree", "keymap2.OpenPalette"] {
+            assert_eq!(store(&mut vcx, |s| s.source(key)), Source::Default, "{key}");
+        }
+        let _ = view;
+    }
+
+    #[gpui::test]
+    fn shortcut_table_filter_narrows_rows_and_a_second_slot_conflict_offers_swap(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("keymap.NewNote"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        view.update(&mut vcx, |v, cx| {
+            v.key_query = "papierkorb".into();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("row-keymap.ShowTrash").is_some());
+        assert!(vcx.debug_bounds("row-keymap.NewNote").is_none());
+        view.update(&mut vcx, |v, cx| {
+            v.key_query.clear();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        click(&mut vcx, "keys-keymap2.NewNote");
+        vcx.simulate_keystrokes("ctrl-k");
+        assert!(vcx.debug_bounds("swap-keymap2.NewNote").is_some());
+        click(&mut vcx, "swap-yes-keymap2.NewNote");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("keymap2.NewNote").to_string()),
+            "ctrl-k"
+        );
+        // Die Palette bekommt das bisherige zweite Kürzel von NewNote (leer).
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("keymap.OpenPalette").to_string()),
+            ""
+        );
+    }
+
+    #[gpui::test]
+    fn export_import_roundtrip_shows_the_plan_first_and_never_takes_device_values(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = fixture(
+            cx,
+            "[appearance]\ntheme = \"dark\"\n[window]\nwidth = 900\n[keymap]\nNewNote = \"ctrl-j\"\n",
+        );
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        let file = fx.dir.path().join("export.toml");
+        view.update(&mut vcx, |v, cx| v.export_to(&file, cx));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("ctrl-j") && text.contains("dark") && !text.contains("width"));
+        // Import in dieselbe Datei: nichts zu ändern.
+        view.update(&mut vcx, |v, cx| v.begin_import(&file, cx));
+        assert_eq!(
+            view.read_with(&vcx, |v, _| v.import.as_ref().map(|p| p.changes.len())),
+            Some(0)
+        );
+        // Eine Datei mit Änderungen, Fremdem und Zugangsdaten.
+        std::fs::write(
+            &file,
+            "[appearance]\nfont_size = 17\n[git]\ntoken = \"geheim\"\n[window]\nwidth = 400\n",
+        )
+        .unwrap();
+        view.update(&mut vcx, |v, cx| v.begin_import(&file, cx));
+        select(&view, &mut vcx, GENERAL);
+        view.update(&mut vcx, |v, _| v.scroll_to_bottom());
+        for _ in 0..3 {
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+        }
+        assert!(
+            vcx.debug_bounds("import-plan").is_some(),
+            "Plan vor dem Schreiben"
+        );
+        assert_eq!(store(&mut vcx, |s| s.get_i64("appearance.font_size")), 15);
+        click(&mut vcx, "import-yes");
+        assert_eq!(store(&mut vcx, |s| s.get_i64("appearance.font_size")), 17);
+        assert_eq!(store(&mut vcx, |s| s.get_i64("window.width")), 900);
+        let on_disk = std::fs::read_to_string(fx.user_file()).unwrap();
+        assert!(!on_disk.contains("geheim"), "{on_disk}");
+        // Kaputte Datei: Hinweis, kein Plan.
+        std::fs::write(&file, "= [[").unwrap();
+        view.update(&mut vcx, |v, cx| v.begin_import(&file, cx));
+        assert!(view.read_with(&vcx, |v, _| v.import.is_none() && v.note.is_some()));
+    }
+
+    fn select(view: &Entity<SettingsView>, vcx: &mut VisualTestContext, tab: &'static str) {
+        view.update(vcx, |v, cx| v.select_category(tab, cx));
+        vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn about_tab_shows_version_link_license_and_roadmap(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        select(&view, &mut vcx, ABOUT);
+        for id in ["about", "about-github", "about-licenses"] {
+            assert!(vcx.debug_bounds(id).is_some(), "{id}");
+        }
+        assert_eq!(GITHUB_URL, "https://github.com/Vinc0739/staged");
+        let seen = Rc::new(Cell::new(0));
+        let n = seen.clone();
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &SettingsEvent, _| {
+                if matches!(ev, SettingsEvent::ShowLicenses) {
+                    n.set(n.get() + 1);
+                }
+            })
+        });
+        click(&mut vcx, "about-licenses");
+        assert_eq!(seen.get(), 1);
+    }
+
+    #[gpui::test]
+    fn tabs_are_the_six_named_ones_and_search_spans_all_of_them(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, None);
+        let vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        assert_eq!(
+            view.read_with(&vcx, |v, _| v.categories.clone()),
+            [
+                "Allgemein",
+                "Aussehen",
+                "Editor",
+                "Git",
+                "Tastenkürzel",
+                "Über"
+            ]
+        );
+        view.update(&mut { vcx }, |v, _| {
+            v.query = "git".into();
+            let hits: Vec<_> = v.visible().iter().map(|d| d.category).collect();
+            assert!(
+                hits.contains(&"Git") && hits.contains(&"Editor"),
+                "{hits:?}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn enabling_repo_storage_shows_plan_before_writing(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "[appearance]\ntheme = \"dark\"\n");
+        std::fs::write(fx.repo_file(), "[appearance]\ntheme = \"light\"\n").unwrap();
+        let view = open(&fx, cx, Some("git.settings_in_repo"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        let repo_before = std::fs::read_to_string(fx.repo_file()).unwrap();
+        click(&mut vcx, "switch-git.settings_in_repo");
+        assert!(vcx.debug_bounds("repo-plan").is_some(), "erst der Plan");
+        assert!(!store(&mut vcx, |s| s.get_bool("git.settings_in_repo")));
+        assert_eq!(
+            std::fs::read_to_string(fx.repo_file()).unwrap(),
+            repo_before
+        );
+        // Abbrechen schreibt nichts.
+        click(&mut vcx, "plan-cancel");
+        assert!(vcx.debug_bounds("repo-plan").is_none());
+        assert!(!store(&mut vcx, |s| s.get_bool("git.settings_in_repo")));
+        // Meine hochladen.
+        click(&mut vcx, "switch-git.settings_in_repo");
+        click(&mut vcx, "plan-upload");
+        assert!(vcx.debug_bounds("repo-plan").is_none());
+        assert!(store(&mut vcx, |s| s.get_bool("git.settings_in_repo")));
+        assert!(std::fs::read_to_string(fx.repo_file())
+            .unwrap()
+            .contains("dark"));
+        goto(&view, &mut vcx, "appearance.theme");
+        assert!(
+            vcx.debug_bounds("in-repo-appearance.theme").is_some(),
+            "Marke „Im Repo“"
+        );
+        assert!(vcx.debug_bounds("origin-appearance.theme").is_some());
+        // Wieder aus: erst fragen.
+        goto(&view, &mut vcx, "git.settings_in_repo");
+        click(&mut vcx, "switch-git.settings_in_repo");
+        assert!(vcx.debug_bounds("repo-disable").is_some());
+        assert!(
+            store(&mut vcx, |s| s.get_bool("git.settings_in_repo")),
+            "noch an"
+        );
+        click(&mut vcx, "disable-keep");
+        assert!(!store(&mut vcx, |s| s.get_bool("git.settings_in_repo")));
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("appearance.theme").to_string()),
+            "dark"
+        );
+    }
+
+    #[gpui::test]
+    fn missing_font_shows_warning_and_text_stays_visible(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("appearance.font_ui"));
+        install_fonts(&view, cx, &["Geist Mono", "Geist Pixel", "Fira Code"]);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        assert!(
+            vcx.debug_bounds("warn-appearance.font_ui").is_none(),
+            "die mitgelieferte Schrift ist da"
+        );
+        view.update(&mut vcx, |v, cx| {
+            v.set_value(
+                "appearance.font_ui",
+                Value::String("Nicht Installiert XY".into()),
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("warn-appearance.font_ui").is_some(),
+            "Warnung"
+        );
+        let preview = vcx
+            .debug_bounds("preview-appearance.font_ui")
+            .expect("Vorschau");
+        assert!(
+            preview.size.width > px(100.) && preview.size.height > px(10.),
+            "Text bleibt sichtbar"
+        );
+        click(&mut vcx, "use-default-appearance.font_ui");
+        assert!(vcx.debug_bounds("warn-appearance.font_ui").is_none());
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("appearance.font_ui").to_string()),
+            "Geist Mono"
+        );
+    }
+
+    #[gpui::test]
+    fn font_list_shows_standard_first_and_picks_by_click(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("appearance.font_editor"));
+        install_fonts(&view, cx, &["Geist Mono", "Fira Code", "JetBrains Mono"]);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        click(&mut vcx, "fonts-appearance.font_editor");
+        assert!(vcx
+            .debug_bounds("font-list-appearance.font_editor")
+            .is_some());
+        let names = view.read_with(&vcx, |v, cx| v.font_names("appearance.font_editor", cx));
+        assert_eq!(names[0], "Geist Mono", "Standard oben");
+        assert!(names.len() > 1, "installierte Schriften folgen");
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.pick_font("appearance.font_editor", 1, window, cx)
+        });
+        assert_eq!(
+            store(&mut vcx, |s| s
+                .get_str("appearance.font_editor")
+                .to_string()),
+            names[1]
+        );
+    }
+
+    #[gpui::test]
+    fn colour_rows_edit_by_swatch_and_hex_and_reset_one_or_all(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        select(&view, &mut vcx, "Aussehen");
+        for group in crate::appearance::COLOR_GROUPS {
+            let id: &'static str = Box::leak(format!("section-{group}").into_boxed_str());
+            assert!(vcx.debug_bounds(id).is_some(), "{group}");
+        }
+        assert!(vcx.debug_bounds("section-Hintergrund und Muster").is_some());
+        for t in crate::appearance::COLOR_TOKENS {
+            let id: &'static str = Box::leak(format!("color-{}", t.key).into_boxed_str());
+            assert!(vcx.debug_bounds(id).is_some(), "{}", t.key);
+        }
+        assert!(
+            vcx.debug_bounds("reset-colors").is_none(),
+            "ohne eigene Farben nichts zurückzusetzen"
+        );
+        view.update(&mut vcx, |v, cx| {
+            v.set_value("colors.accent", Value::String("#ABCDEF".into()), cx)
+        });
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
+            "#abcdef"
+        );
+        // Live: das Theme der App folgt dem Dialog nur über den Arbeitsbereich, hier zählt der Speicher.
+        goto(&view, &mut vcx, "colors.accent");
+        click(&mut vcx, "swatch-colors.accent-0");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
+            "#000000"
+        );
+        view.update(&mut vcx, |v, cx| {
+            v.set_value("colors.accent", Value::String("rot".into()), cx)
+        });
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("error-colors.accent").is_some(),
+            "Fehler sichtbar"
+        );
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
+            "#000000"
+        );
+        // Zurücksetzen je Farbe.
+        click(&mut vcx, "reset-colors.accent");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
+            ""
+        );
+        // Zurücksetzen aller Farben, nicht der anderen Einstellungen.
+        view.update(&mut vcx, |v, cx| {
+            v.set_value("colors.bg_canvas", Value::String("#111111".into()), cx);
+            v.set_value("colors.danger", Value::String("#222222".into()), cx);
+            v.set_value("background.pattern", Value::String("grid".into()), cx);
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("reset-colors").is_some());
+        view.update(&mut vcx, |v, cx| v.reset_colors(cx));
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("colors.bg_canvas").to_string()),
+            ""
+        );
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("colors.danger").to_string()),
+            ""
+        );
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("background.pattern").to_string()),
+            "grid"
+        );
+    }
+
+    #[gpui::test]
+    fn background_controls_slider_and_image_import(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        select(&view, &mut vcx, "Aussehen");
+        for id in [
+            "slider-background.opacity",
+            "slider-background.pattern_opacity",
+            "pick-background-image",
+            "row-background.pattern",
+            "row-background.pattern_spacing",
+            "row-background.pattern_color",
+        ] {
+            assert!(vcx.debug_bounds(id).is_some(), "{id}");
+        }
+        assert!(vcx.debug_bounds("remove-background-image").is_none());
+        // Ein Klick auf die Mitte der Spur setzt etwa 50.
+        goto(&view, &mut vcx, "background.opacity");
+        let b = vcx.debug_bounds("slider-background.opacity").unwrap();
+        vcx.simulate_click(b.center(), gpui::Modifiers::none());
+        let v = store(&mut vcx, |s| s.get_i64("background.opacity"));
+        assert!((45..=55).contains(&v), "{v}");
+        // Bild: ungültig bleibt draußen und zeigt den Grund.
+        let bad = fx.dir.path().join("x.gif");
+        std::fs::write(&bad, b"GIF89a").unwrap();
+        view.update(&mut vcx, |v, cx| v.import_image(bad, cx));
+        vcx.run_until_parked();
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("background.image").to_string()),
+            ""
+        );
+        assert!(vcx.debug_bounds("error-background.image").is_some());
+        // Gültig: kopiert in den App-Ordner, Pfad gemerkt, „Entfernen“ räumt auf.
+        let good = fx.dir.path().join("bild.png");
+        std::fs::write(&good, [0x89, b'P', b'N', b'G', 1, 2, 3]).unwrap();
+        view.update(&mut vcx, |v, cx| v.import_image(good, cx));
+        vcx.executor().run_until_parked();
+        for _ in 0..50 {
+            vcx.run_until_parked();
+            if !store(&mut vcx, |s| s.get_str("background.image").to_string()).is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let path = store(&mut vcx, |s| s.get_str("background.image").to_string());
+        assert!(
+            path.ends_with("backgrounds/background.png")
+                || path.ends_with("backgrounds\\background.png"),
+            "{path}"
+        );
+        assert!(std::path::Path::new(&path).exists());
+        vcx.run_until_parked();
+        click(&mut vcx, "remove-background-image");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("background.image").to_string()),
+            ""
+        );
+        assert!(!std::path::Path::new(&path).exists());
+    }
+
+    #[gpui::test]
+    fn every_registry_entry_has_a_control_row(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        let mut seen = 0;
+        for category in browse::categories() {
+            view.update(&mut vcx, |v, cx| v.select_category(category, cx));
+            vcx.run_until_parked();
+            for def in browse::defs_in(category) {
+                let id: &'static str = Box::leak(format!("row-{}", def.key).into_boxed_str());
+                assert!(
+                    vcx.debug_bounds(id).is_some(),
+                    "{} fehlt in „{category}“",
+                    def.key
+                );
+                seen += 1;
+            }
+        }
+        let shortcuts = REGISTRY
+            .iter()
+            .filter(|d| d.key.starts_with("keymap"))
+            .count();
+        assert_eq!(seen + shortcuts, REGISTRY.len());
+        // Die Tabelle hat eine Zeile je Aktion (ohne interne Menütasten).
+        view.update(&mut vcx, |v, cx| v.select_category(KEYS_TAB, cx));
+        vcx.run_until_parked();
+        for action in crate::action_table::ACTIONS
+            .iter()
+            .filter(|a| !a.id.starts_with("menu::"))
+        {
+            let id: &'static str = Box::leak(format!("row-keymap.{}", action.id).into_boxed_str());
+            assert!(vcx.debug_bounds(id).is_some(), "{id}");
+        }
+        // Der Reiter „Allgemein“ zeigt Datei, Neuladen und Zurücksetzen.
+        view.update(&mut vcx, |v, cx| v.select_category(GENERAL, cx));
+        vcx.run_until_parked();
+        for id in ["reveal-file", "reload-file", "reset-all", "settings-path"] {
+            assert!(vcx.debug_bounds(id).is_some(), "{id}");
+        }
+    }
+
+    #[gpui::test]
+    fn advanced_page_resets_everything_after_confirmation_and_reloads(cx: &mut TestAppContext) {
+        let fx = fixture(
+            cx,
+            "[editor]\nwrap = false\n[appearance]\ntheme = \"dark\"\n",
+        );
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        view.update(&mut vcx, |v, cx| v.select_category(GENERAL, cx));
+        vcx.run_until_parked();
+        view.update(&mut vcx, |v, _| v.scroll_to_bottom());
+        for _ in 0..3 {
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+        }
+        click(&mut vcx, "reset-all");
+        assert!(
+            store(&mut vcx, |s| !s.get_bool("editor.wrap")),
+            "erst bestätigen"
+        );
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        click(&mut vcx, "reset-all-yes");
+        assert!(store(&mut vcx, |s| s.get_bool("editor.wrap")));
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("appearance.theme").to_string()),
+            "system"
+        );
+        // „Datei neu laden“ meldet dem Arbeitsbereich ein Neuladen.
+        let reloads = Rc::new(Cell::new(0));
+        let r = reloads.clone();
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &SettingsEvent, _| {
+                if matches!(ev, SettingsEvent::Reload) {
+                    r.set(r.get() + 1);
+                }
+            })
+        });
+        click(&mut vcx, "reload-file");
+        assert_eq!(reloads.get(), 1);
+    }
+
+    #[gpui::test]
+    fn invalid_file_banner_names_the_line_and_offers_to_open(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "[appearance\ntheme = 1\n");
+        let _view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        assert!(vcx.debug_bounds("settings-banner").is_some());
+        assert!(vcx.debug_bounds("banner-open-0").is_some());
+        std::fs::write(fx.user_file(), "[appearance]\ntheme = \"dark\"\n").unwrap();
+        vcx.update(|_, cx| {
+            cx.update_global::<AppSettings, _>(|s, _| {
+                s.0.reload();
+            })
+        });
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("settings-banner").is_none(),
+            "Banner geht mit dem Fehler"
+        );
+    }
+
+    #[gpui::test]
+    fn keyboard_moves_between_rows_and_escape_and_ctrl_k_keep_working(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        // Tippen im Suchfeld, auch Zeichen, die AltGr erzeugt.
+        vcx.simulate_input("@€ wrap");
+        assert_eq!(
+            view.read_with(&vcx, |v, cx| v.search.read(cx).text().to_string()),
+            "@€ wrap"
+        );
+        vcx.simulate_keystrokes("ctrl-a backspace");
+        // Pfeil runter geht zur ersten Zeile, Eingabe löst sie aus, Pfeil rauf zurück.
+        let first = view.read_with(&vcx, |v, _| v.visible()[0].key);
+        vcx.simulate_keystrokes("down");
+        let in_first = vcx
+            .update(|window, cx| view.update(cx, |v, cx| v.focus_of(first, cx).is_focused(window)));
+        assert!(in_first, "erste Zeile hat den Fokus");
+        vcx.simulate_keystrokes("up");
+        let in_search = vcx.update(|window, cx| {
+            view.read(cx)
+                .search
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        });
+        assert!(in_search);
+        // Strg K erreicht die Palette, auch mit offenem Dialog.
+        vcx.simulate_keystrokes("ctrl-k");
+        assert_eq!(fx.palettes.get(), 1);
+        // Pfeile ändern eine Zeile mit Schalter ohne Maus.
+        goto(&view, &mut vcx, "editor.cursor_blink");
+        vcx.simulate_keystrokes("space");
+        assert!(!store(&mut vcx, |s| s.get_bool("editor.cursor_blink")));
+        vcx.simulate_keystrokes("left");
+        assert!(store(&mut vcx, |s| s.get_bool("editor.cursor_blink")));
+        // Esc schließt den Dialog.
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(fx.stack.read_with(&vcx, |s, _| s.len()), 0);
+    }
+
+    #[gpui::test]
+    fn deferred_settings_are_marked_clearly(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let _view = open(&fx, cx, Some("editor.spellcheck"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        assert!(vcx.debug_bounds("deferred-editor.spellcheck").is_some());
+        assert!(vcx.debug_bounds("deferred-editor.wrap").is_none());
+    }
+
+    #[test]
+    fn dialog_sources_have_no_shadows_or_round_corners() {
+        // Der Dialog selbst liegt im Overlay (shadow-popover); eigene Schatten gibt es nicht.
+        let src = include_str!("settings.rs");
+        let body = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        for needle in [
+            concat!("shadow", "("),
+            concat!("box_", "shadow"),
+            concat!("rounded", "_"),
+        ] {
+            assert!(!body.contains(needle), "{needle}");
+        }
+    }
+}
