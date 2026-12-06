@@ -728,3 +728,35 @@ fn a_stale_remote_tracking_ref_does_not_protect_a_branch_from_the_confirm() {
         DeleteOutcome::NeedsConfirm { .. }
     ));
 }
+
+#[test]
+fn diffs_ignore_hostile_user_diff_configuration() {
+    let (_d, dir, g) = local_repo();
+    // Eine Nutzerkonfiguration, die Präfixe, externe Programme und textconv verstellt.
+    plain(&dir, &["config", "diff.noprefix", "true"]);
+    plain(&dir, &["config", "diff.mnemonicPrefix", "true"]);
+    plain(&dir, &["config", "diff.external", "false"]);
+    plain(&dir, &["config", "diff.up.textconv", "tr a-z A-Z <"]);
+    write(&dir, ".gitattributes", "*.md diff=up\n");
+    write(&dir, "Eins.md", "Eins\nzwei\n");
+    sync::sync_once(&g, &auto()).unwrap();
+    let id = plain(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+    let d = diff::commit_file_diff(&g, &id, Path::new("Eins.md"), None).unwrap();
+    assert_eq!(d.path, Path::new("Eins.md"));
+    let added: Vec<&str> = d
+        .hunks
+        .iter()
+        .flat_map(|h| h.lines.iter())
+        .filter(|l| l.kind == LineKind::Add)
+        .map(|l| l.text.as_str())
+        .collect();
+    assert!(added.contains(&"zwei"), "kein textconv: {added:?}");
+    write(&dir, "Eins.md", "Eins\nzwei\ndrei\n");
+    let w = diff::worktree_diff(&g, Path::new("Eins.md"), ChangeKind::Modified, None).unwrap();
+    assert_eq!(w.path, Path::new("Eins.md"));
+    assert!(w
+        .hunks
+        .iter()
+        .flat_map(|h| h.lines.iter())
+        .any(|l| l.kind == LineKind::Add && l.text == "drei"));
+}
