@@ -3068,7 +3068,18 @@ mod tests {
             ws
         });
         cx.run_until_parked();
-        settle(cx, 5);
+        // Git läuft in echten Hintergrund-Threads: auf die Bedingung warten
+        // (Commit da und gepusht), nicht auf eine feste Zeit.
+        let mut done = false;
+        for _ in 0..400 {
+            settle(cx, 1);
+            if head_of(&r) != head && remote_head(&r) == head_of(&r) {
+                done = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(done, "der Start sichert und pusht die Reste");
         assert_ne!(head_of(&r), head, "der Start sichert die Reste");
         assert_eq!(
             plain(&r.notes, &["show", "HEAD:Eins.md"]),

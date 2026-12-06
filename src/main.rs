@@ -1,3 +1,6 @@
+// Release-Builds unter Windows öffnen kein Konsolenfenster.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod action_table;
 mod actions;
 mod app;
