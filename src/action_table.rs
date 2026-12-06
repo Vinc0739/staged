@@ -70,6 +70,7 @@ action_table! {
     ("ShowLicenses", "Über Staged: Lizenzen", NAV, &["ctrl-alt-l"], None, true, &["über", "lizenz", "lizenzen", "phosphor", "schrift", "licenses"]),
     ("ShowHotkeys", "Tastenkürzel anzeigen", NAV, &["ctrl-/"], None, true, &["hotkeys", "kürzel", "hilfe"]),
     ("OpenSettings", "Einstellungen öffnen", NAV, &["ctrl-,"], None, true, &["optionen", "konfiguration", "settings"]),
+    ("OpenStart", "Startseite öffnen", NAV, &["ctrl-alt-home"], None, true, &["start", "startseite", "willkommen", "home", "übersicht", "logo"]),
     ("QuickOpen", "Notiz schnell öffnen", NAV, &["ctrl-p"], None, true, &["suchen", "springen", "datei"]),
     ("NewNote", "Neue Notiz", NOTE, &["ctrl-n"], None, true, &["anlegen", "erstellen", "note"]),
     ("NewTree", "Neuer Ordner", NOTE, &["ctrl-shift-n"], None, true, &["anlegen", "ordner", "tree"]),

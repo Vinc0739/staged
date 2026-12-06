@@ -145,6 +145,7 @@ const FILE: &[Entry] = &[
     Sep,
     A("QuickOpen"),
     A("RecentNotes"),
+    A("OpenStart"),
     Sep,
     A("SaveAll"),
     Sep,
@@ -258,7 +259,13 @@ const GIT: &[Entry] = &[
     A("DisconnectGit"),
 ];
 
-const HELP: &[Entry] = &[A("OpenPalette"), A("ShowHotkeys"), Sep, A("ShowLicenses")];
+const HELP: &[Entry] = &[
+    A("OpenStart"),
+    A("OpenPalette"),
+    A("ShowHotkeys"),
+    Sep,
+    A("ShowLicenses"),
+];
 
 /// Die Menüs der Leiste in Anzeigereihenfolge.
 pub const MENUS: &[MenuSpec] = &[
@@ -1355,7 +1362,22 @@ impl Render for TitleBar {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(img(logo).w(px(18.)).h(px(18.))),
+                    .child(
+                        div()
+                            .id("titlebar-logo")
+                            .occlude()
+                            .size(px(26.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .tooltip(crate::ui::controls::text_tooltip("Startseite öffnen"))
+                            .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
+                                window.dispatch_action(Box::new(crate::actions::OpenStart), cx)
+                            }))
+                            .child(img(logo).w(px(18.)).h(px(18.))),
+                    ),
             )
             .children((0..MENUS.len()).map(|i| self.render_title(i, cx)))
             .child(

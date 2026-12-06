@@ -19,7 +19,7 @@ use crate::actions::{
     PrevTab, QuickOpen, RecentNotes, RenameBranch, ReopenClosedTab, RestoreFileVersion,
     RestoreFromTrash, RevealInTree, RevertCommit, SaveAll, ShowAllTabs, ShowBacklinks, ShowHistory,
     ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash, SwitchBranch, SyncNow, TabLeft,
-    TabRight, ToggleChanges, ToggleFullscreen, ToggleInlineDiff, ToggleOutline, ToggleSidebar,
+    TabRight, ToggleChanges, ToggleFullscreen, ToggleInlineDiff, OpenStart, ToggleOutline, ToggleSidebar,
     ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
 };
 use crate::actions::{
@@ -37,7 +37,7 @@ use crate::notes::links::{backlinks_in, link_at, resolve, LinkTarget};
 use crate::notes::search::collect_notes;
 use crate::notes::storage::write_atomic;
 use crate::notes::tabs::{
-    recent_from_rel, recent_to_rel, OpenMode, SessionFile, TabModel, WindowSession,
+    is_start, recent_from_rel, recent_to_rel, start_path, OpenMode, SessionFile, TabModel, WindowSession,
 };
 use crate::notes::trash::InternalTrash;
 use crate::notes::tree::{EntryId, NodeKind};
@@ -556,6 +556,8 @@ pub struct Workspace {
     pending_mode: Option<OpenMode>,
     session_path: Option<PathBuf>,
     cycle_task: Option<Task<()>>,
+    /// Die Startseite wurde gerade gezeigt: beim nächsten Zeichnen den Fokus holen.
+    focus_start: bool,
     editor_options: EditorOptions,
     sidebar_options: SidebarOptions,
     statusbar: Entity<StatusBar>,
@@ -754,6 +756,7 @@ impl Workspace {
             pending_mode: None,
             session_path: session_path(cx),
             cycle_task: None,
+            focus_start: false,
             editor_options,
             sidebar_options,
             statusbar,
@@ -866,6 +869,7 @@ impl Workspace {
                 self.attach_sidebar(sidebar, window, cx);
                 self.purge_old_trash(cx);
                 self.restore_tabs(stored, cx);
+                self.open_default_start(cx);
                 self.git_root_changed(cx);
                 self.git_restart(cx);
             }
@@ -1014,10 +1018,12 @@ impl Workspace {
         self.recent.retain(|r| r != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(MAX_RECENT);
+        // Auch von der Startseite aus wandert der Fokus in die Notiz.
         let had_focus = self
             .editor
             .as_ref()
-            .is_some_and(|e| e.focus_handle(cx).contains_focused(window, cx));
+            .is_some_and(|e| e.focus_handle(cx).contains_focused(window, cx))
+            || self.start.read(cx).focus_handle(cx).contains_focused(window, cx);
         let mut probe = self.tabs.clone();
         if let Some(old) = probe.open(path, mode).replaced {
             if !self.flush_ok(&old, cx) {
@@ -1104,6 +1110,11 @@ impl Workspace {
         cursor: Option<usize>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if is_start(path) {
+            self.tabs.open(path, OpenMode::Permanent);
+            self.show_start_tab(cx);
+            return true;
+        }
         let Some(sidebar) = self.sidebar.clone() else {
             return false;
         };
@@ -1869,9 +1880,83 @@ impl Workspace {
 
     // ------------------------------------------------------------- Overlays
 
+    /// Schlichter Leerzustand, wenn gar kein Tab offen ist (etwa nach dem
+    /// Schließen der Startseite): nie eine leere Fläche ohne Ausweg.
+    fn empty_state(&self, theme: &crate::theme::Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        div()
+            .id("empty-state")
+            .debug_selector(|| "empty-state".into())
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .text_color(theme.fg_muted)
+            .child("Keine Notiz geöffnet")
+            .child(
+                crate::ui::controls::button(
+                    "empty-open-start",
+                    "Startseite öffnen",
+                    crate::ui::controls::ButtonKind::Secondary,
+                    cx,
+                )
+                .on_click(cx.listener(|_, _: &gpui::ClickEvent, window, cx| {
+                    window.dispatch_action(Box::new(OpenStart), cx)
+                })),
+            )
+            .into_any_element()
+    }
+
     /// Ob statt der Notiz die Startansicht zu sehen ist.
     fn start_visible(&self, cx: &App) -> bool {
-        self.editor.is_none() && snapshot(cx).is_none_or(|s| s.show_start_view)
+        match self.tabs.active_path() {
+            Some(p) => is_start(&p),
+            // Ohne Notizordner gibt es keine Tabs: die Startseite führt hinein.
+            None => self.root.is_none() && self.editor.is_none() && self.show_start_setting(cx),
+        }
+    }
+
+    fn show_start_setting(&self, cx: &App) -> bool {
+        snapshot(cx).is_none_or(|s| s.show_start_view)
+    }
+
+    /// Die aktive Notiz (nicht die Startseite).
+    fn active_note(&self) -> Option<PathBuf> {
+        self.tabs.active_path().filter(|p| !is_start(p))
+    }
+
+    /// Zeigt den Start-Tab (er ist schon im Modell): keine Notiz, keine Seite.
+    fn show_start_tab(&mut self, cx: &mut Context<Self>) {
+        self.remember_cursor(cx);
+        self.editor = None;
+        self.page = None;
+        self.shown = Some(start_path());
+        self.focus_start = true;
+        self.refresh_status(cx);
+        self.refresh_outline(cx);
+        self.tabs_changed(cx);
+    }
+
+    /// Aktion „Startseite öffnen“: genau ein Start-Tab, der in der Tab-Folge
+    /// mitläuft; ist er schon offen, wird er nur aktiv.
+    pub(crate) fn open_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.open(&start_path(), OpenMode::Permanent);
+        self.show_start_tab(cx);
+        let focus = self.start.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
+    /// Ohne offenen Tab erscheint die Startseite als Tab (Einstellung
+    /// `general.show_start_view`). Geschlossen bleibt sie zu: dann gilt der
+    /// schlichte Leerzustand.
+    fn open_default_start(&mut self, cx: &mut Context<Self>) {
+        if self.root.is_some() && self.tabs.is_empty() && self.show_start_setting(cx) {
+            // Wie ein Vorschau-Tab: die nächste Notiz, die man anklickt, ersetzt ihn.
+            self.tabs.open(&start_path(), OpenMode::Preview);
+            self.show_start_tab(cx);
+        }
     }
 
     /// Was die Startansicht zeigt: zuletzt geöffnete Notizen, Kürzel, Git-Stand.
@@ -2167,6 +2252,9 @@ impl Workspace {
     // ----------------------------------------------------------------- Tabs
 
     fn tab_title(&self, path: &Path, cx: &App) -> String {
+        if is_start(path) {
+            return "Start".to_string();
+        }
         self.sidebar
             .as_ref()
             .and_then(|sb| {
@@ -2204,6 +2292,7 @@ impl Workspace {
                     preview: t.preview,
                     pinned: t.pinned,
                     deleted: note.is_some_and(|n| n.is_deleted()),
+                    logo: is_start(&t.path),
                 }
             })
             .collect()
@@ -2396,7 +2485,8 @@ impl Workspace {
         if self.tabs.get(path).is_none() {
             return false;
         }
-        if !self.flush_ok(path, cx) {
+        let was_start = is_start(path);
+        if !was_start && !self.flush_ok(path, cx) {
             return false;
         }
         let cursor = self.cursor_of(path, cx);
@@ -2406,7 +2496,12 @@ impl Workspace {
         self.drop_view(path, cx);
         self.saved_cursors.remove(path);
         self.after_close(cx);
-        self.git_note_closed(cx);
+        if !was_start {
+            // Der letzte Notiz-Tab fiel weg: die Startseite springt ein. Eine
+            // selbst geschlossene Startseite bleibt zu (Leerzustand).
+            self.open_default_start(cx);
+            self.git_note_closed(cx);
+        }
         true
     }
 
@@ -2421,6 +2516,10 @@ impl Workspace {
     fn show_active_tab(&mut self, cx: &mut Context<Self>) {
         loop {
             match self.tabs.active_path() {
+                Some(path) if is_start(&path) => {
+                    self.show_start_tab(cx);
+                    break;
+                }
                 Some(path) => {
                     let cursor = self.saved_cursors.get(&path).copied();
                     if self.open_path(&path, cursor, cx) {
@@ -2443,6 +2542,9 @@ impl Workspace {
     /// Ob die Notiz des Tabs weg ist: nicht im Baum, nicht auf der Platte und
     /// kein ungespeicherter Text. Wartet Text, bleibt der Tab (mit Hinweis).
     fn is_gone(&self, path: &Path, cx: &App) -> bool {
+        if is_start(path) {
+            return false;
+        }
         let Some(sidebar) = &self.sidebar else {
             return false;
         };
@@ -2465,10 +2567,11 @@ impl Workspace {
             if self.is_gone(&path, cx) {
                 self.close_tab(&path, cx);
                 closed = true;
-            } else if self
-                .sidebar
-                .as_ref()
-                .is_some_and(|sb| sb.read(cx).tree().find(&path).is_none() && !path.exists())
+            } else if !is_start(&path)
+                && self
+                    .sidebar
+                    .as_ref()
+                    .is_some_and(|sb| sb.read(cx).tree().find(&path).is_none() && !path.exists())
             {
                 if let Some(t) = self.tab_views.get(&path) {
                     let note = t.view.read(cx).note().clone();
@@ -2680,6 +2783,9 @@ impl Workspace {
                 } else {
                     t.title.clone()
                 };
+                if t.logo {
+                    return PickItem::new(label).icon("house").detail("Startseite");
+                }
                 let detail = self
                     .root
                     .as_deref()
@@ -3189,7 +3295,7 @@ impl Workspace {
 
     /// Zeigt die aktive Notiz im Baum und gibt ihm den Fokus.
     fn reveal_in_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(sidebar), Some(path)) = (self.sidebar.clone(), self.tabs.active_path()) else {
+        let (Some(sidebar), Some(path)) = (self.sidebar.clone(), self.active_note()) else {
             return;
         };
         self.sidebar_visible = true;
@@ -3203,7 +3309,7 @@ impl Workspace {
     }
 
     fn copy_active_path(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.tabs.active_path() else {
+        let Some(path) = self.active_note() else {
             return;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
@@ -3357,6 +3463,16 @@ impl Render for Workspace {
             let data = self.start_data(cx);
             self.start.update(cx, |v, cx| v.set_data(data, cx));
         }
+        if std::mem::take(&mut self.focus_start)
+            && show_start
+            && matches!(
+                self.focused_region(window, cx),
+                None | Some(Region::Editor)
+            )
+        {
+            let focus = self.start.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
         let header = match page {
             Some((sb, id, title)) => {
                 let (icon, color) = sb
@@ -3501,7 +3617,7 @@ impl Render for Workspace {
                 this.branch_pick(BranchPick::Delete, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ShowHistory, window, cx| {
-                let note = this.tabs.active_path();
+                let note = this.active_note();
                 this.show_history(note, false, window, cx)
             }))
             .on_action(cx.listener(|this, _: &RestoreFileVersion, window, cx| {
@@ -3511,7 +3627,7 @@ impl Render for Workspace {
                 this.history_action(false, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ShowNoteHistory, window, cx| {
-                let note = this.tabs.active_path();
+                let note = this.active_note();
                 this.show_history(note.clone(), note.is_some(), window, cx)
             }))
             .on_action(
@@ -3523,6 +3639,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleInlineDiff, window, cx| {
                 this.toggle_inline_diff(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &OpenStart, window, cx| this.open_start(window, cx)))
             .on_action(cx.listener(|this, _: &SyncModeAuto, _, cx| {
                 this.set_sync_option("git.mode", "auto", cx)
             }))
@@ -3737,6 +3854,10 @@ impl Render for Workspace {
                         )
                         .children(
                             show_start.then(|| div().flex_1().min_h_0().child(self.start.clone())),
+                        )
+                        .children(
+                            (!show_start && self.editor.is_none())
+                                .then(|| self.empty_state(&theme, cx)),
                         ),
                 )
                 .when(
@@ -4177,6 +4298,109 @@ mod tests {
         assert!(!start_is_drawn(cx, w), "aus: einfache leere Seite");
     }
 
+    fn start_tabs(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> usize {
+        w.read_with(cx, |s, _| {
+            s.tabs.tabs().iter().filter(|t| is_start(&t.path)).count()
+        })
+        .unwrap()
+    }
+
+    fn start_active(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> bool {
+        w.read_with(cx, |s, _| s.tabs.active_path().is_some_and(|p| is_start(&p)))
+            .unwrap()
+    }
+
+    fn empty_state_drawn(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> bool {
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        vcx.debug_bounds("empty-state").is_some()
+    }
+
+    #[gpui::test]
+    fn start_is_a_tab_by_default_single_instance_and_replaced_by_a_clicked_note(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        cx.run_until_parked();
+        assert_eq!(start_tabs(cx, w), 1);
+        assert!(start_active(cx, w) && start_is_drawn(cx, w));
+        let title = w
+            .read_with(cx, |s, cx| s.tab_title(&start_path(), cx))
+            .unwrap();
+        assert_eq!(title, "Start");
+        // Wie ein Vorschau-Tab: ein angeklickter Eintrag ersetzt ihn.
+        open_note(cx, w, "Eins");
+        assert_eq!(start_tabs(cx, w), 0);
+        assert!(!start_is_drawn(cx, w));
+        // Die Aktion öffnet ihn wieder, ein zweites Mal nur noch aktiv.
+        w.update(cx, |s, window, cx| s.open_start(window, cx)).unwrap();
+        w.update(cx, |s, window, cx| s.open_start(window, cx)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(start_tabs(cx, w), 1);
+        assert!(start_active(cx, w) && start_is_drawn(cx, w));
+        assert_eq!(tab_state(cx, w), ["~Eins"], "Notizen bleiben offen");
+    }
+
+    #[gpui::test]
+    fn start_tab_takes_part_in_mru_cycling_and_closes_without_a_void(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Eins", 2);
+        w.update(cx, |s, window, cx| s.open_start(window, cx)).unwrap();
+        cx.run_until_parked();
+        assert!(start_active(cx, w));
+        // Zurück zur zuletzt benutzten Notiz per Tab-Wechsel.
+        w.update(cx, |s, _, cx| {
+            s.cycle_tabs(false, cx);
+            s.commit_cycle(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!start_active(cx, w));
+        assert_eq!(shown_note(cx, w).as_deref(), Some("Eins"));
+        w.update(cx, |s, _, cx| {
+            s.cycle_tabs(false, cx);
+            s.commit_cycle(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(start_active(cx, w), "MRU führt zur Startseite zurück");
+        // Schließen: die Notiz kommt zurück.
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
+        cx.run_until_parked();
+        assert_eq!(start_tabs(cx, w), 0);
+        assert_eq!(shown_note(cx, w).as_deref(), Some("Eins"));
+        // Letzten Tab schließen: Startseite springt ein; schließt man sie selbst, folgt
+        // der schlichte Leerzustand statt einer leeren Fläche.
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
+        cx.run_until_parked();
+        assert!(start_active(cx, w));
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
+        cx.run_until_parked();
+        assert!(w.read_with(cx, |s, _| s.tabs.is_empty()).unwrap());
+        assert!(!start_is_drawn(cx, w));
+        assert!(empty_state_drawn(cx, w), "kein leerer Bereich");
+    }
+
+    #[gpui::test]
+    fn start_tab_is_restored_with_the_session(cx: &mut TestAppContext) {
+        init(cx);
+        let cfg = crate::test_keys::tempdir();
+        install_settings(cx, cfg.path());
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Eins", 2);
+        w.update(cx, |s, window, cx| s.open_start(window, cx)).unwrap();
+        cx.run_until_parked();
+        let w2 = open_window(cx, d.path());
+        cx.run_until_parked();
+        assert_eq!(start_tabs(cx, w2), 1, "Start-Tab wiederhergestellt");
+        assert!(start_active(cx, w2) && start_is_drawn(cx, w2));
+    }
+
     #[gpui::test]
     fn alt_left_returns_to_previous_note_and_cursor(cx: &mut TestAppContext) {
         init(cx);
@@ -4583,6 +4807,16 @@ mod tests {
                         std::fs::read_to_string(&file).unwrap(),
                         format!("z{before}"),
                         "sofort geschrieben, ohne Wartezeit"
+                    );
+                }
+                "OpenStart" => {
+                    press(cx, id);
+                    assert!(w.read_with(cx, |s, _| s.tabs.active_path().is_some_and(|p| is_start(&p))).unwrap());
+                    press(cx, id);
+                    assert_eq!(
+                        w.read_with(cx, |s, _| s.tabs.tabs().iter().filter(|t| is_start(&t.path)).count()).unwrap(),
+                        1,
+                        "genau ein Start-Tab"
                     );
                 }
                 "OpenPalette" | "ShowHotkeys" | "ShowLicenses" | "QuickOpen" | "ShowTrash" => {
@@ -5616,6 +5850,7 @@ mod tests {
             s.tabs
                 .tabs()
                 .iter()
+                .filter(|t| !is_start(&t.path))
                 .map(|t| {
                     let name = t.path.file_stem().unwrap().to_string_lossy().into_owned();
                     format!(
