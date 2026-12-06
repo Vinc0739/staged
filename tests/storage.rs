@@ -1,6 +1,8 @@
 //! Dateibasierte Szenarien für Notizbaum und Watcher ohne GPUI.
 #![allow(dead_code, reason = "die Module werden hier nur teilweise genutzt")]
 
+#[path = "../src/icon_color.rs"]
+mod icon_color;
 /// `notes::headings` kennt die Code-Zäune des Editors.
 #[path = "../src/editor/markdown.rs"]
 pub mod markdown;

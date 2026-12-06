@@ -2628,6 +2628,7 @@ impl EditorView {
             self.focus.clone(),
             window,
             cx,
+            None,
             move |pick, window, cx| {
                 if let IconPick::Icon(name) = pick {
                     this.update(cx, |this, cx| this.insert_icon(range, &name, window, cx))
@@ -3657,7 +3658,10 @@ impl Render for EditorView {
                                 ),
                         ),
                 )
-                .child(crate::ui::scrollbar::scrollbar("editor-scrollbar", &self.scroll)),
+                .child(crate::ui::scrollbar::scrollbar(
+                    "editor-scrollbar",
+                    &self.scroll,
+                )),
             );
         // Die Leiste liegt außerhalb des Kontexts `Editor`, damit Enter und
         // Tab dort Schaltflächen bedienen statt Text einzufügen.

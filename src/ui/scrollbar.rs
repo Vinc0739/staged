@@ -9,8 +9,8 @@
 use crate::theme::ThemeExt;
 use gpui::{
     canvas, div, fill, point, prelude::*, px, size, App, Bounds, ElementId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, UniformListScrollHandle,
-    Window,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
+    UniformListScrollHandle, Window,
 };
 use std::time::{Duration, Instant};
 
@@ -38,9 +38,7 @@ pub fn thumb(viewport: f32, max_offset: f32, scrolled: f32) -> Option<Thumb> {
         return None;
     }
     let content = viewport + max_offset;
-    let len = (viewport * viewport / content)
-        .max(MIN_THUMB)
-        .min(viewport);
+    let len = (viewport * viewport / content).max(MIN_THUMB).min(viewport);
     let travel = viewport - len;
     let t = (scrolled / max_offset).clamp(0., 1.);
     Some(Thumb {
@@ -222,7 +220,8 @@ impl RenderOnce for Scrollbar {
             (
                 s.hovered,
                 s.drag.is_some(),
-                s.last_change.is_some_and(|t| now.duration_since(t) < LINGER),
+                s.last_change
+                    .is_some_and(|t| now.duration_since(t) < LINGER),
             )
         };
         let visible = hovered || dragging || recent;
@@ -316,10 +315,7 @@ fn install_input(
         let state = state.clone();
         let source = source.clone();
         move |ev: &MouseDownEvent, phase, window, cx| {
-            if ev.button != MouseButton::Left
-                || !phase.bubble()
-                || !track.contains(&ev.position)
-            {
+            if ev.button != MouseButton::Left || !phase.bubble() || !track.contains(&ev.position) {
                 return;
             }
             let rel = f32::from(ev.position.y - track.origin.y);
@@ -396,6 +392,9 @@ mod tests {
         let t = thumb(vp, max, 400.).unwrap();
         assert!(page_target(vp, max, 400., t.top + t.len + 10., t) > 400.);
         assert!(page_target(vp, max, 400., t.top - 10., t) < 400.);
-        assert_eq!(page_target(vp, max, 10., 0., thumb(vp, max, 10.).unwrap()), 0.);
+        assert_eq!(
+            page_target(vp, max, 10., 0., thumb(vp, max, 10.).unwrap()),
+            0.
+        );
     }
 }

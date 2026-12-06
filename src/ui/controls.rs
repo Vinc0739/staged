@@ -186,11 +186,7 @@ pub fn segmented_with_disabled(
 struct Tooltip(SharedString);
 
 impl gpui::Render for Tooltip {
-    fn render(
-        &mut self,
-        _: &mut gpui::Window,
-        cx: &mut gpui::Context<Self>,
-    ) -> impl IntoElement {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         div()
             .px_2()

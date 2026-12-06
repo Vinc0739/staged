@@ -674,10 +674,7 @@ pub fn level_width(
     margin: f32,
 ) -> f32 {
     let icon_col = if has_icons { ICON_COL + COL_GAP } else { 0. };
-    let keys_col = rows
-        .iter()
-        .map(|r| r.keys.max(r.reason))
-        .fold(0., f32::max);
+    let keys_col = rows.iter().map(|r| r.keys.max(r.reason)).fold(0., f32::max);
     let caret_col = if rows.iter().any(|r| r.submenu) {
         ICON_COL + COL_GAP
     } else {
@@ -698,11 +695,7 @@ const ICON_COL: f32 = 16.;
 /// (ohne Fensterbegrenzung).
 pub fn measure_level(window: &Window, items: &[MenuItem], opts: &MenuOptions, cx: &App) -> f32 {
     let (size, ui, mono) = match cx.try_global::<Fonts>() {
-        Some(f) => (
-            f.scale.ui,
-            f.families.ui.clone(),
-            f.families.mono.clone(),
-        ),
+        Some(f) => (f.scale.ui, f.families.ui.clone(), f.families.mono.clone()),
         None => (px(14.), "sans-serif".into(), "monospace".into()),
     };
     let w = |text: &str, family: &SharedString| {
@@ -2177,7 +2170,14 @@ mod tests {
                 ..Default::default()
             };
             // Breiteste Beschriftung plus Kürzel-Spalte, Innenabstand und Rahmen.
-            let w = level_width(&[row(100., 40.), row(60., 0.)], false, 100., 440., 2000., 8.);
+            let w = level_width(
+                &[row(100., 40.), row(60., 0.)],
+                false,
+                100.,
+                440.,
+                2000.,
+                8.,
+            );
             assert_eq!(w, 2. + 24. + 100. + KEYS_GAP + 40.);
             // Icon-Spalte und Pfeil kosten Platz, aber nur wenn es sie gibt.
             let with_icons = level_width(&[row(100., 40.)], true, 100., 440., 2000., 8.);
@@ -2204,11 +2204,17 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(level_width(&[row(10.)], false, 160., 440., 2000., 8.), 160.);
-            assert_eq!(level_width(&[row(900.)], false, 160., 440., 2000., 8.), 440.);
+            assert_eq!(
+                level_width(&[row(900.)], false, 160., 440., 2000., 8.),
+                440.
+            );
             assert_eq!(level_width(&[row(900.)], false, 160., 440., 300., 8.), 284.);
             assert_eq!(level_width(&[], false, 160., 440., 2000., 8.), 160.);
             // Messfehler nach unten dürfen nichts abschneiden: aufrunden.
-            assert_eq!(level_width(&[row(100.2)], false, 10., 440., 2000., 8.), 127.);
+            assert_eq!(
+                level_width(&[row(100.2)], false, 10., 440., 2000., 8.),
+                127.
+            );
         }
 
         #[gpui::test]

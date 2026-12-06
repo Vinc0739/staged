@@ -95,16 +95,8 @@ impl Render for LicenseSheet {
                     .border_color(theme.border_default)
                     .child("Über Staged: Lizenzen"),
             )
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(body)
-                    .child(crate::ui::scrollbar::scrollbar(
-                        "licenses-scrollbar",
-                        &self.scroll,
-                    )),
-            )
+            .child(div().relative().flex_1().min_h_0().child(body).child(
+                crate::ui::scrollbar::scrollbar("licenses-scrollbar", &self.scroll),
+            ))
     }
 }

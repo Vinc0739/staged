@@ -611,31 +611,32 @@ impl Render for Palette {
                     .relative()
                     .flex_1()
                     .child(
-                div()
-                    .id("palette-list")
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                        let dy = ev.delta.pixel_delta(px(ROW_H)).y / px(ROW_H);
-                        let rows = (dy.abs().round().max(1.) as isize) * -(dy.signum() as isize);
-                        if dy != 0. {
-                            this.scroll_by(rows, cx);
-                        }
-                        cx.stop_propagation();
-                    }))
-                    .children(rows)
-                    .when(self.results.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .h(px(ROW_H))
-                                .px_3()
-                                .flex()
-                                .items_center()
-                                .text_color(theme.fg_muted)
-                                .child("Keine Treffer"),
-                        )
-                    }),
+                        div()
+                            .id("palette-list")
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                let dy = ev.delta.pixel_delta(px(ROW_H)).y / px(ROW_H);
+                                let rows =
+                                    (dy.abs().round().max(1.) as isize) * -(dy.signum() as isize);
+                                if dy != 0. {
+                                    this.scroll_by(rows, cx);
+                                }
+                                cx.stop_propagation();
+                            }))
+                            .children(rows)
+                            .when(self.results.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .h(px(ROW_H))
+                                        .px_3()
+                                        .flex()
+                                        .items_center()
+                                        .text_color(theme.fg_muted)
+                                        .child("Keine Treffer"),
+                                )
+                            }),
                     )
                     .child(crate::ui::scrollbar::virtual_scrollbar(
                         "palette-scrollbar",

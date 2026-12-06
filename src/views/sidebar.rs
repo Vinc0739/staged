@@ -7,6 +7,7 @@ use crate::actions::{
     PasteEntry, PickIcon, Rename, RevealInFiles, ShowContextMenu, ShowNoteHistory, ShowProperties,
     ShowTrash,
 };
+use crate::icon_color;
 use crate::icons::{icon, ICON_MD, ICON_SM};
 use crate::notes::dragdrop::{
     apply_move, plan_drop, undo_move, DropOutcome, DropPlan, Hover, HoverTimer, Line, MoveUndo,
@@ -24,7 +25,7 @@ use crate::ui::menu::{MenuAnchor, MenuItem, ROW_H};
 use crate::ui::motion::{self, Motion, MotionKind};
 use crate::ui::overlay::OverlayStack;
 use crate::ui::picker::{ListPicker, PickItem};
-use crate::views::icon_picker::{IconPick, IconPicker};
+use crate::views::icon_picker::{ColorOptions, IconPick, IconPicker};
 use gpui::{
     canvas, div, point, prelude::*, px, App, Bounds, ClickEvent, Context, DispatchPhase,
     DragMoveEvent, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyDownEvent,
@@ -1418,6 +1419,21 @@ impl SidebarView {
             _ => None,
         });
         let this = cx.entity().downgrade();
+        let color = ColorOptions {
+            current: self.tree.get(id).and_then(|e| e.icon_color.clone()),
+            on_change: {
+                let this = this.clone();
+                std::rc::Rc::new(move |color, _, cx| {
+                    this.update(cx, |this, cx| {
+                        if let Err(e) = this.tree.set_icon_color(id, color.as_deref()) {
+                            this.fail(format!("Farbe nicht änderbar: {e}"), None, cx);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+            },
+        };
         IconPicker::open(
             &self.overlay,
             current.as_deref(),
@@ -1426,6 +1442,7 @@ impl SidebarView {
             self.focus.clone(),
             window,
             cx,
+            Some(color),
             move |pick, _, cx| {
                 let icon = match pick {
                     IconPick::None => None,
@@ -1739,6 +1756,16 @@ impl SidebarView {
         let editing = self.editing.as_ref().filter(|e| e.id == id);
         let mark = mark_for(&self.tree, &self.marks, id);
         let custom = entry.icon.as_ref();
+        let custom_color = entry
+            .icon_color
+            .as_deref()
+            .and_then(icon_color::parse_hex)
+            .map(|[r, g, b]| {
+                gpui::rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)).into()
+            });
+        let muted_or = |open_color: gpui::Hsla| -> gpui::Hsla {
+            custom_color.unwrap_or(if is_open { open_color } else { theme.fg_muted })
+        };
 
         let mut guides = Vec::new();
         for d in 0..row.depth {
@@ -1781,18 +1808,10 @@ impl SidebarView {
         let glyph = match (custom, row.kind) {
             (Some(IconChoice::Emoji(e)), _) => glyph.child(e.clone()),
             (Some(c), _) if static_icon(c).is_some() => {
-                glyph.child(icon(static_icon(c).unwrap_or("star")).color(if is_open {
-                    theme.accent
-                } else {
-                    theme.fg_muted
-                }))
+                glyph.child(icon(static_icon(c).unwrap_or("star")).color(muted_or(theme.accent)))
             }
             (_, NodeKind::Tree) => {
-                glyph.child(icon(folder_icon_name(row.expanded)).color(if is_open {
-                    theme.accent
-                } else {
-                    theme.fg_muted
-                }))
+                glyph.child(icon(folder_icon_name(row.expanded)).color(muted_or(theme.accent)))
             }
             (_, NodeKind::Node) => glyph.child(node_circle(is_open, &theme)),
         };

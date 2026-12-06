@@ -200,6 +200,8 @@ struct Entry {
     areas: Option<HitAreas>,
     /// Zeigt oben rechts einen Schließen-Knopf (X) zusätzlich zu `Esc`.
     closable: bool,
+    /// Kräftiger Rand, damit sich die Fläche klar vom Grund abhebt.
+    strong_border: bool,
 }
 
 /// Vom Overlay-Inhalt gepflegte Flächen, die zum Overlay gehören, obwohl sie
@@ -218,6 +220,8 @@ pub struct OverlayStack {
     /// Eingaben noch Fokus an und zählen nicht zu `len()`.
     closing: Vec<Closing>,
     next_serial: u64,
+    /// Gilt für das nächste `push_*`: kräftiger Rand.
+    next_strong: bool,
 }
 
 /// Ein ausblendendes Overlay.
@@ -272,6 +276,20 @@ impl OverlayStack {
         );
     }
 
+    /// Wie `push_placed`, mit kräftigem Rand: für Auswahlflächen, die sich
+    /// deutlich vom Grund abheben sollen (Icon-Auswahl).
+    pub fn push_placed_surface(
+        &mut self,
+        view: impl Into<AnyView>,
+        placement: Placement,
+        restore_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.next_strong = true;
+        self.push_placed(view, placement, restore_focus, window, cx);
+    }
+
     /// Wie `push_placed`, aber ohne Schließen-Knopf: für kleine Auswahllisten,
     /// die sich bei Auswahl oder Klick daneben schließen.
     pub fn push_placed_popover(
@@ -315,6 +333,7 @@ impl OverlayStack {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_entry(
         &mut self,
         view: AnyView,
@@ -336,7 +355,9 @@ impl OverlayStack {
             panel_focus,
             areas,
             closable,
+            strong_border: self.next_strong,
         });
+        self.next_strong = false;
         cx.notify();
     }
 
@@ -480,7 +501,11 @@ impl Render for OverlayStack {
                     .track_focus(&entry.panel_focus)
                     .bg(theme.bg_overlay)
                     .border_1()
-                    .border_color(theme.border_default)
+                    .border_color(if entry.strong_border {
+                        theme.border_strong
+                    } else {
+                        theme.border_default
+                    })
                     .shadow(theme.popover_shadow())
                     .child(entry.view.clone());
                 if entry.closable {

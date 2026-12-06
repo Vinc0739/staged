@@ -4,11 +4,12 @@
 //! (Suche, Raster-Navigation, Zeilenfenster) steckt in `crate::icon_index`.
 
 use crate::actions::menu;
+use crate::icon_color;
 use crate::icon_index::{
-    self, grid_move, index, max_first_row, push_recent, scroll_to, search_emoji, visible_cells,
-    Dir, EMOJIS,
+    self, grid_layout, grid_move, index, max_first_row, push_recent, scroll_to, search_emoji,
+    visible_cells, Dir, EMOJIS,
 };
-use crate::icons::{icon, ICON_MD};
+use crate::icons::icon;
 use crate::theme::{Fonts, ThemeExt};
 use crate::ui::menu::MenuAnchor;
 use crate::ui::overlay::{place, place_at_point, OverlayStack, Side};
@@ -18,14 +19,20 @@ use gpui::{
     ScrollHandle, SharedString, WeakEntity, Window,
 };
 
+/// Größte Zahl an Spalten und Zeilen; kleinere Flächen zeigen weniger.
 const COLS: usize = 9;
 const VISIBLE_ROWS: usize = 9;
 const CELL: f32 = 40.;
 const SIDE_W: f32 = 150.;
-const HEAD_H: f32 = 40.;
+const HEAD_H: f32 = 44.;
+const COLOR_H: f32 = 36.;
 const FOOT_H: f32 = 30.;
-const PANEL_W: f32 = SIDE_W + COLS as f32 * CELL + 16.;
-const PANEL_H: f32 = HEAD_H + FOOT_H + VISIBLE_ROWS as f32 * CELL + 2.;
+/// Innenabstand des Rasters links und rechts.
+const GRID_PAD: f32 = 8.;
+const PANEL_W: f32 = SIDE_W + COLS as f32 * CELL + 2. * GRID_PAD;
+/// Höhe ohne Raster: Kopf, Farbzeile, Fuß und Rahmen.
+const CHROME_H: f32 = HEAD_H + COLOR_H + FOOT_H + 2.;
+const PANEL_H: f32 = CHROME_H + VISIBLE_ROWS as f32 * CELL;
 const CAT_ROW_H: f32 = 26.;
 const MARGIN: f32 = 8.;
 const MAX_RECENT: usize = 27;
@@ -66,6 +73,23 @@ enum Cat {
 
 type OnPick = Box<dyn FnOnce(IconPick, &mut Window, &mut App)>;
 
+/// Rückruf bei Farbänderung (`None` = Standardfarbe).
+pub type OnColor = std::rc::Rc<dyn Fn(Option<String>, &mut Window, &mut App)>;
+
+/// Farbwahl des Aufrufers: aktueller Wert und Rückruf bei jeder Änderung
+/// (`None` heißt Standardfarbe). Ohne diese Angabe gibt es keine Farbzeile.
+pub struct ColorOptions {
+    pub current: Option<String>,
+    pub on_change: OnColor,
+}
+
+/// Wohin getippte Zeichen gehen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Typing {
+    Search,
+    Hex,
+}
+
 pub struct IconPicker {
     mode: Mode,
     query: String,
@@ -84,6 +108,14 @@ pub struct IconPicker {
     on_pick: Option<OnPick>,
     cat_scroll: ScrollHandle,
     keyboard: bool,
+    /// Aktueller Aufbau des Rasters (aus der Größe der Fläche).
+    cols: usize,
+    rows: usize,
+    show_side: bool,
+    color: Option<String>,
+    color_hook: Option<ColorOptions>,
+    typing: Typing,
+    hex: String,
 }
 
 impl IconPicker {
@@ -100,6 +132,7 @@ impl IconPicker {
         restore_focus: FocusHandle,
         window: &mut Window,
         cx: &mut App,
+        color: Option<ColorOptions>,
         on_pick: impl FnOnce(IconPick, &mut Window, &mut App) + 'static,
     ) -> Entity<IconPicker> {
         let desired = size(px(PANEL_W), px(PANEL_H));
@@ -137,13 +170,23 @@ impl IconPicker {
                 on_pick: Some(Box::new(on_pick)),
                 cat_scroll: ScrollHandle::new(),
                 keyboard: true,
+                cols: COLS,
+                rows: VISIBLE_ROWS,
+                show_side: true,
+                color: color.as_ref().and_then(|c| c.current.clone()),
+                hex: color
+                    .as_ref()
+                    .and_then(|c| c.current.clone())
+                    .unwrap_or_default(),
+                color_hook: color,
+                typing: Typing::Search,
             };
             p.refresh();
             p.select_current();
             p
         });
         overlay.update(cx, |stack, cx| {
-            stack.push_placed(view.clone(), placement, restore_focus, window, cx)
+            stack.push_placed_surface(view.clone(), placement, restore_focus, window, cx)
         });
         let focus = view.read(cx).focus.clone();
         window.focus(&focus, cx);
@@ -180,7 +223,7 @@ impl IconPicker {
 
     fn set_selected(&mut self, ix: usize) {
         self.selected = ix.min(self.cells.len().saturating_sub(1));
-        self.first_row = scroll_to(self.first_row, self.selected, COLS, VISIBLE_ROWS);
+        self.first_row = scroll_to(self.first_row, self.selected, self.cols, self.rows);
     }
 
     fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
@@ -227,14 +270,76 @@ impl IconPicker {
 
     fn move_sel(&mut self, dir: Dir, cx: &mut Context<Self>) {
         self.keyboard = true;
-        let to = grid_move(self.selected, COLS, self.cells.len(), dir, VISIBLE_ROWS - 1);
+        let to = grid_move(
+            self.selected,
+            self.cols,
+            self.cells.len(),
+            dir,
+            self.rows.saturating_sub(1).max(1),
+        );
         self.set_selected(to);
         cx.notify();
     }
 
     fn scroll_rows(&mut self, rows: isize, cx: &mut Context<Self>) {
-        let max = max_first_row(self.cells.len(), COLS, VISIBLE_ROWS) as isize;
+        let max = max_first_row(self.cells.len(), self.cols, self.rows) as isize;
         self.first_row = (self.first_row as isize + rows).clamp(0, max) as usize;
+        cx.notify();
+    }
+
+    /// Passt Spalten, Zeilen und Kategorien-Spalte an die Größe der Fläche an
+    /// und hält Auswahl und erste Zeile gültig.
+    fn update_layout(&mut self, viewport: gpui::Size<gpui::Pixels>) {
+        let width = (f32::from(viewport.width) - 2. * MARGIN).clamp(0., PANEL_W);
+        let height = (f32::from(viewport.height) - 2. * MARGIN).clamp(0., PANEL_H);
+        let chrome = if self.color_hook.is_some() {
+            CHROME_H
+        } else {
+            CHROME_H - COLOR_H
+        };
+        let l = grid_layout(
+            width,
+            height,
+            CELL,
+            SIDE_W,
+            chrome,
+            GRID_PAD,
+            COLS,
+            VISIBLE_ROWS,
+        );
+        self.show_side = l.show_side;
+        if (l.cols, l.rows) != (self.cols, self.rows) {
+            self.cols = l.cols;
+            self.rows = l.rows;
+            self.first_row = scroll_to(
+                self.first_row
+                    .min(max_first_row(self.cells.len(), self.cols, self.rows)),
+                self.selected,
+                self.cols,
+                self.rows,
+            );
+        }
+    }
+
+    /// Setzt die Icon-Farbe (`None` = Standard) und meldet sie dem Aufrufer.
+    fn set_color(&mut self, color: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.hex = color.clone().unwrap_or_default();
+        self.color = color.clone();
+        if let Some(hook) = &self.color_hook {
+            (hook.on_change)(color, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Übernimmt die Hex-Eingabe, wenn sie eine gültige Farbe ist.
+    fn apply_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hex.trim().is_empty() {
+            self.set_color(None, window, cx);
+            self.typing = Typing::Search;
+        } else if let Some(c) = icon_color::normalize(&self.hex) {
+            self.set_color(Some(c), window, cx);
+            self.typing = Typing::Search;
+        }
         cx.notify();
     }
 
@@ -310,6 +415,29 @@ impl IconPicker {
         if command {
             return;
         }
+        if self.typing == Typing::Hex {
+            match key {
+                "backspace" => {
+                    self.hex.pop();
+                }
+                "tab" => self.typing = Typing::Search,
+                _ => match ev.keystroke.key_char.as_deref() {
+                    Some(t) if !t.is_empty() && !t.chars().any(char::is_control) => {
+                        let kept: String = t
+                            .chars()
+                            .filter(|c| c.is_ascii_hexdigit() || *c == '#')
+                            .collect();
+                        if self.hex.chars().count() + kept.chars().count() <= 7 {
+                            self.hex.push_str(&kept);
+                        }
+                    }
+                    _ => return,
+                },
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         let typed = ev
             .keystroke
             .key_char
@@ -347,7 +475,7 @@ impl IconPicker {
     /// Anzahl der tatsächlich gezeichneten Zellen (für den Virtualisierungstest).
     #[cfg(test)]
     fn rendered_cells(&self) -> usize {
-        visible_cells(self.first_row, VISIBLE_ROWS, COLS, self.cells.len()).len()
+        visible_cells(self.first_row, self.rows, self.cols, self.cells.len()).len()
     }
 
     #[cfg(test)]
@@ -367,14 +495,22 @@ impl Focusable for IconPicker {
 }
 
 impl Render for IconPicker {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_layout(window.viewport_size());
         let theme = cx.theme().clone();
         let (ui_size, small, mono) = match cx.try_global::<Fonts>() {
             Some(f) => (f.scale.ui, f.scale.ui_small, Some(f.families.mono.clone())),
             None => (px(14.), px(12.), None),
         };
         let idx = index();
-        let range = visible_cells(self.first_row, VISIBLE_ROWS, COLS, self.cells.len());
+        let tint: Option<gpui::Hsla> =
+            self.color
+                .as_deref()
+                .and_then(icon_color::parse_hex)
+                .map(|[r, g, b]| {
+                    gpui::rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)).into()
+                });
+        let range = visible_cells(self.first_row, self.rows, self.cols, self.cells.len());
         let mut grid: Vec<gpui::AnyElement> = Vec::new();
         let mut row: Vec<gpui::AnyElement> = Vec::new();
         for pos in range {
@@ -384,7 +520,7 @@ impl Render for IconPicker {
                 Mode::Icons => {
                     let e = &idx.entries()[ix];
                     let cur = self.current.as_deref() == Some(e.name);
-                    let color = if cur { theme.accent } else { theme.fg_default };
+                    let color = tint.unwrap_or(if cur { theme.accent } else { theme.fg_default });
                     (
                         icon(e.name).size(px(22.)).color(color).into_any_element(),
                         cur,
@@ -433,7 +569,7 @@ impl Render for IconPicker {
                     })
                     .into_any_element(),
             );
-            if row.len() == COLS {
+            if row.len() == self.cols {
                 grid.push(
                     div()
                         .flex()
@@ -513,6 +649,7 @@ impl Render for IconPicker {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_mode(mode, cx)))
                 .child(label)
         };
+        let searching = self.typing == Typing::Search;
         let query_line = if self.query.is_empty() {
             div().text_color(theme.fg_muted).child(match self.mode {
                 Mode::Icons => "Icon suchen, z. B. Stern, Haus, calendar …",
@@ -521,6 +658,33 @@ impl Render for IconPicker {
         } else {
             div().child(self.query.clone())
         };
+        // Suchfeld: Rahmen, Fokus-Rand und Textmarke, solange die Eingabe hier landet.
+        let search_field = div()
+            .id("icon-search")
+            .flex_1()
+            .min_w_0()
+            .h(px(28.))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_1()
+            .border_color(if searching {
+                theme.accent
+            } else {
+                theme.border_strong
+            })
+            .bg(theme.bg_canvas)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.typing = Typing::Search;
+                cx.notify();
+            }))
+            .child(icon("magnifying-glass").size(px(14.)).color(theme.fg_muted))
+            .child(div().flex_1().min_w_0().truncate().child(query_line))
+            .children(
+                (searching && !self.query.is_empty())
+                    .then(|| div().w(px(2.)).h(px(16.)).flex_none().bg(theme.fg_default)),
+            );
         let none_button = self.allow_none.then(|| {
             div()
                 .id("icon-none")
@@ -549,6 +713,108 @@ impl Render for IconPicker {
         let tab_icons = tab("icon-tab-icons", "Icons", Mode::Icons, cx);
         let tab_emoji = tab("icon-tab-emoji", "Emoji", Mode::Emoji, cx);
 
+        let color_row = self.color_hook.is_some().then(|| {
+            let swatch = |id: (&'static str, usize),
+                          hex: Option<&'static str>,
+                          name: &'static str,
+                          cx: &mut Context<Self>| {
+                let fill = hex.and_then(icon_color::parse_hex).map(|[r, g, b]| {
+                    gpui::Hsla::from(gpui::rgb(
+                        u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b),
+                    ))
+                });
+                let active = self.color.as_deref() == hex;
+                let value = hex.map(str::to_string);
+                div()
+                    .id(id)
+                    .size(px(20.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if active {
+                        theme.accent
+                    } else {
+                        theme.border_strong
+                    })
+                    .tooltip(crate::ui::controls::text_tooltip(name))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.set_color(value.clone(), window, cx)
+                    }))
+                    .child(match fill {
+                        Some(c) => div().size(px(12.)).bg(c).into_any_element(),
+                        None => icon("prohibit")
+                            .size(px(12.))
+                            .color(theme.fg_muted)
+                            .into_any_element(),
+                    })
+            };
+            let hex_valid =
+                self.hex.trim().is_empty() || icon_color::parse_hex(&self.hex).is_some();
+            let editing = self.typing == Typing::Hex;
+            div()
+                .id("icon-colors")
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(COLOR_H))
+                .flex_none()
+                .px_3()
+                .overflow_hidden()
+                .border_b_1()
+                .border_color(theme.border_default)
+                .child(
+                    div()
+                        .flex_none()
+                        .pr_1()
+                        .text_size(small)
+                        .text_color(theme.fg_muted)
+                        .child("Farbe"),
+                )
+                .child(swatch(("icon-color", 0), None, "Standardfarbe", cx))
+                .children(
+                    icon_color::PALETTE
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (name, hex))| {
+                            swatch(("icon-color", i + 1), Some(*hex), name, cx)
+                        }),
+                )
+                .child(
+                    div()
+                        .id("icon-hex")
+                        .debug_selector(|| "icon-hex".to_string())
+                        .flex_1()
+                        .min_w(px(64.))
+                        .h(px(24.))
+                        .ml_1()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .border_1()
+                        .border_color(if !hex_valid {
+                            theme.danger
+                        } else if editing {
+                            theme.accent
+                        } else {
+                            theme.border_strong
+                        })
+                        .bg(theme.bg_canvas)
+                        .text_size(small)
+                        .cursor_text()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.typing = Typing::Hex;
+                            cx.notify();
+                        }))
+                        .child(if self.hex.is_empty() {
+                            div().text_color(theme.fg_muted).child("#rrggbb")
+                        } else {
+                            div().child(self.hex.clone())
+                        }),
+                )
+        });
         div()
             .id("icon-picker")
             .track_focus(&self.focus)
@@ -562,11 +828,21 @@ impl Render for IconPicker {
             )
             .on_action(cx.listener(|this, _: &menu::SelectPrev, _, cx| this.move_sel(Dir::Up, cx)))
             .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                if this.typing == Typing::Hex {
+                    this.apply_hex(window, cx);
+                    return;
+                }
                 let pos = this.selected;
                 this.pick_cell(pos, window, cx)
             }))
             .on_action(cx.listener(|this, _: &menu::Close, window, cx| {
-                this.close(window, cx);
+                // Esc verlässt zuerst das Hex-Feld, erst dann die Auswahl.
+                if this.typing == Typing::Hex {
+                    this.typing = Typing::Search;
+                    cx.notify();
+                } else {
+                    this.close(window, cx);
+                }
                 cx.stop_propagation();
             }))
             .on_key_down(
@@ -579,55 +855,83 @@ impl Render for IconPicker {
                     .gap_2()
                     .h(px(HEAD_H))
                     .flex_none()
-                    .px_3()
+                    .pl_3()
+                    .pr(px(crate::ui::overlay::CLOSE_RESERVE))
                     .border_b_1()
                     .border_color(theme.border_default)
-                    .child(
-                        div()
-                            .size(ICON_MD)
-                            .child(icon("magnifying-glass").color(theme.fg_muted)),
-                    )
-                    .child(query_line.flex_1())
+                    .child(search_field)
                     .child(tab_icons)
                     .child(tab_emoji)
                     .children(none_button),
             )
+            .children(color_row)
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
+                    .children(self.show_side.then(|| {
+                        crate::ui::scrollbar::scroll_pane(
+                            "icon-cats-scrollbar",
+                            &self.cat_scroll,
+                            div()
+                                .id("icon-cats")
+                                .flex()
+                                .flex_col()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.cat_scroll)
+                                .children(cats),
+                        )
+                        .flex_none()
+                        .flex_grow_0()
+                        .w(px(SIDE_W))
+                        .border_r_1()
+                        .border_color(theme.border_default)
+                    }))
                     .child(
                         div()
-                            .id("icon-cats")
-                            .w(px(SIDE_W))
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.cat_scroll)
-                            .border_r_1()
-                            .border_color(theme.border_default)
-                            .children(cats),
-                    )
-                    .child(
-                        div()
-                            .id("icon-grid")
+                            .relative()
                             .flex_1()
-                            .flex()
-                            .flex_col()
-                            .px(px(8.))
-                            .overflow_hidden()
-                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                                let dy = ev.delta.pixel_delta(px(CELL)).y / px(CELL);
-                                if dy != 0. {
-                                    let rows = (dy.abs().round().max(1.) as isize)
-                                        * -(dy.signum() as isize);
-                                    this.scroll_rows(rows, cx);
-                                }
-                                cx.stop_propagation();
-                            }))
-                            .children(grid),
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .id("icon-grid")
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .px(px(GRID_PAD))
+                                    .overflow_hidden()
+                                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                        let dy = ev.delta.pixel_delta(px(CELL)).y / px(CELL);
+                                        if dy != 0. {
+                                            let rows = (dy.abs().round().max(1.) as isize)
+                                                * -(dy.signum() as isize);
+                                            this.scroll_rows(rows, cx);
+                                        }
+                                        cx.stop_propagation();
+                                    }))
+                                    .children(grid),
+                            )
+                            .child(crate::ui::scrollbar::virtual_scrollbar(
+                                "icon-grid-scrollbar",
+                                max_first_row(self.cells.len(), self.cols, self.rows) as f32 * CELL,
+                                self.first_row as f32 * CELL,
+                                {
+                                    let me = cx.entity();
+                                    std::rc::Rc::new(move |from_top, _, cx| {
+                                        me.update(cx, |this, cx| {
+                                            let max = max_first_row(
+                                                this.cells.len(),
+                                                this.cols,
+                                                this.rows,
+                                            );
+                                            this.first_row =
+                                                ((from_top / CELL).round() as usize).min(max);
+                                            cx.notify();
+                                        })
+                                    })
+                                },
+                            )),
                     ),
             )
             .child(
@@ -714,6 +1018,7 @@ mod tests {
                     restore,
                     window,
                     cx,
+                    None,
                     move |pick, _, _| p.borrow_mut().push(pick),
                 ));
             })
@@ -827,6 +1132,121 @@ mod tests {
         assert!(cat > 0 && cat < all);
         cx.simulate_keystrokes(w.into(), "shift-tab shift-tab");
         assert_eq!(selected(&w, cx), Some("heart"));
+    }
+
+    type Colors = Rc<RefCell<Vec<Option<String>>>>;
+
+    fn setup_with_color(cx: &mut TestAppContext) -> (gpui::WindowHandle<Host>, Colors) {
+        cx.update(|cx| {
+            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            cx.set_global(RecentIcons(Vec::new()));
+            let (b, _) = crate::keymap::build_keymap(&|_| None, cx);
+            cx.bind_keys(b);
+        });
+        let colors: Colors = Rc::default();
+        let window = cx.add_window(|window, cx| {
+            let stack = cx.new(|_| OverlayStack::new());
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            stack.update(cx, |s, _| s.set_root_focus(focus.clone()));
+            Host {
+                stack,
+                focus,
+                picker: None,
+            }
+        });
+        let c = colors.clone();
+        window
+            .update(cx, move |host, window, cx| {
+                let restore = host.focus.clone();
+                let stack = host.stack.clone();
+                host.picker = Some(IconPicker::open(
+                    &stack,
+                    None,
+                    true,
+                    MenuAnchor::AtPoint(point(px(10.), px(10.))),
+                    restore,
+                    window,
+                    cx,
+                    Some(ColorOptions {
+                        current: None,
+                        on_change: Rc::new(move |col, _, _| c.borrow_mut().push(col)),
+                    }),
+                    |_, _, _| {},
+                ));
+            })
+            .unwrap();
+        (window, colors)
+    }
+
+    #[gpui::test]
+    fn hex_input_sets_a_custom_color_and_bad_input_is_ignored(cx: &mut TestAppContext) {
+        let (w, colors) = setup_with_color(cx);
+        let picker = |w: &gpui::WindowHandle<Host>, cx: &mut TestAppContext| {
+            w.update(cx, |h, _, _| h.picker.clone().unwrap()).unwrap()
+        };
+        let p = picker(&w, cx);
+        // In das Hex-Feld wechseln, tippen, mit Eingabe übernehmen.
+        w.update(cx, |_, window, cx| {
+            p.update(cx, |p, cx| {
+                p.typing = Typing::Hex;
+                cx.notify();
+            });
+            let _ = window;
+        })
+        .unwrap();
+        cx.simulate_input(w.into(), "F80");
+        cx.simulate_keystrokes(w.into(), "enter");
+        assert_eq!(*colors.borrow(), [Some("#ff8800".to_string())]);
+        // Ungültig (zwei Stellen): kein Rückruf, das Feld bleibt aktiv.
+        w.update(cx, |_, _, cx| {
+            p.update(cx, |p, cx| {
+                p.typing = Typing::Hex;
+                p.hex = String::new();
+                cx.notify();
+            })
+        })
+        .unwrap();
+        cx.simulate_input(w.into(), "12");
+        cx.simulate_keystrokes(w.into(), "enter");
+        assert_eq!(colors.borrow().len(), 1);
+        assert_eq!(p.read_with(cx, |p, _| p.typing), Typing::Hex);
+        // Esc verlässt das Feld, ohne die Auswahl zu schließen.
+        cx.simulate_keystrokes(w.into(), "escape");
+        assert_eq!(p.read_with(cx, |p, _| p.typing), Typing::Search);
+        assert_eq!(open_count(&w, cx), 1);
+    }
+
+    #[gpui::test]
+    fn the_grid_shrinks_in_a_small_window_without_overflow(cx: &mut TestAppContext) {
+        let (w, _) = setup_with_color(cx);
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.simulate_resize(gpui::size(px(320.), px(300.)));
+        vcx.run_until_parked();
+        let (cols, rows, side) = w
+            .update(&mut vcx, |h, _, cx| {
+                let p = h.picker.as_ref().unwrap().read(cx);
+                (p.cols, p.rows, p.show_side)
+            })
+            .unwrap();
+        assert!(!side);
+        assert!(
+            cols as f32 * CELL + 2. * GRID_PAD <= 320. - 2. * MARGIN,
+            "{cols}"
+        );
+        assert!((2..VISIBLE_ROWS).contains(&rows));
+    }
+
+    #[gpui::test]
+    fn the_close_button_closes_like_escape(cx: &mut TestAppContext) {
+        let (w, picks) = setup(cx, None, &[]);
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let b = vcx.debug_bounds("overlay-close-0").expect("X ist da");
+        vcx.simulate_click(b.center(), Default::default());
+        vcx.run_until_parked();
+        assert_eq!(open_count(&w, &mut vcx), 0);
+        assert!(picks.borrow().is_empty());
     }
 
     #[gpui::test]

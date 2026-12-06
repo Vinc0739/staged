@@ -140,10 +140,7 @@ pub fn slash_menu(
                         .text_color(theme.fg_default)
                         .children(body),
                 )
-                .child(crate::ui::scrollbar::scrollbar(
-                    "slash-scrollbar",
-                    scroll,
-                )),
+                .child(crate::ui::scrollbar::scrollbar("slash-scrollbar", scroll)),
             "slash-menu-in",
             &motion,
         )),

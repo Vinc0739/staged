@@ -9,8 +9,8 @@ use crate::editor::buffer::format_timestamp;
 use crate::icons::{icon, ICON_SM};
 use crate::notes::trash::{InternalTrash, TrashListing};
 use crate::theme::{Fonts, ThemeExt};
-use crate::ui::scrollbar::scrollbar;
 use crate::ui::overlay::{OverlayStack, Placement, CLOSE_RESERVE};
+use crate::ui::scrollbar::scrollbar;
 use gpui::{
     div, point, prelude::*, px, size, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
     Focusable, KeyDownEvent, MouseMoveEvent, Render, ScrollHandle, Window,

@@ -388,6 +388,43 @@ pub fn max_first_row(total: usize, cols: usize, visible_rows: usize) -> usize {
     total.div_ceil(cols).saturating_sub(visible_rows)
 }
 
+/// Aufbau der Icon-Auswahl für eine Fläche: Spalten und Zeilen des Rasters,
+/// und ob die Kategorien-Spalte Platz hat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridLayout {
+    pub cols: usize,
+    pub rows: usize,
+    pub show_side: bool,
+}
+
+/// Rechnet den Aufbau aus der Größe der Auswahl (Pixel). Das Raster nimmt so
+/// viele ganze Zellen, wie in die Breite passen (nie weniger als 3 Spalten,
+/// nie mehr als `max_cols`), so ragt nichts über den Rand. Die Kategorien
+/// verschwinden, wenn sie dem Raster zu viel Platz nehmen würden.
+#[allow(clippy::too_many_arguments)]
+pub fn grid_layout(
+    width: f32,
+    height: f32,
+    cell: f32,
+    side_w: f32,
+    chrome_h: f32,
+    pad: f32,
+    max_cols: usize,
+    max_rows: usize,
+) -> GridLayout {
+    let inner = |side: f32| (width - side - 2. * pad).max(0.);
+    // Kategorien nur, wenn danach noch mindestens 5 Spalten bleiben.
+    let show_side = inner(side_w) >= 5. * cell;
+    let avail = inner(if show_side { side_w } else { 0. });
+    let cols = ((avail / cell).floor() as usize).clamp(3, max_cols.max(3));
+    let rows = (((height - chrome_h) / cell).floor().max(0.) as usize).clamp(2, max_rows.max(2));
+    GridLayout {
+        cols,
+        rows,
+        show_side,
+    }
+}
+
 /// Kleine Emoji-Auswahl mit deutschen Suchbegriffen.
 pub const EMOJIS: &[(&str, &str)] = &[
     ("😀", "lachen froh smiley"),
@@ -554,6 +591,44 @@ mod tests {
         // englisches Suchwort aus den Paket-Tags
         assert!(names("savings").contains(&"acorn"));
         assert!(names("zzzz-nothing").is_empty());
+    }
+
+    #[test]
+    fn grid_layout_fits_the_width_without_overflow() {
+        // Breit: volle Spalten samt Kategorien.
+        let l = grid_layout(526., 420., 40., 150., 120., 8., 9, 9);
+        assert!(l.show_side && l.cols == 9 && l.rows == 7, "{l:?}");
+        // Schmal: Kategorien weg, Spalten passen in die Breite.
+        let l = grid_layout(300., 420., 40., 150., 120., 8., 9, 9);
+        assert!(!l.show_side);
+        assert_eq!(l.cols, 7);
+        assert!(l.cols as f32 * 40. + 16. <= 300.);
+        // Winzig: nie weniger als 3 Spalten und 2 Zeilen.
+        let l = grid_layout(60., 40., 40., 150., 120., 8., 9, 9);
+        assert_eq!((l.cols, l.rows), (3, 2));
+        // Nie mehr als das Maximum.
+        let l = grid_layout(2000., 2000., 40., 150., 120., 8., 9, 9);
+        assert_eq!((l.cols, l.rows), (9, 9));
+    }
+
+    #[test]
+    fn search_matches_names_and_tags_across_all_icons() {
+        let idx = index();
+        // Name (Teiltreffer) und englisches Schlagwort aus dem Paket.
+        let by_name: Vec<_> = idx
+            .search("git-br")
+            .iter()
+            .map(|&i| idx.entries()[i].name)
+            .collect();
+        assert!(by_name.contains(&"git-branch"));
+        // `acorn` hat das Schlagwort `savings`.
+        let by_tag: Vec<_> = idx
+            .search("savings")
+            .iter()
+            .map(|&i| idx.entries()[i].name)
+            .collect();
+        assert!(by_tag.contains(&"acorn"), "{by_tag:?}");
+        assert!(idx.len() >= 1500);
     }
 
     #[test]

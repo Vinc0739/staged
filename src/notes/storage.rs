@@ -97,6 +97,8 @@ pub fn join_safe(dir: &Path, name: &str) -> Result<PathBuf> {
 pub struct FrontMatter {
     pub title: Option<String>,
     pub icon: Option<String>,
+    /// Eigene Icon-Farbe als `#rrggbb`.
+    pub icon_color: Option<String>,
 }
 
 /// Zerlegt Text in (Zeilen des Front-Matters, Rest). `None`, wenn kein
@@ -169,6 +171,9 @@ pub fn parse_front_matter(text: &str) -> (FrontMatter, &str) {
         match key_of(line) {
             Some(("title", v)) => fm.title = Some(parse_value(v)).filter(|t| !t.is_empty()),
             Some(("icon", v)) => fm.icon = Some(parse_value(v)).filter(|t| !t.is_empty()),
+            Some(("icon_color", v)) => {
+                fm.icon_color = crate::icon_color::normalize(&parse_value(v))
+            }
             _ => {}
         }
     }
@@ -182,7 +187,11 @@ pub fn with_front_matter(text: &str, fm: &FrontMatter) -> String {
         Some((l, b)) => (l.into_iter().map(String::from).collect(), b),
         None => (Vec::new(), text),
     };
-    for (key, value) in [("title", &fm.title), ("icon", &fm.icon)] {
+    for (key, value) in [
+        ("title", &fm.title),
+        ("icon", &fm.icon),
+        ("icon_color", &fm.icon_color),
+    ] {
         let new = value.as_ref().map(|v| format!("{key}: {}", quote_value(v)));
         let pos = lines
             .iter()
@@ -211,6 +220,9 @@ pub struct TreeMeta {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Eigene Icon-Farbe als `#rrggbb`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_color: Option<String>,
     /// Manuelle Reihenfolge als Dateinamen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<String>,
@@ -268,6 +280,7 @@ pub struct DiskEntry {
     pub kind: DiskKind,
     pub title: String,
     pub icon: Option<String>,
+    pub icon_color: Option<String>,
     pub modified: SystemTime,
 }
 
@@ -309,6 +322,10 @@ pub fn read_dir_entries(dir: &Path) -> Result<Vec<DiskEntry>> {
             out.push(DiskEntry {
                 title: m.title.unwrap_or_else(|| file_name.clone()),
                 icon: m.icon,
+                icon_color: m
+                    .icon_color
+                    .as_deref()
+                    .and_then(crate::icon_color::normalize),
                 file_name,
                 kind: DiskKind::Dir,
                 modified,
@@ -329,6 +346,7 @@ pub fn read_dir_entries(dir: &Path) -> Result<Vec<DiskEntry>> {
             out.push(DiskEntry {
                 title: fm.title.unwrap_or(stem),
                 icon: fm.icon,
+                icon_color: fm.icon_color,
                 file_name,
                 kind: DiskKind::File,
                 modified,
@@ -393,7 +411,7 @@ pub fn rename_no_clobber(from: &Path, to: &Path) -> Result<()> {
 
 /// Titel und Icon einer Notiz aus ihren ersten Bytes. `None`, wenn die Datei
 /// nicht lesbar oder kein gültiges UTF-8 ist.
-pub fn read_note_meta(path: &Path) -> Option<(String, Option<String>)> {
+pub fn read_note_meta(path: &Path) -> Option<NoteMeta> {
     use std::io::Read;
     let mut buf = vec![0u8; 4096];
     let n = std::fs::File::open(path).ok()?.read(&mut buf).ok()?;
@@ -403,7 +421,19 @@ pub fn read_note_meta(path: &Path) -> Option<(String, Option<String>)> {
     }
     let (fm, _) = parse_front_matter(&String::from_utf8_lossy(&buf));
     let stem = path.file_stem()?.to_str()?.to_string();
-    Some((fm.title.unwrap_or(stem), fm.icon))
+    Some(NoteMeta {
+        title: fm.title.unwrap_or(stem),
+        icon: fm.icon,
+        icon_color: fm.icon_color,
+    })
+}
+
+/// Titel, Icon und Icon-Farbe einer Notiz.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteMeta {
+    pub title: String,
+    pub icon: Option<String>,
+    pub icon_color: Option<String>,
 }
 
 /// Fasst Watcher-Meldungen zusammen: erst wenn `quiet` lang nichts Neues kam
@@ -875,9 +905,16 @@ mod tests {
             &FrontMatter {
                 title: Some("Neu".into()),
                 icon: Some("star".into()),
+                icon_color: Some("#ff8800".into()),
             },
         );
-        assert!(out.starts_with("---\ntags: a, b\ntitle: \"Neu\"\nicon: \"star\"\n---\n"));
+        assert!(out.starts_with(
+            "---\ntags: a, b\ntitle: \"Neu\"\nicon: \"star\"\nicon_color: \"#ff8800\"\n---\n"
+        ));
+        assert_eq!(
+            parse_front_matter(&out).0.icon_color.as_deref(),
+            Some("#ff8800")
+        );
         assert!(out.ends_with("# Text\n---\nrest"));
         let cleared = with_front_matter(&out, &FrontMatter::default());
         assert_eq!(cleared, "---\ntags: a, b\n---\n# Text\n---\nrest");
@@ -887,7 +924,7 @@ mod tests {
     fn front_matter_block_disappears_when_empty_and_unclosed_is_body() {
         let fm = FrontMatter {
             title: Some("T".into()),
-            icon: None,
+            ..Default::default()
         };
         let with = with_front_matter("Text", &fm);
         assert_eq!(with, "---\ntitle: \"T\"\n---\nText");
@@ -911,6 +948,7 @@ mod tests {
         let m = TreeMeta {
             title: Some("A/B".into()),
             icon: None,
+            icon_color: Some("#4493f8".into()),
             order: vec!["x.md".into()],
         };
         write_meta(d.path(), &m).unwrap();
@@ -993,9 +1031,18 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("n.md");
         std::fs::write(&p, "---\ntitle: \"T\"\nicon: \"star\"\n---\nx").unwrap();
-        assert_eq!(read_note_meta(&p), Some(("T".into(), Some("star".into()))));
+        let meta = |t: &str, i: Option<&str>, c: Option<&str>| {
+            Some(NoteMeta {
+                title: t.into(),
+                icon: i.map(Into::into),
+                icon_color: c.map(Into::into),
+            })
+        };
+        assert_eq!(read_note_meta(&p), meta("T", Some("star"), None));
+        std::fs::write(&p, "---\nicon: \"star\"\nicon_color: \"#F80\"\n---\nx").unwrap();
+        assert_eq!(read_note_meta(&p), meta("n", Some("star"), Some("#ff8800")));
         std::fs::write(&p, "ohne").unwrap();
-        assert_eq!(read_note_meta(&p), Some(("n".into(), None)));
+        assert_eq!(read_note_meta(&p), meta("n", None, None));
         std::fs::write(&p, [0xff, 0xfe, 0x00]).unwrap();
         assert_eq!(read_note_meta(&p), None);
     }

@@ -67,6 +67,8 @@ pub struct Entry {
     pub kind: NodeKind,
     pub title: String,
     pub icon: Option<IconChoice>,
+    /// Eigene Farbe des Icons als `#rrggbb`; `None` heißt Standardfarbe.
+    pub icon_color: Option<String>,
     pub children: Vec<EntryId>,
     pub path: PathBuf,
 }
@@ -340,6 +342,10 @@ impl NoteTree {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default(),
                 icon: meta.icon.as_deref().and_then(IconChoice::decode),
+                icon_color: meta
+                    .icon_color
+                    .as_deref()
+                    .and_then(crate::icon_color::normalize),
                 children: Vec::new(),
                 path: self.root.clone(),
             },
@@ -386,8 +392,10 @@ impl NoteTree {
                 else {
                     return false;
                 };
-                storage::read_note_meta(&c.path).is_some_and(|(title, icon)| {
-                    e.title == title && e.icon == icon.as_deref().and_then(IconChoice::decode)
+                storage::read_note_meta(&c.path).is_some_and(|m| {
+                    e.title == m.title
+                        && e.icon == m.icon.as_deref().and_then(IconChoice::decode)
+                        && e.icon_color == m.icon_color
                 })
             });
             if unchanged {
@@ -428,7 +436,7 @@ impl NoteTree {
                         "",
                         &FrontMatter {
                             title: Some(title.into()),
-                            icon: None,
+                            ..Default::default()
                         },
                     )
                 };
@@ -510,6 +518,34 @@ impl NoteTree {
                 let text = read_text(&e.path)?;
                 let (mut fm, _) = storage::parse_front_matter(&text);
                 fm.icon = encoded;
+                write_atomic(&e.path, with_front_matter(&text, &fm).as_bytes())?;
+            }
+        }
+        self.rescan(&[])?;
+        Ok(())
+    }
+
+    /// Setzt oder entfernt die eigene Icon-Farbe (`#rrggbb` oder `#rgb`).
+    /// Ungültige Werte werden abgelehnt, ohne etwas zu schreiben.
+    pub fn set_icon_color(&mut self, id: EntryId, color: Option<&str>) -> Result<()> {
+        let color = match color {
+            Some(c) => Some(
+                crate::icon_color::normalize(c)
+                    .ok_or_else(|| anyhow!("Ungültige Farbe „{c}“. Erwartet wird #rrggbb."))?,
+            ),
+            None => None,
+        };
+        let e = self.entries.get(&id).ok_or_else(|| anyhow!("weg"))?.clone();
+        match e.kind {
+            NodeKind::Tree => {
+                let mut meta = read_meta(&e.path);
+                meta.icon_color = color;
+                write_meta(&e.path, &meta)?;
+            }
+            NodeKind::Node => {
+                let text = read_text(&e.path)?;
+                let (mut fm, _) = storage::parse_front_matter(&text);
+                fm.icon_color = color;
                 write_atomic(&e.path, with_front_matter(&text, &fm).as_bytes())?;
             }
         }
@@ -745,6 +781,7 @@ impl Fresh {
                     kind,
                     title: it.title,
                     icon: it.icon.as_deref().and_then(IconChoice::decode),
+                    icon_color: it.icon_color,
                     children: Vec::new(),
                     path: path.clone(),
                 },
@@ -1055,6 +1092,27 @@ mod tests {
         assert!(t.move_to(b, root, 0).is_ok());
         let n = t.create(root, NodeKind::Node, "N").unwrap();
         assert!(t.move_to(a, n, 0).is_err(), "Ziel ist eine Notiz");
+    }
+
+    #[test]
+    fn icon_color_roundtrips_for_nodes_and_trees_and_rejects_bad_values() {
+        let (_d, mut t) = setup();
+        let n = t.create(t.root_id(), NodeKind::Node, "Eins").unwrap();
+        let f = t.create(t.root_id(), NodeKind::Tree, "Ordner").unwrap();
+        for id in [n, f] {
+            t.set_icon_color(id, Some("#F80")).unwrap();
+            assert_eq!(t.get(id).unwrap().icon_color.as_deref(), Some("#ff8800"));
+            assert!(t.set_icon_color(id, Some("rot")).is_err());
+            assert_eq!(t.get(id).unwrap().icon_color.as_deref(), Some("#ff8800"));
+        }
+        // Neu einlesen: die Farbe steht in der Datei, nicht im Speicher.
+        t.rescan(&[]).unwrap();
+        assert_eq!(t.get(n).unwrap().icon_color.as_deref(), Some("#ff8800"));
+        assert_eq!(t.get(f).unwrap().icon_color.as_deref(), Some("#ff8800"));
+        t.set_icon_color(n, None).unwrap();
+        t.set_icon_color(f, None).unwrap();
+        assert!(t.get(n).unwrap().icon_color.is_none());
+        assert!(t.get(f).unwrap().icon_color.is_none());
     }
 
     #[test]
