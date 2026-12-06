@@ -590,15 +590,7 @@ impl Render for IconPicker {
                         this.pick_cell(pos, window, cx)
                     }))
                     .child(glyph)
-                    .when(selected && self.keyboard, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .inset(px(1.))
-                                .border_2()
-                                .border_color(theme.accent),
-                        )
-                    })
+                    .when(selected && self.keyboard, |d| d.bg(theme.bg_active))
                     .into_any_element(),
             );
             if row.len() == self.cols {

@@ -981,6 +981,184 @@ fn slider_handle(x: f32, white: Hsla, black: Hsla) -> gpui::Div {
         .child(div().size_full().border_1().border_color(black.opacity(0.7)))
 }
 
+// ------------------------------------------------------------ Popover
+
+/// Was der Popover liefert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopoverResult {
+    Color(Rgba),
+    /// „Keine“: die Farbe entfernen.
+    None,
+}
+
+pub type OnPopoverDone = Rc<dyn Fn(PopoverResult, &mut Window, &mut App)>;
+
+pub struct PopoverConfig {
+    pub id: &'static str,
+    pub title: SharedString,
+    pub initial: Option<Rgba>,
+    pub with_alpha: bool,
+    /// Ob „Keine“ angeboten wird (Farbe entfernen).
+    pub allow_none: bool,
+}
+
+/// Höhe des Popovers; fest, damit es beim Öffnen nicht springt.
+pub fn popover_height(with_alpha: bool, has_recent: bool) -> f32 {
+    410. + if with_alpha { 24. } else { 0. } + if has_recent { 48. } else { 0. }
+}
+
+pub const POPOVER_W: f32 = PICKER_W + 2. + 24.;
+
+/// Kleines Fenster im Overlay-Stapel: Titel, Farbwähler, Keine / Abbrechen /
+/// Übernehmen.
+pub struct ColorPopover {
+    picker: Entity<ColorPicker>,
+    title: SharedString,
+    allow_none: bool,
+    overlay: gpui::WeakEntity<crate::ui::overlay::OverlayStack>,
+    on_done: OnPopoverDone,
+    window: gpui::AnyWindowHandle,
+    _sub: Subscription,
+}
+
+impl ColorPopover {
+    pub fn open(
+        overlay: &Entity<crate::ui::overlay::OverlayStack>,
+        cfg: PopoverConfig,
+        anchor: crate::ui::menu::MenuAnchor,
+        restore_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+        on_done: impl Fn(PopoverResult, &mut Window, &mut App) + 'static,
+    ) -> Entity<ColorPopover> {
+        use crate::ui::overlay::{place, place_at_point, Side};
+        let recent_file = recent_path(cx);
+        let has_recent = recent_file
+            .as_deref()
+            .is_some_and(|p| !RecentColors::load(p).colors.is_empty());
+        let vp = window.viewport_size();
+        let bounds = Bounds::new(gpui::point(px(0.), px(0.)), vp);
+        let want = gpui::size(
+            px(POPOVER_W),
+            px(popover_height(cfg.with_alpha, has_recent)),
+        );
+        let placement = match anchor {
+            crate::ui::menu::MenuAnchor::Below(b) => place(b, want, bounds, Side::Below, px(8.)),
+            crate::ui::menu::MenuAnchor::AtPoint(p) => place_at_point(p, want, bounds, px(8.)),
+        };
+        let weak = overlay.downgrade();
+        let view = cx.new(|cx| {
+            let picker = cx.new(|cx| {
+                ColorPicker::new(cfg.id, cfg.initial, cfg.with_alpha, recent_file, cx)
+            });
+            let sub = cx.subscribe(
+                &picker,
+                |this: &mut ColorPopover, _, ev: &ColorPickerEvent, cx| {
+                    if let ColorPickerEvent::Chosen(c) = ev {
+                        let c = *c;
+                        this.finish(PopoverResult::Color(c), cx);
+                    }
+                },
+            );
+            ColorPopover {
+                picker,
+                title: cfg.title,
+                allow_none: cfg.allow_none,
+                overlay: weak,
+                on_done: Rc::new(on_done),
+                window: window.window_handle(),
+                _sub: sub,
+            }
+        });
+        overlay.update(cx, |stack, cx| {
+            stack.push_placed(view.clone(), placement, restore_focus, window, cx)
+        });
+        let focus = view.read(cx).picker.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        view
+    }
+
+    pub fn picker(&self) -> &Entity<ColorPicker> {
+        &self.picker
+    }
+
+    /// Schließt erst nach der Zustellung, ruft dann den Besitzer.
+    fn finish(&mut self, result: PopoverResult, cx: &mut Context<Self>) {
+        let done = self.on_done.clone();
+        let overlay = self.overlay.clone();
+        let handle = self.window;
+        cx.defer(move |cx| {
+            // Der Besitzer sieht erst das geschlossene Overlay (Fokus zurück).
+            cx.update_window(handle, |_, window, cx| {
+                overlay.update(cx, |stack, cx| stack.pop(window, cx)).ok();
+                done(result, window, cx);
+            })
+            .ok();
+        });
+    }
+}
+
+impl Focusable for ColorPopover {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.picker.read(cx).focus_handle(cx)
+    }
+}
+
+impl Render for ColorPopover {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::ui::controls::{button, ButtonKind};
+        let theme = cx.theme().clone();
+        let small = cx
+            .try_global::<Fonts>()
+            .map_or(px(12.), |f| f.scale.ui_small);
+        let invalid = self.picker.read(cx).is_invalid();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .on_action(cx.listener(|this, _: &crate::actions::menu::Confirm, _, cx| {
+                let c = this.picker.read(cx).color();
+                this.finish(PopoverResult::Color(c), cx);
+            }))
+            .child(
+                div()
+                    .text_size(small)
+                    .text_color(theme.fg_muted)
+                    .pr(px(crate::ui::overlay::CLOSE_RESERVE))
+                    .child(self.title.clone()),
+            )
+            .child(self.picker.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(self.allow_none, |d| {
+                        d.child(
+                            button("color-none", "Keine", ButtonKind::Ghost, cx).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.finish(PopoverResult::None, cx)
+                                }),
+                            ),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        button("color-apply", "Übernehmen", ButtonKind::Primary, cx)
+                            .when(invalid, |b| b.opacity(0.5))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if !this.picker.read(cx).is_invalid() {
+                                    this.picker.update(cx, |p, cx| p.commit(cx));
+                                }
+                            })),
+                    ),
+            )
+            .debug_selector(|| "color-popover".to_string())
+    }
+}
+
 /// Parse-Hilfe für Aufrufer: `Hsl` der Farbe (z. B. für Anzeigen).
 pub fn hsl_of(c: Rgba) -> Hsl {
     rgb_to_hsl(c)

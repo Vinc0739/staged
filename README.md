@@ -40,6 +40,7 @@ Notes are text, and text belongs in version control. Staged stores every note as
 - **Automatic commits.** "Automatic" mode commits, pulls (merge, never rebase) and pushes in the background; "Manual" mode collects changes in a review view.
 - **Branches, history and diff.** Per-note status, history, comparison of versions, conflict handling that never loses text.
 - **Editor.** One continuous text: tables with spreadsheet formulas (`=SUMME(B2:B9)`), LaTeX formulas, code blocks, outline, find in all notes, tabs and split view.
+- **Text colours.** Colour and background of selected text (colour picker with HEX, RGB and HSL). Stored as plain inline HTML in the Markdown: `<span style="color:#RRGGBB">text</span>`, `<span style="background:#RRGGBB">text</span>` or both in one `style`. Only these two properties are recognised; every other tag stays plain text.
 - **Command palette.** Every action is searchable (`Ctrl K`).
 - **Keyboard first.** Everything is reachable without a mouse; context menu on every object.
 - **Trash and recovery.** Deleted notes can be restored; unsaved tabs are backed up when closed.

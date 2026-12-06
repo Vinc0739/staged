@@ -1782,7 +1782,7 @@ pub fn breadcrumb(sidebar: &Entity<SidebarView>, id: EntryId, cx: &App) -> impl 
             div()
                 .id(("crumb", pid.raw()))
                 .relative()
-                // Fokusring: 2 px Akzent, 1 px Abstand; der Rand ist immer da
+                // Fokus: Hintergrundton und neutraler Rand; der Rand ist immer da
                 // (durchsichtig), damit nichts springt.
                 .tab_stop(true)
                 .border_2()

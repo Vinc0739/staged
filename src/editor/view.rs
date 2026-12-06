@@ -13,13 +13,14 @@ use crate::actions::editor::{
     NumberedList, Outdent, Paste, PasteAsPlainText, QuoteBlock, Redo, Replace, SelectAll,
     SelectDocEnd, SelectDocStart, SelectEnd, SelectHome, SelectPageDown, SelectPageUp,
     SelectWordLeft, SelectWordRight, ToggleBold, ToggleCheckbox, ToggleCode, ToggleItalic,
-    ToggleStrike, Undo,
+    TextBackground, TextColor, ToggleStrike, Undo,
 };
 use crate::actions::editor::{NextChange, PrevChange, RevertChange, ShowChange};
 use crate::editor::blocks::{self, Block as InsertBlock, Stamp};
 use crate::editor::buffer::{
     DeletedChoice, DiskState, Document, Resolution, SaveOutcome, Selection,
 };
+use crate::editor::colorspan;
 use crate::editor::gutter::{self, GutterBase, GutterOptions, LineBox, Shape};
 use crate::editor::markdown::{
     continue_list, empty_list_marker_len, style_spans, IconSlots, SpanKind, StyledSpan, ICON_SLOT,
@@ -31,6 +32,7 @@ use crate::git::linediff::{self, ChangeKind, LineChange};
 use crate::settings::store::SettingsStore;
 use crate::theme::{Fonts, Theme, ThemeExt};
 use crate::ui::context_menu::{with_context_menu, ContextMenuEnv, ContextMenuProvider};
+use crate::ui::color_picker::PopoverResult;
 use crate::ui::controls::{button, ButtonKind};
 use crate::ui::menu::{MenuAnchor, MenuItem};
 use crate::views::find_bar::{FindBar, FindEvent};
@@ -508,6 +510,13 @@ enum Motion {
     DocEnd,
     PageUp,
     PageDown,
+}
+
+/// Was der Farbwähler setzt: Textfarbe oder Texthintergrund.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TintKind {
+    Text,
+    Background,
 }
 
 // ----------------------------------------------------------------- Textfluss
@@ -1777,6 +1786,8 @@ impl EditorView {
             A::Strike => self.command(|b, s| Some(ops::toggle_inline(b, s, "~~")), window, cx),
             A::Code => self.command(|b, s| Some(ops::toggle_inline(b, s, "`")), window, cx),
             A::Link => self.command(|b, s| Some(ops::insert_link(b, s)), window, cx),
+            A::TextColor => self.open_tint_picker(TintKind::Text, None, window, cx),
+            A::TextBackground => self.open_tint_picker(TintKind::Background, None, window, cx),
             A::Heading(l) => self.set_heading(l, window, cx),
             A::Bullet => self.command(|b, s| Some(ops::toggle_line_prefix(b, s, "- ")), window, cx),
             A::Numbered => self.command(
@@ -2880,6 +2891,12 @@ impl EditorView {
     ) {
         match block {
             InsertBlock::Icon => self.open_icon_picker(range, window, cx),
+            InsertBlock::TextColor => {
+                self.open_tint_picker(TintKind::Text, Some(range), window, cx)
+            }
+            InsertBlock::TextBackground => {
+                self.open_tint_picker(TintKind::Background, Some(range), window, cx)
+            }
             InsertBlock::Emoji => {
                 if !range.is_empty() {
                     self.replace_range(range, "", window, cx);
@@ -2895,6 +2912,154 @@ impl EditorView {
                 }
             }
         }
+    }
+
+    /// Öffnet den Farbwähler für Textfarbe oder Texthintergrund. `slash` ist der
+    /// Bereich des getippten Slash-Befehls, der danach entfällt.
+    fn open_tint_picker(
+        &mut self,
+        kind: TintKind,
+        slash: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(overlay) = cx.try_global::<ContextMenuEnv>().map(|e| e.overlay.clone()) else {
+            return;
+        };
+        let anchor = match self.caret_bounds(cx) {
+            Some(b) => MenuAnchor::AtPoint(point(b.origin.x, b.origin.y + b.size.height)),
+            None => MenuAnchor::AtPoint(Point::default()),
+        };
+        // Die Farbe der Auswahl (falls einheitlich) ist der Ausgangswert.
+        let b = self.note.read(cx).buffer();
+        let range = b.selection().range();
+        let current = colorspan::tint_of_range(&b.text(), range);
+        let initial = match kind {
+            TintKind::Text => current.fg,
+            TintKind::Background => current.bg,
+        };
+        let this = cx.entity().downgrade();
+        crate::ui::color_picker::ColorPopover::open(
+            &overlay,
+            crate::ui::color_picker::PopoverConfig {
+                id: match kind {
+                    TintKind::Text => "text-color",
+                    TintKind::Background => "text-background",
+                },
+                title: match kind {
+                    TintKind::Text => "Textfarbe".into(),
+                    TintKind::Background => "Texthintergrund".into(),
+                },
+                initial,
+                with_alpha: kind == TintKind::Background,
+                allow_none: true,
+            },
+            anchor,
+            self.focus.clone(),
+            window,
+            cx,
+            move |result, window, cx| {
+                this.update(cx, |this, cx| {
+                    this.apply_tint(kind, result, slash.clone(), window, cx)
+                })
+                .ok();
+            },
+        );
+    }
+
+    /// Wendet die gewählte Farbe an: auf die Auswahl, im Span unter dem Cursor
+    /// oder als leere Spanne mit dem Cursor darin (ein Undo-Schritt).
+    fn apply_tint(
+        &mut self,
+        kind: TintKind,
+        result: PopoverResult,
+        slash: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let edit = match (kind, result) {
+            (TintKind::Text, PopoverResult::Color(c)) => colorspan::TintEdit::text_color(c),
+            (TintKind::Background, PopoverResult::Color(c)) => colorspan::TintEdit::background(c),
+            (TintKind::Text, PopoverResult::None) => colorspan::TintEdit::clear_text_color(),
+            (TintKind::Background, PopoverResult::None) => {
+                colorspan::TintEdit::clear_background()
+            }
+        };
+        let outcome = self.with_buffer(cx, |b, sel| {
+            if let Some(r) = slash.clone() {
+                // Slash-Befehl: Text des Befehls ersetzen.
+                let start = b.floor(r.start.min(b.len()));
+                let end = b.floor(r.end.min(b.len())).max(start);
+                let tint = match edit {
+                    colorspan::TintEdit {
+                        fg: colorspan::Set::To(c),
+                        ..
+                    } => colorspan::Tint {
+                        fg: Some(c),
+                        bg: None,
+                    },
+                    colorspan::TintEdit {
+                        bg: colorspan::Set::To(c),
+                        ..
+                    } => colorspan::Tint {
+                        fg: None,
+                        bg: Some(c),
+                    },
+                    _ => colorspan::Tint::default(),
+                };
+                let open = tint.open_tag().unwrap_or_default();
+                let text = format!("{open}{}", if open.is_empty() { "" } else { colorspan::CLOSE_TAG });
+                return Some(Outcome {
+                    selection: Selection::caret(start + open.len()),
+                    edits: vec![Edit {
+                        range: start..end,
+                        text,
+                    }],
+                });
+            }
+            if let Some(o) = colorspan::apply_to_buffer(b, sel, edit) {
+                return Some(o);
+            }
+            // Cursor ohne Auswahl außerhalb eines Spans: leere Spanne einfügen,
+            // in die man gleich weitertippt.
+            if sel.is_empty() {
+                let tint = match edit {
+                    colorspan::TintEdit {
+                        fg: colorspan::Set::To(c),
+                        ..
+                    } => colorspan::Tint {
+                        fg: Some(c),
+                        bg: None,
+                    },
+                    colorspan::TintEdit {
+                        bg: colorspan::Set::To(c),
+                        ..
+                    } => colorspan::Tint {
+                        fg: None,
+                        bg: Some(c),
+                    },
+                    _ => return None,
+                };
+                let open = tint.open_tag()?;
+                let at = sel.head;
+                return Some(Outcome {
+                    selection: Selection::caret(at + open.len()),
+                    edits: vec![Edit {
+                        range: at..at,
+                        text: format!("{open}{}", colorspan::CLOSE_TAG),
+                    }],
+                });
+            }
+            None
+        });
+        match outcome {
+            Some(o) => {
+                self.apply_outcome(o, window, cx);
+                self.edit(cx, |b| b.seal());
+            }
+            None => window.play_system_bell(),
+        }
+        window.focus(&self.focus, cx);
     }
 
     /// Öffnet die Icon-Auswahl und ersetzt danach `range` durch `:ph-<name>:`.
@@ -3422,6 +3587,9 @@ impl ContextMenuProvider for EditorView {
                     item("editor::InsertLink"),
                     item("editor::ToggleCheckbox"),
                     MenuItem::Separator,
+                    item("editor::TextColor"),
+                    item("editor::TextBackground"),
+                    MenuItem::Separator,
                     item("editor::Heading1"),
                     item("editor::Heading2"),
                     item("editor::Heading3"),
@@ -3899,6 +4067,12 @@ impl Render for EditorView {
             }))
             .on_action(cx.listener(|t, _: &ToggleStrike, w, cx| {
                 t.command(|b, s| Some(ops::toggle_inline(b, s, "~~")), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TextColor, w, cx| {
+                t.open_tint_picker(TintKind::Text, None, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TextBackground, w, cx| {
+                t.open_tint_picker(TintKind::Background, None, w, cx)
             }))
             .on_action(cx.listener(|t, _: &ToggleCode, w, cx| {
                 t.command(|b, s| Some(ops::toggle_inline(b, s, "`")), w, cx)
@@ -6750,5 +6924,151 @@ mod tests {
         // alt-F3 öffnet es an der Cursorzeile ohne Zeiger.
         vcx.simulate_keystrokes("down alt-f3");
         assert!(w.read_with(&vcx, |v, _| v.gutter_popover_open()).unwrap());
+    }
+
+    // ------------------------------------------------ Textfarbe (Task 39)
+
+    fn red() -> crate::ui::colour::Rgba {
+        crate::ui::colour::Rgba::rgb(255, 0, 0)
+    }
+
+    fn select(w: &WindowHandle<EditorView>, a: usize, b: usize, cx: &mut TestAppContext) {
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection { anchor: a, head: b }, window, cx)
+        })
+        .unwrap();
+    }
+
+    fn tint(
+        w: &WindowHandle<EditorView>,
+        kind: TintKind,
+        r: PopoverResult,
+        slash: Option<Range<usize>>,
+        cx: &mut TestAppContext,
+    ) {
+        w.update(cx, |v, window, cx| v.apply_tint(kind, r, slash, window, cx))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn text_colour_wraps_the_selection_and_undo_is_one_step(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("hallo welt\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        select(&w, 6, 10, cx);
+        tint(&w, TintKind::Text, PopoverResult::Color(red()), None, cx);
+        assert_eq!(
+            text(&w, cx),
+            "hallo <span style=\"color:#FF0000\">welt</span>\n"
+        );
+        assert_eq!(selection(&w, cx).range().len(), 4, "Auswahl bleibt auf dem Text");
+        // Hintergrund kommt in dieselbe Spanne.
+        tint(
+            &w,
+            TintKind::Background,
+            PopoverResult::Color(crate::ui::colour::Rgba::rgb(255, 255, 0)),
+            None,
+            cx,
+        );
+        assert_eq!(
+            text(&w, cx),
+            "hallo <span style=\"color:#FF0000;background:#FFFF00\">welt</span>\n"
+        );
+        // Ein Undo nimmt genau den letzten Schritt zurück.
+        w.update(cx, |v, window, cx| v.undo(false, window, cx)).unwrap();
+        assert_eq!(
+            text(&w, cx),
+            "hallo <span style=\"color:#FF0000\">welt</span>\n"
+        );
+        w.update(cx, |v, window, cx| v.undo(false, window, cx)).unwrap();
+        assert_eq!(text(&w, cx), "hallo welt\n");
+    }
+
+    #[gpui::test]
+    fn keine_removes_the_colour_and_a_caret_alone_opens_an_empty_span(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a <span style=\"color:#FF0000\">b</span> c\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        select(&w, 30, 31, cx);
+        tint(&w, TintKind::Text, PopoverResult::None, None, cx);
+        assert_eq!(text(&w, cx), "a b c\n");
+        // Cursor ohne Auswahl: leere Spanne, der Cursor steht darin.
+        select(&w, 5, 5, cx);
+        tint(&w, TintKind::Text, PopoverResult::Color(red()), None, cx);
+        assert_eq!(
+            text(&w, cx),
+            "a b c<span style=\"color:#FF0000\"></span>\n"
+        );
+        let open = "<span style=\"color:#FF0000\">".len();
+        assert_eq!(selection(&w, cx), Selection::caret(5 + open));
+        cx.simulate_input(w.into(), "x");
+        assert!(text(&w, cx).contains("\">x</span>"));
+    }
+
+    #[gpui::test]
+    fn the_slash_command_text_is_replaced_by_an_empty_coloured_span(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("/farbe\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        select(&w, 6, 6, cx);
+        tint(&w, TintKind::Background, PopoverResult::Color(red()), Some(0..6), cx);
+        assert_eq!(
+            text(&w, cx),
+            "<span style=\"background:#FF0000\"></span>\n"
+        );
+        // „Keine“ über Slash entfernt nur den Befehlstext.
+        let (_d2, p2) = note_file("/farbe\n");
+        let w2 = open_view(cx, &p2, EditorOptions::default());
+        select(&w2, 6, 6, cx);
+        tint(&w2, TintKind::Text, PopoverResult::None, Some(0..6), cx);
+        assert_eq!(text(&w2, cx), "\n");
+    }
+
+    #[gpui::test]
+    fn the_toolbar_offers_colour_buttons_and_shows_the_active_colour(cx: &mut TestAppContext) {
+        use crate::views::selection_toolbar::{is_active, ToolbarAction, ITEMS};
+        assert!(ITEMS.iter().any(|i| i.0 == ToolbarAction::TextColor));
+        assert!(ITEMS.iter().any(|i| i.0 == ToolbarAction::TextBackground));
+        let src = "<span style=\"color:#FF0000\">ab</span>";
+        let at = src.find("ab").unwrap();
+        let spans = style_spans(src);
+        let f = ops::active_formats(src, &spans, at..at + 2);
+        assert!(is_active(ToolbarAction::TextColor, &f));
+        assert!(!is_active(ToolbarAction::TextBackground, &f));
+        let _ = cx;
+    }
+
+    #[gpui::test]
+    fn coloured_text_lays_out_in_all_three_modes_with_the_tags_as_syntax(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        let (_d, p) = note_file("a <span style=\"color:#FF0000\">**b**</span> c\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        for mode in [ViewMode::Preview, ViewMode::Markdown, ViewMode::Render] {
+            w.update(cx, |v, _, cx| v.set_view_mode(mode, cx)).unwrap();
+            let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+            let shaped = w
+                .read_with(&vcx, |v, _| {
+                    v.flow.as_ref().map(|f| {
+                        f.lines[0]
+                            .wrapped
+                            .as_ref()
+                            .map(|w| w.text.to_string())
+                            .unwrap_or_default()
+                    })
+                })
+                .unwrap()
+                .unwrap_or_default();
+            match mode {
+                // Quelltext bleibt vollständig lesbar.
+                ViewMode::Markdown | ViewMode::Preview => {
+                    assert!(shaped.contains("<span style=\"color:#FF0000\">"), "{mode:?}")
+                }
+                // Render blendet die Tags aus (Cursor steht in Zeile 0, dort ist sie offen).
+                ViewMode::Render => {}
+            }
+        }
     }
 }

@@ -618,15 +618,19 @@ impl Render for StatusBar {
         let focused = self.focus.contains_focused(window, cx);
         let controls = self.controls();
         let selected = controls.get(self.selected).copied();
-        // Fokusring: 2 px accent mit 1 px Abstand, nur wenn die Leiste den
-        // Fokus hat.
+        // Fokus: andere Hintergrundtöne und ein neutraler 1-px-Rand, nur
+        // wenn die Leiste den Fokus hat (kein Akzentblau).
         let ring = |control: Control| {
             let on = focused && selected == Some(control);
-            div().p(px(1.)).border_2().border_color(if on {
-                theme.accent
-            } else {
-                transparent_black()
-            })
+            div()
+                .p(px(1.))
+                .border_1()
+                .border_color(if on {
+                    theme.border_strong
+                } else {
+                    transparent_black()
+                })
+                .when(on, |d| d.bg(theme.bg_active))
         };
 
         let sync = self.sync;

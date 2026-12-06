@@ -212,6 +212,8 @@ action_table! {
     ("editor::MoveLineDown", "Zeile nach unten", EDIT, &["alt-down"], Some("Editor"), true, &["zeile","verschieben","runter"]),
     ("editor::ToggleBold", "Fett", EDIT, &["ctrl-b"], Some("Editor"), true, &["bold","markdown","formatieren","stark"]),
     ("editor::ToggleItalic", "Kursiv", EDIT, &["ctrl-i"], Some("Editor"), true, &["italic","markdown","formatieren","schräg"]),
+    ("editor::TextColor", "Textfarbe…", EDIT, &[], Some("Editor"), true, &["farbe","textfarbe","color","schrift","bunt","span"]),
+    ("editor::TextBackground", "Texthintergrund…", EDIT, &[], Some("Editor"), true, &["farbe","hintergrund","markieren","highlight","background","span","marker"]),
     ("editor::ToggleStrike", "Durchgestrichen", EDIT, &["ctrl-shift-x"], Some("Editor"), true, &["strike","markdown","formatieren","streichen"]),
     ("editor::ToggleCode", "Code (im Text)", EDIT, &["ctrl-e"], Some("Editor"), true, &["code","markdown","formatieren","inline"]),
     ("editor::BulletList", "Aufzählung", EDIT, &["ctrl-shift-8"], Some("Editor"), true, &["liste","markdown","punkte","bullet"]),

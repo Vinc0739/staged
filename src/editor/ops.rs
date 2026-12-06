@@ -462,6 +462,8 @@ pub struct ActiveFormats {
     pub strike: bool,
     pub code: bool,
     pub link: bool,
+    /// Textfarbe und Hintergrund, die die ganze Auswahl trägt.
+    pub tint: crate::editor::colorspan::Tint,
     /// Überschriftenebene der Zeile (0: keine).
     pub heading: u8,
     pub bullet: bool,
@@ -502,6 +504,7 @@ pub fn active_formats(
         strike: around("~~"),
         code: covers(&|k| *k == SpanKind::Code),
         link: covers(&|k| *k == SpanKind::Link),
+        tint: crate::editor::colorspan::tint_of_range(text, range.clone()),
         heading: spans
             .iter()
             .find_map(|s| match s.kind {
