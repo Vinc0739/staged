@@ -100,10 +100,6 @@ pub fn deferred(key: &str) -> Option<&'static str> {
             "Das Fenstersystem legt die Wartezeit für Tastenfolgen fest (eine Sekunde); die Einstellung wirkt noch nicht.",
         ),
         "keys.vim_motions" => Some("Die Vim-Bewegungen sind noch nicht eingebaut."),
-        "git.mode" | "git.auto_interval_s" | "git.conflict" | "git.provider"
-        | "git.repo_name" | "git.remote_visibility" => {
-            Some("Wirkt, sobald der Git-Abgleich eingebaut ist.")
-        }
         _ => None,
     }
 }
@@ -265,7 +261,7 @@ mod tests {
             .iter()
             .filter(|d| deferred(d.key).is_some())
             .collect();
-        assert!(deferred.len() >= 8, "{}", deferred.len());
+        assert!(deferred.len() >= 5, "{}", deferred.len());
         assert!(deferred.iter().all(|d| !deferred_reason(d).is_empty()));
         assert_eq!(super::deferred("editor.wrap"), None);
         assert_eq!(super::deferred("keymap.NewNote"), None);

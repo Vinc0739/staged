@@ -1,0 +1,947 @@
+//! Anmeldung bei GitHub oder GitLab (OAuth Device Flow, ohne lokalen
+//! Redirect-Server, oder ein selbst erzeugter Token), Repo-Verwaltung über die
+//! REST-API und die Ablage des Tokens im Schlüsselbund des Betriebssystems.
+//!
+//! Der Token steht nirgends sonst: nicht in Einstellungen, nicht in der
+//! Remote-URL, nicht in Logs (`Debug` zeigt ihn nicht).
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde_json::Value;
+
+// ----------------------------------------------------------------- Konstanten
+
+/// OAuth-App-IDs. Staged hat noch keine registrierten OAuth-Apps; die IDs
+/// kommen aus der Umgebung (`STAGED_GITHUB_CLIENT_ID`, `STAGED_GITLAB_CLIENT_ID`)
+/// oder werden hier eingetragen, sobald die Apps registriert sind (siehe README,
+/// Abschnitt „Git-Anmeldung einrichten“). Leer heißt: kein Browser-Login,
+/// nur „Personal Access Token einfügen“.
+pub const GITHUB_CLIENT_ID: &str = "";
+pub const GITLAB_CLIENT_ID: &str = "";
+
+/// Minimale Rechte: GitHub `repo` (private Repos anlegen und pushen),
+/// GitLab `api` (Projekte anlegen; `write_repository` allein kann das nicht).
+pub const GITHUB_SCOPE: &str = "repo";
+pub const GITLAB_SCOPE: &str = "api";
+
+/// Zeitlimit jedes Netzwerkaufrufs.
+pub const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+const GRANT_DEVICE: &str = "urn:ietf:params:oauth:grant-type:device_code";
+const PER_PAGE: usize = 100;
+const MAX_PAGES: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Provider {
+    GitHub,
+    GitLab,
+}
+
+impl Provider {
+    pub fn name(self) -> &'static str {
+        match self {
+            Provider::GitHub => "GitHub",
+            Provider::GitLab => "GitLab",
+        }
+    }
+
+    /// Wert in den Einstellungen (`git.provider`).
+    pub fn key(self) -> &'static str {
+        match self {
+            Provider::GitHub => "github",
+            Provider::GitLab => "gitlab",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Provider> {
+        match key {
+            "github" => Some(Provider::GitHub),
+            "gitlab" => Some(Provider::GitLab),
+            _ => None,
+        }
+    }
+
+    pub fn host(self) -> &'static str {
+        match self {
+            Provider::GitHub => "github.com",
+            Provider::GitLab => "gitlab.com",
+        }
+    }
+
+    /// Benutzername für HTTPS-Git mit einem Token.
+    pub fn git_user(self) -> &'static str {
+        match self {
+            Provider::GitHub => "x-access-token",
+            Provider::GitLab => "oauth2",
+        }
+    }
+
+    pub fn env_var(self) -> &'static str {
+        match self {
+            Provider::GitHub => "STAGED_GITHUB_CLIENT_ID",
+            Provider::GitLab => "STAGED_GITLAB_CLIENT_ID",
+        }
+    }
+
+    /// Wo man einen Token selbst erzeugt (Weg ohne OAuth-App).
+    pub fn token_page(self) -> &'static str {
+        match self {
+            Provider::GitHub => {
+                "https://github.com/settings/tokens/new?scopes=repo&description=Staged"
+            }
+            Provider::GitLab => {
+                "https://gitlab.com/-/user_settings/personal_access_tokens?name=Staged&scopes=api"
+            }
+        }
+    }
+
+    pub fn scope(self) -> &'static str {
+        match self {
+            Provider::GitHub => GITHUB_SCOPE,
+            Provider::GitLab => GITLAB_SCOPE,
+        }
+    }
+
+    /// Client-ID aus Umgebung oder Konstante; `None`, wenn keine eingetragen ist.
+    pub fn client_id(self) -> Option<String> {
+        self.client_id_with(&|k| std::env::var(k).ok())
+    }
+
+    pub fn client_id_with(self, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        let fixed = match self {
+            Provider::GitHub => GITHUB_CLIENT_ID,
+            Provider::GitLab => GITLAB_CLIENT_ID,
+        };
+        env(self.env_var())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!fixed.is_empty()).then(|| fixed.to_string()))
+    }
+
+    pub fn endpoints(self) -> Endpoints {
+        match self {
+            Provider::GitHub => Endpoints {
+                api: "https://api.github.com".into(),
+                device_code_url: "https://github.com/login/device/code".into(),
+                token_url: "https://github.com/login/oauth/access_token".into(),
+            },
+            Provider::GitLab => Endpoints {
+                api: "https://gitlab.com/api/v4".into(),
+                device_code_url: "https://gitlab.com/oauth/authorize_device".into(),
+                token_url: "https://gitlab.com/oauth/token".into(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Endpoints {
+    pub api: String,
+    pub device_code_url: String,
+    pub token_url: String,
+}
+
+// --------------------------------------------------------------------- Fehler
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApiError {
+    /// Für den Browser-Login ist keine OAuth-App-ID eingetragen.
+    NoClientId(Provider),
+    /// Kein Netz oder Zeitüberschreitung.
+    Offline(String),
+    /// Der Anbieter lehnt den Token ab.
+    Unauthorized,
+    /// Name schon vergeben.
+    AlreadyExists,
+    Denied,
+    Expired,
+    Http {
+        status: u16,
+        message: String,
+    },
+    Parse(String),
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ApiError::NoClientId(p) => write!(
+                f,
+                "Für {} ist noch keine OAuth-App eingetragen. Füge stattdessen einen Personal Access Token ein.",
+                p.name()
+            ),
+            ApiError::Offline(_) => write!(f, "Keine Verbindung zum Anbieter. Prüfe das Netzwerk und versuche es erneut."),
+            ApiError::Unauthorized => write!(f, "Der Anbieter hat den Zugang abgelehnt. Der Token ist ungültig oder abgelaufen."),
+            ApiError::AlreadyExists => write!(f, "Dieser Name ist schon vergeben."),
+            ApiError::Denied => write!(f, "Der Zugriff wurde im Browser abgelehnt."),
+            ApiError::Expired => write!(f, "Der Code ist abgelaufen. Starte die Anmeldung neu."),
+            ApiError::Http { status, message } => write!(f, "Der Anbieter antwortete mit Fehler {status}: {message}"),
+            ApiError::Parse(e) => write!(f, "Unerwartete Antwort des Anbieters ({e})."),
+        }
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+// ---------------------------------------------------------------------- Token
+
+/// Zugangstoken; `Debug` und `Display` verraten ihn nicht.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Token(String);
+
+impl Token {
+    pub fn new(value: impl Into<String>) -> Token {
+        Token(value.into())
+    }
+
+    /// Der Wert, nur zum Senden an den Anbieter oder zum Speichern.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.trim().is_empty()
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Token(<geheim>)")
+    }
+}
+
+// ----------------------------------------------------------------- Device Flow
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceCode {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    /// Adresse mit eingetragenem Code, wenn der Anbieter eine liefert.
+    pub verification_uri_complete: Option<String>,
+    pub interval: u64,
+    pub expires_in: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PollOutcome {
+    Pending,
+    /// Der Anbieter bittet um mehr Abstand (neues Intervall in Sekunden).
+    SlowDown(u64),
+    Done(Token),
+}
+
+pub fn parse_device_code(body: &str) -> Result<DeviceCode, ApiError> {
+    let v: Value = serde_json::from_str(body).map_err(|e| ApiError::Parse(e.to_string()))?;
+    let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    if let Some(err) = s("error") {
+        return Err(ApiError::Http {
+            status: 400,
+            message: s("error_description").unwrap_or(err),
+        });
+    }
+    let missing = |k: &str| ApiError::Parse(format!("Feld {k} fehlt"));
+    Ok(DeviceCode {
+        device_code: s("device_code").ok_or_else(|| missing("device_code"))?,
+        user_code: s("user_code").ok_or_else(|| missing("user_code"))?,
+        verification_uri: s("verification_uri").ok_or_else(|| missing("verification_uri"))?,
+        verification_uri_complete: s("verification_uri_complete"),
+        interval: v
+            .get("interval")
+            .and_then(Value::as_u64)
+            .unwrap_or(5)
+            .max(1),
+        expires_in: v.get("expires_in").and_then(Value::as_u64).unwrap_or(900),
+    })
+}
+
+/// Antwort auf eine Abfrage des Token-Endpunkts.
+pub fn parse_poll(body: &str, current_interval: u64) -> Result<PollOutcome, ApiError> {
+    let v: Value = serde_json::from_str(body).map_err(|e| ApiError::Parse(e.to_string()))?;
+    if let Some(t) = v.get("access_token").and_then(Value::as_str) {
+        return Ok(PollOutcome::Done(Token::new(t)));
+    }
+    match v.get("error").and_then(Value::as_str) {
+        Some("authorization_pending") => Ok(PollOutcome::Pending),
+        Some("slow_down") => Ok(PollOutcome::SlowDown(
+            v.get("interval")
+                .and_then(Value::as_u64)
+                .unwrap_or(current_interval + 5),
+        )),
+        Some("access_denied") => Err(ApiError::Denied),
+        Some("expired_token") => Err(ApiError::Expired),
+        Some(other) => Err(ApiError::Http {
+            status: 400,
+            message: v
+                .get("error_description")
+                .and_then(Value::as_str)
+                .unwrap_or(other)
+                .to_string(),
+        }),
+        None => Err(ApiError::Parse("weder Token noch Fehler".into())),
+    }
+}
+
+// ----------------------------------------------------------------- Repo-Namen
+
+fn fold_char(c: char) -> Option<&'static str> {
+    Some(match c {
+        'ä' | 'Ä' => "ae",
+        'ö' | 'Ö' => "oe",
+        'ü' | 'Ü' => "ue",
+        'ß' | 'ẞ' => "ss",
+        'à' | 'á' | 'â' | 'ã' | 'å' | 'À' | 'Á' | 'Â' | 'Ã' | 'Å' => "a",
+        'è' | 'é' | 'ê' | 'ë' | 'È' | 'É' | 'Ê' | 'Ë' => "e",
+        'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' => "i",
+        'ò' | 'ó' | 'ô' | 'õ' | 'ø' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ø' => "o",
+        'ù' | 'ú' | 'û' | 'Ù' | 'Ú' | 'Û' => "u",
+        'ñ' | 'Ñ' => "n",
+        'ç' | 'Ç' => "c",
+        _ => return None,
+    })
+}
+
+/// Macht aus einer Eingabe einen Repo-Namen („Mein Studium“ → `mein-studium`).
+/// Nur `a-z 0-9 . _ -`; Umlaute werden aufgelöst, alles andere wird zu `-`.
+pub fn slug_repo_name(input: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for c in input.trim().chars() {
+        let mut piece = String::new();
+        if let Some(f) = fold_char(c) {
+            piece.push_str(f);
+        } else {
+            let l = c.to_ascii_lowercase();
+            if l.is_ascii_alphanumeric() || matches!(l, '.' | '_') {
+                piece.push(l);
+            } else {
+                // Auch '-' selbst und jedes andere Zeichen
+                if !dash && !out.is_empty() {
+                    out.push('-');
+                    dash = true;
+                }
+                continue;
+            }
+        }
+        out.push_str(&piece);
+        dash = false;
+    }
+    let mut s = out.trim_matches(|c| c == '-' || c == '.').to_string();
+    while let Some(stripped) = s.strip_suffix(".git") {
+        s = stripped.trim_end_matches(['-', '.']).to_string();
+    }
+    s
+}
+
+// ------------------------------------------------------------------- Repos
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteRepo {
+    pub name: String,
+    pub owner: String,
+    pub clone_url: String,
+    pub web_url: String,
+    pub private: bool,
+}
+
+fn parse_repo(p: Provider, v: &Value) -> Option<RemoteRepo> {
+    let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    match p {
+        Provider::GitHub => Some(RemoteRepo {
+            name: s("name")?,
+            owner: v.get("owner")?.get("login")?.as_str()?.to_string(),
+            clone_url: s("clone_url")?,
+            web_url: s("html_url")?,
+            private: v.get("private").and_then(Value::as_bool).unwrap_or(true),
+        }),
+        Provider::GitLab => Some(RemoteRepo {
+            name: s("path")?,
+            owner: v
+                .get("namespace")
+                .and_then(|n| n.get("full_path"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    v.get("path_with_namespace")
+                        .and_then(Value::as_str)
+                        .and_then(|p| p.rsplit_once('/').map(|x| x.0))
+                })?
+                .to_string(),
+            clone_url: s("http_url_to_repo")?,
+            web_url: s("web_url")?,
+            private: v.get("visibility").and_then(Value::as_str) != Some("public"),
+        }),
+    }
+}
+
+pub fn parse_repo_list(p: Provider, body: &str) -> Result<Vec<RemoteRepo>, ApiError> {
+    let v: Value = serde_json::from_str(body).map_err(|e| ApiError::Parse(e.to_string()))?;
+    let arr = v
+        .as_array()
+        .ok_or_else(|| ApiError::Parse("Liste erwartet".into()))?;
+    Ok(arr.iter().filter_map(|r| parse_repo(p, r)).collect())
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+// -------------------------------------------------------------------- HTTP
+
+struct Reply {
+    status: u16,
+    body: String,
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(HTTP_TIMEOUT)
+        .user_agent("Staged")
+        .build()
+}
+
+fn finish(res: Result<ureq::Response, ureq::Error>) -> Result<Reply, ApiError> {
+    match res {
+        Ok(r) => {
+            let status = r.status();
+            Ok(Reply {
+                status,
+                body: r.into_string().unwrap_or_default(),
+            })
+        }
+        Err(ureq::Error::Status(status, r)) => Ok(Reply {
+            status,
+            body: r.into_string().unwrap_or_default(),
+        }),
+        Err(e) => Err(ApiError::Offline(e.to_string())),
+    }
+}
+
+fn error_message(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            ["message", "error_description", "error"]
+                .iter()
+                .find_map(|k| v.get(*k))
+                .map(|m| match m {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+        })
+        .unwrap_or_else(|| body.chars().take(200).collect())
+}
+
+/// Zugriff auf die REST-API eines Anbieters.
+pub struct Api {
+    pub provider: Provider,
+    pub ep: Endpoints,
+}
+
+impl Api {
+    pub fn new(provider: Provider) -> Api {
+        Api {
+            provider,
+            ep: provider.endpoints(),
+        }
+    }
+
+    pub fn with_endpoints(provider: Provider, ep: Endpoints) -> Api {
+        Api { provider, ep }
+    }
+
+    fn get(&self, path: &str, token: &Token) -> Result<Reply, ApiError> {
+        let mut req = agent()
+            .get(&format!("{}{path}", self.ep.api))
+            .set("Authorization", &format!("Bearer {}", token.expose()))
+            .set("Accept", "application/json");
+        if self.provider == Provider::GitHub {
+            req = req
+                .set("Accept", "application/vnd.github+json")
+                .set("X-GitHub-Api-Version", "2022-11-28");
+        }
+        finish(req.call())
+    }
+
+    fn post_json(&self, path: &str, token: &Token, body: &Value) -> Result<Reply, ApiError> {
+        let mut req = agent()
+            .post(&format!("{}{path}", self.ep.api))
+            .set("Authorization", &format!("Bearer {}", token.expose()))
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json");
+        if self.provider == Provider::GitHub {
+            req = req
+                .set("Accept", "application/vnd.github+json")
+                .set("X-GitHub-Api-Version", "2022-11-28");
+        }
+        finish(req.send_string(&body.to_string()))
+    }
+
+    fn checked(reply: Reply) -> Result<Reply, ApiError> {
+        match reply.status {
+            200..=299 => Ok(reply),
+            401 => Err(ApiError::Unauthorized),
+            status => Err(ApiError::Http {
+                status,
+                message: error_message(&reply.body),
+            }),
+        }
+    }
+
+    /// Anmeldename des Kontos; prüft zugleich, dass der Token gilt.
+    pub fn current_user(&self, token: &Token) -> Result<String, ApiError> {
+        let r = Self::checked(self.get("/user", token)?)?;
+        let v: Value = serde_json::from_str(&r.body).map_err(|e| ApiError::Parse(e.to_string()))?;
+        let key = match self.provider {
+            Provider::GitHub => "login",
+            Provider::GitLab => "username",
+        };
+        v.get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| ApiError::Parse(format!("Feld {key} fehlt")))
+    }
+
+    pub fn create_repo(
+        &self,
+        token: &Token,
+        name: &str,
+        private: bool,
+    ) -> Result<RemoteRepo, ApiError> {
+        let name = slug_repo_name(name);
+        let (path, body) = match self.provider {
+            Provider::GitHub => (
+                "/user/repos",
+                serde_json::json!({
+                    "name": name,
+                    "private": private,
+                    "description": "Notizen, angelegt mit Staged",
+                    "auto_init": false,
+                }),
+            ),
+            Provider::GitLab => (
+                "/projects",
+                serde_json::json!({
+                    "name": name,
+                    "path": name,
+                    "visibility": if private { "private" } else { "public" },
+                    "description": "Notizen, angelegt mit Staged",
+                    "initialize_with_readme": false,
+                }),
+            ),
+        };
+        let r = self.post_json(path, token, &body)?;
+        let conflict = r.status == 422
+            || (r.status == 400 && r.body.contains("already been taken"))
+            || r.status == 409;
+        if conflict && (r.body.contains("already exists") || r.body.contains("already been taken"))
+        {
+            return Err(ApiError::AlreadyExists);
+        }
+        let r = Self::checked(r)?;
+        let v: Value = serde_json::from_str(&r.body).map_err(|e| ApiError::Parse(e.to_string()))?;
+        parse_repo(self.provider, &v)
+            .ok_or_else(|| ApiError::Parse("Repo-Antwort unvollständig".into()))
+    }
+
+    /// Eigene Repos, zuletzt aktive zuerst (höchstens 500).
+    pub fn list_repos(&self, token: &Token) -> Result<Vec<RemoteRepo>, ApiError> {
+        let mut all = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let path = match self.provider {
+                Provider::GitHub => format!(
+                    "/user/repos?affiliation=owner&sort=updated&per_page={PER_PAGE}&page={page}"
+                ),
+                Provider::GitLab => format!(
+                    "/projects?owned=true&order_by=last_activity_at&per_page={PER_PAGE}&page={page}"
+                ),
+            };
+            let r = Self::checked(self.get(&path, token)?)?;
+            let batch = parse_repo_list(self.provider, &r.body)?;
+            let n = batch.len();
+            all.extend(batch);
+            if n < PER_PAGE {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// Ob unter `owner` schon ein Repo `name` existiert.
+    pub fn is_name_taken(&self, token: &Token, owner: &str, name: &str) -> Result<bool, ApiError> {
+        let path = match self.provider {
+            Provider::GitHub => {
+                format!("/repos/{}/{}", percent_encode(owner), percent_encode(name))
+            }
+            Provider::GitLab => format!("/projects/{}", percent_encode(&format!("{owner}/{name}"))),
+        };
+        let r = self.get(&path, token)?;
+        match r.status {
+            200..=299 => Ok(true),
+            404 => Ok(false),
+            401 => Err(ApiError::Unauthorized),
+            status => Err(ApiError::Http {
+                status,
+                message: error_message(&r.body),
+            }),
+        }
+    }
+
+    pub fn start_device_flow(&self, client_id: &str) -> Result<DeviceCode, ApiError> {
+        let req = agent()
+            .post(&self.ep.device_code_url)
+            .set("Accept", "application/json");
+        let r =
+            finish(req.send_form(&[("client_id", client_id), ("scope", self.provider.scope())]))?;
+        if !(200..=299).contains(&r.status) {
+            return Err(ApiError::Http {
+                status: r.status,
+                message: error_message(&r.body),
+            });
+        }
+        parse_device_code(&r.body)
+    }
+
+    /// Fragt den Token-Endpunkt einmal ab.
+    pub fn poll_once(
+        &self,
+        client_id: &str,
+        code: &DeviceCode,
+        interval: u64,
+    ) -> Result<PollOutcome, ApiError> {
+        let req = agent()
+            .post(&self.ep.token_url)
+            .set("Accept", "application/json");
+        let r = finish(req.send_form(&[
+            ("client_id", client_id),
+            ("device_code", &code.device_code),
+            ("grant_type", GRANT_DEVICE),
+        ]))?;
+        // Die Anbieter melden „noch nicht“ als 400; der Rumpf entscheidet.
+        parse_poll(&r.body, interval)
+    }
+}
+
+// ---------------------------------------------------------------- Schlüsselbund
+
+/// Ablage des Tokens. Die App nutzt den Schlüsselbund des Betriebssystems,
+/// Tests den Arbeitsspeicher.
+pub trait TokenStore: Send + Sync {
+    fn save(&self, p: Provider, t: &Token) -> Result<(), String>;
+    fn load(&self, p: Provider) -> Result<Option<Token>, String>;
+    fn delete(&self, p: Provider) -> Result<(), String>;
+}
+
+/// Schlüsselbund des Betriebssystems (Windows: Anmeldeinformationsverwaltung).
+pub struct Keychain;
+
+const SERVICE: &str = "Staged";
+
+fn entry(p: Provider) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(SERVICE, &format!("{}-token", p.key())).map_err(|e| e.to_string())
+}
+
+impl TokenStore for Keychain {
+    fn save(&self, p: Provider, t: &Token) -> Result<(), String> {
+        entry(p)?
+            .set_password(t.expose())
+            .map_err(|e| e.to_string())
+    }
+
+    fn load(&self, p: Provider) -> Result<Option<Token>, String> {
+        match entry(p)?.get_password() {
+            Ok(s) => Ok(Some(Token::new(s))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn delete(&self, p: Provider) -> Result<(), String> {
+        match entry(p)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryStore(Mutex<HashMap<&'static str, String>>);
+
+impl TokenStore for MemoryStore {
+    fn save(&self, p: Provider, t: &Token) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(p.key(), t.expose().to_string());
+        Ok(())
+    }
+
+    fn load(&self, p: Provider) -> Result<Option<Token>, String> {
+        Ok(self.0.lock().unwrap().get(p.key()).cloned().map(Token::new))
+    }
+
+    fn delete(&self, p: Provider) -> Result<(), String> {
+        self.0.lock().unwrap().remove(p.key());
+        Ok(())
+    }
+}
+
+/// Zugangsdaten für Git: nur für Remotes beim Host des Anbieters.
+pub fn git_credentials(p: Provider, t: &Token) -> super::cli::Credentials {
+    super::cli::Credentials {
+        user: p.git_user().to_string(),
+        token: t.expose().to_string(),
+        host: p.host().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- Namen
+
+    #[test]
+    fn repo_name_slug_handles_umlauts_and_spaces() {
+        assert_eq!(
+            slug_repo_name("Mein Größtes Studium"),
+            "mein-groesstes-studium"
+        );
+        assert_eq!(slug_repo_name("Mein Studium"), "mein-studium");
+        assert_eq!(slug_repo_name("  Übung & Ärger!  "), "uebung-aerger");
+        assert_eq!(slug_repo_name("notizen"), "notizen");
+        assert_eq!(slug_repo_name("a--b"), "a-b");
+        assert_eq!(slug_repo_name("Café Crème"), "cafe-creme");
+    }
+
+    #[test]
+    fn slug_never_yields_dot_names_or_git_suffix() {
+        assert_eq!(slug_repo_name("."), "");
+        assert_eq!(slug_repo_name(".."), "");
+        assert_eq!(slug_repo_name("notizen.git"), "notizen");
+        assert_eq!(slug_repo_name("--x--"), "x");
+        assert_eq!(slug_repo_name("日本語"), "");
+    }
+
+    // ---- Parser
+
+    #[test]
+    fn device_code_parses_github_and_gitlab_shapes() {
+        let gh = r#"{"device_code":"dc","user_code":"4F7K-92QD","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}"#;
+        let c = parse_device_code(gh).unwrap();
+        assert_eq!(c.user_code, "4F7K-92QD");
+        assert_eq!(c.interval, 5);
+        let gl = r#"{"device_code":"x","user_code":"ABCD","verification_uri":"https://gitlab.com/oauth/device","verification_uri_complete":"https://gitlab.com/oauth/device?user_code=ABCD","expires_in":300,"interval":3}"#;
+        let c = parse_device_code(gl).unwrap();
+        assert_eq!(
+            c.verification_uri_complete.as_deref(),
+            Some("https://gitlab.com/oauth/device?user_code=ABCD")
+        );
+        assert!(parse_device_code(
+            r#"{"error":"incorrect_client_credentials","error_description":"nope"}"#
+        )
+        .is_err());
+        assert!(parse_device_code("kein json").is_err());
+    }
+
+    #[test]
+    fn poll_responses_map_to_outcomes() {
+        assert_eq!(
+            parse_poll(r#"{"error":"authorization_pending"}"#, 5),
+            Ok(PollOutcome::Pending)
+        );
+        assert_eq!(
+            parse_poll(r#"{"error":"slow_down","interval":10}"#, 5),
+            Ok(PollOutcome::SlowDown(10))
+        );
+        assert_eq!(
+            parse_poll(r#"{"error":"slow_down"}"#, 5),
+            Ok(PollOutcome::SlowDown(10))
+        );
+        assert_eq!(
+            parse_poll(r#"{"error":"access_denied"}"#, 5),
+            Err(ApiError::Denied)
+        );
+        assert_eq!(
+            parse_poll(r#"{"error":"expired_token"}"#, 5),
+            Err(ApiError::Expired)
+        );
+        assert_eq!(
+            parse_poll(r#"{"access_token":"gho_abc","token_type":"bearer"}"#, 5),
+            Ok(PollOutcome::Done(Token::new("gho_abc")))
+        );
+    }
+
+    #[test]
+    fn repo_lists_parse_for_both_providers() {
+        let gh = r#"[{"name":"notizen","owner":{"login":"vinc"},"clone_url":"https://github.com/vinc/notizen.git","html_url":"https://github.com/vinc/notizen","private":true}]"#;
+        let r = parse_repo_list(Provider::GitHub, gh).unwrap();
+        assert_eq!(r[0].owner, "vinc");
+        assert!(r[0].private);
+        let gl = r#"[{"path":"notizen","namespace":{"full_path":"vinc"},"http_url_to_repo":"https://gitlab.com/vinc/notizen.git","web_url":"https://gitlab.com/vinc/notizen","visibility":"public"}]"#;
+        let r = parse_repo_list(Provider::GitLab, gl).unwrap();
+        assert_eq!(r[0].clone_url, "https://gitlab.com/vinc/notizen.git");
+        assert!(!r[0].private);
+    }
+
+    #[test]
+    fn client_id_comes_from_env_or_is_missing() {
+        let none = |_: &str| None;
+        assert_eq!(Provider::GitHub.client_id_with(&none), None);
+        let env = |k: &str| (k == "STAGED_GITHUB_CLIENT_ID").then(|| " Iv1.abc ".to_string());
+        assert_eq!(
+            Provider::GitHub.client_id_with(&env).as_deref(),
+            Some("Iv1.abc")
+        );
+        assert_eq!(Provider::GitLab.client_id_with(&env), None);
+    }
+
+    #[test]
+    fn token_debug_never_shows_the_secret() {
+        assert!(!format!("{:?}", Token::new("sekret")).contains("sekret"));
+        assert!(ApiError::NoClientId(Provider::GitLab)
+            .to_string()
+            .contains("OAuth"));
+    }
+
+    #[test]
+    fn memory_store_roundtrips_and_keeps_providers_apart() {
+        let s = MemoryStore::default();
+        s.save(Provider::GitHub, &Token::new("a")).unwrap();
+        assert_eq!(s.load(Provider::GitHub).unwrap(), Some(Token::new("a")));
+        assert_eq!(s.load(Provider::GitLab).unwrap(), None);
+        s.delete(Provider::GitHub).unwrap();
+        assert_eq!(s.load(Provider::GitHub).unwrap(), None);
+    }
+
+    // ---- Mock-Server (lokal, kein Netzwerk)
+
+    use crate::git::mock::mock;
+
+    fn api(p: Provider, base: &str) -> Api {
+        Api::with_endpoints(
+            p,
+            Endpoints {
+                api: base.to_string(),
+                device_code_url: format!("{base}/device"),
+                token_url: format!("{base}/token"),
+            },
+        )
+    }
+
+    #[test]
+    fn device_flow_roundtrip_against_local_server() {
+        let (base, seen) = mock(vec![
+            (
+                200,
+                r#"{"device_code":"dc","user_code":"U-1","verification_uri":"https://x/device","expires_in":60,"interval":1}"#,
+            ),
+            (400, r#"{"error":"authorization_pending"}"#),
+            (200, r#"{"access_token":"tok123","token_type":"bearer"}"#),
+        ]);
+        let a = api(Provider::GitHub, &base);
+        let code = a.start_device_flow("CID").unwrap();
+        assert_eq!(code.user_code, "U-1");
+        assert_eq!(a.poll_once("CID", &code, 1).unwrap(), PollOutcome::Pending);
+        match a.poll_once("CID", &code, 1).unwrap() {
+            PollOutcome::Done(t) => assert_eq!(t.expose(), "tok123"),
+            other => panic!("{other:?}"),
+        }
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].2.contains("client_id=CID") && seen[0].2.contains("scope=repo"));
+        assert!(seen[2]
+            .2
+            .contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"));
+        assert!(seen[2].2.contains("device_code=dc"));
+    }
+
+    #[test]
+    fn current_user_and_name_check_use_bearer_token() {
+        let (base, seen) = mock(vec![
+            (200, r#"{"login":"vinc"}"#),
+            (404, r#"{"message":"Not Found"}"#),
+            (200, r#"{"name":"notizen"}"#),
+            (401, r#"{"message":"Bad credentials"}"#),
+        ]);
+        let a = api(Provider::GitHub, &base);
+        let t = Token::new("tok");
+        assert_eq!(a.current_user(&t).unwrap(), "vinc");
+        assert!(!a.is_name_taken(&t, "vinc", "frei").unwrap());
+        assert!(a.is_name_taken(&t, "vinc", "notizen").unwrap());
+        assert_eq!(a.current_user(&t), Err(ApiError::Unauthorized));
+        let seen = seen.lock().unwrap();
+        assert!(seen[0]
+            .1
+            .to_lowercase()
+            .contains("authorization: bearer tok"));
+        assert!(seen[1].0.starts_with("GET /repos/vinc/frei "));
+    }
+
+    #[test]
+    fn create_repo_sends_private_flag_and_reports_name_conflicts() {
+        let (base, seen) = mock(vec![
+            (
+                201,
+                r#"{"name":"notizen","owner":{"login":"vinc"},"clone_url":"https://github.com/vinc/notizen.git","html_url":"https://github.com/vinc/notizen","private":true}"#,
+            ),
+            (
+                422,
+                r#"{"message":"Repository creation failed.","errors":[{"message":"name already exists on this account"}]}"#,
+            ),
+        ]);
+        let a = api(Provider::GitHub, &base);
+        let t = Token::new("tok");
+        let repo = a.create_repo(&t, "Notizen", true).unwrap();
+        assert_eq!(repo.clone_url, "https://github.com/vinc/notizen.git");
+        assert_eq!(
+            a.create_repo(&t, "notizen", true),
+            Err(ApiError::AlreadyExists)
+        );
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].2.contains(r#""private":true"#));
+        assert!(seen[0].2.contains(r#""name":"notizen""#));
+    }
+
+    #[test]
+    fn gitlab_name_check_encodes_the_project_path() {
+        let (base, seen) = mock(vec![(404, r#"{"message":"404 Project Not Found"}"#)]);
+        let a = api(Provider::GitLab, &base);
+        assert!(!a
+            .is_name_taken(&Token::new("t"), "vinc", "notizen")
+            .unwrap());
+        assert!(seen.lock().unwrap()[0]
+            .0
+            .starts_with("GET /projects/vinc%2Fnotizen "));
+    }
+
+    #[test]
+    fn unreachable_server_is_offline_not_a_hard_error() {
+        // Port 1 ist geschlossen: sofortige Ablehnung ohne Netzwerk.
+        let a = api(Provider::GitHub, "http://127.0.0.1:1");
+        assert!(matches!(
+            a.current_user(&Token::new("t")),
+            Err(ApiError::Offline(_))
+        ));
+    }
+
+    #[test]
+    fn list_repos_follows_pages_until_a_short_page() {
+        let (base, seen) = mock(vec![(
+            200,
+            r#"[{"name":"a","owner":{"login":"v"},"clone_url":"c","html_url":"h","private":false}]"#,
+        )]);
+        let a = api(Provider::GitHub, &base);
+        assert_eq!(a.list_repos(&Token::new("t")).unwrap().len(), 1);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+}

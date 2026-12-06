@@ -566,10 +566,11 @@ impl SidebarView {
     }
 
     /// Git-Zustände je Datei (Buchstaben M, A, D in den Zeilen).
-    #[allow(
-        dead_code,
-        reason = "der Git-Abgleich (Sync) liefert die Zustände erst später"
-    )]
+    #[cfg(test)]
+    pub fn git_marks(&self) -> &HashMap<PathBuf, GitMark> {
+        &self.marks
+    }
+
     pub fn set_git_marks(&mut self, marks: HashMap<PathBuf, GitMark>, cx: &mut Context<Self>) {
         self.marks = marks;
         cx.notify();

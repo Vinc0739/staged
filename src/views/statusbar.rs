@@ -25,15 +25,7 @@ pub enum SyncState {
     Saved,
     Syncing,
     /// So viele Dateien sind noch nicht gesichert.
-    #[allow(
-        dead_code,
-        reason = "der Sync meldet Offline und offene Dateien mit Task 13"
-    )]
     Unsynced(usize),
-    #[allow(
-        dead_code,
-        reason = "der Sync meldet Offline und offene Dateien mit Task 13"
-    )]
     Offline,
     Conflict,
 }
@@ -107,6 +99,12 @@ pub enum NoticeActionKind {
     RevealPath(PathBuf),
     /// Einstellung `key` zeigen (`None`: Einstellungen allgemein).
     OpenSetting(Option<String>),
+    /// Die Einrichtung von Git (Anmelden, Repo) öffnen.
+    ConnectGit,
+    /// Die Änderungsansicht öffnen.
+    ShowChanges,
+    /// Den Abgleich noch einmal anstoßen.
+    SyncAgain,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

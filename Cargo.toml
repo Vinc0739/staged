@@ -28,6 +28,15 @@ trash = "5"
 regex = "1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 
+# keyring braucht pro Plattform ihren nativen Speicher (ohne Feature nur ein
+# Mock im Arbeitsspeicher). Windows: Anmeldeinformationsverwaltung.
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["linux-native"] }
+
 [dev-dependencies]
 ttf-parser = "0.25"
 gpui = { git = "https://github.com/zed-industries/zed", rev = "9ad6cc90cd3f943561d02b7221e1ccd1321a97a6", features = ["test-support"] }

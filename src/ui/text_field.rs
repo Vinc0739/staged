@@ -265,6 +265,8 @@ pub struct TextField {
     placeholder: SharedString,
     marked: Option<Range<usize>>,
     bounds: Bounds<Pixels>,
+    /// Zeigt Punkte statt Zeichen und kopiert nichts (für Tokens).
+    secret: bool,
 }
 
 impl EventEmitter<TextFieldEvent> for TextField {}
@@ -288,7 +290,14 @@ impl TextField {
             placeholder: placeholder.into(),
             marked: None,
             bounds: Bounds::default(),
+            secret: false,
         }
+    }
+
+    /// Verbirgt die Eingabe (Punkte) und sperrt Kopieren und Ausschneiden.
+    pub fn secret(mut self) -> Self {
+        self.secret = true;
+        self
     }
 
     pub fn text(&self) -> &str {
@@ -329,7 +338,7 @@ impl TextField {
             "delete" => edited = e.delete(),
             "a" if command => e.select_all(),
             "c" | "x" if command => {
-                if e.has_selection() {
+                if e.has_selection() && !self.secret {
                     cx.write_to_clipboard(ClipboardItem::new_string(e.selected_text().to_string()));
                     if ev.keystroke.key == "x" {
                         edited = e.delete();
@@ -455,7 +464,15 @@ impl Render for TextField {
         let text = self.edit.text();
         let sel = self.edit.selection();
         let caret = self.edit.caret();
-        let piece = |s: &str| div().child(SharedString::from(s.to_string()));
+        let secret = self.secret;
+        let piece = |s: &str| {
+            let shown = if secret {
+                "•".repeat(s.chars().count())
+            } else {
+                s.to_string()
+            };
+            div().child(SharedString::from(shown))
+        };
         let mark = self.marked.clone();
         let underlined = |d: gpui::Div, on: bool| if on { d.underline() } else { d };
         let in_mark =

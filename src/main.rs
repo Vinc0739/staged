@@ -3,6 +3,8 @@ mod actions;
 mod app;
 mod assets;
 mod editor;
+mod git;
+mod gitsvc;
 mod icon_index;
 mod icons;
 mod keymap;

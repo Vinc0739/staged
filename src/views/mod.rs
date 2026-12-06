@@ -1,8 +1,10 @@
+pub mod changes;
 pub mod find_bar;
 pub mod goto;
 pub mod hotkeys;
 pub mod icon_picker;
 pub mod licenses;
+pub mod onboarding;
 pub mod outline;
 pub mod search;
 pub mod settings;

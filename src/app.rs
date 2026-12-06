@@ -2,22 +2,25 @@
 //! die Verdrahtung der Einstellungen (`files.root`, `menus.*`, `editor.*`,
 //! `window.*`, `keymap.*`).
 
+mod git;
+
 use crate::action_table::ACTIONS;
 use crate::actions::{
-    CloseAllTabs, CloseOtherTabs, CloseTab, CloseTabsToRight, CopyBreadcrumb, CopyPath,
-    EditorZoomIn, EditorZoomOut, EditorZoomReset, EmptyTrash, FocusEditor, FocusMenuBar,
-    FocusNextRegion, FocusPrevRegion, FocusSidebar, FollowLink, GlobalSearch, GoBack, GoForward,
-    GotoHeading, GotoLine, GotoTab1, GotoTab2, GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7,
-    GotoTab8, GotoTab9, MoveTabLeft, MoveTabRight, NewNote, NewTree, NextTab, OpenPalette,
-    OpenSettings, PinTab, PrevTab, QuickOpen, RecentNotes, ReopenClosedTab, RestoreFromTrash,
-    RevealInTree, SaveAll, ShowAllTabs, ShowBacklinks, ShowHotkeys, ShowLicenses, ShowTrash,
-    SyncNow, TabLeft, TabRight, ToggleFullscreen, ToggleOutline, ToggleSidebar, ToggleZen,
-    UiZoomIn, UiZoomOut, UiZoomReset,
+    CloseAllTabs, CloseOtherTabs, CloseTab, CloseTabsToRight, ConnectGit, CopyBreadcrumb, CopyPath,
+    DisconnectGit, EditorZoomIn, EditorZoomOut, EditorZoomReset, EmptyTrash, FocusEditor,
+    FocusMenuBar, FocusNextRegion, FocusPrevRegion, FocusSidebar, FollowLink, GitPull, GitPush,
+    GlobalSearch, GoBack, GoForward, GotoHeading, GotoLine, GotoTab1, GotoTab2, GotoTab3, GotoTab4,
+    GotoTab5, GotoTab6, GotoTab7, GotoTab8, GotoTab9, MoveTabLeft, MoveTabRight, NewNote, NewTree,
+    NextTab, OpenPalette, OpenSettings, PinTab, PrevTab, QuickOpen, RecentNotes, ReopenClosedTab,
+    RestoreFromTrash, RevealInTree, SaveAll, ShowAllTabs, ShowBacklinks, ShowHotkeys, ShowLicenses,
+    ShowTrash, SyncNow, TabLeft, TabRight, ToggleChanges, ToggleFullscreen, ToggleOutline,
+    ToggleSidebar, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
 };
 use crate::editor::buffer::Selection;
 use crate::editor::view::{
     editor_bindings, notes_moved, notify_disk_changed, EditorOptions, EditorView, NoteBuffer,
 };
+use crate::gitsvc::GitSettings;
 use crate::notes::headings::{current_heading, outline};
 use crate::notes::links::{backlinks_in, link_at, resolve, LinkTarget};
 use crate::notes::search::collect_notes;
@@ -35,6 +38,7 @@ use crate::ui::palette::{
     registry_items, take_prefill, take_prefill_for, Palette, PaletteEvent, PaletteItem, PaletteKind,
 };
 use crate::ui::picker::{ListPicker, PickItem};
+use crate::views::changes::{ChangesPanel, PANEL_W};
 use crate::views::goto::{GotoEvent, GotoLine as GotoLineView};
 use crate::views::hotkeys::{HotkeyEvent, HotkeySheet};
 use crate::views::outline::{OutlineEvent, OutlineView};
@@ -220,6 +224,7 @@ struct Snapshot {
     window: (i64, i64, bool),
     trash_days: i64,
     settings_in_repo: bool,
+    git: GitSettings,
 }
 
 impl Snapshot {
@@ -246,6 +251,7 @@ impl Snapshot {
             ),
             trash_days: store.get_i64("files.trash_retention_days"),
             settings_in_repo: store.get_bool("git.settings_in_repo"),
+            git: GitSettings::of(store),
         }
     }
 }
@@ -537,6 +543,10 @@ pub struct Workspace {
     window_save: Option<Task<()>>,
     settings_watcher: Option<Watcher>,
     _settings_poll: Option<Task<()>>,
+    git: git::GitState,
+    /// Änderungsansicht (Modus „Manuell“), rechts neben der Seite.
+    changes: Option<Entity<ChangesPanel>>,
+    changes_visible: bool,
     _sidebar_events: Option<Subscription>,
     _subs: Vec<Subscription>,
 }
@@ -545,6 +555,7 @@ pub struct Workspace {
 struct OpenTab {
     view: Entity<EditorView>,
     _sub: Subscription,
+    _events: Subscription,
 }
 
 /// Verschiebt `path`, wenn er unter `from` liegt, nach `to`.
@@ -690,6 +701,9 @@ impl Workspace {
             window_save: None,
             settings_watcher: None,
             _settings_poll: None,
+            git: git::GitState::default(),
+            changes: None,
+            changes_visible: false,
             _sidebar_events: None,
             _subs: subs,
         };
@@ -761,6 +775,7 @@ impl Workspace {
                 self.attach_sidebar(sidebar, window, cx);
                 self.purge_old_trash(cx);
                 self.restore_tabs(stored, cx);
+                self.git_restart(cx);
             }
             Err(err) => self.say(
                 Notice::new(
@@ -813,6 +828,7 @@ impl Workspace {
                     SidebarEvent::FilesChanged(paths) => {
                         notify_disk_changed(paths, cx);
                         this.prune_tabs(cx);
+                        this.git_note_written(cx);
                     }
                     SidebarEvent::PathsMoved(moves) => {
                         for (from, to) in moves {
@@ -826,6 +842,7 @@ impl Workspace {
                         }
                         notes_moved(moves, cx);
                         this.tabs_changed(cx);
+                        this.git_note_written(cx);
                     }
                     SidebarEvent::Failed(text) => {
                         let root = this.root.clone().unwrap_or_default();
@@ -1199,6 +1216,9 @@ impl Workspace {
                 }
             }
             NoticeActionKind::OpenSetting(key) => self.open_settings_at(key.clone(), window, cx),
+            NoticeActionKind::ConnectGit => self.open_onboarding(window, cx),
+            NoticeActionKind::ShowChanges => self.show_changes(window, cx),
+            NoticeActionKind::SyncAgain => self.git_request(crate::gitsvc::Op::Sync, true, cx),
         }
     }
 
@@ -1357,6 +1377,11 @@ impl Workspace {
         self.sidebar_options = snap.sidebar;
         if let Some(sidebar) = &self.sidebar {
             sidebar.update(cx, |sb, cx| sb.set_options(snap.sidebar, cx));
+        }
+        if self.git.settings.as_ref() != Some(&snap.git)
+            && (snap.git.enabled() || self.git.settings.is_some())
+        {
+            self.git_restart(cx);
         }
         if !self.resizing {
             self.sidebar_width = snap.sidebar_width;
@@ -1820,13 +1845,14 @@ impl Workspace {
         }
     }
 
-    /// „Jetzt sichern“: schreibt die offene Notiz sofort. Das Sichern ins
-    /// Repository kommt mit Task 13.
-    fn sync_now(&mut self, cx: &mut Context<Self>) {
+    /// „Jetzt sichern“: schreibt die offene Notiz sofort, danach gleicht Git
+    /// im Hintergrund ab (ist Git nicht verbunden, bleibt es beim Schreiben).
+    fn sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(editor) = &self.editor {
             let note = editor.read(cx).note().clone();
             note.update(cx, |n, cx| n.save_now(cx));
         }
+        self.git_sync_now(window, cx);
     }
 
     // ----------------------------------------------------------------- Tabs
@@ -1960,11 +1986,17 @@ impl Workspace {
             });
         }
         let sub = cx.observe(&note, |this, note, cx| this.note_changed(&note, cx));
+        // Eine geschriebene Notiz stößt (entprellt) den Abgleich an.
+        let events = cx.subscribe(
+            &note,
+            |this, _, _: &crate::editor::view::EditorEvent, cx| this.git_note_written(cx),
+        );
         self.tab_views.insert(
             path.to_path_buf(),
             OpenTab {
                 view: view.clone(),
                 _sub: sub,
+                _events: events,
             },
         );
         Some(view)
@@ -3035,7 +3067,20 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go_history(true, cx)))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_history(false, cx)))
-            .on_action(cx.listener(|this, _: &SyncNow, _, cx| this.sync_now(cx)))
+            .on_action(cx.listener(|this, _: &SyncNow, window, cx| this.sync_now(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ConnectGit, window, cx| this.open_onboarding(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &DisconnectGit, _, cx| this.git_disconnect(cx)))
+            .on_action(cx.listener(|this, _: &GitPull, _, cx| {
+                this.git_request(crate::gitsvc::Op::Pull, true, cx)
+            }))
+            .on_action(cx.listener(|this, _: &GitPush, _, cx| {
+                this.git_request(crate::gitsvc::Op::Push, true, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ToggleChanges, window, cx| this.toggle_changes(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &ShowTrash, window, cx| this.open_trash(false, window, cx)),
             )
@@ -3208,6 +3253,12 @@ impl Render for Workspace {
                                 .clone()
                                 .map(|e| div().flex_1().min_h_0().child(e)),
                         ),
+                )
+                .children(
+                    self.changes
+                        .clone()
+                        .filter(|_| self.changes_visible && !self.zen)
+                        .map(|p| div().h_full().w(px(PANEL_W)).flex_none().child(p)),
                 ),
         )
         .children(
@@ -3675,7 +3726,26 @@ mod tests {
         ("FocusNextPane", "Splitview kommt mit Task 15"),
         ("ClosePane", "Splitview kommt mit Task 15"),
         ("ImportDocument", "Dokumente kommen mit Task 16"),
-        ("ToggleChanges", "Änderungsansicht kommt mit Task 13"),
+        (
+            "ToggleChanges",
+            "per Menü Git und Befehlspalette; Tests in app::git_tests",
+        ),
+        (
+            "ConnectGit",
+            "per Menü Git und Befehlspalette; Tests in app::git_tests",
+        ),
+        (
+            "DisconnectGit",
+            "per Menü Git und Befehlspalette; Tests in app::git_tests",
+        ),
+        (
+            "GitPull",
+            "per Menü Git und Befehlspalette; Tests in app::git_tests",
+        ),
+        (
+            "GitPush",
+            "per Menü Git und Befehlspalette; Tests in app::git_tests",
+        ),
         (
             "RestoreFromTrash",
             "per Befehlspalette (Strg K); Test trash_actions_are_reachable_from_the_palette",

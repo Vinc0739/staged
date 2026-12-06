@@ -391,10 +391,6 @@ impl LineEdit {
 
 /// Git-Zustand einer Datei; wird immer als Buchstabe gezeigt, nie nur als Farbe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "Added und Deleted setzt der Git-Abgleich (Sync-Task), die Seitenleiste zeigt sie schon"
-)]
 pub enum GitMark {
     Modified,
     Added,

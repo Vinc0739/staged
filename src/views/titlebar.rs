@@ -191,7 +191,16 @@ const VIEW: &[Entry] = &[
     A("ToggleFullscreen"),
 ];
 
-const GIT: &[Entry] = &[A("SyncNow"), A("ToggleChanges")];
+const GIT: &[Entry] = &[
+    A("SyncNow"),
+    A("ToggleChanges"),
+    Sep,
+    A("GitPull"),
+    A("GitPush"),
+    Sep,
+    A("ConnectGit"),
+    A("DisconnectGit"),
+];
 
 const HELP: &[Entry] = &[A("OpenPalette"), A("ShowHotkeys"), Sep, A("ShowLicenses")];
 

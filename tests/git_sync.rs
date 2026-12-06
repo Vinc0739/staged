@@ -1,0 +1,663 @@
+//! Abgleich mit echten Temp-Repos und einem lokalen bare-Repo als „Remote“.
+//! Kein Netzwerk: Geräte sind Ordner, das Remote ein Pfad.
+#![allow(dead_code, reason = "die Module werden hier nur teilweise genutzt")]
+
+#[path = "../src/git/mod.rs"]
+mod git;
+
+use git::cli::{Credentials, Git};
+use git::plan::{ConflictPolicy, GitMode};
+use git::sync::{self, SyncOptions, SyncReport};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Reines `git` für Eingriffe von außen („manuell im Terminal“).
+fn plain(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=Extern",
+            "-c",
+            "user.email=extern@example.com",
+        ])
+        .args(["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("LC_ALL", "C")
+        .output()
+        .expect("git läuft");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn bare(root: &Path, default_branch: &str) -> String {
+    let dir = root.join("remote.git");
+    fs::create_dir_all(&dir).unwrap();
+    plain(&dir, &["init", "-q", "--bare"]);
+    plain(
+        &dir,
+        &[
+            "symbolic-ref",
+            "HEAD",
+            &format!("refs/heads/{default_branch}"),
+        ],
+    );
+    dir.to_string_lossy().into_owned()
+}
+
+fn auto() -> SyncOptions {
+    SyncOptions::default()
+}
+
+fn manual() -> SyncOptions {
+    SyncOptions {
+        mode: GitMode::Manual,
+        ..SyncOptions::default()
+    }
+}
+
+fn write(dir: &Path, name: &str, text: &str) {
+    let p = dir.join(name);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, text).unwrap();
+}
+
+fn read(dir: &Path, name: &str) -> String {
+    fs::read_to_string(dir.join(name)).unwrap()
+}
+
+/// Ein Gerät: Ordner, initialisiert und mit dem Remote verbunden.
+fn device(root: &Path, name: &str, remote: &str) -> (PathBuf, Git, SyncReport) {
+    let dir = root.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    let g = sync::open_or_init(&dir).unwrap();
+    let rep = sync::connect(&g, remote, &auto()).unwrap();
+    (dir, g, rep)
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn two_clones_converge_after_edit_on_each_side() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let (a_dir, a, _) = {
+        let dir = d.path().join("a");
+        fs::create_dir_all(&dir).unwrap();
+        write(&dir, "a.md", "Hallo\n");
+        let g = sync::open_or_init(&dir).unwrap();
+        let rep = sync::connect(&g, &remote, &auto()).unwrap();
+        assert!(rep.pushed, "{rep:?}");
+        (dir, g, rep)
+    };
+    let (b_dir, b, rep_b) = device(d.path(), "b", &remote);
+    assert_eq!(read(&b_dir, "a.md"), "Hallo\n", "{rep_b:?}");
+    // Beide Seiten ändern verschiedene Dateien.
+    write(&a_dir, "a.md", "Hallo Welt\n");
+    write(&b_dir, "b.md", "Neu von B\n");
+    let rb = sync::sync_once(&b, &auto()).unwrap();
+    assert!(rb.pushed);
+    let ra = sync::sync_once(&a, &auto()).unwrap();
+    assert!(ra.pushed && ra.conflicts.is_empty(), "{ra:?}");
+    assert_eq!(ra.pulled, vec![PathBuf::from("b.md")]);
+    sync::sync_once(&b, &auto()).unwrap();
+    for dir in [&a_dir, &b_dir] {
+        assert_eq!(read(dir, "a.md"), "Hallo Welt\n");
+        assert_eq!(read(dir, "b.md"), "Neu von B\n");
+    }
+    assert_eq!(
+        plain(&a_dir, &["rev-parse", "HEAD"]),
+        plain(&b_dir, &["rev-parse", "HEAD"]),
+        "beide Geräte stehen auf demselben Commit"
+    );
+    // Die Nachricht der automatischen Sicherung hat das einheitliche Format.
+    let msg = plain(&b_dir, &["log", "-n", "3", "--format=%B"]);
+    assert!(
+        msg.contains("Staged: 1 Notizen geändert (+1 neu, ~0 geändert, −0 gelöscht) · +3 Wörter"),
+        "{msg}"
+    );
+    assert!(msg.contains("A b.md") && msg.contains("Staged-Auto: true"));
+}
+
+#[test]
+fn conflicting_edits_keep_both_versions_and_converge() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let a_dir = d.path().join("a");
+    fs::create_dir_all(&a_dir).unwrap();
+    write(&a_dir, "Mathe.md", "Zeile 1\nZeile 2\n");
+    let a = sync::open_or_init(&a_dir).unwrap();
+    sync::connect(&a, &remote, &auto()).unwrap();
+    let (b_dir, b, _) = device(d.path(), "b", &remote);
+    write(&a_dir, "Mathe.md", "Zeile 1\nVon A\n");
+    write(&b_dir, "Mathe.md", "Zeile 1\nVon B\n");
+    sync::sync_once(&b, &auto()).unwrap();
+    let ra = sync::sync_once(&a, &auto()).unwrap();
+    assert_eq!(ra.conflicts, vec![PathBuf::from("Mathe.md")], "{ra:?}");
+    assert_eq!(ra.conflict_copies.len(), 1);
+    let copy = ra.conflict_copies[0].to_string_lossy().into_owned();
+    assert!(
+        copy.starts_with("Mathe (Konflikt 20") && copy.ends_with(").md"),
+        "{copy}"
+    );
+    // Beide Fassungen sind da, keine Konfliktmarkierungen.
+    assert_eq!(read(&a_dir, "Mathe.md"), "Zeile 1\nVon A\n");
+    assert_eq!(read(&a_dir, &copy), "Zeile 1\nVon B\n");
+    assert!(ra.pushed);
+    sync::sync_once(&b, &auto()).unwrap();
+    assert_eq!(read(&b_dir, "Mathe.md"), "Zeile 1\nVon A\n");
+    assert_eq!(read(&b_dir, &copy), "Zeile 1\nVon B\n");
+    assert_eq!(names(&a_dir), names(&b_dir));
+    // Der Zustand ist sauber: kein Merge offen, nichts ungesichert.
+    assert!(plain(&a_dir, &["status", "--porcelain"]).trim().is_empty());
+}
+
+#[test]
+fn other_conflict_policies_choose_a_side() {
+    for (policy, expect_a) in [
+        (ConflictPolicy::Mine, "Von A\n"),
+        (ConflictPolicy::Theirs, "Von B\n"),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let remote = bare(d.path(), "main");
+        let a_dir = d.path().join("a");
+        fs::create_dir_all(&a_dir).unwrap();
+        write(&a_dir, "n.md", "x\n");
+        let a = sync::open_or_init(&a_dir).unwrap();
+        sync::connect(&a, &remote, &auto()).unwrap();
+        let (b_dir, b, _) = device(d.path(), "b", &remote);
+        write(&a_dir, "n.md", "Von A\n");
+        write(&b_dir, "n.md", "Von B\n");
+        sync::sync_once(&b, &auto()).unwrap();
+        let opts = SyncOptions {
+            conflict: policy,
+            ..auto()
+        };
+        let ra = sync::sync_once(&a, &opts).unwrap();
+        assert_eq!(ra.conflicts.len(), 1);
+        assert!(ra.conflict_copies.is_empty());
+        assert_eq!(read(&a_dir, "n.md"), expect_a);
+        assert_eq!(names(&a_dir), vec!["n.md".to_string()]);
+    }
+}
+
+#[test]
+fn ask_policy_aborts_the_merge_and_reports_the_files() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let a_dir = d.path().join("a");
+    fs::create_dir_all(&a_dir).unwrap();
+    write(&a_dir, "n.md", "x\n");
+    let a = sync::open_or_init(&a_dir).unwrap();
+    sync::connect(&a, &remote, &auto()).unwrap();
+    let (b_dir, b, _) = device(d.path(), "b", &remote);
+    write(&a_dir, "n.md", "Von A\n");
+    write(&b_dir, "n.md", "Von B\n");
+    sync::sync_once(&b, &auto()).unwrap();
+    let opts = SyncOptions {
+        conflict: ConflictPolicy::Ask,
+        ..auto()
+    };
+    let ra = sync::sync_once(&a, &opts).unwrap();
+    assert_eq!(ra.conflicts, vec![PathBuf::from("n.md")]);
+    assert_eq!(
+        read(&a_dir, "n.md"),
+        "Von A\n",
+        "lokaler Text bleibt unangetastet"
+    );
+    assert!(!ra.pushed);
+    assert!(plain(&a_dir, &["status", "--porcelain"]).trim().is_empty());
+}
+
+#[test]
+fn offline_remote_yields_offline_report_not_error() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("a");
+    fs::create_dir_all(&dir).unwrap();
+    write(&dir, "a.md", "Text\n");
+    let g = sync::open_or_init(&dir).unwrap();
+    // Port 1 ist zu: Verbindung abgelehnt, ohne echtes Netzwerk.
+    let rep = sync::connect(&g, "http://127.0.0.1:1/x/notizen.git", &auto()).unwrap();
+    assert!(rep.offline, "{rep:?}");
+    assert!(!rep.pushed);
+    assert_eq!(
+        rep.synced, 2,
+        "lokal wurde trotzdem gesichert (Notiz und .gitignore)"
+    );
+    // Später erneut: weiter offline, kein Fehler, nichts geht verloren.
+    write(&dir, "b.md", "mehr\n");
+    let again = sync::sync_once(&g, &auto()).unwrap();
+    assert!(again.offline);
+    assert_eq!(again.synced, 1);
+    assert_eq!(plain(&dir, &["rev-list", "--count", "HEAD"]).trim(), "2");
+}
+
+#[test]
+fn external_manual_commit_in_repo_is_pulled_into_tree() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let (a_dir, a, _) = device(d.path(), "a", &remote);
+    write(&a_dir, "eins.md", "1\n");
+    sync::sync_once(&a, &auto()).unwrap();
+    // Jemand arbeitet in einem zweiten Klon von Hand mit Git.
+    let hand = d.path().join("hand");
+    plain(d.path(), &["clone", "-q", &remote, "hand"]);
+    write(&hand, "Von Hand/zwei.md", "2\n");
+    plain(&hand, &["add", "-A"]);
+    plain(&hand, &["commit", "-q", "-m", "Von Hand"]);
+    plain(&hand, &["push", "-q", "origin", "HEAD"]);
+    let rep = sync::sync_once(&a, &auto()).unwrap();
+    assert_eq!(read(&a_dir, "Von Hand/zwei.md"), "2\n");
+    assert_eq!(rep.pulled, vec![PathBuf::from("Von Hand").join("zwei.md")]);
+}
+
+#[test]
+fn unrelated_histories_merge_and_keep_both_sides() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let (_x_dir, x, _) = {
+        let dir = d.path().join("x");
+        fs::create_dir_all(&dir).unwrap();
+        write(&dir, "remote.md", "vom Remote\n");
+        write(&dir, "gleich.md", "Remote-Fassung\n");
+        let g = sync::open_or_init(&dir).unwrap();
+        let r = sync::connect(&g, &remote, &auto()).unwrap();
+        (dir, g, r)
+    };
+    let _ = x;
+    // Ein bestehender Notizordner mit eigener Geschichte (nie verbunden).
+    let a_dir = d.path().join("a");
+    fs::create_dir_all(&a_dir).unwrap();
+    write(&a_dir, "lokal.md", "nur hier\n");
+    write(&a_dir, "gleich.md", "Lokale Fassung\n");
+    let a = sync::open_or_init(&a_dir).unwrap();
+    plain(&a_dir, &["add", "-A"]);
+    plain(&a_dir, &["commit", "-q", "-m", "Alter Stand"]);
+    let rep = sync::connect(&a, &remote, &auto()).unwrap();
+    assert_eq!(read(&a_dir, "remote.md"), "vom Remote\n", "{rep:?}");
+    assert_eq!(read(&a_dir, "lokal.md"), "nur hier\n");
+    assert_eq!(read(&a_dir, "gleich.md"), "Lokale Fassung\n");
+    assert_eq!(rep.conflict_copies.len(), 1);
+    assert_eq!(
+        read(&a_dir, &rep.conflict_copies[0].to_string_lossy()),
+        "Remote-Fassung\n"
+    );
+    assert!(rep.pushed, "{rep:?}");
+}
+
+#[test]
+fn connecting_an_empty_folder_to_a_filled_remote_downloads_everything() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "master");
+    let seed = d.path().join("seed");
+    plain(d.path(), &["clone", "-q", &remote, "seed"]);
+    plain(&seed, &["checkout", "-q", "-B", "master"]);
+    write(&seed, "a.md", "A\n");
+    write(&seed, "Ordner/b.md", "B\n");
+    plain(&seed, &["add", "-A"]);
+    plain(&seed, &["commit", "-q", "-m", "seed"]);
+    plain(&seed, &["push", "-q", "origin", "master"]);
+    let dir = d.path().join("neu");
+    fs::create_dir_all(&dir).unwrap();
+    let g = sync::open_or_init(&dir).unwrap();
+    let rep = sync::connect(&g, &remote, &auto()).unwrap();
+    assert_eq!(read(&dir, "a.md"), "A\n", "{rep:?}");
+    assert_eq!(read(&dir, "Ordner/b.md"), "B\n");
+    // Der lokale Branch übernimmt den Standard-Branch des Remotes.
+    assert_eq!(
+        plain(&dir, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        "master"
+    );
+    // Und ein Folgelauf ist ruhig.
+    let again = sync::sync_once(&g, &auto()).unwrap();
+    assert_eq!(again, SyncReport::default(), "{again:?}");
+}
+
+#[test]
+fn local_branch_with_other_name_syncs_against_remote_default() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "trunk");
+    let a_dir = d.path().join("a");
+    fs::create_dir_all(&a_dir).unwrap();
+    let a = sync::open_or_init(&a_dir).unwrap();
+    write(&a_dir, "a.md", "A\n");
+    sync::sync_once(&a, &auto()).unwrap(); // lokaler Commit auf main, noch ohne Remote
+    plain(&a_dir, &["remote", "add", "origin", &remote]);
+    // Remote ist noch leer: ls-remote liefert keinen Standard-Branch.
+    let rep = sync::connect(&a, &remote, &auto()).unwrap();
+    assert!(rep.pushed, "{rep:?}");
+    let heads = plain(&a_dir, &["ls-remote", "--heads", &remote]);
+    assert!(heads.contains("refs/heads/main"), "{heads}");
+}
+
+#[test]
+fn dirty_tree_with_overlapping_remote_change_is_never_overwritten() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let a_dir = d.path().join("a");
+    fs::create_dir_all(&a_dir).unwrap();
+    write(&a_dir, "a.md", "alt\n");
+    write(&a_dir, "b.md", "alt\n");
+    let a = sync::open_or_init(&a_dir).unwrap();
+    sync::connect(&a, &remote, &auto()).unwrap();
+    let (b_dir, b, _) = device(d.path(), "b", &remote);
+    write(&b_dir, "a.md", "von B\n");
+    sync::sync_once(&b, &auto()).unwrap();
+    // A hat ungesicherte Änderungen an derselben Datei; Modus Manuell.
+    write(&a_dir, "a.md", "mein ungesicherter Text\n");
+    let rep = sync::sync_once(&a, &manual()).unwrap();
+    assert!(rep.blocked.is_some(), "{rep:?}");
+    assert!(rep.pulled.is_empty());
+    assert_eq!(read(&a_dir, "a.md"), "mein ungesicherter Text\n");
+    // Nach dem Sichern (Commit von Hand) wird zusammengeführt, beide bleiben erhalten.
+    let n = sync::commit_selected(&a, &[PathBuf::from("a.md")], "Meine Änderung").unwrap();
+    assert_eq!(n, 1);
+    let rep = sync::sync_once(&a, &manual()).unwrap();
+    assert_eq!(rep.conflicts, vec![PathBuf::from("a.md")], "{rep:?}");
+    assert_eq!(read(&a_dir, "a.md"), "mein ungesicherter Text\n");
+    assert!(rep
+        .conflict_copies
+        .iter()
+        .any(|c| read(&a_dir, &c.to_string_lossy()) == "von B\n"));
+}
+
+#[test]
+fn dirty_tree_without_overlap_still_pulls_and_keeps_local_edit() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let a_dir = d.path().join("a");
+    fs::create_dir_all(&a_dir).unwrap();
+    write(&a_dir, "a.md", "alt\n");
+    let a = sync::open_or_init(&a_dir).unwrap();
+    sync::connect(&a, &remote, &auto()).unwrap();
+    let (b_dir, b, _) = device(d.path(), "b", &remote);
+    write(&b_dir, "neu.md", "von B\n");
+    sync::sync_once(&b, &auto()).unwrap();
+    write(&a_dir, "a.md", "lokal geändert\n");
+    let rep = sync::sync_once(&a, &manual()).unwrap();
+    assert_eq!(rep.pulled, vec![PathBuf::from("neu.md")], "{rep:?}");
+    assert_eq!(read(&a_dir, "a.md"), "lokal geändert\n");
+    assert!(!rep.pushed, "Manuell lädt nie von selbst hoch");
+    assert_eq!(rep.synced, 0, "Manuell sichert nie von selbst");
+}
+
+#[test]
+fn detached_head_is_left_alone() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let (a_dir, a, _) = device(d.path(), "a", &remote);
+    write(&a_dir, "a.md", "1\n");
+    sync::sync_once(&a, &auto()).unwrap();
+    plain(&a_dir, &["checkout", "-q", "--detach"]);
+    write(&a_dir, "a.md", "2\n");
+    let before = plain(&a_dir, &["rev-parse", "HEAD"]);
+    let rep = sync::sync_once(&a, &auto()).unwrap();
+    assert_eq!(rep.blocked.as_deref(), Some(sync::DETACHED_MSG));
+    assert_eq!(plain(&a_dir, &["rev-parse", "HEAD"]), before);
+    assert_eq!(read(&a_dir, "a.md"), "2\n");
+}
+
+#[test]
+fn large_files_stay_out_of_automatic_commits() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let (a_dir, a, _) = device(d.path(), "a", &remote);
+    let big = a_dir.join("video.bin");
+    let f = fs::File::create(&big).unwrap();
+    f.set_len(sync::MAX_AUTO_FILE_BYTES + 1).unwrap();
+    write(&a_dir, "ok.md", "klein\n");
+    let rep = sync::sync_once(&a, &auto()).unwrap();
+    assert_eq!(rep.skipped_large, vec![PathBuf::from("video.bin")]);
+    assert_eq!(rep.synced, 1);
+    let tracked = plain(&a_dir, &["ls-files"]);
+    assert!(
+        tracked.contains("ok.md") && !tracked.contains("video.bin"),
+        "{tracked}"
+    );
+}
+
+#[test]
+fn trash_and_editor_temp_files_are_never_committed_and_user_ignores_survive() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let a_dir = d.path().join("a");
+    fs::create_dir_all(&a_dir).unwrap();
+    write(&a_dir, ".gitignore", "*.log\n");
+    write(&a_dir, "a.md", "A\n");
+    write(&a_dir, ".staged/trash/x/y.md", "gelöscht\n");
+    write(&a_dir, ".a.md.staged-tmp", "halb\n");
+    write(&a_dir, "debug.log", "egal\n");
+    let a = sync::open_or_init(&a_dir).unwrap();
+    sync::connect(&a, &remote, &auto()).unwrap();
+    let tracked = plain(&a_dir, &["ls-files"]);
+    assert!(
+        tracked.contains("a.md") && tracked.contains(".gitignore"),
+        "{tracked}"
+    );
+    assert!(
+        !tracked.contains("trash")
+            && !tracked.contains("staged-tmp")
+            && !tracked.contains("debug.log"),
+        "{tracked}"
+    );
+    let ignore = read(&a_dir, ".gitignore");
+    assert!(ignore.starts_with("*.log\n") && ignore.contains(".staged/trash/"));
+}
+
+#[test]
+fn settings_file_syncs_only_when_the_setting_is_on() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let (a_dir, a, _) = device(d.path(), "a", &remote);
+    write(&a_dir, ".staged/settings.toml", "[editor]\nwrap = true\n");
+    write(&a_dir, "a.md", "A\n");
+    sync::sync_once(&a, &auto()).unwrap();
+    assert!(!plain(&a_dir, &["ls-files"]).contains("settings.toml"));
+    let on = SyncOptions {
+        include_settings: true,
+        ..auto()
+    };
+    sync::sync_once(&a, &on).unwrap();
+    assert!(plain(&a_dir, &["ls-files"]).contains(".staged/settings.toml"));
+    let (b_dir, _, _) = device(d.path(), "b", &remote);
+    assert_eq!(
+        read(&b_dir, ".staged/settings.toml"),
+        "[editor]\nwrap = true\n"
+    );
+}
+
+#[test]
+fn crlf_notes_are_not_touched_even_with_autocrlf_in_repo_config() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let a_dir = d.path().join("a");
+    fs::create_dir_all(&a_dir).unwrap();
+    let a = sync::open_or_init(&a_dir).unwrap();
+    plain(&a_dir, &["config", "core.autocrlf", "true"]);
+    fs::write(a_dir.join("w.md"), b"Zeile\r\nzwei\r\n").unwrap();
+    fs::write(a_dir.join("u.md"), b"Zeile\nzwei\n").unwrap();
+    sync::connect(&a, &remote, &auto()).unwrap();
+    let (b_dir, _, _) = device(d.path(), "b", &remote);
+    assert_eq!(fs::read(b_dir.join("w.md")).unwrap(), b"Zeile\r\nzwei\r\n");
+    assert_eq!(fs::read(b_dir.join("u.md")).unwrap(), b"Zeile\nzwei\n");
+    let blob = Command::new("git")
+        .current_dir(&a_dir)
+        .args(["cat-file", "blob", "HEAD:w.md"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        blob.stdout, b"Zeile\r\nzwei\r\n",
+        "im Repo liegen die Bytes unverändert"
+    );
+}
+
+fn all_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            all_files(&p, out);
+        } else {
+            out.push(p);
+        }
+    }
+}
+
+#[test]
+fn token_never_appears_in_any_file_under_repo_or_remote() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let dir = d.path().join("a");
+    fs::create_dir_all(&dir).unwrap();
+    write(&dir, "a.md", "Text\n");
+    let creds = Credentials {
+        user: "x-access-token".into(),
+        token: "ghp_GEHEIMER_TOKEN_123".into(),
+        host: "github.com".into(),
+    };
+    let g = sync::with_credentials(&dir, creds).unwrap();
+    // Das Remote ist ein Pfad, nicht github.com: der Token geht gar nicht erst hin.
+    let rep = sync::connect(&g, &remote, &auto()).unwrap();
+    assert!(rep.pushed, "{rep:?}");
+    let mut files = Vec::new();
+    all_files(d.path(), &mut files);
+    assert!(files.len() > 5);
+    for f in files {
+        let bytes = fs::read(&f).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("GEHEIMER_TOKEN"),
+            "Token in {}",
+            f.display()
+        );
+    }
+    let cfg = plain(&dir, &["config", "--list", "--local"]);
+    assert!(
+        !cfg.contains("GEHEIMER") && !cfg.contains("credential"),
+        "{cfg}"
+    );
+    assert_eq!(
+        g.remote_url().as_deref(),
+        Some(remote.as_str()),
+        "Remote-URL ohne Zugangsdaten"
+    );
+}
+
+#[test]
+fn folder_inside_a_foreign_repo_and_foreign_remote_are_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let outer = d.path().join("outer");
+    fs::create_dir_all(outer.join("notizen")).unwrap();
+    plain(&outer, &["init", "-q"]);
+    let e = sync::open_or_init(&outer.join("notizen")).unwrap_err();
+    assert!(e.to_string().contains("anderen Git-Repository"), "{e}");
+    // Ein Ordner mit anderem Remote wird nicht umgebogen.
+    let remote = bare(d.path(), "main");
+    let (_dir, g, _) = device(d.path(), "a", &remote);
+    let e = sync::connect(&g, "https://example.com/x/y.git", &auto()).unwrap_err();
+    assert!(e.to_string().contains("anderen Remote"), "{e}");
+    assert_eq!(g.remote_url().as_deref(), Some(remote.as_str()));
+}
+
+#[test]
+fn marks_report_m_a_d_with_absolute_paths() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let (dir, g, _) = device(d.path(), "a", &remote);
+    write(&dir, "m.md", "1\n");
+    write(&dir, "d.md", "1\n");
+    sync::sync_once(&g, &auto()).unwrap();
+    write(&dir, "m.md", "2\n");
+    write(&dir, "neu.md", "n\n");
+    fs::remove_file(dir.join("d.md")).unwrap();
+    write(&dir, ".staged/trash/t.md", "x\n");
+    let marks = sync::marks(&g).unwrap();
+    use git::message::ChangeKind::*;
+    assert_eq!(marks.get(&dir.join("m.md")), Some(&Modified));
+    assert_eq!(marks.get(&dir.join("neu.md")), Some(&Added));
+    assert_eq!(marks.get(&dir.join("d.md")), Some(&Deleted));
+    assert!(marks.keys().all(|p| !p.to_string_lossy().contains("trash")));
+}
+
+#[test]
+fn manual_commit_commits_only_the_chosen_files_with_description() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let (dir, g, _) = device(d.path(), "a", &remote);
+    write(&dir, "eins.md", "1\n");
+    write(&dir, "zwei.md", "2\n");
+    let n = sync::commit_selected(&g, &[PathBuf::from("eins.md")], "Klausurplan ergänzt").unwrap();
+    assert_eq!(n, 1);
+    let msg = plain(&dir, &["log", "-n", "1", "--format=%B"]);
+    assert!(msg.starts_with("Klausurplan ergänzt\n"), "{msg}");
+    assert!(msg.contains("A eins.md") && msg.contains("Staged-Auto: false"));
+    assert!(plain(&dir, &["status", "--porcelain"]).contains("?? zwei.md"));
+    // Danach hochladen von Hand.
+    let rep = sync::push_now(&g, &manual()).unwrap();
+    assert!(rep.pushed, "{rep:?}");
+}
+
+#[test]
+fn file_names_with_glob_characters_are_literal() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let (dir, g, _) = device(d.path(), "a", &remote);
+    write(&dir, "a*.md", "stern\n");
+    write(&dir, "ab.md", "ab\n");
+    write(&dir, "[x] Liste.md", "x\n");
+    let rep = sync::sync_once(&g, &auto()).unwrap();
+    assert_eq!(rep.synced, 3, "{rep:?}");
+    assert!(plain(&dir, &["status", "--porcelain"]).trim().is_empty());
+}
+
+#[test]
+fn changes_panel_data_lists_files_with_counts_diff_and_history() {
+    use git::changes;
+    use git::message::ChangeKind::*;
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let (dir, g, _) = device(d.path(), "a", &remote);
+    write(&dir, "m.md", "eins\nzwei\n");
+    sync::commit_selected(&g, &[PathBuf::from("m.md")], "Start").unwrap();
+    write(&dir, "m.md", "eins\nzwei geändert\ndrei\n");
+    write(&dir, "neu.md", "a\nb\n");
+    let files = changes::changed_files(&g).unwrap();
+    let m = files.iter().find(|f| f.path == Path::new("m.md")).unwrap();
+    assert_eq!((m.kind, m.add, m.del), (Modified, 2, 1));
+    let n = files
+        .iter()
+        .find(|f| f.path == Path::new("neu.md"))
+        .unwrap();
+    assert_eq!((n.kind, n.add, n.del), (Added, 2, 0));
+    let diff = changes::file_diff(&g, Path::new("m.md"), Modified).unwrap();
+    assert!(diff
+        .iter()
+        .any(|l| l.kind == changes::DiffLineKind::Add && l.text == "drei"));
+    let new_diff = changes::file_diff(&g, Path::new("neu.md"), Added).unwrap();
+    assert_eq!(
+        new_diff
+            .iter()
+            .filter(|l| l.kind == changes::DiffLineKind::Add)
+            .count(),
+        2
+    );
+    let log = changes::history(&g, 10).unwrap();
+    assert_eq!(log[0].subject, "Start");
+    assert!(!log[0].auto);
+    assert!(
+        log.iter().any(|l| l.auto),
+        "die erste automatische Sicherung steht auch im Verlauf"
+    );
+}
