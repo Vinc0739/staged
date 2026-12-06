@@ -913,3 +913,7 @@ Anlass: Vinc: „Schau auf andere Desktop-Apps wie VS Code und füge verbreitete
 - **Abdeckung:** Funktionalität (Tasks 9–14), Design (Task 2, Global Constraints), Nutzerführung und Erreichbarkeit von Menüs (Tasks 6–8, 11, 15), detaillierte Einstellungen (Task 3 Registry, Task 12 Dialog), Einstellungen optional im Repo (Task 3 Schichten, Task 4, Task 12, Task 13 nimmt Datei mit). Git-Konzept, Tastatur/Hotkeys, Tabellen mit Formeln aus den Projekt-Notizen sind enthalten. Splitview und Seitenleisten-Schalter (Task 15) sowie PDF/PowerPoint-Nodes mit kopierbarem Text (Task 16) kamen am 2026-12-05 dazu.
 - **Typkonsistenz:** `SettingsStore`-Schlüssel `menus.*` aus Task 3 sind dieselben, die `MenuOptions` in Task 7 lesen; `EditorEvent::Changed` (Task 10) speist den Sync (Task 13); `open_settings_at` (Task 12) wird von Palette (Task 8) und Hotkey-Übersicht (Task 11) benutzt.
 - **Bekannte Unsicherheit:** Das Gerüst wurde noch nie kompiliert und die GPUI-API ändert sich; Task 1 pinnt deshalb einen Commit und löst Kompilierfehler zuerst. Der GPUI-Texteditor (Task 10) ist der größte Einzelaufwand und braucht das Beispiel `input.rs` des gepinnten Commits als Vorlage.
+
+## Task 35: Start view and git status dropdown (added 2026-12-06)
+
+When no note is open the app shows a start view like the VS Code welcome page (quick actions, recent notes, shortcuts, git status with last commits, tips). The git popover in the status bar becomes a compact vertical dropdown. Details: see the task brief.
