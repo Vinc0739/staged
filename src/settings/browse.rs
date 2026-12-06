@@ -59,6 +59,55 @@ pub fn keymap_rows(
         .collect()
 }
 
+/// Eine Zeile der Kürzel-Tabelle, fertig berechnet (die Tabelle zeichnet nur
+/// sichtbare Zeilen und rechnet nichts pro Bild).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyRow {
+    pub action: &'static ActionInfo,
+    pub primary: Option<String>,
+    pub secondary: Option<String>,
+    /// Ein Kürzel weicht vom Standard ab (dann gibt es „Zurücksetzen“).
+    pub changed: bool,
+    /// Mindestens eines der Kürzel gehört auch einer anderen Aktion.
+    pub conflict: bool,
+}
+
+/// Berechnet die Zeilen für `actions`. `keys_of(id, slot)` liefert den
+/// Anzeigetext des Kürzels, `changed(id)` ob es vom Standard abweicht. Konflikte
+/// entstehen in einem Durchlauf über alle Aktionen (nicht je Zeile neu).
+pub fn build_key_rows(
+    actions: &[&'static ActionInfo],
+    keys_of: &dyn Fn(&str, usize) -> Option<String>,
+    changed: &dyn Fn(&str) -> bool,
+) -> Vec<KeyRow> {
+    let mut count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for a in ACTIONS.iter().filter(|a| !a.id.starts_with("menu::")) {
+        for slot in 0..2 {
+            if let Some(k) = keys_of(a.id, slot) {
+                *count.entry(k).or_default() += 1;
+            }
+        }
+    }
+    actions
+        .iter()
+        .map(|a| {
+            let primary = keys_of(a.id, 0);
+            let secondary = keys_of(a.id, 1);
+            let clash = |k: &Option<String>| {
+                k.as_ref()
+                    .is_some_and(|k| count.get(k).copied().unwrap_or(0) > 1)
+            };
+            KeyRow {
+                action: a,
+                conflict: clash(&primary) || clash(&secondary),
+                primary,
+                secondary,
+                changed: changed(a.id),
+            }
+        })
+        .collect()
+}
+
 /// Kleinbuchstaben ohne Umlaute, damit „untermenu“ „Untermenü“ findet.
 fn fold(text: &str) -> String {
     text.to_lowercase()
@@ -497,5 +546,23 @@ mod tests {
             .any(|(v, l)| *v == "gitlab" && l.contains("kommt später")));
         assert_eq!(disabled_choices("git.provider"), ["gitlab"]);
         assert!(disabled_choices("git.mode").is_empty());
+    }
+
+    #[test]
+    fn key_rows_flag_clashes_and_changes_in_one_pass() {
+        let rows = keymap_rows("", &|_| String::new());
+        let two: Vec<&'static ActionInfo> = rows.iter().take(2).copied().collect();
+        let (a, b) = (two[0].id, two[1].id);
+        let keys = |id: &str, slot: usize| match (slot, id) {
+            (0, x) if x == a || x == b => Some("ctrl-q".to_string()),
+            _ => None,
+        };
+        let built = build_key_rows(&two, &keys, &|id| id == a);
+        assert!(built.iter().all(|r| r.conflict), "gleiches Kürzel doppelt");
+        assert!(built[0].changed && !built[1].changed);
+        let unique = |id: &str, slot: usize| (slot == 0 && id == a).then(|| "ctrl-q".to_string());
+        let built = build_key_rows(&two, &unique, &|_| false);
+        assert!(built.iter().all(|r| !r.conflict));
+        assert_eq!(built[1].primary, None);
     }
 }
