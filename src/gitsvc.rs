@@ -11,8 +11,11 @@ use crate::git::auth::{
     ensure_fresh, git_credentials, now_unix, Api, ApiError, Keychain, MemoryStore, Provider, Token,
     TokenStore,
 };
-use crate::git::changes::{self, ChangedFile, DiffLine, LogEntry};
+use crate::git::branches::{self, Branch, DeleteOutcome, Renamed, SwitchOutcome};
+use crate::git::changes::{self, ChangedFile};
 use crate::git::cli::{Credentials, Git, GitError};
+use crate::git::diff::{self, FileDiff};
+use crate::git::history::{self, HistoryEntry, Restored};
 use crate::git::message::ChangeKind;
 use crate::git::plan::{sync_paths, ConflictPolicy, GitMode};
 use crate::git::sync::{self, SyncOptions, SyncReport};
@@ -31,6 +34,8 @@ pub struct GitSettings {
     pub repo_name: String,
     pub visibility: String,
     pub settings_in_repo: bool,
+    /// Der Branch, den die Nutzerin zuletzt gewählt hat (leer: nie gewählt).
+    pub branch: String,
 }
 
 impl GitSettings {
@@ -43,6 +48,7 @@ impl GitSettings {
             repo_name: store.get_str("git.repo_name").to_string(),
             visibility: store.get_str("git.remote_visibility").to_string(),
             settings_in_repo: store.get_bool("git.settings_in_repo"),
+            branch: store.get_str("git.branch").to_string(),
         }
     }
 
@@ -109,6 +115,32 @@ pub struct SyncOutcome {
     pub branch: Option<String>,
     /// Konflikte, die auf eine Entscheidung warten (Richtlinie „Nachfragen“).
     pub pending: Vec<sync::PendingConflict>,
+    /// Ergebnis eines Branch- oder Verlaufsbefehls (Fehler als Text für die Nutzerin).
+    pub done: Option<Result<OpDone, String>>,
+}
+
+/// Was ein Branch- oder Verlaufsbefehl getan hat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpDone {
+    /// Auf diesem Branch steht Staged jetzt (gewechselt oder neu angelegt).
+    Switched(SwitchOutcome),
+    Created(SwitchOutcome),
+    Renamed {
+        old: String,
+        renamed: Renamed,
+    },
+    Deleted(String),
+    /// Der Branch hat eigene Commits: erst nach Bestätigung löschen.
+    NeedsConfirm {
+        name: String,
+        commits: usize,
+    },
+    Restored(Restored),
+    /// Ein Commit wurde mit einem neuen Commit rückgängig gemacht; so viele
+    /// ungesicherte Dateien wurden vorher gesichert.
+    Reverted {
+        saved: usize,
+    },
 }
 
 fn explain(e: &GitError) -> String {
@@ -126,6 +158,39 @@ pub enum Op {
     Pull,
     /// Hochladen auf Wunsch.
     Push,
+    /// Stand des Remotes holen (alle Branches), nichts zusammenführen.
+    Fetch,
+    /// Alle Änderungen mit der Nachricht der Nutzerin sichern (Modus „Automatisch“).
+    CommitAll {
+        message: String,
+        push: bool,
+    },
+    /// Branch anlegen und dorthin wechseln.
+    NewBranch {
+        name: String,
+        from: Option<String>,
+    },
+    SwitchBranch {
+        name: String,
+    },
+    RenameBranch {
+        old: String,
+        new: String,
+    },
+    /// Branch löschen; `confirmed`: Commits, die sonst nirgends liegen, werden unerreichbar.
+    DeleteBranch {
+        name: String,
+        confirmed: bool,
+    },
+    /// Eine Dateiversion aus dem Verlauf als neuen Commit zurückholen.
+    Restore {
+        id: String,
+        path: PathBuf,
+    },
+    /// Einen Commit mit einem neuen Commit rückgängig machen.
+    Revert {
+        id: String,
+    },
     /// Gewählte Dateien sichern (Commit von Hand), danach optional hochladen.
     Commit {
         paths: Vec<PathBuf>,
@@ -138,29 +203,39 @@ pub enum Op {
     },
 }
 
-fn run_op(git: &Git, op: &Op, opts: &SyncOptions) -> Option<Result<SyncReport, String>> {
+type OpResult = (
+    Option<Result<SyncReport, String>>,
+    Option<Result<OpDone, String>>,
+);
+
+fn run_op(git: &Git, op: &Op, opts: &SyncOptions) -> OpResult {
+    let sync_report = |r: sync::Result<SyncReport>| (Some(r.map_err(|e| explain(&e))), None);
+    let done = |r: sync::Result<OpDone>| (None, Some(r.map_err(|e| explain(&e))));
     match op {
-        Op::Status => None,
-        Op::Sync => Some(sync::sync_once(git, opts)),
-        Op::Pull => Some(sync::pull_now(git, opts)),
-        Op::Push => Some(sync::push_now(git, opts)),
-        Op::Resolve { choices } => Some(sync::resolve_pending(git, choices).and_then(|mut rep| {
-            if !rep.pending {
-                let more = sync::sync_once(git, opts)?;
-                rep.pushed = more.pushed;
-                rep.offline = more.offline;
-                rep.needs_login = more.needs_login;
-                rep.blocked = more.blocked;
-                rep.unpushed = more.unpushed;
-                rep.pulled = more.pulled;
-            }
-            Ok(rep)
-        })),
+        Op::Status => (None, None),
+        Op::Sync => sync_report(sync::sync_once(git, opts)),
+        Op::Pull => sync_report(sync::pull_now(git, opts)),
+        Op::Push => sync_report(sync::push_now(git, opts)),
+        Op::Fetch => sync_report(sync::fetch_now(git)),
+        Op::Resolve { choices } => {
+            sync_report(sync::resolve_pending(git, choices).and_then(|mut rep| {
+                if !rep.pending {
+                    let more = sync::sync_once(git, opts)?;
+                    rep.pushed = more.pushed;
+                    rep.offline = more.offline;
+                    rep.needs_login = more.needs_login;
+                    rep.blocked = more.blocked;
+                    rep.unpushed = more.unpushed;
+                    rep.pulled = more.pulled;
+                }
+                Ok(rep)
+            }))
+        }
         Op::Commit {
             paths,
             message,
             push,
-        } => Some(sync::commit_selected(git, paths, message).and_then(|n| {
+        } => sync_report(sync::commit_selected(git, paths, message).and_then(|n| {
             let mut rep = if *push {
                 sync::push_now(git, opts)?
             } else {
@@ -169,8 +244,50 @@ fn run_op(git: &Git, op: &Op, opts: &SyncOptions) -> Option<Result<SyncReport, S
             rep.synced = n;
             Ok(rep)
         })),
+        Op::CommitAll { message, push } => sync_report(
+            sync::pending_paths(git, opts.include_settings).and_then(|paths| {
+                let n = sync::commit_selected(git, &paths, message)?;
+                let mut rep = if *push {
+                    sync::push_now(git, opts)?
+                } else {
+                    SyncReport::default()
+                };
+                rep.synced = n;
+                Ok(rep)
+            }),
+        ),
+        Op::NewBranch { name, from } => done(
+            branches::create_branch(git, name, from.as_deref(), true, opts.include_settings)
+                .map(OpDone::Created),
+        ),
+        Op::SwitchBranch { name } => {
+            done(branches::switch_branch(git, name, opts.include_settings).map(OpDone::Switched))
+        }
+        Op::RenameBranch { old, new } => done(branches::rename_branch(git, old, new).map(
+            |renamed| OpDone::Renamed {
+                old: old.clone(),
+                renamed,
+            },
+        )),
+        Op::DeleteBranch { name, confirmed } => done(
+            branches::delete_branch(git, name, *confirmed).map(|o| match o {
+                DeleteOutcome::Deleted => OpDone::Deleted(name.clone()),
+                DeleteOutcome::NeedsConfirm {
+                    unreachable_commits,
+                } => OpDone::NeedsConfirm {
+                    name: name.clone(),
+                    commits: unreachable_commits,
+                },
+            }),
+        ),
+        Op::Restore { id, path } => {
+            done(history::restore_file_version(git, id, path).map(OpDone::Restored))
+        }
+        Op::Revert { id } => done(
+            history::revert_commit(git, id, opts.include_settings)
+                .map(|saved| OpDone::Reverted { saved }),
+        ),
     }
-    .map(|r| r.map_err(|e| explain(&e)))
 }
 
 /// Ein Durchlauf im Hintergrund-Thread.
@@ -228,10 +345,10 @@ pub fn execute_with(
     let _busy = crate::git::cli::busy();
     let _gate = gate();
     let opts = settings.options();
-    let network_op = matches!(op, Op::Sync | Op::Pull | Op::Push);
+    let network_op = matches!(op, Op::Sync | Op::Pull | Op::Push | Op::Fetch);
     let mut forced = false;
     let (mut creds, mut rejected) = fresh_credentials(settings, tokens, api, client_id, false);
-    let (git, report) = loop {
+    let (git, report, done) = loop {
         let git = match sync::open_existing(root, creds.clone()) {
             Ok(Some(g)) => g,
             Ok(None) => return SyncOutcome::default(),
@@ -243,7 +360,7 @@ pub fn execute_with(
                 }
             }
         };
-        let mut report = run_op(&git, op, &opts);
+        let (mut report, done) = run_op(&git, op, &opts);
         if rejected {
             if let Some(Ok(r)) = &mut report {
                 r.needs_login = true;
@@ -259,11 +376,12 @@ pub fn execute_with(
                 continue;
             }
         }
-        break (git, report);
+        break (git, report, done);
     };
     let mut out = SyncOutcome {
         connected: true,
         report,
+        done,
         ..Default::default()
     };
     if let Ok(state) = sync::gather_state(&git, settings.settings_in_repo) {
@@ -318,7 +436,6 @@ pub fn marks_for_tree(marks: &HashMap<PathBuf, ChangeKind>) -> HashMap<PathBuf, 
 #[derive(Clone, Debug, Default)]
 pub struct ChangesData {
     pub files: Vec<ChangedFile>,
-    pub history: Vec<LogEntry>,
     pub branch: Option<String>,
     pub ahead: usize,
     pub behind: usize,
@@ -338,7 +455,6 @@ pub fn load_changes(
     let git = open_for_view(root, settings, tokens)
         .ok_or_else(|| "Der Notizordner ist kein Git-Repository.".to_string())?;
     let files = changes::changed_files(&git).map_err(|e| explain(&e))?;
-    let history = changes::history(&git, 30).map_err(|e| explain(&e))?;
     let branch = sync::current_branch(&git).ok().flatten();
     let (ahead, behind) = branch
         .as_deref()
@@ -346,7 +462,6 @@ pub fn load_changes(
         .unwrap_or((0, 0));
     Ok(ChangesData {
         files,
-        history,
         branch,
         ahead,
         behind,
@@ -354,16 +469,70 @@ pub fn load_changes(
     })
 }
 
+/// Diff einer geänderten Datei gegenüber HEAD (Änderungsansicht).
 pub fn load_diff(
     root: &Path,
     settings: &GitSettings,
     tokens: &dyn TokenStore,
     path: &Path,
     kind: ChangeKind,
-) -> Vec<DiffLine> {
-    open_for_view(root, settings, tokens)
-        .and_then(|g| changes::file_diff(&g, path, kind).ok())
-        .unwrap_or_default()
+    cap: Option<usize>,
+) -> Result<FileDiff, String> {
+    let git = open_for_view(root, settings, tokens)
+        .ok_or_else(|| "Der Notizordner ist kein Git-Repository.".to_string())?;
+    diff::worktree_diff(&git, path, kind, cap).map_err(|e| explain(&e))
+}
+
+/// Alle Branches (lokal und nur beim Remote).
+pub fn load_branches(
+    root: &Path,
+    settings: &GitSettings,
+    tokens: &dyn TokenStore,
+) -> Result<Vec<Branch>, String> {
+    let git = open_for_view(root, settings, tokens)
+        .ok_or_else(|| "Der Notizordner ist kein Git-Repository.".to_string())?;
+    branches::list_branches(&git).map_err(|e| explain(&e))
+}
+
+/// Commits, die nur auf diesem Branch liegen (für die Rückfrage vor dem Löschen).
+pub fn load_unique_commits(
+    root: &Path,
+    settings: &GitSettings,
+    tokens: &dyn TokenStore,
+    name: &str,
+) -> Result<usize, String> {
+    let git = open_for_view(root, settings, tokens)
+        .ok_or_else(|| "Der Notizordner ist kein Git-Repository.".to_string())?;
+    branches::unique_commits(&git, name).map_err(|e| explain(&e))
+}
+
+/// So viele Commits lädt die Verlaufsansicht.
+pub const HISTORY_LIMIT: usize = 300;
+
+/// Verlauf des ausgecheckten Branches; mit `path` nur für diese Notiz.
+pub fn load_history(
+    root: &Path,
+    settings: &GitSettings,
+    tokens: &dyn TokenStore,
+    path: Option<&Path>,
+) -> Result<Vec<HistoryEntry>, String> {
+    let git = open_for_view(root, settings, tokens)
+        .ok_or_else(|| "Der Notizordner ist kein Git-Repository.".to_string())?;
+    history::history(&git, HISTORY_LIMIT, path).map_err(|e| explain(&e))
+}
+
+/// Diff einer Datei in einem Commit.
+pub fn load_commit_diff(
+    root: &Path,
+    settings: &GitSettings,
+    tokens: &dyn TokenStore,
+    id: &str,
+    path: &Path,
+    cap: Option<usize>,
+) -> Result<FileDiff, String> {
+    let git = open_for_view(root, settings, tokens)
+        .ok_or_else(|| "Der Notizordner ist kein Git-Repository.".to_string())?;
+    diff::commit_file_diff(&git, id, path, cap).map_err(|e| explain(&e))
 }
 
 /// Ein einziger Git-Durchlauf zur Zeit, auch wenn die Einrichtung (erneutes
@@ -545,6 +714,7 @@ mod tests {
             repo_name: "notizen".into(),
             visibility: "private".into(),
             settings_in_repo: false,
+            branch: String::new(),
         }
     }
 

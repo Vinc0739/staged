@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use super::cli::{Git, GitError, Output};
 use super::message::{auto_commit_message, manual_commit_message, ChangeKind, FileChange};
 use super::plan::{
-    is_transient, plan_sync, ConflictPolicy, GitMode, RemoteState, RepoState, SyncAction,
+    is_transient, plan_sync, sync_paths, ConflictPolicy, GitMode, RemoteState, RepoState,
+    SyncAction,
 };
 
 pub type Result<T> = std::result::Result<T, GitError>;
@@ -74,16 +75,16 @@ fn io(e: std::io::Error) -> GitError {
     GitError::Io(e.to_string())
 }
 
-fn rel_path(s: &str) -> PathBuf {
+pub(crate) fn rel_path(s: &str) -> PathBuf {
     s.split('/').filter(|p| !p.is_empty()).collect()
 }
 
-fn slash(p: &Path) -> String {
+pub(crate) fn slash(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
 /// Pfade als NUL-getrennte Liste für `--pathspec-from-file`.
-fn nul_list(paths: &[PathBuf]) -> Vec<u8> {
+pub(crate) fn nul_list(paths: &[PathBuf]) -> Vec<u8> {
     let mut b = Vec::new();
     for p in paths {
         b.extend_from_slice(slash(p).as_bytes());
@@ -240,7 +241,7 @@ pub fn has_commits(git: &Git) -> Result<bool> {
         .success())
 }
 
-fn ref_exists(git: &Git, r: &str) -> Result<bool> {
+pub(crate) fn ref_exists(git: &Git, r: &str) -> Result<bool> {
     Ok(git.probe(&["rev-parse", "-q", "--verify", r])?.success())
 }
 
@@ -262,7 +263,10 @@ pub fn ahead_behind(git: &Git, branch: &str) -> Result<(usize, usize)> {
     }
     let up = format!("refs/remotes/origin/{}", upstream_branch(git, branch)?);
     if !ref_exists(git, &up)? {
-        let n = git.run(&["rev-list", "--count", "HEAD"])?;
+        // Der Branch ist beim Remote noch nicht angelegt: voraus sind nur die
+        // Commits, die auf keinem Remote-Branch liegen (ein neuer Branch von
+        // `main` ist also nicht „100 Commits“ voraus).
+        let n = git.run(&["rev-list", "--count", "HEAD", "--not", "--remotes"])?;
         return Ok((n.text().trim().parse().unwrap_or(0), 0));
     }
     let o = git.run(&[
@@ -300,6 +304,12 @@ pub fn gather_state(git: &Git, include_settings: bool) -> Result<RepoState> {
             let (a, bh) = ahead_behind(git, &b)?;
             st.ahead = a;
             st.behind = bh;
+            st.unpublished = has_commits(git)?
+                && git.remote_url().is_some()
+                && !ref_exists(
+                    git,
+                    &format!("refs/remotes/origin/{}", upstream_branch(git, &b)?),
+                )?;
         }
         None => st.detached = true,
     }
@@ -790,10 +800,20 @@ fn commit_paths(
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    git.run_stdin(
-        &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
-        &nul_list(paths),
-    )?;
+    // Pfade, die weder auf der Platte noch im Index stehen (zum Beispiel nach
+    // `git mv` im Terminal schon als gelöscht vorgemerkt), kennt `git add` nicht
+    // mehr; ihre Löschung steht bereits im Index.
+    let known: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| exists_in_repo(git, p))
+        .cloned()
+        .collect();
+    if !known.is_empty() {
+        git.run_stdin(
+            &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            &nul_list(&known),
+        )?;
+    }
     let changes: Vec<FileChange> = staged_changes(git)?
         .into_iter()
         .filter(|c| paths.iter().any(|p| slash(p) == slash(&c.path)))
@@ -832,6 +852,42 @@ fn commit_auto(git: &Git, paths: &[PathBuf], rep: &mut SyncReport) -> Result<()>
     })?;
     rep.synced += done.len();
     Ok(())
+}
+
+/// Sichert die genannten Dateien wie der automatische Abgleich (einheitliche
+/// Nachricht mit `Staged-Auto: true`). Für Schritte, die Dateien auf der
+/// Platte austauschen: erst sichern, dann ändern, nichts geht verloren.
+pub fn commit_changes(git: &Git, paths: &[PathBuf]) -> Result<usize> {
+    let mut rep = SyncReport::default();
+    commit_auto(git, paths, &mut rep)?;
+    Ok(rep.synced)
+}
+
+/// Sichert alle ungesicherten Notizänderungen (ohne Zwischendateien, Papierkorb
+/// und, wenn nicht gewünscht, die Einstellungsdatei). Gibt die Zahl der
+/// gesicherten Dateien zurück. Dateien, die Staged nie selbst sichert, bleiben
+/// unberührt auf der Platte.
+pub fn save_all_changes(git: &Git, include_settings: bool) -> Result<usize> {
+    commit_changes(git, &pending_paths(git, include_settings)?)
+}
+
+/// Dateien mit ungesicherten Änderungen, die der Abgleich mitnehmen würde.
+pub fn pending_paths(git: &Git, include_settings: bool) -> Result<Vec<PathBuf>> {
+    let changed: Vec<PathBuf> = status(git)?
+        .into_iter()
+        .filter(|e| !e.is_conflict())
+        .map(|e| e.path)
+        .collect();
+    Ok(sync_paths(&changed, include_settings))
+}
+
+/// Schreibt `rel` im Repo atomar (Zwischendatei, dann umbenennen).
+pub fn write_atomic_in(git: &Git, rel: &Path, bytes: &[u8]) -> Result<()> {
+    let full = git.dir().join(rel);
+    if let Some(dir) = full.parent() {
+        std::fs::create_dir_all(dir).map_err(io)?;
+    }
+    write_atomic(&full, bytes)
 }
 
 /// Sicherung von Hand (Änderungsansicht): nur die gewählten Dateien, die
@@ -1108,6 +1164,8 @@ fn push(git: &Git, opts: &SyncOptions, rep: &mut SyncReport) -> Result<()> {
         match git.run_network(&["push", "--quiet", "origin", &refspec]) {
             Ok(_) => {
                 rep.pushed = true;
+                // Wie `push -u`: der Branch merkt sich sein Gegenstück beim Remote.
+                set_upstream(git, &branch, &up_branch)?;
                 return Ok(());
             }
             Err(GitError::Failed { stderr, .. })
@@ -1126,6 +1184,34 @@ fn push(git: &Git, opts: &SyncOptions, rep: &mut SyncReport) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Verknüpft `branch` mit `origin/<remote_branch>` (Konfiguration wie nach
+/// `git push -u`), damit Abgleich und Anzeige denselben Branch meinen.
+pub fn set_upstream(git: &Git, branch: &str, remote_branch: &str) -> Result<()> {
+    git.run(&["config", &format!("branch.{branch}.remote"), "origin"])?;
+    git.run(&[
+        "config",
+        &format!("branch.{branch}.merge"),
+        &format!("refs/heads/{remote_branch}"),
+    ])?;
+    Ok(())
+}
+
+/// Holt den Stand des Remotes (alle Branches), ohne etwas zusammenzuführen.
+/// Branches, die es beim Remote nicht mehr gibt, verschwinden nur aus der
+/// Liste der Remote-Branches; lokale Branches bleiben.
+pub fn fetch_now(git: &Git) -> Result<SyncReport> {
+    let mut rep = SyncReport::default();
+    if git.remote_url().is_none() {
+        rep.blocked = Some("Kein Repo verbunden: Es gibt nichts abzurufen.".into());
+        return Ok(rep);
+    }
+    if let Err(e) = git.run_network(&["fetch", "--quiet", "--prune", "origin"]) {
+        note_net_error(e, &mut rep)?;
+    }
+    fill_unpushed(git, &mut rep);
+    Ok(rep)
 }
 
 pub const DETACHED_MSG: &str =

@@ -1,11 +1,14 @@
 pub mod changes;
+pub mod diff;
 pub mod find_bar;
 pub mod goto;
+pub mod history;
 pub mod hotkeys;
 pub mod icon_picker;
 pub mod licenses;
 pub mod onboarding;
 pub mod outline;
+pub mod prompt;
 pub mod search;
 pub mod settings;
 pub mod sidebar;

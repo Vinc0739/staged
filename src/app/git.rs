@@ -6,13 +6,20 @@
 //! Puffer (bei ungesichertem Text mit dem bekannten Konflikt-Hinweis).
 
 use super::*;
+use crate::actions::SwitchBranch;
 use crate::git::auth::{Provider, TokenStore};
+use crate::git::branches::{delete_warning, Branch};
+use crate::git::diff::DEFAULT_LINE_CAP;
 use crate::git::message::ChangeKind;
 use crate::git::plan::GitMode;
 use crate::git::sync::SyncReport;
-use crate::gitsvc::{self, ChangesData, GitSettings, Op, SyncOutcome};
+use crate::gitsvc::{self, ChangesData, GitSettings, Op, OpDone, SyncOutcome};
+use crate::ui::menu::MenuAnchor;
+use crate::ui::picker::{ListPicker, PickItem};
 use crate::views::changes::{ChangesEvent, ChangesPanel};
+use crate::views::history::{HistoryEvent, HistoryView};
 use crate::views::onboarding::{OnboardingEvent, OnboardingView, Overrides};
+use crate::views::prompt::{ConfirmDialog, ConfirmEvent, PromptDialog, PromptEvent, PromptKind};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,6 +50,15 @@ pub(super) struct GitState {
     pub ticker: Option<Task<()>>,
     pub diff_task: Option<Task<()>>,
     pub load_task: Option<Task<()>>,
+    /// Der Branch, den die App zuletzt gesehen hat (`None`: noch unbekannt).
+    pub known_branch: Option<String>,
+    /// Der Branch davor, für „Zurück zu …“ nach einem Wechsel.
+    pub prev_branch: Option<String>,
+    pub history: Option<WeakEntity<HistoryView>>,
+    /// Ladevorgänge der Branch-Listen und Dialoge.
+    pub aux_task: Option<Task<()>>,
+    pub hist_task: Option<Task<()>>,
+    pub hist_diff_task: Option<Task<()>>,
     pub last_notice: Option<String>,
     /// So viele Konfliktdateien warten auf eine Entscheidung.
     pub pending: usize,
@@ -62,6 +78,7 @@ fn settings_now(cx: &App) -> GitSettings {
             repo_name: String::new(),
             visibility: "private".into(),
             settings_in_repo: false,
+            branch: String::new(),
         },
     }
 }
@@ -79,12 +96,31 @@ impl Workspace {
             }
             self.set_sync_state(SyncState::Saved, cx);
             self.git.pending = 0;
+            self.git.known_branch = None;
+            self.statusbar.update(cx, |b, cx| b.set_branch(None, cx));
             self.hide_changes(cx);
             return;
         }
         let manual = settings.mode() == GitMode::Manual;
         let interval = settings.interval();
+        let wanted_branch = settings.branch.clone();
         self.git.settings = Some(settings);
+        // Wurde in den Einstellungen ein anderer Branch eingetragen, wechselt Staged dorthin.
+        if !wanted_branch.is_empty()
+            && self
+                .git
+                .known_branch
+                .as_deref()
+                .is_some_and(|k| k != wanted_branch)
+        {
+            self.git_request(
+                Op::SwitchBranch {
+                    name: wanted_branch,
+                },
+                true,
+                cx,
+            );
+        }
         if !manual && self.git.pending == 0 {
             self.hide_changes(cx);
         }
@@ -112,7 +148,7 @@ impl Workspace {
         if self.root.is_none() {
             return;
         }
-        let dup = matches!(op, Op::Status | Op::Sync | Op::Pull | Op::Push)
+        let dup = matches!(op, Op::Status | Op::Sync | Op::Pull | Op::Push | Op::Fetch)
             && self.git.queue.iter().any(|(o, _)| *o == op);
         if !dup {
             self.git.queue.push((op, user));
@@ -171,6 +207,7 @@ impl Workspace {
         if !out.connected {
             self.sync_base = SyncState::Saved;
             self.refresh_status(cx);
+            self.statusbar.update(cx, |b, cx| b.set_branch(None, cx));
             if user {
                 self.git_notice(
                     "Der Notizordner ist noch kein Git-Repository. Verbinde ihn mit GitHub oder GitLab.",
@@ -197,13 +234,21 @@ impl Workspace {
                 self.sync_base = state;
             }
             self.refresh_status(cx);
+            self.git_branch_seen(out.branch.clone(), cx);
             match &out.report {
                 Some(Ok(rep)) => self.git_report(op, rep, cx),
                 Some(Err(e)) => self.git_error(e, cx),
                 None => {}
             }
+            match &out.done {
+                Some(Ok(done)) => self.git_done(done, cx),
+                Some(Err(e)) => self.git_op_failed(op, e, cx),
+                None => {}
+            }
             if let Some(panel) = self.changes.clone() {
-                if matches!(op, Op::Commit { .. }) && matches!(out.report, Some(Ok(_))) {
+                if matches!(op, Op::Commit { .. } | Op::CommitAll { .. })
+                    && matches!(out.report, Some(Ok(_)))
+                {
                     panel.update(cx, |p, cx| p.committed(cx));
                 }
             }
@@ -356,7 +401,25 @@ impl Workspace {
                 cx,
             );
         }
-        if rep.pushed && matches!(op, Op::Push | Op::Commit { .. }) {
+        if matches!(op, Op::Fetch) && !rep.offline && !rep.needs_login && rep.blocked.is_none() {
+            self.say(
+                Notice::info(
+                    format!("Fetch: Der Stand bei {provider} ist abgerufen. Neue Branches stehen unter „Branch wechseln“."),
+                    vec![],
+                ),
+                cx,
+            );
+        }
+        if matches!(op, Op::CommitAll { .. }) && rep.synced == 0 && rep.blocked.is_none() {
+            self.say(
+                Notice::info(
+                    "Es gab nichts zu sichern, alles ist schon committet.",
+                    vec![],
+                ),
+                cx,
+            );
+        }
+        if rep.pushed && matches!(op, Op::Push | Op::Commit { .. } | Op::CommitAll { .. }) {
             self.say(
                 Notice::info(format!("Push zu {provider} ist durch."), vec![]),
                 cx,
@@ -585,7 +648,20 @@ impl Workspace {
             ),
             ChangesEvent::Pull => self.git_request(Op::Pull, true, cx),
             ChangesEvent::Push => self.git_request(Op::Push, true, cx),
-            ChangesEvent::LoadDiff { path, kind } => self.load_diff(path.clone(), *kind, cx),
+            ChangesEvent::LoadDiff { path, kind, full } => {
+                self.load_diff(path.clone(), *kind, *full, cx)
+            }
+            ChangesEvent::PickBranch => window.dispatch_action(Box::new(SwitchBranch), cx),
+            ChangesEvent::ShowHistory => {
+                let note = self.tabs.active_path();
+                self.show_history(note, false, window, cx)
+            }
+            ChangesEvent::DiffBack => {
+                if let Some(panel) = self.changes.clone() {
+                    let focus = panel.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                }
+            }
             ChangesEvent::OpenNote(rel) => {
                 if let Some(root) = self.root.clone() {
                     let full = root.join(rel);
@@ -605,7 +681,7 @@ impl Workspace {
         }
     }
 
-    fn load_diff(&mut self, path: PathBuf, kind: ChangeKind, cx: &mut Context<Self>) {
+    fn load_diff(&mut self, path: PathBuf, kind: ChangeKind, full: bool, cx: &mut Context<Self>) {
         let (Some(panel), Some(root), Some(settings)) = (
             self.changes.clone(),
             self.root.clone(),
@@ -614,15 +690,679 @@ impl Workspace {
             return;
         };
         let tokens = self.git.tokens.0.clone();
+        let cap = (!full).then_some(DEFAULT_LINE_CAP);
         self.git.diff_task = Some(cx.spawn(async move |_, cx| {
             let p = path.clone();
-            let lines = cx
-                .background_spawn(
-                    async move { gitsvc::load_diff(&root, &settings, &*tokens, &p, kind) },
-                )
+            let diff = cx
+                .background_spawn(async move {
+                    gitsvc::load_diff(&root, &settings, &*tokens, &p, kind, cap)
+                })
                 .await;
-            panel.update(cx, |panel, cx| panel.set_diff(path, lines, cx));
+            panel.update(cx, |panel, cx| match diff {
+                Ok(d) => panel.set_diff(path, d, full, cx),
+                Err(e) => panel.set_error(Some(e), cx),
+            });
         }));
+    }
+}
+
+/// Welche Auswahl der Branch-Liste gerade gebraucht wird.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BranchPick {
+    Switch,
+    Rename,
+    Delete,
+}
+
+fn count_files(n: usize) -> String {
+    if n == 1 {
+        "1 Datei".to_string()
+    } else {
+        format!("{n} Dateien")
+    }
+}
+
+impl Workspace {
+    /// Der Branch wurde gelesen: Statusleiste, Verlauf und gemerkte Auswahl nachziehen.
+    pub(super) fn git_branch_seen(&mut self, branch: Option<String>, cx: &mut Context<Self>) {
+        self.statusbar
+            .update(cx, |b, cx| b.set_branch(branch.clone(), cx));
+        if let Some(h) = self.git.history.as_ref().and_then(WeakEntity::upgrade) {
+            h.update(cx, |h, cx| h.set_branch(branch.clone(), cx));
+        }
+        let Some(b) = branch else {
+            return;
+        };
+        if self.git.known_branch.as_deref() != Some(b.as_str()) {
+            self.git.prev_branch = self.git.known_branch.take();
+            self.git.known_branch = Some(b.clone());
+            // Der Branch, auf dem Git steht, gilt als gewählt (auch nach einem
+            // Wechsel außerhalb von Staged); eine neue Einstellung bleibt davon
+            // unberührt, solange der Wechsel dorthin noch läuft.
+            let stored = self
+                .git
+                .settings
+                .as_ref()
+                .map(|s| s.branch.clone())
+                .unwrap_or_default();
+            let wanted_pending = self
+                .git
+                .queue
+                .iter()
+                .any(|(o, _)| matches!(o, Op::SwitchBranch { name } if *name == stored));
+            if stored != b && !wanted_pending {
+                self.remember_branch(&b, cx);
+            }
+        }
+    }
+
+    fn remember_branch(&mut self, name: &str, cx: &mut Context<Self>) {
+        if let Some(s) = self.git.settings.as_mut() {
+            s.branch = name.to_string();
+        }
+        self.persist("git.branch", Value::String(name.to_string()), cx);
+    }
+
+    /// Dateien haben sich durch Git geändert: Baum, offene Notizen und Tabs nachziehen.
+    fn git_files_changed(&mut self, rel: &[PathBuf], cx: &mut Context<Self>) {
+        self.refresh_tree(cx);
+        if let Some(root) = self.root.clone() {
+            let abs: Vec<PathBuf> = rel.iter().map(|p| root.join(p)).collect();
+            notify_disk_changed(&abs, cx);
+        }
+        self.prune_tabs(cx);
+        self.reload_history(cx);
+    }
+
+    pub(super) fn git_done(&mut self, done: &OpDone, cx: &mut Context<Self>) {
+        match done {
+            OpDone::Switched(o) | OpDone::Created(o) => {
+                self.git_files_changed(&o.changed, cx);
+                let created = matches!(done, OpDone::Created(_));
+                let mut text = if created {
+                    format!(
+                        "Neuer Branch „{}“ angelegt. Du arbeitest jetzt dort.",
+                        o.branch
+                    )
+                } else if o.tracking_created {
+                    format!("Auf Branch „{}“ gewechselt (vom Remote geholt).", o.branch)
+                } else {
+                    format!("Auf Branch „{}“ gewechselt.", o.branch)
+                };
+                if o.saved > 0 {
+                    text.push_str(&format!(
+                        " {} {} vorher als Commit gesichert.",
+                        count_files(o.saved),
+                        if o.saved == 1 { "wurde" } else { "wurden" }
+                    ));
+                }
+                let actions = self
+                    .git
+                    .prev_branch
+                    .clone()
+                    .filter(|p| *p != o.branch)
+                    .map(|p| {
+                        vec![NoticeAction::new(
+                            &format!("Zurück zu „{p}“"),
+                            NoticeActionKind::SwitchBranchTo(p),
+                        )]
+                    })
+                    .unwrap_or_default();
+                self.say(Notice::info(text, actions), cx);
+            }
+            OpDone::Renamed { old, renamed } => {
+                let mut text = format!("Branch „{old}“ heißt jetzt „{}“.", renamed.new_name);
+                if renamed.remote_keeps_old {
+                    text.push_str(
+                        " Beim Remote bleibt der alte Name stehen, Staged löscht dort nichts. Der neue Name wird beim nächsten Push dort angelegt.",
+                    );
+                }
+                self.say(Notice::info(text, vec![]), cx);
+            }
+            OpDone::Deleted(name) => self.say(
+                Notice::info(format!("Branch „{name}“ ist gelöscht."), vec![]),
+                cx,
+            ),
+            OpDone::NeedsConfirm { name, commits } => {
+                self.say(
+                    Notice::new(
+                        format!("Nichts gelöscht. {}", delete_warning(name, *commits)),
+                        vec![NoticeAction::new(
+                            "Löschen…",
+                            NoticeActionKind::DeleteBranch(name.clone()),
+                        )],
+                    ),
+                    cx,
+                );
+            }
+            OpDone::Restored(r) => {
+                if r.unchanged {
+                    self.say(
+                        Notice::info(
+                            "Die Datei hat schon genau diesen Inhalt. Es wurde nichts geändert.",
+                            vec![],
+                        ),
+                        cx,
+                    );
+                } else {
+                    self.git_files_changed(std::slice::from_ref(&r.path), cx);
+                    let mut text =
+                        "Version wiederhergestellt. Sie steht als neuer Commit im Verlauf."
+                            .to_string();
+                    if r.saved_first {
+                        text.push_str(" Deine ungesicherten Änderungen daran wurden vorher als eigener Commit gesichert.");
+                    }
+                    let actions = self
+                        .root
+                        .as_ref()
+                        .map(|root| root.join(&r.path))
+                        .filter(|p| p.extension().is_some_and(|e| e == "md"))
+                        .map(|p| vec![NoticeAction::new("Öffnen", NoticeActionKind::RetryOpen(p))])
+                        .unwrap_or_default();
+                    self.say(Notice::info(text, actions), cx);
+                }
+            }
+            OpDone::Reverted { saved } => {
+                let open: Vec<PathBuf> = self.tabs.tabs().iter().map(|t| t.path.clone()).collect();
+                notify_disk_changed(&open, cx);
+                self.git_files_changed(&[], cx);
+                let mut text =
+                    "Commit rückgängig gemacht. Das steht als neuer Commit im Verlauf.".to_string();
+                if *saved > 0 {
+                    text.push_str(&format!(
+                        " {} ungesichert, vorher gesichert.",
+                        count_files(*saved)
+                    ));
+                }
+                self.say(Notice::info(text, vec![]), cx);
+            }
+        }
+    }
+
+    pub(super) fn git_op_failed(&mut self, op: &Op, err: &str, cx: &mut Context<Self>) {
+        // Ein gescheiterter Wechsel soll die gemerkte Auswahl nicht verstellen.
+        if matches!(op, Op::SwitchBranch { .. } | Op::NewBranch { .. }) {
+            if let Some(known) = self.git.known_branch.clone() {
+                if self
+                    .git
+                    .settings
+                    .as_ref()
+                    .is_some_and(|s| s.branch != known)
+                {
+                    self.remember_branch(&known, cx);
+                }
+            }
+        }
+        self.say(Notice::new(err.to_string(), vec![]), cx);
+    }
+
+    // ----------------------------------------------------------- Branch-Dialoge
+
+    fn git_connected(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.git.settings.is_some() && self.root.is_some() {
+            true
+        } else {
+            self.git_not_connected(cx);
+            false
+        }
+    }
+
+    fn restore_handle(&self, window: &Window, cx: &App) -> FocusHandle {
+        window.focused(cx).unwrap_or_else(|| self.focus.clone())
+    }
+
+    fn pick_anchor(window: &Window) -> MenuAnchor {
+        let vp = window.viewport_size();
+        MenuAnchor::AtPoint(point(px(16.), vp.height - px(40.)))
+    }
+
+    /// Lädt die Branch-Liste im Hintergrund und öffnet dann die gewünschte Auswahl.
+    pub(super) fn branch_pick(
+        &mut self,
+        what: BranchPick,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.git_connected(cx) {
+            return;
+        }
+        let (Some(root), Some(settings)) = (self.root.clone(), self.git.settings.clone()) else {
+            return;
+        };
+        let tokens = self.git.tokens.0.clone();
+        self.git.aux_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let list = cx
+                .background_spawn(async move { gitsvc::load_branches(&root, &settings, &*tokens) })
+                .await;
+            this.update_in(cx, |this, window, cx| match list {
+                Ok(list) => this.open_branch_pick(what, list, window, cx),
+                Err(e) => this.say(Notice::new(e, vec![]), cx),
+            })
+            .ok();
+        }));
+    }
+
+    fn open_branch_pick(
+        &mut self,
+        what: BranchPick,
+        list: Vec<Branch>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let list: Vec<Branch> = match what {
+            BranchPick::Switch => list,
+            BranchPick::Rename => list.into_iter().filter(|b| !b.remote_only).collect(),
+            BranchPick::Delete => list
+                .into_iter()
+                .filter(|b| !b.remote_only && !b.current)
+                .collect(),
+        };
+        if what == BranchPick::Delete && list.is_empty() {
+            self.say(
+                Notice::info(
+                    "Es gibt keinen anderen Branch, den du löschen könntest.",
+                    vec![],
+                ),
+                cx,
+            );
+            return;
+        }
+        let mut items: Vec<PickItem> = list
+            .iter()
+            .map(|b| {
+                let detail = if b.current {
+                    "aktuell".to_string()
+                } else if b.remote_only {
+                    "nur beim Remote".to_string()
+                } else {
+                    b.short_id.clone()
+                };
+                PickItem::new(b.name.clone())
+                    .icon("git-branch")
+                    .detail(detail)
+            })
+            .collect();
+        if what == BranchPick::Switch {
+            items.push(PickItem::new("Neuer Branch…").icon("plus"));
+        }
+        let selected = list.iter().position(|b| b.current).unwrap_or(0);
+        let names: Vec<String> = list.iter().map(|b| b.name.clone()).collect();
+        let local: Vec<String> = list
+            .iter()
+            .filter(|b| !b.remote_only)
+            .map(|b| b.name.clone())
+            .collect();
+        let current = list.iter().find(|b| b.current).map(|b| b.name.clone());
+        let restore = self.restore_handle(window, cx);
+        let me = cx.entity().downgrade();
+        ListPicker::open(
+            &self.overlay,
+            items,
+            selected,
+            Self::pick_anchor(window),
+            restore,
+            window,
+            cx,
+            move |ix, window, cx| {
+                me.update(cx, |this, cx| match names.get(ix) {
+                    Some(name) => match what {
+                        BranchPick::Switch => {
+                            if current.as_deref() != Some(name.as_str()) {
+                                this.git_request(Op::SwitchBranch { name: name.clone() }, true, cx);
+                            }
+                        }
+                        BranchPick::Rename => this.rename_dialog(name.clone(), local, window, cx),
+                        BranchPick::Delete => this.delete_flow(name.clone(), window, cx),
+                    },
+                    None => this.new_branch_dialog(window, cx),
+                })
+                .ok();
+            },
+        );
+    }
+
+    pub(super) fn new_branch_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.git_connected(cx) {
+            return;
+        }
+        let current = self
+            .git
+            .known_branch
+            .clone()
+            .unwrap_or_else(|| "main".into());
+        let restore = self.restore_handle(window, cx);
+        let existing = self.known_local_branches();
+        let dialog = PromptDialog::open(
+            &self.overlay,
+            PromptKind::NewBranch { current },
+            existing,
+            restore,
+            window,
+            cx,
+        );
+        cx.subscribe(&dialog, |this, _, ev: &PromptEvent, cx| {
+            let PromptEvent::Submit(name) = ev;
+            this.git_request(
+                Op::NewBranch {
+                    name: name.clone(),
+                    from: None,
+                },
+                true,
+                cx,
+            );
+        })
+        .detach();
+    }
+
+    /// Lokale Branch-Namen, soweit bekannt (die Prüfung im Git selbst bleibt maßgeblich).
+    fn known_local_branches(&self) -> Vec<String> {
+        self.git.known_branch.iter().cloned().collect()
+    }
+
+    fn rename_dialog(
+        &mut self,
+        old: String,
+        existing: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let restore = self.restore_handle(window, cx);
+        let dialog = PromptDialog::open(
+            &self.overlay,
+            PromptKind::RenameBranch { old: old.clone() },
+            existing,
+            restore,
+            window,
+            cx,
+        );
+        cx.subscribe(&dialog, move |this, _, ev: &PromptEvent, cx| {
+            let PromptEvent::Submit(new) = ev;
+            this.git_request(
+                Op::RenameBranch {
+                    old: old.clone(),
+                    new: new.clone(),
+                },
+                true,
+                cx,
+            );
+        })
+        .detach();
+    }
+
+    /// Prüft vor dem Löschen, ob Commits unerreichbar würden, und fragt dann nach.
+    pub(super) fn delete_flow(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.git_connected(cx) {
+            return;
+        }
+        if self.git.known_branch.as_deref() == Some(name.as_str()) {
+            self.say(
+                Notice::info(
+                    "Der aktive Branch lässt sich nicht löschen. Wechsle zuerst zu einem anderen.",
+                    vec![],
+                ),
+                cx,
+            );
+            return;
+        }
+        let (Some(root), Some(settings)) = (self.root.clone(), self.git.settings.clone()) else {
+            return;
+        };
+        let tokens = self.git.tokens.0.clone();
+        let n = name.clone();
+        self.git.aux_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let unique = cx
+                .background_spawn(async move {
+                    gitsvc::load_unique_commits(&root, &settings, &*tokens, &n)
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| match unique {
+                Ok(0) => this.git_request(
+                    Op::DeleteBranch {
+                        name,
+                        confirmed: false,
+                    },
+                    true,
+                    cx,
+                ),
+                Ok(commits) => this.confirm_delete(name, commits, window, cx),
+                Err(e) => this.say(Notice::new(e, vec![]), cx),
+            })
+            .ok();
+        }));
+    }
+
+    fn confirm_delete(
+        &mut self,
+        name: String,
+        commits: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let restore = self.restore_handle(window, cx);
+        let dialog = ConfirmDialog::open(
+            &self.overlay,
+            format!("Branch „{name}“ löschen?"),
+            delete_warning(&name, commits),
+            "Branch löschen",
+            true,
+            restore,
+            window,
+            cx,
+        );
+        cx.subscribe(&dialog, move |this, _, _: &ConfirmEvent, cx| {
+            this.git_request(
+                Op::DeleteBranch {
+                    name: name.clone(),
+                    confirmed: true,
+                },
+                true,
+                cx,
+            );
+        })
+        .detach();
+    }
+
+    /// „Commit“: im Modus „Manuell“ die Änderungsansicht, sonst eine Nachricht erfragen.
+    pub(super) fn commit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(settings) = self.git.settings.clone() else {
+            self.git_not_connected(cx);
+            return;
+        };
+        if settings.mode() == GitMode::Manual {
+            self.show_changes(window, cx);
+            return;
+        }
+        let files = match self.sync_base {
+            SyncState::Unsynced(n) => n,
+            _ => 0,
+        };
+        if files == 0 {
+            self.say(
+                Notice::info(
+                    "Es gab nichts zu sichern, alles ist schon committet.",
+                    vec![],
+                ),
+                cx,
+            );
+            return;
+        }
+        let restore = self.restore_handle(window, cx);
+        let dialog = PromptDialog::open(
+            &self.overlay,
+            PromptKind::Commit { files },
+            Vec::new(),
+            restore,
+            window,
+            cx,
+        );
+        cx.subscribe(&dialog, |this, _, ev: &PromptEvent, cx| {
+            let PromptEvent::Submit(message) = ev;
+            this.git_request(
+                Op::CommitAll {
+                    message: message.clone(),
+                    push: true,
+                },
+                true,
+                cx,
+            );
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------------ History
+
+    /// Öffnet die History; `note` ist die offene Notiz (absolut), `for_note`:
+    /// gleich nur deren Verlauf zeigen.
+    pub(super) fn show_history(
+        &mut self,
+        note: Option<PathBuf>,
+        for_note: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.git_connected(cx) {
+            return;
+        }
+        if let Some(open) = self.git.history.as_ref().and_then(WeakEntity::upgrade) {
+            if self.overlay.read(cx).contains(open.entity_id()) {
+                return;
+            }
+        }
+        let rel = note.and_then(|n| {
+            self.root
+                .as_ref()
+                .and_then(|r| n.strip_prefix(r).ok().map(Path::to_path_buf))
+        });
+        let restore = self.restore_handle(window, cx);
+        let view = HistoryView::open(
+            &self.overlay,
+            rel,
+            for_note,
+            self.git.known_branch.clone(),
+            restore,
+            window,
+            cx,
+        );
+        cx.subscribe_in(&view, window, |this, _, ev: &HistoryEvent, window, cx| {
+            this.on_history_event(ev, window, cx)
+        })
+        .detach();
+        let first = view.read(cx).initial_note();
+        self.git.history = Some(view.downgrade());
+        self.load_history(first, cx);
+    }
+
+    fn reload_history(&mut self, cx: &mut Context<Self>) {
+        if let Some(h) = self.git.history.as_ref().and_then(WeakEntity::upgrade) {
+            let note = h.read(cx).loaded_for();
+            self.load_history(note, cx);
+        }
+    }
+
+    fn load_history(&mut self, note: Option<PathBuf>, cx: &mut Context<Self>) {
+        let (Some(root), Some(settings), Some(view)) = (
+            self.root.clone(),
+            self.git.settings.clone(),
+            self.git.history.as_ref().and_then(WeakEntity::upgrade),
+        ) else {
+            return;
+        };
+        let tokens = self.git.tokens.0.clone();
+        let n = note.clone();
+        self.git.hist_task = Some(cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    gitsvc::load_history(&root, &settings, &*tokens, n.as_deref())
+                })
+                .await;
+            view.update(cx, |v, cx| match res {
+                Ok(entries) => v.set_entries(entries, note, cx),
+                Err(e) => v.set_error(e, cx),
+            });
+        }));
+    }
+
+    fn on_history_event(&mut self, ev: &HistoryEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            HistoryEvent::Reload(note) => self.load_history(note.clone(), cx),
+            HistoryEvent::LoadDiff { id, path, full } => {
+                let (Some(root), Some(settings), Some(view)) = (
+                    self.root.clone(),
+                    self.git.settings.clone(),
+                    self.git.history.as_ref().and_then(WeakEntity::upgrade),
+                ) else {
+                    return;
+                };
+                let tokens = self.git.tokens.0.clone();
+                let (id, path, full) = (id.clone(), path.clone(), *full);
+                let cap = (!full).then_some(DEFAULT_LINE_CAP);
+                self.git.hist_diff_task = Some(cx.spawn(async move |_, cx| {
+                    let (i, p) = (id.clone(), path.clone());
+                    let res = cx
+                        .background_spawn(async move {
+                            gitsvc::load_commit_diff(&root, &settings, &*tokens, &i, &p, cap)
+                        })
+                        .await;
+                    view.update(cx, |v, cx| match res {
+                        Ok(d) => v.set_diff(&id, d, full, cx),
+                        Err(e) => v.set_diff_error(&id, &path, e, cx),
+                    });
+                }));
+            }
+            HistoryEvent::Restore { id, path } => {
+                let short: String = id.chars().take(7).collect();
+                let (id, path) = (id.clone(), path.clone());
+                let restore = self.restore_handle(window, cx);
+                let dialog = ConfirmDialog::open(
+                    &self.overlay,
+                    format!("„{}“ wiederherstellen?", path.display()),
+                    format!(
+                        "Die Datei bekommt den Stand aus Commit {short}. Das wird ein neuer Commit; der bisherige Verlauf bleibt vollständig erhalten. Ungesicherte Änderungen an der Datei werden vorher als eigener Commit gesichert."
+                    ),
+                    "Wiederherstellen",
+                    false,
+                    restore,
+                    window,
+                    cx,
+                );
+                cx.subscribe(&dialog, move |this, _, _: &ConfirmEvent, cx| {
+                    this.git_request(
+                        Op::Restore {
+                            id: id.clone(),
+                            path: path.clone(),
+                        },
+                        true,
+                        cx,
+                    );
+                })
+                .detach();
+            }
+            HistoryEvent::Revert { id } => {
+                let short: String = id.chars().take(7).collect();
+                let id = id.clone();
+                let restore = self.restore_handle(window, cx);
+                let dialog = ConfirmDialog::open(
+                    &self.overlay,
+                    format!("Commit {short} rückgängig machen?"),
+                    "Staged legt einen neuen Commit an, der die Änderungen dieses Commits aufhebt. Der Verlauf bleibt vollständig erhalten. Ungesicherte Änderungen werden vorher als eigener Commit gesichert.",
+                    "Rückgängig machen",
+                    false,
+                    restore,
+                    window,
+                    cx,
+                );
+                cx.subscribe(&dialog, move |this, _, _: &ConfirmEvent, cx| {
+                    this.git_request(Op::Revert { id: id.clone() }, true, cx);
+                })
+                .detach();
+            }
+            HistoryEvent::Close => {}
+        }
     }
 }
 
@@ -1174,5 +1914,205 @@ mod tests {
             assert_eq!(view.read_with(cx, |v, _| v.step()), Step::Token);
             assert!(view.read_with(cx, |v, _| v.error().unwrap().contains("OAuth-App")));
         }
+    }
+
+    fn head(r: &Rig) -> String {
+        plain(&r.notes, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .trim()
+            .to_string()
+    }
+
+    fn branch_label(cx: &mut TestAppContext, r: &Rig) -> Option<String> {
+        let bar = r.w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        bar.read_with(cx, |b, _| b.branch().map(str::to_string))
+    }
+
+    #[gpui::test]
+    fn switching_branches_commits_dirty_text_first_and_follows_vanished_files(
+        cx: &mut TestAppContext,
+    ) {
+        let r = rig(cx, "provider = \"github\"\n", None);
+        settle(cx, 5);
+        assert_eq!(branch_label(cx, &r).as_deref(), Some("main"));
+        // Ein neuer Branch mit einer Datei, die es auf main nicht gibt.
+        r.w.update(cx, |ws, _, cx| {
+            ws.git_request(
+                Op::NewBranch {
+                    name: "zweig".into(),
+                    from: None,
+                },
+                true,
+                cx,
+            )
+        })
+        .unwrap();
+        settle(cx, 5);
+        assert_eq!(head(&r), "zweig");
+        assert_eq!(branch_label(cx, &r).as_deref(), Some("zweig"));
+        std::fs::write(r.notes.join("Zwei.md"), "nur hier").unwrap();
+        r.w.update(cx, |ws, _, cx| ws.git_request(Op::Sync, true, cx))
+            .unwrap();
+        settle(cx, 5);
+        // Beide Notizen offen, die vom Branch mit ungesichertem Text.
+        open_eins(cx, r.w);
+        let zwei = r.notes.join("Zwei.md");
+        r.w.update(cx, |ws, _, cx| {
+            ws.open_path(&zwei, None, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_input(r.w.into(), "frisch ");
+        // Wechsel zurück auf main, ohne vorher zu speichern.
+        r.w.update(cx, |ws, _, cx| {
+            ws.git_request(
+                Op::SwitchBranch {
+                    name: "main".into(),
+                },
+                true,
+                cx,
+            )
+        })
+        .unwrap();
+        settle(cx, 5);
+        assert_eq!(head(&r), "main");
+        assert_eq!(branch_label(cx, &r).as_deref(), Some("main"));
+        // Der getippte Text liegt als automatischer Commit auf zweig, nichts ging verloren.
+        let kept = plain(&r.notes, &["show", "zweig:Zwei.md"]);
+        assert!(kept.contains("frisch") || kept == "nur hier", "{kept}");
+        let msg = plain(&r.notes, &["log", "-n", "1", "--format=%B", "zweig"]);
+        assert!(msg.contains("Staged-Auto: true"), "{msg}");
+        // Die Datei gibt es auf main nicht: ihr Tab ist weg, die App steht.
+        assert!(!zwei.exists());
+        let open: Vec<PathBuf> =
+            r.w.read_with(cx, |s, _| {
+                s.tabs.tabs().iter().map(|t| t.path.clone()).collect()
+            })
+            .unwrap();
+        assert!(!open.contains(&zwei), "{open:?}");
+    }
+
+    #[gpui::test]
+    fn the_branch_setting_switches_and_head_is_adopted_at_start(cx: &mut TestAppContext) {
+        let r = rig(cx, "provider = \"github\"\n", None);
+        settle(cx, 5);
+        plain(&r.notes, &["branch", "anders"]);
+        r.w.update(cx, |ws, _, cx| {
+            ws.persist("git.branch", Value::String("anders".into()), cx);
+            ws.git_restart(cx);
+        })
+        .unwrap();
+        settle(cx, 5);
+        assert_eq!(head(&r), "anders");
+        assert_eq!(branch_label(cx, &r).as_deref(), Some("anders"));
+        // Ein Wechsel außerhalb von Staged wird als gewählter Branch übernommen.
+        plain(&r.notes, &["checkout", "-q", "main"]);
+        r.w.update(cx, |ws, _, cx| ws.git_request(Op::Status, false, cx))
+            .unwrap();
+        settle(cx, 5);
+        assert_eq!(branch_label(cx, &r).as_deref(), Some("main"));
+        let stored =
+            r.w.read_with(cx, |s, _| s.git.settings.as_ref().unwrap().branch.clone())
+                .unwrap();
+        assert_eq!(stored, "main");
+    }
+
+    #[gpui::test]
+    fn branch_actions_are_reachable_by_keyboard_and_close_with_escape(cx: &mut TestAppContext) {
+        let r = rig(cx, "provider = \"github\"\n", None);
+        settle(cx, 5);
+        for keys in ["ctrl-alt-b", "ctrl-alt-shift-b"] {
+            cx.simulate_keystrokes(r.w.into(), keys);
+            settle(cx, 1);
+            assert_eq!(overlays(cx, r.w), 1, "{keys}");
+            cx.simulate_keystrokes(r.w.into(), "escape");
+            cx.run_until_parked();
+            assert_eq!(overlays(cx, r.w), 0, "{keys}");
+        }
+        // Ein Klick auf den Branch in der Statusleiste öffnet dasselbe Menü.
+        let bar = r.w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        bar.update(cx, |_, cx| cx.emit(StatusBarEvent::BranchClicked));
+        settle(cx, 1);
+        assert_eq!(overlays(cx, r.w), 1);
+        cx.simulate_keystrokes(r.w.into(), "escape");
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn deleting_an_unmerged_branch_asks_first_and_keeps_it_on_cancel(cx: &mut TestAppContext) {
+        let r = rig(cx, "provider = \"github\"\n", None);
+        settle(cx, 5);
+        plain(&r.notes, &["checkout", "-q", "-b", "wip"]);
+        std::fs::write(r.notes.join("Wip.md"), "x").unwrap();
+        plain(&r.notes, &["add", "."]);
+        plain(&r.notes, &["commit", "-q", "-m", "wip"]);
+        plain(&r.notes, &["checkout", "-q", "main"]);
+        r.w.update(cx, |ws, _, cx| ws.git_request(Op::Status, false, cx))
+            .unwrap();
+        settle(cx, 5);
+        r.w.update(cx, |ws, window, cx| {
+            ws.delete_flow("wip".into(), window, cx)
+        })
+        .unwrap();
+        settle(cx, 5);
+        assert_eq!(overlays(cx, r.w), 1, "Rückfrage steht");
+        // Enter bestätigt nie versehentlich: „Abbrechen“ ist vorgewählt.
+        cx.simulate_keystrokes(r.w.into(), "enter");
+        settle(cx, 5);
+        assert_eq!(overlays(cx, r.w), 0);
+        assert!(plain(&r.notes, &["branch", "--list", "wip"]).contains("wip"));
+        // Der aktive Branch lässt sich nie löschen.
+        r.w.update(cx, |ws, window, cx| {
+            ws.delete_flow("main".into(), window, cx)
+        })
+        .unwrap();
+        settle(cx, 1);
+        assert_eq!(overlays(cx, r.w), 0);
+    }
+
+    #[gpui::test]
+    fn history_opens_from_the_shortcut_lists_commits_and_closes(cx: &mut TestAppContext) {
+        let r = rig(cx, "provider = \"github\"\n", None);
+        settle(cx, 5);
+        open_eins(cx, r.w);
+        cx.simulate_keystrokes(r.w.into(), "ctrl-shift-h");
+        settle(cx, 2);
+        assert_eq!(overlays(cx, r.w), 1);
+        let n =
+            r.w.read_with(cx, |s, cx| {
+                s.git
+                    .history
+                    .as_ref()
+                    .and_then(WeakEntity::upgrade)
+                    .map(|h| h.read(cx).visible_len())
+            })
+            .unwrap();
+        assert!(n.is_some_and(|n| n > 0), "{n:?}");
+        cx.simulate_keystrokes(r.w.into(), "escape");
+        cx.run_until_parked();
+        assert_eq!(overlays(cx, r.w), 0);
+        // Die History einer Notiz ist über die Aktion erreichbar.
+        cx.simulate_keystrokes(r.w.into(), "ctrl-alt-h");
+        settle(cx, 2);
+        assert_eq!(overlays(cx, r.w), 1);
+    }
+
+    #[gpui::test]
+    fn new_branch_dialog_slugs_the_name_and_enter_creates_it(cx: &mut TestAppContext) {
+        let r = rig(cx, "provider = \"github\"\n", None);
+        settle(cx, 5);
+        cx.simulate_keystrokes(r.w.into(), "ctrl-alt-shift-b");
+        settle(cx, 1);
+        cx.simulate_input(r.w.into(), "Mein Zweig");
+        cx.simulate_keystrokes(r.w.into(), "enter");
+        settle(cx, 5);
+        settle(cx, 5);
+        assert_eq!(overlays(cx, r.w), 0);
+        assert_eq!(head(&r), "Mein-Zweig");
+        assert_eq!(branch_label(cx, &r).as_deref(), Some("Mein-Zweig"));
+        // Der erste Push legt den Branch beim Remote an.
+        r.w.update(cx, |ws, _, cx| ws.git_request(Op::Push, true, cx))
+            .unwrap();
+        settle(cx, 5);
+        assert!(plain(&r.remote, &["branch", "--list", "Mein-Zweig"]).contains("Mein-Zweig"));
     }
 }

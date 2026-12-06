@@ -10,7 +10,7 @@
 //! Staged-Auto: true
 //! ```
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Art einer Änderung an einer Datei.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +131,57 @@ pub fn manual_commit_message(description: &str, changes: &[FileChange]) -> Strin
     out
 }
 
+/// Längste erste Zeile einer Nachricht, die Staged selbst schreibt.
+pub const MAX_SUBJECT_CHARS: usize = 72;
+
+/// Kürzt `text` auf höchstens `max` Zeichen und hängt „…“ an.
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let keep: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", keep.trim_end())
+}
+
+/// Nachricht, wenn die Nutzerin eine Dateiversion aus dem Verlauf zurückholt.
+/// Das ist eine neue Sicherung, keine Auto-Sicherung (`Staged-Auto: false`);
+/// `Staged-Restored-From` nennt den Commit, aus dem der Stand stammt.
+pub fn restore_commit_message(
+    path: &Path,
+    source_short: &str,
+    source_id: &str,
+    kind: ChangeKind,
+) -> String {
+    let shown = display_path(path);
+    let tail = format!(" (Stand {source_short})");
+    let head = "Wiederhergestellt: ";
+    let room = MAX_SUBJECT_CHARS.saturating_sub(head.chars().count() + tail.chars().count());
+    let name = if shown.chars().count() <= room {
+        shown.clone()
+    } else {
+        // Zu lang: nur der Dateiname, notfalls gekürzt.
+        let file = shown.rsplit('/').next().unwrap_or(&shown);
+        clip(file, room)
+    };
+    format!(
+        "{head}{name}{tail}\n\n{} {shown}\n\n{MANUAL_TRAILER}\nStaged-Restored-From: {source_id}\n",
+        kind.letter()
+    )
+}
+
+/// Nachricht, wenn ein Commit rückgängig gemacht wird (neuer Commit mit der
+/// Gegenänderung; der alte bleibt im Verlauf).
+pub fn revert_commit_message(source_short: &str, source_id: &str, summary: &str) -> String {
+    let head = "Rückgängig: ";
+    let tail = format!(" ({source_short})");
+    let room = MAX_SUBJECT_CHARS.saturating_sub(head.chars().count() + tail.chars().count());
+    let first = summary.lines().next().unwrap_or("").trim();
+    format!(
+        "{head}{}{tail}\n\n{MANUAL_TRAILER}\nStaged-Reverted: {source_id}\n",
+        clip(first, room)
+    )
+}
+
 /// Ob eine Nachricht von Staged automatisch geschrieben wurde.
 pub fn is_auto_message(message: &str) -> bool {
     message.lines().any(|l| l.trim() == AUTO_TRAILER)
@@ -214,5 +265,53 @@ mod tests {
     fn empty_manual_description_gets_a_default_summary() {
         let m = manual_commit_message("  ", &changes());
         assert_eq!(m.lines().next(), Some("Notizen aktualisiert"));
+    }
+
+    #[test]
+    fn restore_message_names_file_and_source_and_is_not_auto() {
+        let m = restore_commit_message(
+            Path::new("Studium\\Mathe.md"),
+            "a1b2c3d",
+            "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+            ChangeKind::Modified,
+        );
+        let lines: Vec<&str> = m.lines().collect();
+        assert_eq!(
+            lines[0],
+            "Wiederhergestellt: Studium/Mathe.md (Stand a1b2c3d)"
+        );
+        assert_eq!(lines[1], "");
+        assert_eq!(lines[2], "M Studium/Mathe.md");
+        assert_eq!(lines[3], "");
+        assert_eq!(lines[4], "Staged-Auto: false");
+        assert_eq!(
+            lines[5],
+            "Staged-Restored-From: a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+        );
+        assert!(!is_auto_message(&m));
+    }
+
+    #[test]
+    fn restore_message_first_line_stays_short_for_long_paths() {
+        let long = format!("{}/Notiz.md", "Sehr langer Ordnername ".repeat(6));
+        let m = restore_commit_message(
+            Path::new(&long),
+            "abc1234",
+            "abc1234ffff",
+            ChangeKind::Added,
+        );
+        let first = m.lines().next().unwrap();
+        assert!(first.chars().count() <= 72, "{first}");
+        assert!(first.starts_with("Wiederhergestellt: ") && first.contains("Notiz.md"));
+        assert!(m.contains(&format!("A {}", long.replace('\\', "/"))));
+    }
+
+    #[test]
+    fn revert_message_quotes_a_clipped_summary() {
+        let m = revert_commit_message("abc1234", "abc1234ffff", &"x".repeat(100));
+        let first = m.lines().next().unwrap();
+        assert!(first.chars().count() <= 72, "{first}");
+        assert!(first.starts_with("Rückgängig: ") && first.ends_with("(abc1234)"));
+        assert!(m.contains("Staged-Auto: false") && m.contains("Staged-Reverted: abc1234ffff"));
     }
 }

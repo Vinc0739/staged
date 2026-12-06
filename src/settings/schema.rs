@@ -241,6 +241,7 @@ fn build_registry() -> Vec<SettingDef> {
         def("git.provider", GIT, "Anbieter", "Dienst, bei dem das Repository liegt.", Text, s(""), DeviceOnly, &["github", "gitlab", "provider", "git"]),
         def("git.repo_name", GIT, "Repository-Name", "Name des Repositorys beim Anbieter.", Text, s(""), DeviceOnly, &["repo", "repository", "git"]),
         def("git.remote_visibility", GIT, "Sichtbarkeit", "Ob das Repository privat oder öffentlich angelegt wird.", Choice(VISIBILITY), s("private"), DeviceOnly, &["privat", "öffentlich", "private", "public"]),
+        def("git.branch", GIT, "Branch", "Der Branch, auf dem Staged sichert und abgleicht. Wechseln, anlegen und löschen geht im Menü Git unter Branch; ein hier geänderter Name wechselt den Branch, falls es ihn gibt.", Text, s(""), DeviceOnly, &["branch", "zweig", "version", "git", "wechseln"]),
         def("git.settings_in_repo", GIT, "Einstellungen im Repo ablegen", "Einstellungen zusammen mit den Notizen im Repository sichern.", Bool, Value::Boolean(false), DeviceOnly, &["einstellungen", "repo", "sync", "teilen"]),
         // Fenster
         def("window.width", FEN, "Fensterbreite", "Zuletzt gemerkte Breite des Fensters.", Int { min: 320, max: 16384 }, Value::Integer(1280), DeviceOnly, &["fenster", "window", "breite"]),

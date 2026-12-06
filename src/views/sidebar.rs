@@ -4,7 +4,8 @@
 
 use crate::actions::{
     CutEntry, Delete, Duplicate, FocusSidebar, MoveDown, MoveEntry, MoveUp, NewNote, NewTree,
-    PasteEntry, PickIcon, Rename, RevealInFiles, ShowContextMenu, ShowProperties, ShowTrash,
+    PasteEntry, PickIcon, Rename, RevealInFiles, ShowContextMenu, ShowNoteHistory, ShowProperties,
+    ShowTrash,
 };
 use crate::icons::{icon, ICON_MD, ICON_SM};
 use crate::notes::dragdrop::{
@@ -96,6 +97,8 @@ pub enum SidebarEvent {
     PathsMoved(Vec<(PathBuf, PathBuf)>),
     /// Eine Dateioperation ist fehlgeschlagen (Text für die Meldung).
     Failed(String),
+    /// Die History dieser Notiz soll geöffnet werden.
+    ShowHistory(PathBuf),
 }
 
 struct Editing {
@@ -323,10 +326,26 @@ fn menu_items(
         action("Duplicate", "Duplizieren", "copy"),
         action("RevealInFiles", "Im Dateimanager zeigen", "folder-simple"),
         action("ShowProperties", "Eigenschaften", "list-bullets"),
+    ]
+    .into_iter()
+    .chain(
+        // Nur Notizen haben eine eigene History.
+        tree.get(target)
+            .is_some_and(|e| e.kind == NodeKind::Node)
+            .then(|| {
+                action(
+                    "ShowNoteHistory",
+                    "History dieser Notiz",
+                    "clock-counter-clockwise",
+                )
+            }),
+    )
+    .chain([
         MenuItem::Separator,
         action("Delete", "Löschen", "trash"),
         trash,
-    ]
+    ])
+    .collect()
 }
 
 fn static_icon(choice: &IconChoice) -> Option<&'static str> {
@@ -1471,6 +1490,15 @@ impl SidebarView {
         cx.notify();
     }
 
+    /// Öffnet die History der gewählten Notiz (Ordner haben keine eigene).
+    fn show_note_history(&mut self, cx: &mut Context<Self>) {
+        if let Some(e) = self.selected().and_then(|s| self.tree.get(s)) {
+            if e.kind == NodeKind::Node {
+                cx.emit(SidebarEvent::ShowHistory(e.path.clone()));
+            }
+        }
+    }
+
     fn reveal_in_files(&mut self, cx: &mut Context<Self>) {
         if let Some(e) = self.selected().and_then(|s| self.tree.get(s)) {
             cx.reveal_path(&e.path);
@@ -2121,6 +2149,7 @@ impl Render for SidebarView {
             )
             .on_action(cx.listener(|this, _: &Duplicate, _, cx| this.duplicate_selected(cx)))
             .on_action(cx.listener(|this, _: &RevealInFiles, _, cx| this.reveal_in_files(cx)))
+            .on_action(cx.listener(|this, _: &ShowNoteHistory, _, cx| this.show_note_history(cx)))
             .on_action({
                 let me = cx.entity().downgrade();
                 move |_: &ShowContextMenu, window, cx| {
@@ -2630,6 +2659,7 @@ mod tests {
                 "Duplizieren",
                 "Im Dateimanager zeigen",
                 "Eigenschaften",
+                "History dieser Notiz",
                 "Löschen",
                 "Papierkorb"
             ]

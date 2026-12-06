@@ -51,6 +51,9 @@ pub struct RepoState {
     pub detached: bool,
     /// `.staged/settings.toml` soll mitgenommen werden (`git.settings_in_repo`).
     pub include_settings: bool,
+    /// Der Branch hat Commits, existiert beim Remote aber noch nicht (neuer
+    /// Branch): der erste Push legt ihn dort an.
+    pub unpublished: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -139,7 +142,8 @@ pub fn plan_sync(
         if local.conflicted.is_empty() {
             actions.push(SyncAction::Pull);
         }
-        if mode == GitMode::Auto && (committing || local.ahead > 0 || !local.conflicted.is_empty())
+        if mode == GitMode::Auto
+            && (committing || local.ahead > 0 || local.unpublished || !local.conflicted.is_empty())
         {
             actions.push(SyncAction::Push);
         }
@@ -243,6 +247,29 @@ mod tests {
         };
         let a = plan_sync(&s, &remote(), GitMode::Auto, ConflictPolicy::KeepBoth);
         assert_eq!(a, vec![SyncAction::Pull, SyncAction::Push]);
+    }
+
+    #[test]
+    fn a_new_branch_without_remote_counterpart_is_published_by_auto_mode_only() {
+        let s = RepoState {
+            unpublished: true,
+            ..Default::default()
+        };
+        let auto = plan_sync(&s, &remote(), GitMode::Auto, ConflictPolicy::KeepBoth);
+        assert_eq!(auto, vec![SyncAction::Pull, SyncAction::Push]);
+        let manual = plan_sync(&s, &remote(), GitMode::Manual, ConflictPolicy::KeepBoth);
+        assert_eq!(
+            manual,
+            vec![SyncAction::Pull],
+            "Manuell pusht nie von selbst"
+        );
+        let local = plan_sync(
+            &s,
+            &RemoteState { configured: false },
+            GitMode::Auto,
+            ConflictPolicy::KeepBoth,
+        );
+        assert!(local.is_empty());
     }
 
     #[test]

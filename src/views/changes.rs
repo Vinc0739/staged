@@ -1,10 +1,11 @@
 //! Änderungsansicht (Modus „Manuell“): geänderte Dateien mit M/A/D und
-//! Zeilenzahlen, Diff der gewählten Datei, Beschreibung, „Commit“, Pull und
-//! Push, Verlauf der letzten Commits und ein Hinweis auf Änderungen, die von
-//! außen ins Repo kamen. Die Ansicht liest und schreibt nichts selbst: sie
+//! Zeilenzahlen, Diff der gewählten Datei (die gemeinsame `DiffView`),
+//! Beschreibung, „Commit“, Pull und Push und ein Hinweis auf Änderungen, die
+//! von außen ins Repo kamen. Der Verlauf (History) hat eine eigene Ansicht. Die Ansicht liest und schreibt nichts selbst: sie
 //! meldet Wünsche als `ChangesEvent`, der Arbeitsbereich führt Git aus.
 
-use crate::git::changes::{format_ago, ChangedFile, DiffLine, DiffLineKind, LogEntry};
+use crate::git::changes::ChangedFile;
+use crate::git::diff::FileDiff;
 use crate::git::message::ChangeKind;
 use crate::git::sync::{PendingConflict, Resolution};
 use crate::gitsvc::ChangesData;
@@ -12,21 +13,18 @@ use crate::icons::{icon, ICON_SM};
 use crate::theme::{Fonts, ThemeExt};
 use crate::ui::controls::{button, ButtonKind};
 use crate::ui::text_field::TextField;
+use crate::views::diff::{DiffEvent, DiffView};
 use gpui::{
     div, prelude::*, px, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, Render, ScrollHandle, SharedString, Window,
+    KeyDownEvent, Render, ScrollHandle, SharedString, Subscription, Window,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
 
 pub const PANEL_W: f32 = 340.;
 const ROW_H: f32 = 28.;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tab {
-    Changes,
-    History,
-}
+/// Höhe des Diff-Feldes in der Änderungsansicht.
+const DIFF_H: f32 = 340.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChangesEvent {
@@ -40,7 +38,15 @@ pub enum ChangesEvent {
     LoadDiff {
         path: PathBuf,
         kind: ChangeKind,
+        /// Auch den ausgeblendeten Rest einer riesigen Datei laden.
+        full: bool,
     },
+    /// Branch wählen (Klick auf den Branch-Namen).
+    PickBranch,
+    /// Die History öffnen.
+    ShowHistory,
+    /// `Esc` im Diff: der Fokus gehört wieder der Dateiliste.
+    DiffBack,
     OpenNote(PathBuf),
     OpenFolder,
     Close,
@@ -49,14 +55,12 @@ pub enum ChangesEvent {
 }
 
 pub struct ChangesPanel {
-    tab: Tab,
     files: Vec<ChangedFile>,
     /// Abgewählte Dateien (neue Dateien sind zunächst gewählt).
     unchosen: HashSet<PathBuf>,
     selected: usize,
-    diff: Vec<DiffLine>,
+    diff: Entity<DiffView>,
     diff_for: Option<PathBuf>,
-    history: Vec<LogEntry>,
     branch: Option<String>,
     ahead: usize,
     behind: usize,
@@ -71,6 +75,7 @@ pub struct ChangesPanel {
     push_after: bool,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    _diff_sub: Subscription,
 }
 
 impl EventEmitter<ChangesEvent> for ChangesPanel {}
@@ -89,33 +94,20 @@ fn kind_letter(k: ChangeKind) -> &'static str {
     }
 }
 
-fn kind_word(k: ChangeKind) -> &'static str {
-    match k {
-        ChangeKind::Added => "Neu",
-        ChangeKind::Modified => "Geändert",
-        ChangeKind::Deleted => "Gelöscht",
-    }
-}
-
-fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
 impl ChangesPanel {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let message =
             cx.new(|cx| TextField::new("changes-message", "Beschreibung (Commit-Nachricht)", cx));
+        let diff = cx.new(|cx| DiffView::new("changes-diff", cx));
+        let sub = cx.subscribe(&diff, |this: &mut ChangesPanel, _, ev: &DiffEvent, cx| {
+            this.on_diff_event(ev, cx)
+        });
         ChangesPanel {
-            tab: Tab::Changes,
             files: Vec::new(),
             unchosen: HashSet::new(),
             selected: 0,
-            diff: Vec::new(),
+            diff,
             diff_for: None,
-            history: Vec::new(),
             branch: None,
             ahead: 0,
             behind: 0,
@@ -129,6 +121,7 @@ impl ChangesPanel {
             push_after: true,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            _diff_sub: sub,
         }
     }
 
@@ -170,7 +163,6 @@ impl ChangesPanel {
     pub fn set_data(&mut self, data: ChangesData, cx: &mut Context<Self>) {
         let keep = self.files.get(self.selected).map(|f| f.path.clone());
         self.files = data.files;
-        self.history = data.history;
         self.branch = data.branch;
         self.ahead = data.ahead;
         self.behind = data.behind;
@@ -188,11 +180,37 @@ impl ChangesPanel {
         cx.notify();
     }
 
-    pub fn set_diff(&mut self, path: PathBuf, lines: Vec<DiffLine>, cx: &mut Context<Self>) {
+    /// Der angeforderte Diff; Antworten für eine längst verlassene Datei fallen weg.
+    pub fn set_diff(
+        &mut self,
+        path: PathBuf,
+        diff: FileDiff,
+        keep_position: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.files.get(self.selected).map(|f| &f.path) == Some(&path) {
-            self.diff = lines;
             self.diff_for = Some(path);
+            self.diff
+                .update(cx, |d, cx| d.set_diff(diff, keep_position, cx));
             cx.notify();
+        }
+    }
+
+    fn on_diff_event(&mut self, ev: &DiffEvent, cx: &mut Context<Self>) {
+        match ev {
+            DiffEvent::Back => cx.emit(ChangesEvent::DiffBack),
+            DiffEvent::ShowRest => {
+                if let Some(f) = self.files.get(self.selected) {
+                    cx.emit(ChangesEvent::LoadDiff {
+                        path: f.path.clone(),
+                        kind: f.kind,
+                        full: true,
+                    });
+                }
+            }
+            DiffEvent::NextFile => self.select(self.selected + 1, cx),
+            DiffEvent::PrevFile => self.select(self.selected.saturating_sub(1), cx),
+            DiffEvent::Restore => {}
         }
     }
 
@@ -232,15 +250,16 @@ impl ChangesPanel {
         match self.files.get(self.selected) {
             Some(f) => {
                 if self.diff_for.as_ref() != Some(&f.path) {
-                    self.diff.clear();
+                    self.diff.update(cx, |d, cx| d.set_loading(cx));
                 }
                 cx.emit(ChangesEvent::LoadDiff {
                     path: f.path.clone(),
                     kind: f.kind,
+                    full: false,
                 });
             }
             None => {
-                self.diff.clear();
+                self.diff.update(cx, |d, cx| d.clear(cx));
                 self.diff_for = None;
             }
         }
@@ -249,7 +268,6 @@ impl ChangesPanel {
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.files.len() && ix != self.selected {
             self.selected = ix;
-            self.diff.clear();
             self.diff_for = None;
             self.load_selected_diff(cx);
             cx.notify();
@@ -288,14 +306,24 @@ impl ChangesPanel {
         });
     }
 
-    fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = ev.keystroke.modifiers;
+        // Tippt die Nutzerin gerade die Beschreibung, gehören ihr alle Zeichen.
+        let typing = self.message.read(cx).focus_handle(cx).is_focused(window);
         match ev.keystroke.key.as_str() {
+            "enter" if m.control || m.platform => self.commit(cx),
+            "escape" => cx.emit(ChangesEvent::Close),
+            _ if typing => return,
             "up" if self.selected > 0 => self.select(self.selected - 1, cx),
             "down" => self.select(self.selected + 1, cx),
             "space" if !m.control => self.toggle(self.selected, cx),
-            "enter" if m.control || m.platform => self.commit(cx),
-            "escape" => cx.emit(ChangesEvent::Close),
+            // Eingabe: in den Diff der gewählten Datei (dort `Esc` zurück).
+            "enter" if !self.files.is_empty() => {
+                let f = self.diff.read(cx).focus_handle(cx);
+                window.focus(&f, cx);
+            }
+            "h" if !m.control && !m.platform && !m.alt => cx.emit(ChangesEvent::ShowHistory),
+            "b" if !m.control && !m.platform && !m.alt => cx.emit(ChangesEvent::PickBranch),
             _ => return,
         }
         cx.stop_propagation();
@@ -325,20 +353,27 @@ impl Render for ChangesPanel {
             .border_color(theme.border_default)
             .child(div().child("Git"))
             .child(
-                div()
-                    .flex()
-                    .items_center()
+                button("changes-branch", "", ButtonKind::Secondary, cx)
                     .gap_1()
                     .h(px(24.))
-                    .px_2()
-                    .border_1()
-                    .border_color(theme.border_strong)
                     .child(icon("git-branch").size(px(12.)))
                     .child(SharedString::from(
                         self.branch.clone().unwrap_or_else(|| "kein Branch".into()),
-                    )),
+                    ))
+                    .on_click(
+                        cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ChangesEvent::PickBranch)),
+                    ),
             )
             .child(div().flex_1())
+            .child(
+                button("changes-history", "", ButtonKind::Ghost, cx)
+                    .gap_1()
+                    .child(icon("clock-counter-clockwise").size(ICON_SM))
+                    .child("History")
+                    .on_click(
+                        cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ChangesEvent::ShowHistory)),
+                    ),
+            )
             .child(
                 button("changes-pull", "", ButtonKind::Ghost, cx)
                     .gap_1()
@@ -358,40 +393,19 @@ impl Render for ChangesPanel {
                     .child(icon("x").size(ICON_SM))
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ChangesEvent::Close))),
             );
-        let tab = |id: &'static str, label: String, which: Tab, cx: &mut Context<Self>| {
-            let on = self.tab == which;
-            div()
-                .id(id)
-                .px_3()
-                .h(px(32.))
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .border_b_2()
-                .border_color(if on {
-                    theme.accent
-                } else {
-                    gpui::transparent_black()
-                })
-                .text_color(if on { theme.fg_default } else { theme.fg_muted })
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.tab = which;
-                    cx.notify();
-                }))
-                .child(SharedString::from(label))
-        };
         let tabs = div()
             .flex_none()
             .flex()
+            .items_center()
+            .h(px(32.))
+            .px_3()
             .border_b_1()
             .border_color(theme.border_default)
-            .child(tab(
-                "tab-changes",
-                format!("Änderungen {}", self.files.len()),
-                Tab::Changes,
-                cx,
-            ))
-            .child(tab("tab-history", "Verlauf".into(), Tab::History, cx));
+            .text_color(theme.fg_default)
+            .child(SharedString::from(format!(
+                "Änderungen {}",
+                self.files.len()
+            )));
 
         let mut content = div().flex().flex_col();
         if let Some(b) = &self.busy {
@@ -419,8 +433,8 @@ impl Render for ChangesPanel {
             );
         }
 
-        match self.tab {
-            Tab::Changes => {
+        {
+            {
                 if !self.pending.is_empty() {
                     let n = self.pending.len();
                     let sel = self.pending_sel.min(n - 1);
@@ -778,106 +792,22 @@ impl Render for ChangesPanel {
                         true,
                         cx,
                     ));
-                if let Some(f) = self.files.get(self.selected) {
-                    let diff_rows = self.diff.iter().map(|l| {
-                        let (bg, prefix, color) = match l.kind {
-                            DiffLineKind::Add => {
-                                (Some(theme.git_added.opacity(0.14)), "+", theme.fg_default)
-                            }
-                            DiffLineKind::Del => {
-                                (Some(theme.git_deleted.opacity(0.14)), "−", theme.fg_default)
-                            }
-                            DiffLineKind::Hunk => (None, "", theme.accent),
-                            DiffLineKind::Context => (None, " ", theme.fg_default),
-                        };
-                        let text = if l.kind == DiffLineKind::Hunk {
-                            l.text.clone()
-                        } else {
-                            format!("{prefix}{}", l.text)
-                        };
-                        div()
-                            .px_2()
-                            .text_color(color)
-                            .when_some(bg, |d, b| d.bg(b))
-                            .child(SharedString::from(text))
-                    });
+                if !self.files.is_empty() {
                     content = content.child(
                         div()
                             .m_3()
+                            .h(px(DIFF_H))
                             .border_1()
                             .border_color(theme.border_default)
-                            .child(
-                                div()
-                                    .px_2()
-                                    .h(px(24.))
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .border_b_1()
-                                    .border_color(theme.border_default)
-                                    .text_size(small)
-                                    .text_color(theme.fg_muted)
-                                    .child(SharedString::from(f.path.display().to_string()))
-                                    .child(SharedString::from(kind_word(f.kind))),
-                            )
-                            .child(
-                                div()
-                                    .text_size(small)
-                                    .when_some(mono.clone(), |d, m| d.font_family(m))
-                                    .children(diff_rows),
-                            ),
+                            .child(self.diff.clone()),
                     );
                 }
-            }
-            Tab::History => {
-                let now = now_secs();
-                if self.history.is_empty() {
-                    content = content.child(
-                        div()
-                            .p_3()
-                            .text_color(theme.fg_muted)
-                            .child("Noch keine Commits."),
-                    );
-                }
-                content = content.children(self.history.iter().map(|e| {
-                    div()
-                        .flex()
-                        .gap_2()
-                        .px_3()
-                        .py_2()
-                        .child(icon("git-commit").size(px(16.)).color(theme.fg_muted))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .child(SharedString::from(e.subject.clone())),
-                                )
-                                .child(div().text_size(small).text_color(theme.fg_muted).child(
-                                    SharedString::from(format!(
-                                        "{} · {} · {} · {}",
-                                        e.short,
-                                        format_ago(now, e.at),
-                                        if e.files == 1 {
-                                            "1 Datei".to_string()
-                                        } else {
-                                            format!("{} Dateien", e.files)
-                                        },
-                                        if e.auto { "Automatisch" } else { "Von mir" },
-                                    )),
-                                )),
-                        )
-                }));
             }
         }
 
         let n = self.chosen().len();
         let total = self.files.len();
-        let composer = (self.tab == Tab::Changes).then(|| {
+        let composer = {
             let can = n > 0 && self.busy.is_none();
             let mut commit = button(
                 "changes-commit",
@@ -939,7 +869,7 @@ impl Render for ChangesPanel {
                         )
                         .child("Danach pushen"),
                 )
-        });
+        };
         let footer = div()
             .flex_none()
             .flex()
@@ -966,7 +896,9 @@ impl Render for ChangesPanel {
             .id("changes-panel")
             .key_context("Changes")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
+            .on_key_down(
+                cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)),
+            )
             .w(px(PANEL_W))
             .h_full()
             .flex_none()
@@ -987,7 +919,7 @@ impl Render for ChangesPanel {
                     .track_scroll(&self.scroll)
                     .child(content),
             )
-            .children(composer)
+            .child(composer)
             .child(footer)
     }
 }
@@ -995,7 +927,6 @@ impl Render for ChangesPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::changes::LogEntry;
     use gpui::{TestAppContext, VisualTestContext};
     use std::cell::RefCell;
     use std::path::Path;
@@ -1018,15 +949,6 @@ mod tests {
                 file("b.md", ChangeKind::Added),
                 file("c.md", ChangeKind::Deleted),
             ],
-            history: vec![LogEntry {
-                id: "abc".into(),
-                short: "abc".into(),
-                at: 0,
-                author: "V".into(),
-                subject: "Start".into(),
-                files: 1,
-                auto: false,
-            }],
             branch: Some("main".into()),
             ahead: 1,
             behind: 2,
@@ -1076,8 +998,8 @@ mod tests {
         assert!(events
             .borrow()
             .iter()
-            .any(|e| matches!(e, ChangesEvent::LoadDiff { path, kind }
-            if path == Path::new("b.md") && *kind == ChangeKind::Added)));
+            .any(|e| matches!(e, ChangesEvent::LoadDiff { path, kind, full }
+            if path == Path::new("b.md") && *kind == ChangeKind::Added && !*full)));
         panel.update(cx, |p, cx| p.set_message("Text", cx));
         cx.simulate_keystrokes("ctrl-enter");
         let commit = events

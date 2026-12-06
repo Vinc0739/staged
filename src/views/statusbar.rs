@@ -6,6 +6,7 @@
 //! links/rechts wählen, `Eingabe` löst aus, `Esc` schließt die Meldung bzw.
 //! kehrt zum Editor zurück.
 
+use crate::icons::icon;
 use crate::theme::{Fonts, ThemeExt};
 use crate::ui::motion::{slide_in, slide_out, Motion, MotionKind};
 use gpui::{
@@ -111,6 +112,10 @@ pub enum NoticeActionKind {
     ShowChanges,
     /// Den Abgleich noch einmal anstoßen.
     SyncAgain,
+    /// Zu diesem Branch wechseln.
+    SwitchBranchTo(String),
+    /// Das Löschen dieses Branches noch einmal von vorn (mit Rückfrage).
+    DeleteBranch(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,6 +204,8 @@ pub enum StatusBarEvent {
     SyncClicked(SyncState),
     /// Handlung einer Meldung gewählt.
     Notice(NoticeActionKind),
+    /// Klick auf den Branch-Namen: das Wechsel-Menü öffnen.
+    BranchClicked,
     /// `Esc` ohne Meldung: zurück zum Editor.
     Leave,
 }
@@ -207,12 +214,15 @@ pub enum StatusBarEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Control {
     Sync,
+    Branch,
     Action(usize, usize),
     Dismiss(usize),
 }
 
 pub struct StatusBar {
     sync: SyncState,
+    /// Der ausgecheckte Branch (`None`: Git nicht verbunden).
+    branch: Option<String>,
     words: Option<usize>,
     chars: Option<usize>,
     notices: Vec<Notice>,
@@ -247,6 +257,7 @@ impl StatusBar {
     pub fn new(cx: &mut Context<Self>) -> Self {
         StatusBar {
             sync: SyncState::Saved,
+            branch: None,
             words: None,
             chars: None,
             notices: Vec::new(),
@@ -266,6 +277,19 @@ impl StatusBar {
     pub fn set_sync(&mut self, sync: SyncState, cx: &mut Context<Self>) {
         if self.sync != sync {
             self.sync = sync;
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
+    }
+
+    pub fn set_branch(&mut self, branch: Option<String>, cx: &mut Context<Self>) {
+        if self.branch != branch {
+            self.branch = branch;
+            self.clamp_selection();
             cx.notify();
         }
     }
@@ -355,6 +379,9 @@ impl StatusBar {
 
     fn controls(&self) -> Vec<Control> {
         let mut out = vec![Control::Sync];
+        if self.branch.is_some() {
+            out.push(Control::Branch);
+        }
         for (n, notice) in self.notices.iter().enumerate() {
             out.extend((0..notice.actions.len()).map(|a| Control::Action(n, a)));
             out.push(Control::Dismiss(n));
@@ -392,6 +419,7 @@ impl StatusBar {
                     cx.emit(StatusBarEvent::SyncClicked(self.sync));
                 }
             }
+            Control::Branch => cx.emit(StatusBarEvent::BranchClicked),
             Control::Action(n, a) => {
                 if let Some(action) = self.notices.get(n).and_then(|x| x.actions.get(a)) {
                     let kind = action.kind.clone();
@@ -470,6 +498,23 @@ impl Render for StatusBar {
                     .on_click(cx.listener(|this, _, _, cx| this.activate(Control::Sync, cx)))
             })
             .child(sync_label);
+
+        let branch_button = self.branch.clone().map(|name| {
+            let hover = theme.bg_hover;
+            div()
+                .id("status-branch")
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(STATUS_H - 8.))
+                .px_2()
+                .text_color(theme.fg_muted)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(|this, _, _, cx| this.activate(Control::Branch, cx)))
+                .child(icon("git-branch").size(px(12.)).color(theme.fg_muted))
+                .child(SharedString::from(name))
+        });
 
         let motion = Motion::of(cx);
         let serials = self.serials.clone();
@@ -573,6 +618,7 @@ impl Render for StatusBar {
                     .border_color(theme.border_default)
                     .bg(theme.bg_sidebar)
                     .child(ring(Control::Sync).child(sync_button))
+                    .children(branch_button.map(|b| ring(Control::Branch).child(b)))
                     .child(div().flex_1())
                     .child(div().px_2().text_color(theme.fg_muted).child(words)),
             )

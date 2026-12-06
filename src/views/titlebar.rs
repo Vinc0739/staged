@@ -191,12 +191,25 @@ const VIEW: &[Entry] = &[
     A("ToggleFullscreen"),
 ];
 
+const BRANCH: &[Entry] = &[
+    A("SwitchBranch"),
+    A("NewBranch"),
+    A("RenameBranch"),
+    A("DeleteBranch"),
+];
+
 const GIT: &[Entry] = &[
     A("SyncNow"),
     A("ToggleChanges"),
+    A("GitCommit"),
     Sep,
     A("GitPull"),
     A("GitPush"),
+    A("GitFetch"),
+    Sep,
+    Sub("Branch", BRANCH),
+    A("ShowHistory"),
+    A("ShowNoteHistory"),
     Sep,
     A("ConnectGit"),
     A("DisconnectGit"),

@@ -3,18 +3,20 @@
 //! `window.*`, `keymap.*`).
 
 mod git;
+use self::git::BranchPick;
 
 use crate::action_table::ACTIONS;
 use crate::actions::{
     CloseAllTabs, CloseOtherTabs, CloseTab, CloseTabsToRight, ConnectGit, CopyBreadcrumb, CopyPath,
-    DisconnectGit, EditorZoomIn, EditorZoomOut, EditorZoomReset, EmptyTrash, FocusEditor,
-    FocusMenuBar, FocusNextRegion, FocusPrevRegion, FocusSidebar, FollowLink, GitPull, GitPush,
-    GlobalSearch, GoBack, GoForward, GotoHeading, GotoLine, GotoTab1, GotoTab2, GotoTab3, GotoTab4,
-    GotoTab5, GotoTab6, GotoTab7, GotoTab8, GotoTab9, MoveTabLeft, MoveTabRight, NewNote, NewTree,
-    NextTab, OpenPalette, OpenSettings, PinTab, PrevTab, QuickOpen, RecentNotes, ReopenClosedTab,
-    RestoreFromTrash, RevealInTree, SaveAll, ShowAllTabs, ShowBacklinks, ShowHotkeys, ShowLicenses,
-    ShowTrash, SyncNow, TabLeft, TabRight, ToggleChanges, ToggleFullscreen, ToggleOutline,
-    ToggleSidebar, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
+    DeleteBranch, DisconnectGit, EditorZoomIn, EditorZoomOut, EditorZoomReset, EmptyTrash,
+    FocusEditor, FocusMenuBar, FocusNextRegion, FocusPrevRegion, FocusSidebar, FollowLink,
+    GitCommit, GitFetch, GitPull, GitPush, GlobalSearch, GoBack, GoForward, GotoHeading, GotoLine,
+    GotoTab1, GotoTab2, GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7, GotoTab8, GotoTab9,
+    MoveTabLeft, MoveTabRight, NewBranch, NewNote, NewTree, NextTab, OpenPalette, OpenSettings,
+    PinTab, PrevTab, QuickOpen, RecentNotes, RenameBranch, ReopenClosedTab, RestoreFromTrash,
+    RevealInTree, SaveAll, ShowAllTabs, ShowBacklinks, ShowHistory, ShowHotkeys, ShowLicenses,
+    ShowNoteHistory, ShowTrash, SwitchBranch, SyncNow, TabLeft, TabRight, ToggleChanges,
+    ToggleFullscreen, ToggleOutline, ToggleSidebar, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
 };
 use crate::editor::buffer::Selection;
 use crate::editor::view::{
@@ -830,6 +832,9 @@ impl Workspace {
                             this.tabs_changed(cx);
                         }
                     }
+                    SidebarEvent::ShowHistory(path) => {
+                        this.show_history(Some(path.clone()), true, window, cx)
+                    }
                     SidebarEvent::Closed => this.prune_tabs(cx),
                     SidebarEvent::FilesChanged(paths) => {
                         notify_disk_changed(paths, cx);
@@ -1132,6 +1137,7 @@ impl Workspace {
                     window.dispatch_action(action, cx);
                 }
             }
+            StatusBarEvent::BranchClicked => window.dispatch_action(Box::new(SwitchBranch), cx),
             StatusBarEvent::Notice(kind) => self.run_notice_action(kind, window, cx),
             StatusBarEvent::Leave => {
                 let target = match (&self.editor, &self.sidebar) {
@@ -1225,6 +1231,12 @@ impl Workspace {
             NoticeActionKind::ConnectGit => self.open_onboarding(window, cx),
             NoticeActionKind::ShowChanges => self.show_changes(window, cx),
             NoticeActionKind::SyncAgain => self.git_request(crate::gitsvc::Op::Sync, true, cx),
+            NoticeActionKind::SwitchBranchTo(name) => self.git_request(
+                crate::gitsvc::Op::SwitchBranch { name: name.clone() },
+                true,
+                cx,
+            ),
+            NoticeActionKind::DeleteBranch(name) => self.delete_flow(name.clone(), window, cx),
         }
     }
 
@@ -3084,6 +3096,32 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &GitPush, _, cx| {
                 this.git_request(crate::gitsvc::Op::Push, true, cx)
             }))
+            .on_action(cx.listener(|this, _: &GitFetch, _, cx| {
+                this.git_request(crate::gitsvc::Op::Fetch, true, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &GitCommit, window, cx| this.commit_dialog(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &SwitchBranch, window, cx| {
+                this.branch_pick(BranchPick::Switch, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &NewBranch, window, cx| this.new_branch_dialog(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &RenameBranch, window, cx| {
+                this.branch_pick(BranchPick::Rename, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &DeleteBranch, window, cx| {
+                this.branch_pick(BranchPick::Delete, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowHistory, window, cx| {
+                let note = this.tabs.active_path();
+                this.show_history(note, false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowNoteHistory, window, cx| {
+                let note = this.tabs.active_path();
+                this.show_history(note.clone(), note.is_some(), window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &ToggleChanges, window, cx| this.toggle_changes(window, cx)),
             )
@@ -3747,6 +3785,38 @@ mod tests {
         (
             "GitPull",
             "per Menü Git und Befehlspalette; Tests in app::git_tests",
+        ),
+        (
+            "GitFetch",
+            "per Menü Git, Befehlspalette und eigene Tastenkürzel; Tests in app::git::tests",
+        ),
+        (
+            "GitCommit",
+            "per Menü Git, Befehlspalette und eigene Tastenkürzel; Tests in app::git::tests",
+        ),
+        (
+            "SwitchBranch",
+            "per Menü Git, Befehlspalette und eigene Tastenkürzel; Tests in app::git::tests",
+        ),
+        (
+            "NewBranch",
+            "per Menü Git, Befehlspalette und eigene Tastenkürzel; Tests in app::git::tests",
+        ),
+        (
+            "RenameBranch",
+            "per Menü Git, Befehlspalette und eigene Tastenkürzel; Tests in app::git::tests",
+        ),
+        (
+            "DeleteBranch",
+            "per Menü Git, Befehlspalette und eigene Tastenkürzel; Tests in app::git::tests",
+        ),
+        (
+            "ShowHistory",
+            "per Menü Git, Befehlspalette und eigene Tastenkürzel; Tests in app::git::tests",
+        ),
+        (
+            "ShowNoteHistory",
+            "per Menü Git, Befehlspalette und eigene Tastenkürzel; Tests in app::git::tests",
         ),
         (
             "GitPush",

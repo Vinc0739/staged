@@ -837,20 +837,24 @@ fn changes_panel_data_lists_files_with_counts_diff_and_history() {
         .find(|f| f.path == Path::new("neu.md"))
         .unwrap();
     assert_eq!((n.kind, n.add, n.del), (Added, 2, 0));
-    let diff = changes::file_diff(&g, Path::new("m.md"), Modified).unwrap();
+    let diff = git::diff::worktree_diff(&g, Path::new("m.md"), Modified, None).unwrap();
     assert!(diff
+        .hunks
         .iter()
-        .any(|l| l.kind == changes::DiffLineKind::Add && l.text == "drei"));
-    let new_diff = changes::file_diff(&g, Path::new("neu.md"), Added).unwrap();
+        .flat_map(|h| h.lines.iter())
+        .any(|l| l.kind == git::diff::LineKind::Add && l.text == "drei"));
+    let new_diff = git::diff::worktree_diff(&g, Path::new("neu.md"), Added, None).unwrap();
     assert_eq!(
         new_diff
+            .hunks
             .iter()
-            .filter(|l| l.kind == changes::DiffLineKind::Add)
+            .flat_map(|h| h.lines.iter())
+            .filter(|l| l.kind == git::diff::LineKind::Add)
             .count(),
         2
     );
-    let log = changes::history(&g, 10).unwrap();
-    assert_eq!(log[0].subject, "Start");
+    let log = git::history::history(&g, 10, None).unwrap();
+    assert_eq!(log[0].summary, "Start");
     assert!(!log[0].auto);
     assert!(
         log.iter().any(|l| l.auto),
