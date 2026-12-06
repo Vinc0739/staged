@@ -12,12 +12,16 @@ use crate::actions::{
     FocusEditor, FocusMenuBar, FocusNextRegion, FocusPrevRegion, FocusSidebar, FollowLink,
     GitCommit, GitFetch, GitPull, GitPush, GlobalSearch, GoBack, GoForward, GotoHeading, GotoLine,
     GotoTab1, GotoTab2, GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7, GotoTab8, GotoTab9,
-    MoveTabLeft, MoveTabRight, NewBranch, NewNote, NewTree, NextTab, OpenPalette, OpenSettings,
-    PinTab, PrevTab, QuickOpen, RecentNotes, RenameBranch, ReopenClosedTab, RestoreFileVersion,
-    RestoreFromTrash, RevealInTree, RevertCommit, SaveAll, ShowAllTabs, ShowBacklinks, ShowHistory,
-    ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash, SwitchBranch, SyncNow, TabLeft,
-    TabRight, ToggleChanges, ToggleFullscreen, ToggleOutline, ToggleSidebar, ToggleZen, UiZoomIn,
-    UiZoomOut, UiZoomReset,
+    MoveTabLeft, MoveTabRight, NewBranch, NewNote, NewTree, NextTab, OpenFileDiff, OpenPalette,
+    OpenSettings, PinTab, PrevTab, QuickOpen, RecentNotes, RenameBranch, ReopenClosedTab,
+    RestoreFileVersion, RestoreFromTrash, RevealInTree, RevertCommit, SaveAll, ShowAllTabs,
+    ShowBacklinks, ShowHistory, ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash,
+    SwitchBranch, SyncNow, TabLeft, TabRight, ToggleChanges, ToggleFullscreen, ToggleOutline,
+    ToggleSidebar, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
+};
+use crate::actions::{
+    SetSyncInterval, SyncModeAuto, SyncModeManual, SyncTriggerInterval, SyncTriggerOnClose,
+    SyncTriggerOnSave,
 };
 use crate::editor::buffer::Selection;
 use crate::editor::view::{
@@ -615,8 +619,14 @@ impl Workspace {
         ));
         subs.push(cx.on_app_quit(|this, cx| {
             this.save_session(cx);
+            // Auslöser „Beim Schließen“: erst alles schreiben, dann committen und pushen.
+            this.git_close_commit(cx);
+            let close = this.root.as_deref().and_then(crate::gitsvc::close_job);
             // Keine neuen Netzwerkbefehle mehr; einen laufenden Abgleich kurz zu Ende lassen.
-            let wait = cx.background_spawn(async {
+            let wait = cx.background_spawn(async move {
+                if let Some(job) = close {
+                    job.wait(git::CLOSE_PUSH_WAIT + std::time::Duration::from_secs(2));
+                }
                 crate::git::cli::shutdown_and_wait(std::time::Duration::from_secs(8))
             });
             async move {
@@ -1134,7 +1144,12 @@ impl Workspace {
     ) {
         match ev {
             StatusBarEvent::SyncClicked(state) => {
-                if let Some(action) = state.click_action().and_then(crate::actions::action_by_id) {
+                // Bei Git: ein kleines Menü mit den Sync-Optionen; sonst gleich sichern.
+                if *state != SyncState::Conflict && self.git.settings.is_some() {
+                    self.open_sync_menu(window, cx);
+                } else if let Some(action) =
+                    state.click_action().and_then(crate::actions::action_by_id)
+                {
                     window.dispatch_action(action, cx);
                 }
             }
@@ -1491,11 +1506,16 @@ impl Workspace {
 
     /// Sichert vor jedem Schließen alle offenen Notizen (Konflikt: Kopie daneben).
     /// Geht das nicht, bleibt das Fenster offen; `flush_ok` nennt den Grund.
-    fn secure_for_close(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn secure_for_close(&mut self, cx: &mut Context<Self>) -> bool {
         let paths: Vec<PathBuf> = self.tab_views.keys().cloned().collect();
         let mut ok = true;
         for path in &paths {
             ok &= self.flush_ok(path, cx);
+        }
+        if ok {
+            // Alles liegt auf der Platte: im Auslöser „Beim Schließen“ jetzt
+            // committen (im Hintergrund; das Fenster schließt in jedem Fall).
+            self.git_close_commit(cx);
         }
         ok
     }
@@ -2018,6 +2038,7 @@ impl Workspace {
                 _events: events,
             },
         );
+        self.gutter_refresh_bases(Some(path.to_path_buf()), cx);
         Some(view)
     }
 
@@ -2092,6 +2113,7 @@ impl Workspace {
         self.drop_view(path, cx);
         self.saved_cursors.remove(path);
         self.after_close(cx);
+        self.git_note_closed(cx);
         true
     }
 
@@ -3133,6 +3155,27 @@ impl Render for Workspace {
                 cx.listener(|this, _: &ToggleChanges, window, cx| this.toggle_changes(window, cx)),
             )
             .on_action(
+                cx.listener(|this, _: &OpenFileDiff, window, cx| this.open_file_diff(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &SyncModeAuto, _, cx| {
+                this.set_sync_option("git.mode", "auto", cx)
+            }))
+            .on_action(cx.listener(|this, _: &SyncModeManual, _, cx| {
+                this.set_sync_option("git.mode", "manual", cx)
+            }))
+            .on_action(cx.listener(|this, _: &SyncTriggerInterval, _, cx| {
+                this.set_sync_option("git.auto_trigger", "interval", cx)
+            }))
+            .on_action(cx.listener(|this, _: &SyncTriggerOnSave, _, cx| {
+                this.set_sync_option("git.auto_trigger", "on_save", cx)
+            }))
+            .on_action(cx.listener(|this, _: &SyncTriggerOnClose, _, cx| {
+                this.set_sync_option("git.auto_trigger", "on_close", cx)
+            }))
+            .on_action(cx.listener(|this, _: &SetSyncInterval, window, cx| {
+                this.open_settings_at(Some("git.auto_interval_s".into()), window, cx)
+            }))
+            .on_action(
                 cx.listener(|this, _: &ShowTrash, window, cx| this.open_trash(false, window, cx)),
             )
             .on_action(
@@ -3836,6 +3879,34 @@ mod tests {
         (
             "GitPush",
             "per Menü Git und Befehlspalette; Tests in app::git_tests",
+        ),
+        (
+            "SyncModeAuto",
+            "per Menü Git, Statusleiste und Befehlspalette; Tests in app::git::tests",
+        ),
+        (
+            "SyncModeManual",
+            "per Menü Git, Statusleiste und Befehlspalette; Tests in app::git::tests",
+        ),
+        (
+            "SyncTriggerInterval",
+            "per Menü Git, Statusleiste und Befehlspalette; Tests in app::git::tests",
+        ),
+        (
+            "SyncTriggerOnSave",
+            "per Menü Git, Statusleiste und Befehlspalette; Tests in app::git::tests",
+        ),
+        (
+            "SyncTriggerOnClose",
+            "per Menü Git, Statusleiste und Befehlspalette; Tests in app::git::tests",
+        ),
+        (
+            "SetSyncInterval",
+            "per Menü Git, Statusleiste und Befehlspalette; Tests in app::git::tests",
+        ),
+        (
+            "OpenFileDiff",
+            "per Menü Git, Befehlspalette und das Popover der Änderungsmarken; Tests in app::git::tests",
         ),
         (
             "RestoreFromTrash",

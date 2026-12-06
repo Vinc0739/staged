@@ -19,6 +19,27 @@ impl GitMode {
     }
 }
 
+/// Wann der Modus „Automatisch“ sichert (`git.auto_trigger`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncTrigger {
+    /// Im festen Abstand (`git.auto_interval_s`).
+    Interval,
+    /// Kurz nach jedem Speichern einer Notiz (entprellt).
+    OnSave,
+    /// Erst beim Schließen einer Notiz und beim Beenden der App.
+    OnClose,
+}
+
+impl SyncTrigger {
+    pub fn from_setting(s: &str) -> SyncTrigger {
+        match s {
+            "on_save" => SyncTrigger::OnSave,
+            "on_close" => SyncTrigger::OnClose,
+            _ => SyncTrigger::Interval,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictPolicy {
     KeepBoth,
@@ -171,6 +192,14 @@ mod tests {
 
     fn remote() -> RemoteState {
         RemoteState { configured: true }
+    }
+
+    #[test]
+    fn triggers_parse_and_default_to_interval() {
+        assert_eq!(SyncTrigger::from_setting("interval"), SyncTrigger::Interval);
+        assert_eq!(SyncTrigger::from_setting("on_save"), SyncTrigger::OnSave);
+        assert_eq!(SyncTrigger::from_setting("on_close"), SyncTrigger::OnClose);
+        assert_eq!(SyncTrigger::from_setting("wirr"), SyncTrigger::Interval);
     }
 
     #[test]

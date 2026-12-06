@@ -11,7 +11,7 @@ use crate::git::auth::{Provider, TokenStore};
 use crate::git::branches::{delete_warning, Branch};
 use crate::git::diff::DEFAULT_LINE_CAP;
 use crate::git::message::ChangeKind;
-use crate::git::plan::GitMode;
+use crate::git::plan::{GitMode, SyncTrigger};
 use crate::git::sync::SyncReport;
 use crate::gitsvc::{self, ChangesData, GitSettings, Op, OpDone, SyncOutcome};
 use crate::ui::menu::MenuAnchor;
@@ -25,6 +25,9 @@ use std::time::Duration;
 
 /// Ruhe nach dem letzten Schreiben, bevor abgeglichen wird.
 pub(super) const SYNC_DEBOUNCE: Duration = Duration::from_secs(3);
+/// So lange wartet das Beenden höchstens auf den Push (danach bleibt der
+/// Commit lokal und geht beim nächsten Start hoch).
+pub(super) const CLOSE_PUSH_WAIT: Duration = Duration::from_secs(6);
 /// Marken im Baum (Modus „Manuell“) aktualisieren sich schneller.
 pub(super) const STATUS_DEBOUNCE: Duration = Duration::from_millis(1200);
 
@@ -49,6 +52,9 @@ pub(super) struct GitState {
     pub debounce: Option<Task<()>>,
     pub ticker: Option<Task<()>>,
     pub diff_task: Option<Task<()>>,
+    /// Nummer des letzten vollständigen Ladens der Basistexte (Änderungsmarken);
+    /// ältere Antworten fallen weg.
+    pub base_serial: u64,
     pub load_task: Option<Task<()>>,
     /// Der Branch, den die App zuletzt gesehen hat (`None`: noch unbekannt).
     pub known_branch: Option<String>,
@@ -72,6 +78,7 @@ fn settings_now(cx: &App) -> GitSettings {
         Some(s) => GitSettings::of(&s.0),
         None => GitSettings {
             mode: "auto".into(),
+            trigger: "interval".into(),
             interval_s: 30,
             conflict: "keep_both".into(),
             provider: String::new(),
@@ -99,9 +106,11 @@ impl Workspace {
             self.git.known_branch = None;
             self.statusbar.update(cx, |b, cx| b.set_branch(None, cx));
             self.hide_changes(cx);
+            self.gutter_refresh_bases(None, cx);
             return;
         }
         let manual = settings.mode() == GitMode::Manual;
+        let trigger = settings.trigger();
         let interval = settings.interval();
         let wanted_branch = settings.branch.clone();
         self.git.settings = Some(settings);
@@ -125,16 +134,89 @@ impl Workspace {
             self.hide_changes(cx);
         }
         // Beim Start und bei jeder Änderung der Einstellungen einmal abgleichen.
-        self.git_request(Op::Sync, false, cx);
-        self.git.ticker = Some(cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(interval).await;
-            if this
-                .update(cx, |this, cx| this.git_request(Op::Sync, false, cx))
-                .is_err()
-            {
-                break;
-            }
-        }));
+        // „Beim Schließen“ committet dabei nie: es holt und lädt nur hoch, was
+        // beim letzten Beenden lokal geblieben ist.
+        if !manual && trigger == SyncTrigger::OnClose {
+            self.git_request(Op::Status, false, cx);
+            self.git_request(Op::Pull, false, cx);
+            self.git_request(Op::Push, false, cx);
+        } else {
+            self.git_request(Op::Sync, false, cx);
+        }
+        // Der Takt gilt im Intervall-Auslöser und im Modus „Manuell“ (dort nur Abholen).
+        if manual || trigger == SyncTrigger::Interval {
+            self.git.ticker = Some(cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(interval).await;
+                if this
+                    .update(cx, |this, cx| this.git_request(Op::Sync, false, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }));
+        }
+    }
+
+    /// Setzt eine Einstellung der automatischen Sicherung (Menü, Statusleiste,
+    /// Palette); `git_restart` wendet sie an, sobald der Wert sich geändert hat.
+    pub(super) fn set_sync_option(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
+        self.persist(key, Value::String(value.into()), cx);
+        let now = settings_now(cx);
+        if self.git.settings.as_ref().is_some_and(|g| *g != now) {
+            self.git_restart(cx);
+        }
+    }
+
+    /// Das kleine Menü am Sync-Status: Modus, Auslöser, Intervall, „Jetzt abgleichen“.
+    pub(super) fn open_sync_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(env) = cx.try_global::<crate::ui::context_menu::ContextMenuEnv>() else {
+            return;
+        };
+        let (options, overrides, mac) = (env.options.clone(), env.overrides.clone(), env.mac);
+        let mut items =
+            crate::views::titlebar::menu_items(crate::views::titlebar::SYNC_MENU, &*overrides, mac);
+        crate::views::titlebar::decorate_sync(&mut items, &settings_now(cx));
+        let restore = self
+            .editor
+            .as_ref()
+            .map(|e| e.focus_handle(cx))
+            .unwrap_or_else(|| self.focus.clone());
+        let vp = window.viewport_size();
+        crate::ui::menu::MenuView::open(
+            &self.overlay,
+            items,
+            options,
+            MenuAnchor::AtPoint(gpui::point(px(16.), vp.height - px(36.))),
+            restore,
+            window,
+            cx,
+        );
+    }
+
+    /// Eine Notiz oder ein Tab wurde geschlossen: im Auslöser „Beim Schließen“
+    /// jetzt committen und hochladen.
+    pub(super) fn git_note_closed(&mut self, cx: &mut Context<Self>) {
+        let Some(settings) = &self.git.settings else {
+            return;
+        };
+        if settings.mode() == GitMode::Auto && settings.trigger() == SyncTrigger::OnClose {
+            self.git_request(Op::Sync, false, cx);
+        }
+    }
+
+    /// Beenden im Auslöser „Beim Schließen“: erst alle Notizen schreiben, dann
+    /// im Hintergrund committen und (begrenzt wartend) pushen. Der Fenster-Hook
+    /// stößt das an, sobald alle Notizen gesichert sind; ein Fehlschlag macht
+    /// das Fenster nie unschließbar (offline bleibt der Commit lokal).
+    pub(super) fn git_close_commit(&mut self, cx: &mut Context<Self>) {
+        let (Some(root), Some(settings)) = (self.root.clone(), self.git.settings.clone()) else {
+            return;
+        };
+        if settings.mode() != GitMode::Auto || settings.trigger() != SyncTrigger::OnClose {
+            return;
+        }
+        self.save_all(cx);
+        gitsvc::start_close_commit(root, settings, self.git.tokens.0.clone(), CLOSE_PUSH_WAIT);
     }
 
     /// Reiht einen Auftrag ein (läuft nie parallel zu einem anderen).
@@ -235,6 +317,10 @@ impl Workspace {
             }
             self.refresh_status(cx);
             self.git_branch_seen(out.branch.clone(), cx);
+            if *op != Op::Status {
+                // Commit, Pull, Branch-Wechsel: die Basis der Marken ist neu.
+                self.gutter_refresh_bases(None, cx);
+            }
             match &out.report {
                 Some(Ok(rep)) => self.git_report(op, rep, cx),
                 Some(Err(e)) => self.git_error(e, cx),
@@ -436,9 +522,10 @@ impl Workspace {
         let Some(settings) = &self.git.settings else {
             return;
         };
-        let (op, wait) = match settings.mode() {
-            GitMode::Auto => (Op::Sync, SYNC_DEBOUNCE),
-            GitMode::Manual => (Op::Status, STATUS_DEBOUNCE),
+        // Nur „Nach jedem Speichern“ sichert hier; sonst zählt die Notiz nur mit.
+        let (op, wait) = match (settings.mode(), settings.trigger()) {
+            (GitMode::Auto, SyncTrigger::OnSave) => (Op::Sync, SYNC_DEBOUNCE),
+            _ => (Op::Status, STATUS_DEBOUNCE),
         };
         self.git.debounce = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
@@ -533,6 +620,58 @@ impl Workspace {
         self.say(Notice::info(text, vec![]), cx);
     }
 
+    // ------------------------------------------------- Änderungsmarken (Basis)
+
+    /// Liest den Stand im letzten Commit für die offenen Notizen (`only`: nur
+    /// diese) im Hintergrund und gibt ihn den Editoren; ohne Repo oder
+    /// Verbindung entfallen die Marken.
+    pub(super) fn gutter_refresh_bases(&mut self, only: Option<PathBuf>, cx: &mut Context<Self>) {
+        use crate::editor::gutter::GutterBase;
+        let views: Vec<(PathBuf, Entity<EditorView>)> = self
+            .tab_views
+            .iter()
+            .filter(|(p, _)| only.as_ref().is_none_or(|o| o == *p))
+            .map(|(p, t)| (p.clone(), t.view.clone()))
+            .collect();
+        if views.is_empty() {
+            return;
+        }
+        let (Some(root), Some(settings)) = (self.root.clone(), self.git.settings.clone()) else {
+            for (_, v) in views {
+                v.update(cx, |v, cx| v.set_git_base(GutterBase::Off, cx));
+            }
+            return;
+        };
+        let tokens = self.git.tokens.0.clone();
+        let paths: Vec<PathBuf> = views.iter().map(|(p, _)| p.clone()).collect();
+        let full = only.is_none();
+        if full {
+            self.git.base_serial += 1;
+        }
+        let serial = self.git.base_serial;
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_spawn(
+                    async move { gitsvc::load_bases(&root, &settings, &*tokens, &paths) },
+                )
+                .await;
+            this.update(cx, |this, cx| {
+                if full && this.git.base_serial != serial {
+                    return;
+                }
+                for (path, view) in views {
+                    let base = loaded
+                        .as_ref()
+                        .and_then(|l| l.iter().find(|(p, _)| *p == path))
+                        .map_or(GutterBase::Off, |(_, b)| GutterBase::from_base(b.clone()));
+                    view.update(cx, |v, cx| v.set_git_base(base, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     // ------------------------------------------------------- Änderungsansicht
 
     fn hide_changes(&mut self, cx: &mut Context<Self>) {
@@ -562,11 +701,35 @@ impl Workspace {
     }
 
     pub(super) fn show_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(settings) = self.git.settings.clone() else {
-            self.git_not_connected(cx);
+        self.show_changes_inner(false, window, cx);
+    }
+
+    /// „Diff öffnen“ aus dem Rand der Notiz: die Änderungsansicht, auch im
+    /// Modus „Automatisch“, mit dem Diff der aktiven Notiz.
+    pub(super) fn open_file_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(root), Some(path)) = (self.root.clone(), self.tabs.active_path()) else {
             return;
         };
-        if settings.mode() != GitMode::Manual && self.git.pending == 0 {
+        if !self.show_changes_inner(true, window, cx) {
+            return;
+        }
+        if let (Some(panel), Ok(rel)) = (self.changes.clone(), path.strip_prefix(&root)) {
+            let rel = rel.to_path_buf();
+            panel.update(cx, |p, cx| p.focus_file(rel, cx));
+        }
+    }
+
+    fn show_changes_inner(
+        &mut self,
+        force: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(settings) = self.git.settings.clone() else {
+            self.git_not_connected(cx);
+            return false;
+        };
+        if !force && settings.mode() != GitMode::Manual && self.git.pending == 0 {
             self.git_notice(
                 "Im Modus „Automatisch“ committet und pusht Staged selbst. Die Änderungsansicht gibt es im Modus „Manuell“.",
                 vec![NoticeAction::new(
@@ -575,7 +738,7 @@ impl Workspace {
                 )],
                 cx,
             );
-            return;
+            return false;
         }
         let panel = match self.changes.clone() {
             Some(p) => p,
@@ -594,6 +757,7 @@ impl Workspace {
         let focus = panel.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         cx.notify();
+        true
     }
 
     fn refresh_changes(&mut self, cx: &mut Context<Self>) {
@@ -1432,6 +1596,7 @@ mod tests {
     use crate::git::mock::mock;
     use crate::git::sync as gsync;
     use crate::views::onboarding::Step;
+    use crate::views::statusbar::StatusBarEvent;
     use gpui::{TestAppContext, WindowHandle};
     use std::process::Command;
 
@@ -1543,7 +1708,11 @@ mod tests {
 
     #[gpui::test]
     fn typing_commits_and_pushes_in_the_background_in_automatic_mode(cx: &mut TestAppContext) {
-        let r = rig(cx, "provider = \"github\"\n", None);
+        let r = rig(
+            cx,
+            "provider = \"github\"\nauto_trigger = \"on_save\"\n",
+            None,
+        );
         open_eins(cx, r.w);
         cx.simulate_keystrokes(r.w.into(), "ctrl-1");
         cx.simulate_input(r.w.into(), "neu ");
@@ -1731,7 +1900,7 @@ mod tests {
     fn offline_is_a_state_not_an_error_notice(cx: &mut TestAppContext) {
         let r = rig(
             cx,
-            "provider = \"github\"\n",
+            "provider = \"github\"\nauto_trigger = \"on_save\"\n",
             Some("http://127.0.0.1:1/x/notizen.git"),
         );
         assert_eq!(sync_state(cx, r.w), SyncState::Offline);
@@ -2295,5 +2464,286 @@ mod tests {
         assert_eq!(count(&r), n + 1, "{notes:?}\n{dbg}\n{cur}");
         let msg = plain(&r.notes, &["log", "-n", "1", "--format=%B"]);
         assert!(msg.starts_with("Wiederhergestellt"), "{msg}");
+    }
+
+    // ------------------------------------------------- Auslöser der Sicherung
+
+    fn head_of(r: &Rig) -> String {
+        plain(&r.notes, &["rev-parse", "HEAD"]).trim().to_string()
+    }
+
+    fn remote_head(r: &Rig) -> String {
+        plain(&r.remote, &["rev-parse", "main"]).trim().to_string()
+    }
+
+    fn type_into_eins(cx: &mut TestAppContext, r: &Rig, text: &str) {
+        open_eins(cx, r.w);
+        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_input(r.w.into(), text);
+    }
+
+    #[gpui::test]
+    fn interval_trigger_commits_only_on_the_tick(cx: &mut TestAppContext) {
+        let r = rig(cx, "provider = \"github\"\nauto_interval_s = 60\n", None);
+        let head = head_of(&r);
+        type_into_eins(cx, &r, "takt ");
+        settle(cx, 20);
+        assert_eq!(
+            head_of(&r),
+            head,
+            "zwischen den Takten wird nichts gesichert"
+        );
+        assert_eq!(sync_state(cx, r.w), SyncState::Unsynced(1));
+        settle(cx, 45);
+        assert_ne!(head_of(&r), head, "der Takt sichert");
+        assert_eq!(remote_head(&r), head_of(&r));
+    }
+
+    #[gpui::test]
+    fn interval_trigger_respects_setting_changes_live(cx: &mut TestAppContext) {
+        let r = rig(cx, "provider = \"github\"\nauto_interval_s = 3600\n", None);
+        let head = head_of(&r);
+        type_into_eins(cx, &r, "live ");
+        settle(cx, 120);
+        assert_eq!(head_of(&r), head, "ein Takt pro Stunde");
+        // Das neue Intervall gilt sofort: der Takt startet neu.
+        r.w.update(cx, |ws, _, cx| {
+            ws.persist("git.auto_interval_s", Value::Integer(10), cx);
+            ws.git_restart(cx);
+        })
+        .unwrap();
+        settle(cx, 1);
+        let after_restart = head_of(&r);
+        assert_ne!(
+            after_restart, head,
+            "eine Änderung der Einstellung gleicht einmal ab"
+        );
+        cx.simulate_input(r.w.into(), "mehr ");
+        settle(cx, 5);
+        assert_eq!(head_of(&r), after_restart, "noch vor dem nächsten Takt");
+        settle(cx, 8);
+        assert_ne!(
+            head_of(&r),
+            after_restart,
+            "nach 10 Sekunden schlägt der Takt zu"
+        );
+        // Wechsel des Auslösers: nach jedem Speichern, ohne Takt.
+        r.w.update(cx, |ws, _, cx| {
+            ws.persist("git.auto_trigger", Value::String("on_save".into()), cx);
+            ws.git_restart(cx);
+        })
+        .unwrap();
+        settle(cx, 1);
+        let before = head_of(&r);
+        cx.simulate_input(r.w.into(), "und mehr ");
+        settle(cx, 5);
+        assert_ne!(head_of(&r), before, "nach dem Speichern, entprellt");
+    }
+
+    #[gpui::test]
+    fn trigger_on_close_commits_when_note_closes(cx: &mut TestAppContext) {
+        let r = rig(
+            cx,
+            "provider = \"github\"\nauto_trigger = \"on_close\"\nauto_interval_s = 5\n",
+            None,
+        );
+        let head = head_of(&r);
+        type_into_eins(cx, &r, "zu ");
+        settle(cx, 60);
+        assert_eq!(head_of(&r), head, "weder Takt noch Speichern committen");
+        assert_eq!(
+            std::fs::read_to_string(r.notes.join("Eins.md")).unwrap(),
+            "zu Hallo",
+            "gespeichert ist es trotzdem"
+        );
+        cx.simulate_keystrokes(r.w.into(), "ctrl-w");
+        settle(cx, 5);
+        assert_ne!(head_of(&r), head, "das Schließen sichert");
+        assert_eq!(plain(&r.notes, &["show", "HEAD:Eins.md"]), "zu Hallo");
+        assert_eq!(remote_head(&r), head_of(&r), "und lädt hoch");
+        let msg = plain(&r.remote, &["log", "-n", "1", "--format=%B"]);
+        assert!(msg.contains("Staged-Auto: true"), "{msg}");
+    }
+
+    fn quit_now(cx: &mut TestAppContext, r: &Rig) -> crate::gitsvc::CloseReport {
+        r.w.update(cx, |ws, _, cx| ws.git_close_commit(cx)).unwrap();
+        crate::gitsvc::close_job(&r.notes)
+            .expect("Auftrag gestartet")
+            .wait(Duration::from_secs(30))
+            .expect("fertig")
+    }
+
+    #[gpui::test]
+    fn trigger_on_close_saves_all_before_commit_at_quit(cx: &mut TestAppContext) {
+        let r = rig(
+            cx,
+            "provider = \"github\"\nauto_trigger = \"on_close\"\n",
+            None,
+        );
+        let head = head_of(&r);
+        type_into_eins(cx, &r, "ungesichert ");
+        // Kein Warten auf Autosave: das Beenden schreibt zuerst.
+        assert_eq!(
+            std::fs::read_to_string(r.notes.join("Eins.md")).unwrap(),
+            "Hallo"
+        );
+        let rep = quit_now(cx, &r);
+        assert_eq!(rep.committed, 1, "{rep:?}");
+        assert!(rep.pushed && rep.unpushed == 0, "{rep:?}");
+        assert_ne!(head_of(&r), head);
+        assert_eq!(
+            plain(&r.notes, &["show", "HEAD:Eins.md"]),
+            "ungesichert Hallo"
+        );
+        assert_eq!(remote_head(&r), head_of(&r));
+    }
+
+    #[gpui::test]
+    fn trigger_on_close_offline_keeps_commit_local_and_pushes_next_start(cx: &mut TestAppContext) {
+        let r = rig(
+            cx,
+            "provider = \"github\"\nauto_trigger = \"on_close\"\n",
+            Some("http://127.0.0.1:1/x/notizen.git"),
+        );
+        type_into_eins(cx, &r, "offline ");
+        let rep = quit_now(cx, &r);
+        assert_eq!(rep.committed, 1, "{rep:?}");
+        assert!(!rep.pushed && rep.unpushed >= 1, "{rep:?}");
+        assert_eq!(
+            plain(&r.notes, &["show", "HEAD:Eins.md"]),
+            "offline Hallo",
+            "nichts geht verloren"
+        );
+        // Nächster Start: das Remote ist wieder erreichbar, der Commit geht hoch.
+        plain(
+            &r.notes,
+            &["remote", "set-url", "origin", &r.remote.to_string_lossy()],
+        );
+        let notes = r.notes.clone();
+        let w2 = cx.add_window(move |window, cx| {
+            let mut ws = Workspace::new(window, cx);
+            ws.git.tokens = Tokens(Arc::new(crate::git::auth::MemoryStore::default()));
+            ws.open_root(&notes, window, cx);
+            ws
+        });
+        cx.run_until_parked();
+        settle(cx, 5);
+        assert_eq!(remote_head(&r), head_of(&r), "beim Start gepusht");
+        assert_eq!(sync_state(cx, w2), SyncState::Saved);
+    }
+
+    #[gpui::test]
+    fn the_close_hook_starts_the_job_and_never_blocks_closing(cx: &mut TestAppContext) {
+        let r = rig(
+            cx,
+            "provider = \"github\"\nauto_trigger = \"on_close\"\n",
+            Some("http://127.0.0.1:1/x/notizen.git"),
+        );
+        type_into_eins(cx, &r, "hook ");
+        let closable = r.w.update(cx, |ws, _, cx| ws.secure_for_close(cx)).unwrap();
+        assert!(closable, "auch offline lässt sich das Fenster schließen");
+        let rep = crate::gitsvc::close_job(&r.notes)
+            .expect("der Hook stößt den Auftrag an")
+            .wait(Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(rep.committed, 1, "{rep:?}");
+    }
+
+    #[gpui::test]
+    fn sync_options_open_from_the_status_bar_and_change_the_trigger_live(cx: &mut TestAppContext) {
+        let r = rig(cx, "provider = \"github\"\n", None);
+        let bar = r.w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        bar.update(cx, |_, cx| {
+            cx.emit(StatusBarEvent::SyncClicked(SyncState::Saved))
+        });
+        cx.run_until_parked();
+        assert_eq!(overlays(cx, r.w), 1, "kleines Menü am Sync-Status");
+        cx.simulate_keystrokes(r.w.into(), "escape");
+        assert_eq!(overlays(cx, r.w), 0);
+        let trigger = |cx: &mut TestAppContext| {
+            r.w.read_with(cx, |s, _| {
+                s.git.settings.as_ref().map(|g| (g.trigger(), g.mode()))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(trigger(cx), (SyncTrigger::Interval, GitMode::Auto));
+        let run = |cx: &mut TestAppContext, a: Box<dyn gpui::Action>| {
+            r.w.update(cx, |_, window, cx| window.dispatch_action(a, cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        run(cx, Box::new(crate::actions::SyncTriggerOnClose));
+        assert_eq!(trigger(cx).0, SyncTrigger::OnClose);
+        run(cx, Box::new(crate::actions::SyncTriggerOnSave));
+        assert_eq!(trigger(cx).0, SyncTrigger::OnSave);
+        run(cx, Box::new(crate::actions::SyncModeManual));
+        assert_eq!(trigger(cx).1, GitMode::Manual);
+        run(cx, Box::new(crate::actions::SyncModeAuto));
+        assert_eq!(trigger(cx).1, GitMode::Auto);
+        // Das Intervall öffnet die Einstellung an der richtigen Stelle.
+        run(cx, Box::new(crate::actions::SetSyncInterval));
+        let dialog =
+            r.w.read_with(cx, |s, _| s.settings_dialog().unwrap())
+                .unwrap();
+        assert_eq!(
+            dialog.read_with(cx, |d, _| d.highlighted()),
+            Some("git.auto_interval_s")
+        );
+    }
+
+    fn gutter_len(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> usize {
+        w.read_with(cx, |s, cx| {
+            s.editor
+                .as_ref()
+                .map_or(0, |e| e.read(cx).gutter_changes().len())
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn gutter_marks_follow_the_repo_and_clear_after_the_commit(cx: &mut TestAppContext) {
+        let r = rig(
+            cx,
+            "provider = \"github\"\nauto_trigger = \"on_save\"\n",
+            None,
+        );
+        open_eins(cx, r.w);
+        assert_eq!(gutter_len(cx, r.w), 0, "sauber: keine Marken");
+        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_input(r.w.into(), "neu ");
+        settle(cx, 1);
+        assert_eq!(gutter_len(cx, r.w), 1, "die geänderte Zeile ist markiert");
+        // Nach dem Commit ist der neue Stand die Basis.
+        settle(cx, 6);
+        assert_eq!(gutter_len(cx, r.w), 0);
+        // Ein Pull von außen ändert die Basis ebenfalls.
+        let other = r._tmp.path().join("zweit");
+        plain(
+            r._tmp.path(),
+            &["clone", "-q", &r.remote.to_string_lossy(), "zweit"],
+        );
+        std::fs::write(other.join("Eins.md"), "extern\n").unwrap();
+        plain(&other, &["commit", "-qam", "extern"]);
+        plain(&other, &["push", "-q", "origin", "HEAD:main"]);
+        r.w.update(cx, |ws, _, cx| ws.git_request(Op::Pull, true, cx))
+            .unwrap();
+        settle(cx, 2);
+        // Der Datei-Watcher meldet die neue Fassung; Text und Basis sind gleich.
+        let eins = r.notes.join("Eins.md");
+        assert_eq!(std::fs::read_to_string(&eins).unwrap(), "extern\n");
+        cx.update(|cx| crate::editor::view::notify_disk_changed(&[eins], cx));
+        settle(cx, 1);
+        assert_eq!(gutter_len(cx, r.w), 0, "geholter Stand ist die neue Basis");
+    }
+
+    #[gpui::test]
+    fn no_repo_means_no_gutter_marks_in_the_workspace(cx: &mut TestAppContext) {
+        let r = rig(cx, "", None);
+        open_eins(cx, r.w);
+        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_input(r.w.into(), "neu ");
+        settle(cx, 2);
+        assert_eq!(gutter_len(cx, r.w), 0);
     }
 }

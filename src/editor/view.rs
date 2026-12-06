@@ -14,15 +14,18 @@ use crate::actions::editor::{
     SelectHome, SelectPageDown, SelectPageUp, SelectWordLeft, SelectWordRight, ToggleBold,
     ToggleCheckbox, ToggleItalic, Undo,
 };
+use crate::actions::editor::{NextChange, PrevChange, RevertChange, ShowChange};
 use crate::editor::blocks::{self, Block as InsertBlock, Stamp};
 use crate::editor::buffer::{
     DeletedChoice, DiskState, Document, Resolution, SaveOutcome, Selection,
 };
+use crate::editor::gutter::{self, GutterBase, GutterOptions, LineBox, Shape};
 use crate::editor::markdown::{
     continue_list, empty_list_marker_len, style_spans, IconSlots, SpanKind, StyledSpan, ICON_SLOT,
 };
 use crate::editor::ops::{self, Edit, Outcome};
 use crate::editor::slash::{self, SlashCommand};
+use crate::git::linediff::{self, ChangeKind, LineChange};
 use crate::settings::store::SettingsStore;
 use crate::theme::{Fonts, Theme, ThemeExt};
 use crate::ui::context_menu::{with_context_menu, ContextMenuEnv, ContextMenuProvider};
@@ -35,10 +38,10 @@ use crate::views::slash_menu::{
 };
 use anyhow::Result;
 use gpui::{
-    actions, div, fill, point, prelude::*, px, relative, size, App, AvailableSpace, Bounds,
-    ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontFeatures, FontStyle,
-    FontWeight, Global, GlobalElementId, Hsla, InspectorElementId, KeyBinding, LayoutId,
+    actions, anchored, deferred, div, fill, point, prelude::*, px, relative, size, App,
+    AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontFeatures,
+    FontStyle, FontWeight, Global, GlobalElementId, Hsla, InspectorElementId, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
     SharedString, Style, Subscription, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
     WeakEntity, Window, WrappedLine,
@@ -73,6 +76,8 @@ pub struct EditorOptions {
     pub cursor_style: CursorShape,
     /// „Weniger Bewegung“: der Cursor blinkt nicht.
     pub reduce_motion: bool,
+    /// Änderungsmarken am Rand (`editor.git_gutter*`).
+    pub gutter: GutterOptions,
 }
 
 /// Form des Textcursors.
@@ -95,6 +100,7 @@ impl Default for EditorOptions {
             cursor_blink: true,
             cursor_style: CursorShape::Bar,
             reduce_motion: false,
+            gutter: GutterOptions::default(),
         }
     }
 }
@@ -116,6 +122,7 @@ impl EditorOptions {
             },
             // „System“ folgt dem Betriebssystem, das GPUI nicht meldet: dann blinkt er.
             reduce_motion: store.get_str("appearance.reduce_motion") == "on",
+            gutter: GutterOptions::from_settings(store),
         }
     }
 }
@@ -947,6 +954,18 @@ struct FlowElement {
     current_highlight: Option<usize>,
     highlight_color: Hsla,
     drop_caret: Option<usize>,
+    gutter: Option<Rc<GutterPaint>>,
+}
+
+/// Was `FlowElement` für die Änderungsmarken braucht.
+struct GutterPaint {
+    changes: Rc<Vec<LineChange>>,
+    options: GutterOptions,
+    added: Hsla,
+    modified: Hsla,
+    deleted: Hsla,
+    /// Die Änderung unter dem Zeiger (kräftiger gezeichnet).
+    hover: Option<usize>,
 }
 
 impl FlowElement {
@@ -1008,6 +1027,7 @@ impl gpui::Element for FlowElement {
             current_highlight: self.current_highlight,
             highlight_color: self.highlight_color,
             drop_caret: self.drop_caret,
+            gutter: self.gutter.clone(),
         };
         let wrap = self.wrap;
         let mut style = Style::default();
@@ -1076,6 +1096,9 @@ impl gpui::Element for FlowElement {
                 Block::Plain => {}
             }
         }
+        if let Some(g) = &self.gutter {
+            paint_gutter(g, flow, origin, window);
+        }
         // Treffer der Suche; nur die sichtbaren werden gezeichnet.
         let visible = window.content_mask().bounds;
         for (i, range) in self.highlights.iter().enumerate() {
@@ -1140,6 +1163,14 @@ impl gpui::Element for FlowElement {
                 view.update(cx, |v, cx| v.drag_move(ev, window, cx));
             }
         });
+        if self.gutter.is_some() {
+            let view = self.view.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                if phase == gpui::DispatchPhase::Bubble {
+                    view.update(cx, |v, cx| v.gutter_hover(ev.position, cx));
+                }
+            });
+        }
         let view = self.view.clone();
         window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
             if phase == gpui::DispatchPhase::Bubble {
@@ -1161,6 +1192,56 @@ impl gpui::Element for FlowElement {
             v.focus_changed(focus.is_focused(window), cx);
         });
         self.view.update(cx, |v, _| v.reveal_cursor(p, lh, window));
+    }
+}
+
+/// Zeichnet die Marken in den Seitenrand links vom Text: Leisten für neue
+/// und geänderte Zeilen, ein Dreieck (Pfad, keine runde Form) für Lücken.
+fn paint_gutter(g: &GutterPaint, flow: &Flow, origin: Point<Pixels>, window: &mut Window) {
+    if g.changes.is_empty() {
+        return;
+    }
+    let boxes: Vec<LineBox> = flow
+        .lines
+        .iter()
+        .map(|l| LineBox {
+            y: f32::from(l.y),
+            height: f32::from(l.height),
+        })
+        .collect();
+    let alpha = g.options.mode.opacity();
+    for m in gutter::marks(&g.changes, &boxes, g.options) {
+        let base = match m.kind {
+            ChangeKind::Added => g.added,
+            ChangeKind::Modified => g.modified,
+            ChangeKind::Deleted => g.deleted,
+        };
+        let color = base.opacity(if g.hover == Some(m.change) {
+            1.0
+        } else {
+            alpha
+        });
+        match m.shape {
+            Shape::Bar { x, y, w, h } => window.paint_quad(fill(
+                Bounds::new(origin + point(px(x), px(y)), size(px(w), px(h))),
+                color,
+            )),
+            Shape::Triangle { pts } => {
+                let mut path = gpui::PathBuilder::fill();
+                for (i, (x, y)) in pts.iter().enumerate() {
+                    let at = origin + point(px(*x), px(*y));
+                    if i == 0 {
+                        path.move_to(at);
+                    } else {
+                        path.line_to(at);
+                    }
+                }
+                path.close();
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        }
     }
 }
 
@@ -1208,6 +1289,32 @@ pub struct EditorView {
     /// Offenes Slash-Menü.
     slash: Option<SlashState>,
     slash_scroll: ScrollHandle,
+    /// Änderungsmarken: Basis, Treffer, Popover.
+    gutter: GutterState,
+    gutter_task: Option<Task<()>>,
+    gutter_hover_task: Option<Task<()>>,
+}
+
+/// Zustand der Änderungsmarken eines Editors.
+#[derive(Default)]
+struct GutterState {
+    base: GutterBase,
+    changes: Rc<Vec<LineChange>>,
+    /// Revision des Textes, zu der `changes` gehört.
+    diffed_rev: Option<u64>,
+    /// Zuletzt gesehene Revision (löst den entprellten Vergleich aus).
+    seen_rev: Option<u64>,
+    hover: Option<usize>,
+    popover: Option<GutterPopover>,
+    popover_hovered: bool,
+}
+
+#[derive(Clone, Copy)]
+struct GutterPopover {
+    /// Zeile, auf die sich Zurücksetzen bezieht.
+    line: usize,
+    /// Vom Tastenkürzel geöffnet: bleibt, bis Esc oder eine Eingabe es schließt.
+    pinned: bool,
 }
 
 /// Das offene Slash-Menü: Ort des `/`, gewählte Zeile und die bisherige
@@ -1233,7 +1340,10 @@ impl Focusable for EditorView {
 
 impl EditorView {
     pub fn new(note: Entity<NoteBuffer>, options: EditorOptions, cx: &mut Context<Self>) -> Self {
-        let sub = cx.observe(&note, |_, _, cx| cx.notify());
+        let sub = cx.observe(&note, |this, _, cx| {
+            cx.notify();
+            this.gutter_note_changed(cx);
+        });
         EditorView {
             note,
             focus: cx.focus_handle(),
@@ -1266,6 +1376,9 @@ impl EditorView {
             find_subs: Vec::new(),
             slash: None,
             slash_scroll: ScrollHandle::new(),
+            gutter: GutterState::default(),
+            gutter_task: None,
+            gutter_hover_task: None,
         }
     }
 
@@ -1286,7 +1399,12 @@ impl EditorView {
 
     pub fn set_options(&mut self, options: EditorOptions, cx: &mut Context<Self>) {
         let autosave = options.autosave;
+        let gutter_changed = self.options.gutter != options.gutter;
         self.options = options;
+        if gutter_changed {
+            self.gutter.popover = None;
+            self.gutter_refresh(Duration::ZERO, cx);
+        }
         self.note.update(cx, |n, _| n.autosave = autosave);
         self.restart_blink(cx);
         cx.notify();
@@ -1766,6 +1884,7 @@ impl EditorView {
         self.focus.focus(window, cx);
         // Ein Klick in den Text beendet das Menü, auch wenn der Cursor am Befehl bleibt.
         self.slash = None;
+        self.gutter.popover = None;
         self.preferred_x = None;
         self.end_composition(cx);
         self.last_mouse = ev.position;
@@ -2646,6 +2765,351 @@ impl EditorView {
     }
 }
 
+impl EditorView {
+    // ------------------------------------------------------ Änderungsmarken
+
+    /// Setzt den Basistext (Stand im letzten Commit); `GutterBase::Off`
+    /// löscht die Marken (kein Repo, nicht verbunden).
+    pub fn set_git_base(&mut self, base: GutterBase, cx: &mut Context<Self>) {
+        if self.gutter.base == base {
+            return;
+        }
+        self.gutter.base = base;
+        self.gutter.popover = None;
+        self.gutter_refresh(Duration::ZERO, cx);
+    }
+
+    #[cfg(test)]
+    pub fn gutter_changes(&self) -> Vec<LineChange> {
+        self.gutter.changes.to_vec()
+    }
+
+    #[cfg(test)]
+    pub fn gutter_popover_open(&self) -> bool {
+        self.gutter.popover.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn text_origin(&self) -> Point<Pixels> {
+        self.text_bounds.origin
+    }
+
+    fn gutter_active(&self) -> bool {
+        self.options.gutter.mode != gutter::GutterMode::Off && self.gutter.base != GutterBase::Off
+    }
+
+    /// Vergleicht den Text im Hintergrund mit der Basis (nach `delay`); ein
+    /// neuer Auftrag ersetzt den alten, nie läuft der Vergleich im UI-Thread.
+    fn gutter_refresh(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.gutter_task = None;
+        if !self.gutter_active() {
+            if !self.gutter.changes.is_empty() {
+                self.gutter.changes = Rc::default();
+                cx.notify();
+            }
+            return;
+        }
+        self.gutter_task = Some(cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let Ok((base, text, rev)) = this.update(cx, |v, cx| {
+                let b = v.note.read(cx).buffer();
+                let text = (b.len() <= gutter::MAX_NOTE_BYTES).then(|| b.text());
+                (v.gutter.base.clone(), text, b.revision())
+            }) else {
+                return;
+            };
+            let changes = match text {
+                Some(t) => {
+                    cx.background_spawn(async move { gutter::compute(&base, &t) })
+                        .await
+                }
+                None => Vec::new(),
+            };
+            this.update(cx, |v, cx| {
+                v.gutter.changes = Rc::new(changes);
+                v.gutter.diffed_rev = Some(rev);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn gutter_note_changed(&mut self, cx: &mut Context<Self>) {
+        let rev = self.note.read(cx).buffer().revision();
+        if self.gutter.seen_rev == Some(rev) {
+            return;
+        }
+        self.gutter.seen_rev = Some(rev);
+        self.gutter.popover = None;
+        if self.gutter_active() {
+            self.gutter_refresh(gutter::DIFF_DEBOUNCE, cx);
+        }
+    }
+
+    /// Die Änderung unter dem Zeiger, wenn er im Randstreifen steht.
+    fn gutter_hit(&self, pos: Point<Pixels>) -> Option<usize> {
+        let flow = self.flow.as_ref()?;
+        if self.gutter.changes.is_empty() || !self.gutter_active() {
+            return None;
+        }
+        let local = pos - self.text_bounds.origin;
+        if !gutter::in_hit_strip(f32::from(local.x)) || local.y < px(0.) || local.y >= flow.height {
+            return None;
+        }
+        let line = flow.line_at_offset(flow.offset_for_point(point(px(0.), local.y)));
+        let top = flow.lines.get(line).map_or(px(0.), |l| l.y);
+        self.gutter.changes.iter().position(|c| {
+            c.covers(line)
+                && match c.kind {
+                    ChangeKind::Deleted => {
+                        self.options.gutter.show_deleted
+                            && (local.y - top).abs() <= px(gutter::TRIANGLE)
+                    }
+                    _ => true,
+                }
+        })
+    }
+
+    /// Zeiger bewegt: Hover-Zustand nachführen, Popover nach der Wartezeit öffnen.
+    fn gutter_hover(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let target = self.gutter_hit(pos);
+        if target == self.gutter.hover {
+            return;
+        }
+        self.gutter.hover = target;
+        self.gutter_hover_task = None;
+        cx.notify();
+        match target {
+            Some(ix) => {
+                let line = self.gutter.changes[ix].first_line();
+                let open = self.gutter.popover.is_some_and(|p| p.line == line);
+                if !open {
+                    self.gutter_hover_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(gutter::HOVER_DELAY).await;
+                        this.update(cx, |v, cx| {
+                            if v.gutter.hover == Some(ix) {
+                                v.gutter.popover = Some(GutterPopover {
+                                    line,
+                                    pinned: false,
+                                });
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    }));
+                }
+            }
+            None => self.gutter_close_soon(cx),
+        }
+    }
+
+    /// Schließt ein vom Zeiger geöffnetes Popover kurz nach dem Verlassen.
+    fn gutter_close_soon(&mut self, cx: &mut Context<Self>) {
+        if !self.gutter.popover.is_some_and(|p| !p.pinned) {
+            return;
+        }
+        self.gutter_hover_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            this.update(cx, |v, cx| {
+                if v.gutter.hover.is_none() && !v.gutter.popover_hovered {
+                    v.gutter.popover = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn cursor_line(&self, cx: &App) -> usize {
+        let b = self.note.read(cx).buffer();
+        b.line_of(b.selection().head)
+    }
+
+    /// Springt zur nächsten (`forward`) oder vorherigen Änderung.
+    fn gutter_jump(&mut self, forward: bool, window: &Window, cx: &mut Context<Self>) {
+        if !self.gutter_active() {
+            return;
+        }
+        let line = self.cursor_line(cx);
+        let Some(ix) = gutter::step_change(&self.gutter.changes, line, forward) else {
+            return;
+        };
+        let target = self.gutter.changes[ix].first_line();
+        let at = self.note.read(cx).buffer().line_start(target);
+        self.set_selection(Selection::caret(at), window, cx);
+        self.reveal = true;
+        cx.notify();
+    }
+
+    /// `alt-F3`: das Popover der Änderung an der Cursorzeile (oder der nächsten).
+    fn gutter_show_at_cursor(&mut self, cx: &mut Context<Self>) {
+        if !self.gutter_active() {
+            return;
+        }
+        let line = self.cursor_line(cx);
+        let ix = gutter::change_at_line(&self.gutter.changes, line)
+            .or_else(|| gutter::step_change(&self.gutter.changes, line, true));
+        if let Some(ix) = ix {
+            self.gutter.popover = Some(GutterPopover {
+                line: self.gutter.changes[ix].first_line(),
+                pinned: true,
+            });
+            cx.notify();
+        }
+    }
+
+    /// Setzt die Änderung an `line` auf den Stand des letzten Commits zurück:
+    /// genau ein Undo-Schritt, nichts außerhalb der Stelle wird berührt. Der
+    /// Vergleich läuft frisch gegen den aktuellen Text.
+    pub fn gutter_revert_line(&mut self, line: usize, cx: &mut Context<Self>) -> bool {
+        let Some(base) = self.gutter.base.text().map(str::to_owned) else {
+            return false;
+        };
+        let text = self.note.read(cx).buffer().text();
+        let changes = linediff::line_changes(&base, &text);
+        let Some(change) = changes.iter().find(|c| c.covers(line)) else {
+            return false;
+        };
+        let (range, replacement) = linediff::revert_edit(&base, &text, change);
+        let caret = Selection::caret(range.start + replacement.len());
+        self.edit(cx, |b| {
+            b.transaction(|b| {
+                b.replace(range, &replacement);
+                Some(caret)
+            })
+        });
+        // Sofort vergleichen statt entprellt: der Rand soll gleich stimmen.
+        self.gutter.seen_rev = Some(self.note.read(cx).buffer().revision());
+        self.gutter.popover = None;
+        self.gutter_refresh(Duration::ZERO, cx);
+        true
+    }
+
+    fn gutter_revert_here(&mut self, cx: &mut Context<Self>) {
+        let line = match self.gutter.popover {
+            Some(p) => p.line,
+            None => self.cursor_line(cx),
+        };
+        self.gutter_revert_line(line, cx);
+    }
+
+    /// Das Popover einer Änderung: Wort und Zahl, Originaltext, zwei Handlungen.
+    fn gutter_popover_element(
+        &mut self,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let pop = self.gutter.popover?;
+        let ix = gutter::change_at_line(&self.gutter.changes, pop.line)?;
+        let change = self.gutter.changes[ix].clone();
+        let flow = self.flow.clone()?;
+        let line = flow
+            .lines
+            .get(change.first_line().min(flow.lines.len().checked_sub(1)?))?;
+        let top = self.text_bounds.origin.y + line.y;
+        let anchor = Bounds::new(
+            point(self.text_bounds.origin.x - px(gutter::BAR_OFFSET), top),
+            size(px(gutter::TRIANGLE), line.height),
+        );
+        let original = gutter::original_text(&self.gutter.base, &change);
+        let can_revert = self.gutter.base.text().is_some();
+        let n_lines = original.lines().count().max(1) as f32;
+        let height =
+            40. + if original.is_empty() {
+                0.
+            } else {
+                12. + 18. * n_lines
+            } + 48.;
+        let placement = crate::ui::overlay::place(
+            anchor,
+            size(px(360.), px(height)),
+            Bounds::new(point(px(0.), px(0.)), window.viewport_size()),
+            crate::ui::overlay::Side::Below,
+            px(8.),
+        );
+        let (ui, mono) = {
+            let f = cx.global::<Fonts>();
+            (f.scale.ui, f.families.mono.clone())
+        };
+        let motion = crate::ui::motion::Motion::of(cx);
+        let title = gutter::label(&change);
+        let revert = button(
+            "gutter-revert",
+            "Änderung zurücksetzen",
+            ButtonKind::Secondary,
+            cx,
+        )
+        .debug_selector(|| "gutter-revert".into())
+        .on_click(cx.listener(|this, _, _, cx| this.gutter_revert_here(cx)));
+        let open_diff = button("gutter-diff", "Diff öffnen", ButtonKind::Secondary, cx)
+            .debug_selector(|| "gutter-diff".into())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.gutter.popover = None;
+                cx.notify();
+                window.dispatch_action(Box::new(crate::actions::OpenFileDiff), cx);
+            }));
+        Some(
+            deferred(
+                anchored()
+                    .position(placement.origin)
+                    .child(crate::ui::motion::fade_in(
+                        div()
+                            .id("gutter-popover")
+                            .debug_selector(|| "gutter-popover".into())
+                            .w(placement.size.width)
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .bg(theme.bg_overlay)
+                            .border_1()
+                            .border_color(theme.border_default)
+                            .shadow(theme.popover_shadow())
+                            .text_size(ui)
+                            .text_color(theme.fg_default)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                this.gutter.popover_hovered = *hovered;
+                                if !*hovered && this.gutter.hover.is_none() {
+                                    this.gutter_close_soon(cx);
+                                }
+                            }))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                            .when(!original.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id("gutter-original")
+                                        .px_2()
+                                        .py_1()
+                                        .bg(theme.bg_hover)
+                                        .text_color(theme.fg_muted)
+                                        .font_family(mono)
+                                        .whitespace_nowrap()
+                                        .overflow_x_hidden()
+                                        .child(original),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .when(can_revert, |d| d.child(revert))
+                                    .child(open_diff),
+                            ),
+                        "gutter-popover-in",
+                        &motion,
+                    )),
+            )
+            .into_any_element(),
+        )
+    }
+}
+
 impl ContextMenuProvider for EditorView {
     fn context_menu(&self, _target: &dyn std::any::Any, cx: &App) -> Vec<MenuItem> {
         let (mac, overrides) = match cx.try_global::<ContextMenuEnv>() {
@@ -2973,8 +3437,19 @@ impl Render for EditorView {
             current_highlight,
             highlight_color: theme.accent,
             drop_caret: self.drop_at,
+            gutter: (self.gutter_active() && !self.gutter.changes.is_empty()).then(|| {
+                Rc::new(GutterPaint {
+                    changes: self.gutter.changes.clone(),
+                    options: self.options.gutter,
+                    added: theme.git_added,
+                    modified: theme.git_modified,
+                    deleted: theme.git_deleted,
+                    hover: self.gutter.hover,
+                })
+            }),
         };
         let slash = self.slash_element(&theme, window, cx);
+        let gutter_popover = self.gutter_popover_element(&theme, window, cx);
         let banner = self.banner(cx);
         let motion = crate::ui::motion::Motion::of(cx);
         let find_bar = match (&self.find, &self.find_closing) {
@@ -3139,6 +3614,10 @@ impl Render for EditorView {
             .on_action(cx.listener(|t, _: &Replace, w, cx| t.open_find(true, w, cx)))
             .on_action(cx.listener(|t, _: &FindNext, w, cx| t.find_step(true, w, cx)))
             .on_action(cx.listener(|t, _: &FindPrev, w, cx| t.find_step(false, w, cx)))
+            .on_action(cx.listener(|t, _: &NextChange, w, cx| t.gutter_jump(true, w, cx)))
+            .on_action(cx.listener(|t, _: &PrevChange, w, cx| t.gutter_jump(false, w, cx)))
+            .on_action(cx.listener(|t, _: &ShowChange, _, cx| t.gutter_show_at_cursor(cx)))
+            .on_action(cx.listener(|t, _: &RevertChange, _, cx| t.gutter_revert_here(cx)))
             .on_action(cx.listener(|t, _: &Undo, w, cx| t.undo(false, w, cx)))
             .on_action(cx.listener(|t, _: &Redo, w, cx| t.undo(true, w, cx)))
             .on_action(cx.listener(|t, _: &Enter, w, cx| {
@@ -3159,6 +3638,8 @@ impl Render for EditorView {
             .on_action(cx.listener(|t, _: &SlashClose, _, cx| {
                 if t.slash.is_some() {
                     t.slash = None;
+                    cx.notify();
+                } else if t.gutter.popover.take().is_some() {
                     cx.notify();
                 } else {
                     cx.propagate();
@@ -3254,6 +3735,7 @@ impl Render for EditorView {
             .children(find_bar)
             .child(editor)
             .children(slash)
+            .children(gutter_popover)
     }
 }
 
@@ -5441,5 +5923,197 @@ mod tests {
         w.update(cx, |v, window, cx| v.undo(false, window, cx))
             .unwrap();
         assert_eq!(text(&w, cx), "a /icon");
+    }
+
+    // ---------------------------------------------------- Änderungsmarken
+
+    fn set_base(w: &WindowHandle<EditorView>, base: GutterBase, cx: &mut TestAppContext) {
+        w.update(cx, |v, _, cx| v.set_git_base(base, cx)).unwrap();
+        cx.run_until_parked();
+    }
+
+    fn changes(
+        w: &WindowHandle<EditorView>,
+        cx: &mut TestAppContext,
+    ) -> Vec<(ChangeKind, Range<usize>)> {
+        w.read_with(cx, |v, _| v.gutter_changes())
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.kind, c.range))
+            .collect()
+    }
+
+    fn draw(w: &WindowHandle<EditorView>, cx: &mut TestAppContext) {
+        cx.update_window((*w).into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn gutter_updates_after_edit_debounced(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\nb\nc\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        set_base(&w, GutterBase::Text("a\nb\nc\n".into()), cx);
+        assert!(changes(&w, cx).is_empty());
+        w.update(cx, |v, _, cx| {
+            v.note
+                .update(cx, |n, cx| n.edit(cx, |b| b.replace(2..3, "BB")))
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        assert!(changes(&w, cx).is_empty(), "noch in der Wartezeit");
+        w.update(cx, |v, _, cx| {
+            v.note
+                .update(cx, |n, cx| n.edit(cx, |b| b.replace(0..1, "A")))
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        assert!(
+            changes(&w, cx).is_empty(),
+            "neue Eingabe startet die Wartezeit neu"
+        );
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(changes(&w, cx), vec![(ChangeKind::Modified, 0..2)]);
+    }
+
+    #[gpui::test]
+    fn gutter_clears_after_commit(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\nb\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        set_base(&w, GutterBase::Text("a\n".into()), cx);
+        assert_eq!(changes(&w, cx), vec![(ChangeKind::Added, 1..2)]);
+        // Nach dem Commit ist der neue Text die Basis.
+        set_base(&w, GutterBase::Text("a\nb\n".into()), cx);
+        assert!(changes(&w, cx).is_empty());
+        // Kein Repo mehr: keine Marken.
+        set_base(&w, GutterBase::Text("x\n".into()), cx);
+        assert!(!changes(&w, cx).is_empty());
+        set_base(&w, GutterBase::Off, cx);
+        assert!(changes(&w, cx).is_empty());
+        set_base(&w, GutterBase::Unversioned, cx);
+        assert_eq!(changes(&w, cx), vec![(ChangeKind::Added, 0..2)]);
+    }
+
+    #[gpui::test]
+    fn gutter_is_off_with_the_setting_and_does_not_shift_text(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\nb\nc\n");
+        let off = open_view(
+            &mut *cx,
+            &p,
+            options(|o| o.gutter.mode = gutter::GutterMode::Off),
+        );
+        set_base(&off, GutterBase::Text("a\nx\nc\n".into()), cx);
+        assert!(changes(&off, cx).is_empty(), "Aus: nichts zu vergleichen");
+        draw(&off, cx);
+        let origin_off = off.read_with(cx, |v, _| v.text_origin()).unwrap();
+        let caret_off = off.update(cx, |v, _, cx| v.caret_bounds(cx)).unwrap();
+        let on = open_view(cx, &p, EditorOptions::default());
+        set_base(&on, GutterBase::Text("a\nx\nc\n".into()), cx);
+        assert_eq!(changes(&on, cx).len(), 1);
+        draw(&on, cx);
+        let origin_on = on.read_with(cx, |v, _| v.text_origin()).unwrap();
+        let caret_on = on.update(cx, |v, _, cx| v.caret_bounds(cx)).unwrap();
+        assert_eq!(
+            origin_on, origin_off,
+            "die Marken verschieben den Text nicht"
+        );
+        assert_eq!(caret_on, caret_off);
+    }
+
+    #[gpui::test]
+    fn next_change_jumps(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("1\nX\n3\n4\nY\n6\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        set_base(&w, GutterBase::Text("1\n2\n3\n4\n5\n6\n".into()), cx);
+        let line = |cx: &mut TestAppContext| w.read_with(cx, |v, cx| v.cursor_line(cx)).unwrap();
+        w.update(cx, |_, window, cx| {
+            window.dispatch_action(Box::new(NextChange), cx)
+        })
+        .unwrap();
+        assert_eq!(line(cx), 1);
+        cx.simulate_keystrokes(w.into(), "alt-f5");
+        assert_eq!(line(cx), 4);
+        cx.simulate_keystrokes(w.into(), "alt-f5");
+        assert_eq!(line(cx), 1, "Umlauf");
+        cx.simulate_keystrokes(w.into(), "shift-alt-f5");
+        assert_eq!(line(cx), 4, "rückwärts mit Umlauf");
+    }
+
+    #[gpui::test]
+    fn revert_hunk_is_one_undo_step(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\nB\nc\nd\nE\nf\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        set_base(&w, GutterBase::Text("a\nb\nc\nd\ne\nf\n".into()), cx);
+        assert_eq!(changes(&w, cx).len(), 2);
+        w.update(cx, |v, _, cx| assert!(v.gutter_revert_line(1, cx)))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(text(&w, cx), "a\nb\nc\nd\nE\nf\n", "nur diese Stelle");
+        assert_eq!(changes(&w, cx).len(), 1);
+        w.update(cx, |v, window, cx| v.undo(false, window, cx))
+            .unwrap();
+        assert_eq!(
+            text(&w, cx),
+            "a\nB\nc\nd\nE\nf\n",
+            "ein einziges Rückgängig stellt die Stelle wieder her"
+        );
+        // Eine unversionierte Notiz lässt sich nicht „zurücksetzen“.
+        set_base(&w, GutterBase::Unversioned, cx);
+        w.update(cx, |v, _, cx| assert!(!v.gutter_revert_line(0, cx)))
+            .unwrap();
+        assert_eq!(text(&w, cx), "a\nB\nc\nd\nE\nf\n");
+    }
+
+    #[gpui::test]
+    fn hover_popover_shows_original_text(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\nNEU\nc\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        set_base(&w, GutterBase::Text("a\nALT\nc\n".into()), cx);
+        draw(&w, cx);
+        let (origin, lh) = w
+            .read_with(cx, |v, _| {
+                let flow = v.flow.clone().unwrap();
+                (
+                    v.text_origin(),
+                    flow.lines[1].y + flow.lines[1].height * 0.5,
+                )
+            })
+            .unwrap();
+        let on_bar = origin + point(px(-gutter::BAR_OFFSET + 1.), lh);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.simulate_mouse_move(on_bar, None, gpui::Modifiers::default());
+        assert!(!w.read_with(&vcx, |v, _| v.gutter_popover_open()).unwrap());
+        vcx.executor().advance_clock(Duration::from_millis(600));
+        vcx.run_until_parked();
+        assert!(
+            w.read_with(&vcx, |v, _| v.gutter_popover_open()).unwrap(),
+            "nach 500 ms erscheint das Popover"
+        );
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        for id in ["gutter-popover", "gutter-revert", "gutter-diff"] {
+            assert!(vcx.debug_bounds(id).is_some(), "{id} fehlt");
+        }
+        w.update(&mut vcx, |v, _, cx| {
+            let ix = gutter::change_at_line(&v.gutter.changes, 1).unwrap();
+            let c = v.gutter.changes[ix].clone();
+            assert_eq!(gutter::label(&c), "Geändert: 1 Zeile");
+            assert_eq!(gutter::original_text(&v.gutter.base, &c), "ALT");
+            let _ = cx;
+        })
+        .unwrap();
+        // Esc schließt es.
+        vcx.simulate_keystrokes("escape");
+        assert!(!w.read_with(&vcx, |v, _| v.gutter_popover_open()).unwrap());
+        // alt-F3 öffnet es an der Cursorzeile ohne Zeiger.
+        vcx.simulate_keystrokes("down alt-f3");
+        assert!(w.read_with(&vcx, |v, _| v.gutter_popover_open()).unwrap());
     }
 }

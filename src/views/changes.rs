@@ -76,6 +76,8 @@ pub struct ChangesPanel {
     focus: FocusHandle,
     scroll: ScrollHandle,
     _diff_sub: Subscription,
+    /// Datei, die beim nächsten Laden gewählt wird.
+    want: Option<PathBuf>,
 }
 
 impl EventEmitter<ChangesEvent> for ChangesPanel {}
@@ -122,6 +124,7 @@ impl ChangesPanel {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             _diff_sub: sub,
+            want: None,
         }
     }
 
@@ -160,8 +163,23 @@ impl ChangesPanel {
         self.external.as_deref()
     }
 
+    /// Wählt beim nächsten Laden (oder sofort) die Datei `path` aus, damit
+    /// „Diff öffnen“ aus dem Rand direkt ihren Diff zeigt.
+    pub fn focus_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match self.files.iter().position(|f| f.path == path) {
+            Some(ix) => {
+                self.want = None;
+                self.select(ix, cx);
+            }
+            None => self.want = Some(path),
+        }
+    }
+
     pub fn set_data(&mut self, data: ChangesData, cx: &mut Context<Self>) {
-        let keep = self.files.get(self.selected).map(|f| f.path.clone());
+        let keep = self
+            .want
+            .take()
+            .or_else(|| self.files.get(self.selected).map(|f| f.path.clone()));
         self.files = data.files;
         self.branch = data.branch;
         self.ahead = data.ahead;

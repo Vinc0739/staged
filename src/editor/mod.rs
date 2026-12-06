@@ -4,6 +4,7 @@
 pub mod blocks;
 pub mod buffer;
 pub mod find;
+pub mod gutter;
 pub mod markdown;
 pub mod ops;
 pub mod slash;

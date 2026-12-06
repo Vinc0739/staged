@@ -11,13 +11,14 @@ use crate::git::auth::{
     ensure_fresh, git_credentials, now_unix, Api, ApiError, Keychain, MemoryStore, Provider, Token,
     TokenStore,
 };
+use crate::git::base::{self, BaseText};
 use crate::git::branches::{self, Branch, DeleteOutcome, Renamed, SwitchOutcome};
 use crate::git::changes::{self, ChangedFile};
 use crate::git::cli::{Credentials, Git, GitError};
 use crate::git::diff::{self, FileDiff};
 use crate::git::history::{self, HistoryEntry, Restored};
 use crate::git::message::ChangeKind;
-use crate::git::plan::{sync_paths, ConflictPolicy, GitMode};
+use crate::git::plan::{sync_paths, ConflictPolicy, GitMode, SyncTrigger};
 use crate::git::sync::{self, SyncOptions, SyncReport};
 use crate::notes::outline::GitMark;
 use crate::settings::store::SettingsStore;
@@ -28,6 +29,7 @@ use crate::views::statusbar::SyncState;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitSettings {
     pub mode: String,
+    pub trigger: String,
     pub interval_s: i64,
     pub conflict: String,
     pub provider: String,
@@ -42,6 +44,7 @@ impl GitSettings {
     pub fn of(store: &SettingsStore) -> Self {
         GitSettings {
             mode: store.get_str("git.mode").to_string(),
+            trigger: store.get_str("git.auto_trigger").to_string(),
             interval_s: store.get_i64("git.auto_interval_s"),
             conflict: store.get_str("git.conflict").to_string(),
             provider: store.get_str("git.provider").to_string(),
@@ -60,8 +63,12 @@ impl GitSettings {
         GitMode::from_setting(&self.mode)
     }
 
+    pub fn trigger(&self) -> SyncTrigger {
+        SyncTrigger::from_setting(&self.trigger)
+    }
+
     pub fn interval(&self) -> Duration {
-        Duration::from_secs(self.interval_s.clamp(5, 600) as u64)
+        Duration::from_secs(self.interval_s.clamp(5, 3600) as u64)
     }
 
     pub fn options(&self) -> SyncOptions {
@@ -398,6 +405,137 @@ pub fn execute_with(
     out
 }
 
+/// Ergebnis des Sicherns beim Schließen (Auslöser „Beim Schließen“).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CloseReport {
+    /// So viele Dateien stehen im neuen Commit.
+    pub committed: usize,
+    /// Der Push kam in der Wartezeit durch.
+    pub pushed: bool,
+    /// Commits, die noch nicht beim Remote liegen (beim nächsten Start gepusht).
+    pub unpushed: usize,
+    pub error: Option<String>,
+}
+
+/// Der laufende Schließen-Auftrag; Fenster-Hook und App-Ende teilen ihn.
+pub struct CloseJob {
+    done: std::sync::Mutex<Option<CloseReport>>,
+    cv: std::sync::Condvar,
+}
+
+impl CloseJob {
+    /// Wartet höchstens `wait` auf das Ende des Auftrags.
+    pub fn wait(&self, wait: Duration) -> Option<CloseReport> {
+        let guard = self.done.lock().unwrap_or_else(|p| p.into_inner());
+        let (guard, _) = self
+            .cv
+            .wait_timeout_while(guard, wait, |d| d.is_none())
+            .unwrap_or_else(|p| p.into_inner());
+        guard.clone()
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+}
+
+type CloseSlots = std::sync::Mutex<Vec<(PathBuf, Arc<CloseJob>)>>;
+
+/// Pro Notizordner ein Auftrag (Tests teilen sich den Prozess).
+fn close_slots() -> &'static CloseSlots {
+    static SLOTS: CloseSlots = std::sync::Mutex::new(Vec::new());
+    &SLOTS
+}
+
+/// Sichert beim Schließen: erst alle ungesicherten Notizen committen (einheitliche
+/// Nachricht mit `Staged-Auto`), dann den Push im Hintergrund mit Wartezeit
+/// `push_wait`. Scheitert der Push (offline, Zeitablauf), bleibt der Commit lokal
+/// und geht beim nächsten Start hoch. Der Aufrufer hat die offenen Notizen
+/// vorher geschrieben. Läuft im Hintergrund-Thread; ein bereits laufender
+/// Auftrag wird weiterverwendet.
+pub fn start_close_commit(
+    root: PathBuf,
+    settings: GitSettings,
+    tokens: Arc<dyn TokenStore>,
+    push_wait: Duration,
+) -> Arc<CloseJob> {
+    let mut slots = close_slots().lock().unwrap_or_else(|p| p.into_inner());
+    slots.retain(|(r, j)| *r != root || !j.is_done());
+    if let Some((_, job)) = slots.iter().find(|(r, _)| *r == root) {
+        return job.clone();
+    }
+    let job = Arc::new(CloseJob {
+        done: std::sync::Mutex::new(None),
+        cv: std::sync::Condvar::new(),
+    });
+    slots.push((root.clone(), job.clone()));
+    let out = job.clone();
+    std::thread::spawn(move || {
+        let report = commit_on_close(&root, &settings, tokens, push_wait);
+        *out.done.lock().unwrap_or_else(|p| p.into_inner()) = Some(report);
+        out.cv.notify_all();
+    });
+    job
+}
+
+/// Der Schließen-Auftrag dieses Notizordners (zum Warten beim App-Ende).
+pub fn close_job(root: &Path) -> Option<Arc<CloseJob>> {
+    close_slots()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(|(r, _)| r == root)
+        .map(|(_, j)| j.clone())
+}
+
+fn commit_on_close(
+    root: &Path,
+    settings: &GitSettings,
+    tokens: Arc<dyn TokenStore>,
+    push_wait: Duration,
+) -> CloseReport {
+    let mut rep = CloseReport::default();
+    let local = {
+        let _busy = crate::git::cli::busy();
+        let _gate = gate();
+        let git = match open_for_view(root, settings, &*tokens) {
+            Some(g) => g,
+            None => return rep,
+        };
+        let r = sync::pending_paths(&git, settings.settings_in_repo)
+            .and_then(|paths| sync::commit_changes(&git, &paths));
+        match r {
+            Ok(n) => rep.committed = n,
+            Err(e) => rep.error = Some(explain(&e)),
+        }
+        git.remote_url().is_some()
+    };
+    if !local {
+        return rep;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (root, settings) = (root.to_path_buf(), settings.clone());
+    std::thread::spawn(move || {
+        let out = execute(&root, &settings, &*tokens, &Op::Push);
+        tx.send(out).ok();
+    });
+    match rx.recv_timeout(push_wait) {
+        Ok(out) => {
+            rep.pushed = out.ahead == 0
+                && matches!(&out.report, Some(Ok(r)) if !r.offline && !r.needs_login && r.blocked.is_none());
+            rep.unpushed = out.ahead;
+            if let Some(Err(e)) = out.report {
+                rep.error.get_or_insert(e);
+            }
+        }
+        Err(_) => rep.unpushed = rep.unpushed.max(1),
+    }
+    rep
+}
+
 /// Status der Statusleiste für ein Ergebnis.
 pub fn sync_state(out: &SyncOutcome) -> SyncState {
     match &out.report {
@@ -481,6 +619,30 @@ pub fn load_diff(
     let git = open_for_view(root, settings, tokens)
         .ok_or_else(|| "Der Notizordner ist kein Git-Repository.".to_string())?;
     diff::worktree_diff(&git, path, kind, cap).map_err(|e| explain(&e))
+}
+
+/// Basistexte der offenen Notizen (Stand im letzten Commit) für die
+/// Änderungsmarken; `None`: Ordner ist kein Repo. Läuft im Hintergrund-Thread.
+pub fn load_bases(
+    root: &Path,
+    settings: &GitSettings,
+    tokens: &dyn TokenStore,
+    notes: &[PathBuf],
+) -> Option<Vec<(PathBuf, BaseText)>> {
+    let git = open_for_view(root, settings, tokens)?;
+    Some(
+        notes
+            .iter()
+            .map(|p| {
+                let base = p
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(|rel| base::head_text(&git, rel).ok())
+                    .unwrap_or(BaseText::Unavailable);
+                (p.clone(), base)
+            })
+            .collect(),
+    )
 }
 
 /// Alle Branches (lokal und nur beim Remote).
@@ -708,6 +870,7 @@ mod tests {
     fn gitlab_settings(conflict: &str) -> GitSettings {
         GitSettings {
             mode: "auto".into(),
+            trigger: "interval".into(),
             interval_s: 30,
             conflict: conflict.into(),
             provider: "gitlab".into(),

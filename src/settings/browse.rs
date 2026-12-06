@@ -113,6 +113,19 @@ pub fn origin_label(source: Source) -> &'static str {
     }
 }
 
+/// Die Einstellungen der automatischen Sicherung, die im Dialog (wie im
+/// Git-Menü und in der Statusleiste) nebeneinander stehen.
+pub const SYNC_OPTIONS: &[&str] = &["git.mode", "git.auto_interval_s", "git.auto_trigger"];
+
+/// Einheit eines Zahlenfelds, wenn der Wert eine hat.
+pub fn unit_label(key: &str) -> Option<&'static str> {
+    match key {
+        "git.auto_interval_s" => Some("Sekunden"),
+        "editor.autosave_ms" => Some("Millisekunden"),
+        _ => None,
+    }
+}
+
 /// Wertebereich für Zahlen als Hilfe neben dem Feld.
 pub fn range_hint(def: &SettingDef) -> Option<String> {
     match def.kind {

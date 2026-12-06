@@ -153,6 +153,13 @@ const FILE: &[Entry] = &[
     A("OpenSettings"),
 ];
 
+const CHANGES: &[Entry] = &[
+    A("editor::NextChange"),
+    A("editor::PrevChange"),
+    A("editor::ShowChange"),
+    A("editor::RevertChange"),
+];
+
 const EDIT: &[Entry] = &[
     A("editor::Undo"),
     A("editor::Redo"),
@@ -169,6 +176,7 @@ const EDIT: &[Entry] = &[
     A("editor::FindPrev"),
     A("GlobalSearch"),
     Sep,
+    Sub("Änderungen", CHANGES),
     Sub("Format", FORMAT),
     Sub("Zeilen", LINES),
     Sub("Einfügen", INSERT),
@@ -198,9 +206,37 @@ const BRANCH: &[Entry] = &[
     A("DeleteBranch"),
 ];
 
+/// Die Sicherungs-Optionen (Untermenü im Menü Git).
+const SYNC_OPTIONS: &[Entry] = &[
+    A("SyncModeAuto"),
+    A("SyncModeManual"),
+    Sep,
+    A("SyncTriggerInterval"),
+    A("SyncTriggerOnSave"),
+    A("SyncTriggerOnClose"),
+    Sep,
+    A("SetSyncInterval"),
+];
+
+/// Das kleine Menü am Sync-Status der Statusleiste.
+pub const SYNC_MENU: &[Entry] = &[
+    A("SyncModeAuto"),
+    A("SyncModeManual"),
+    Sep,
+    A("SyncTriggerInterval"),
+    A("SyncTriggerOnSave"),
+    A("SyncTriggerOnClose"),
+    Sep,
+    A("SetSyncInterval"),
+    Sep,
+    A("SyncNow"),
+];
+
 const GIT: &[Entry] = &[
     A("SyncNow"),
+    Sub("Sicherung", SYNC_OPTIONS),
     A("ToggleChanges"),
+    A("OpenFileDiff"),
     A("GitCommit"),
     Sep,
     A("GitPull"),
@@ -398,6 +434,59 @@ pub fn menu_items(
         out.pop();
     }
     out
+}
+
+/// „30 s“, „5 min“ für das Menü.
+pub fn interval_text(s: i64) -> String {
+    if s >= 60 && s % 60 == 0 {
+        format!("{} min", s / 60)
+    } else {
+        format!("{s} s")
+    }
+}
+
+/// Zeigt die aktuellen Sync-Optionen im Menü: ein Haken vor dem gewählten
+/// Modus und Auslöser, das Intervall im Namen; Auslöser und Intervall sind im
+/// Modus „Manuell“ (und das Intervall bei anderem Auslöser) nicht wählbar.
+pub fn decorate_sync(items: &mut [MenuItem], g: &crate::gitsvc::GitSettings) {
+    use crate::git::plan::{GitMode, SyncTrigger};
+    let auto = g.mode() == GitMode::Auto;
+    let active = [
+        ("SyncModeAuto", auto),
+        ("SyncModeManual", !auto),
+        ("SyncTriggerInterval", g.trigger() == SyncTrigger::Interval),
+        ("SyncTriggerOnSave", g.trigger() == SyncTrigger::OnSave),
+        ("SyncTriggerOnClose", g.trigger() == SyncTrigger::OnClose),
+    ];
+    for item in items.iter_mut() {
+        match item {
+            MenuItem::Submenu { items, .. } => decorate_sync(items, g),
+            MenuItem::Action {
+                action,
+                icon,
+                label,
+                disabled,
+                ..
+            } => {
+                if active.iter().any(|(id, on)| id == action && *on) {
+                    *icon = Some("check");
+                }
+                match *action {
+                    "SyncTriggerInterval" | "SyncTriggerOnSave" | "SyncTriggerOnClose" if !auto => {
+                        *disabled = Some("Nur im Modus „Automatisch“".into());
+                    }
+                    "SetSyncInterval" => {
+                        *label = format!("Intervall: {} …", interval_text(g.interval_s)).into();
+                        if !auto || g.trigger() != SyncTrigger::Interval {
+                            *disabled = Some("Nur beim Auslöser „Intervall“".into());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Der Buchstabe des Alt-Kürzels (klein).
@@ -1018,7 +1107,12 @@ impl TitleBar {
         let mut options = env.options.clone();
         // Eine Menüleiste bleibt offen, bis man sie schließt.
         options.close_on_leave = false;
-        let items = menu_items(MENUS[i].entries, &*env.overrides, env.mac);
+        let mut items = menu_items(MENUS[i].entries, &*env.overrides, env.mac);
+        if MENUS[i].title == "Git" {
+            if let Some(s) = cx.try_global::<crate::app::AppSettings>() {
+                decorate_sync(&mut items, &crate::gitsvc::GitSettings::of(&s.0));
+            }
+        }
         let bounds = self.titles.borrow().get(i).copied().unwrap_or_default();
         let restore = match &self.return_focus {
             Some(f) => f.clone(),
@@ -1365,6 +1459,89 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    fn settings_with(toml: &str) -> crate::gitsvc::GitSettings {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("settings.toml"), toml).unwrap();
+        let (store, _) =
+            crate::settings::store::SettingsStore::load(d.path().join("settings.toml"), None);
+        crate::gitsvc::GitSettings::of(&store)
+    }
+
+    #[test]
+    fn git_menu_shows_sync_options_side_by_side_with_the_current_choice() {
+        let none = |_: &str| None;
+        let git = menu_items(MENUS[3].entries, &none, false);
+        let sub = git
+            .iter()
+            .find_map(|i| match i {
+                MenuItem::Submenu { label, items, .. } if label.as_ref() == "Sicherung" => {
+                    Some(items.clone())
+                }
+                _ => None,
+            })
+            .expect("Untermenü Sicherung");
+        let ids: Vec<_> = sub
+            .iter()
+            .filter_map(|i| match i {
+                MenuItem::Action { action, .. } => Some(*action),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "SyncModeAuto",
+                "SyncModeManual",
+                "SyncTriggerInterval",
+                "SyncTriggerOnSave",
+                "SyncTriggerOnClose",
+                "SetSyncInterval"
+            ]
+        );
+        let mut items = menu_items(SYNC_MENU, &none, false);
+        decorate_sync(
+            &mut items,
+            &settings_with("[git]\nauto_trigger = \"on_close\"\nauto_interval_s = 90\n"),
+        );
+        let state = |id: &str| {
+            items.iter().find_map(|i| match i {
+                MenuItem::Action {
+                    action,
+                    icon,
+                    disabled,
+                    label,
+                    ..
+                } if *action == id => Some((*icon, disabled.is_some(), label.to_string())),
+                _ => None,
+            })
+        };
+        assert_eq!(state("SyncModeAuto").unwrap().0, Some("check"));
+        assert_eq!(state("SyncModeManual").unwrap().0, None);
+        assert_eq!(state("SyncTriggerOnClose").unwrap().0, Some("check"));
+        assert_eq!(state("SyncTriggerInterval").unwrap().0, None);
+        let interval = state("SetSyncInterval").unwrap();
+        assert!(interval.1, "Intervall gilt nur beim Auslöser Intervall");
+        assert_eq!(interval.2, "Intervall: 90 s …");
+        assert!(
+            state("SyncNow").is_some(),
+            "„Jetzt abgleichen“ im Statusmenü"
+        );
+        // Modus „Manuell“: Auslöser nicht wählbar; Intervall in Minuten.
+        let mut items = menu_items(SYNC_MENU, &none, false);
+        decorate_sync(
+            &mut items,
+            &settings_with("[git]\nmode = \"manual\"\nauto_interval_s = 300\n"),
+        );
+        let disabled = |id: &str| {
+            items.iter().any(|i| {
+                matches!(i, MenuItem::Action { action, disabled: Some(_), .. } if *action == id)
+            })
+        };
+        assert!(disabled("SyncTriggerOnSave") && disabled("SetSyncInterval"));
+        assert_eq!(interval_text(300), "5 min");
+        assert_eq!(interval_text(45), "45 s");
     }
 
     #[test]

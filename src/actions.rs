@@ -104,6 +104,13 @@ actions!(
         UiZoomIn,
         UiZoomOut,
         UiZoomReset,
+        OpenFileDiff,
+        SyncModeAuto,
+        SyncModeManual,
+        SyncTriggerInterval,
+        SyncTriggerOnSave,
+        SyncTriggerOnClose,
+        SetSyncInterval,
     ]
 );
 
@@ -180,6 +187,10 @@ pub mod editor {
             InsertIcon,
             InsertEmoji,
             InsertDateTime,
+            NextChange,
+            PrevChange,
+            ShowChange,
+            RevertChange,
         ]
     );
 }
@@ -294,6 +305,13 @@ constructors! {
     ("UiZoomIn", UiZoomIn),
     ("UiZoomOut", UiZoomOut),
     ("UiZoomReset", UiZoomReset),
+    ("OpenFileDiff", OpenFileDiff),
+    ("SyncModeAuto", SyncModeAuto),
+    ("SyncModeManual", SyncModeManual),
+    ("SyncTriggerInterval", SyncTriggerInterval),
+    ("SyncTriggerOnSave", SyncTriggerOnSave),
+    ("SyncTriggerOnClose", SyncTriggerOnClose),
+    ("SetSyncInterval", SetSyncInterval),
     ("editor::Undo", editor::Undo),
     ("editor::Redo", editor::Redo),
     ("editor::Cut", editor::Cut),
@@ -353,6 +371,10 @@ constructors! {
     ("editor::InsertIcon", editor::InsertIcon),
     ("editor::InsertEmoji", editor::InsertEmoji),
     ("editor::InsertDateTime", editor::InsertDateTime),
+    ("editor::NextChange", editor::NextChange),
+    ("editor::PrevChange", editor::PrevChange),
+    ("editor::ShowChange", editor::ShowChange),
+    ("editor::RevertChange", editor::RevertChange),
     ("menu::SelectNext", menu::SelectNext),
     ("menu::SelectPrev", menu::SelectPrev),
     ("menu::Open", menu::Open),

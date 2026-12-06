@@ -1184,7 +1184,12 @@ impl SettingsView {
                 let theme = cx.theme().clone();
                 let field_entity = self.ensure_field(def, window, cx);
                 let focus = field_entity.read(cx).focus_handle(cx);
-                let hint = browse::range_hint(def).unwrap_or_default();
+                let hint = browse::range_hint(def)
+                    .map(|h| match browse::unit_label(key) {
+                        Some(unit) => format!("{unit}, {h}"),
+                        None => h,
+                    })
+                    .unwrap_or_default();
                 let stepper = |id: &str, label: &'static str, dir: i32, cx: &mut Context<Self>| {
                     button(
                         SharedString::from(format!("{id}-{key}")),
@@ -1838,9 +1843,19 @@ impl Render for SettingsView {
                         .into_any_element(),
                 );
             }
+            // Modus, Auslöser und Intervall der automatischen Sicherung stehen
+            // nebeneinander.
+            let mut group: Vec<AnyElement> = Vec::new();
             for def in rows {
-                children.push(self.render_row(def, window, cx));
+                let el = self.render_row(def, window, cx);
+                if browse::SYNC_OPTIONS.contains(&def.key) {
+                    group.push(el);
+                } else {
+                    children.extend(sync_options_row(std::mem::take(&mut group)));
+                    children.push(el);
+                }
             }
+            children.extend(sync_options_row(group));
         }
         let banner = self.banner(cx);
         let repo_panel = self.repo_panel(cx);
@@ -1944,6 +1959,27 @@ impl Render for SettingsView {
                     .text_color(theme.fg_muted)
                     .child("Änderungen wirken sofort · ↑↓ Zeilen · ←→ ändern · Eingabe wählt · Esc schließt"),
             )
+    }
+}
+
+/// Die Zeilen der Sync-Optionen in einer Reihe; umbrochen, wenn der Platz fehlt.
+fn sync_options_row(group: Vec<AnyElement>) -> Option<AnyElement> {
+    match group.len() {
+        0 => None,
+        1 => group.into_iter().next(),
+        _ => Some(
+            div()
+                .id("sync-options")
+                .debug_selector(|| "sync-options".into())
+                .flex()
+                .flex_wrap()
+                .children(
+                    group
+                        .into_iter()
+                        .map(|el| div().flex_1().min_w(px(300.)).child(el)),
+                )
+                .into_any_element(),
+        ),
     }
 }
 
@@ -2122,6 +2158,47 @@ mod tests {
             click(&mut vcx, "plus-appearance.font_size");
         }
         assert_eq!(store(&mut vcx, |s| s.get_i64("appearance.font_size")), 18);
+    }
+
+    #[gpui::test]
+    fn interval_setting_sits_next_to_mode_and_is_clamped(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("git.mode"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        vcx.run_until_parked();
+        let mode = vcx.debug_bounds("row-git.mode").expect("Modus");
+        let trigger = vcx.debug_bounds("row-git.auto_trigger").expect("Auslöser");
+        let interval = vcx
+            .debug_bounds("row-git.auto_interval_s")
+            .expect("Intervall");
+        // Nebeneinander: Modus links, direkt daneben das Intervall (gleiche Reihe).
+        assert!(
+            mode.right() <= interval.left() + px(1.),
+            "{mode:?} {interval:?}"
+        );
+        assert!((mode.top() - interval.top()).abs() < px(2.));
+        assert!(trigger.top() >= mode.bottom() - px(1.), "Auslöser darunter");
+        // Der Auslöser wählt sich per Klick; Zahlen werden auf 5 bis 3600 begrenzt.
+        goto(&view, &mut vcx, "git.auto_trigger");
+        click(&mut vcx, "seg-git.auto_trigger-2");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("git.auto_trigger").to_string()),
+            "on_close"
+        );
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.activate("git.auto_interval_s", window, cx)
+        });
+        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_input("99999");
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(store(&mut vcx, |s| s.get_i64("git.auto_interval_s")), 3600);
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.activate("git.auto_interval_s", window, cx)
+        });
+        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_input("1");
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(store(&mut vcx, |s| s.get_i64("git.auto_interval_s")), 5);
     }
 
     #[gpui::test]

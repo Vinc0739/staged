@@ -2,11 +2,13 @@
 //! Reine Logik ohne GPUI-Abhängigkeit (Tests laufen auch als Integrationstest).
 
 pub mod auth;
+pub mod base;
 pub mod branches;
 pub mod changes;
 pub mod cli;
 pub mod diff;
 pub mod history;
+pub mod linediff;
 pub mod message;
 #[cfg(test)]
 pub mod mock;

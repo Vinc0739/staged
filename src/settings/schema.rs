@@ -137,6 +137,12 @@ const TREE_SORT: &[(&str, &str)] = &[
 ];
 const DELETE_MODE: &[(&str, &str)] = &[("internal", "Intern"), ("system", "System")];
 const GIT_MODE: &[(&str, &str)] = &[("auto", "Automatisch"), ("manual", "Manuell")];
+const GIT_TRIGGER: &[(&str, &str)] = &[
+    ("interval", "Intervall"),
+    ("on_save", "Nach jedem Speichern"),
+    ("on_close", "Beim Schließen"),
+];
+const GUTTER: &[(&str, &str)] = &[("off", "Aus"), ("subtle", "Dezent"), ("strong", "Deutlich")];
 const GIT_CONFLICT: &[(&str, &str)] = &[
     ("keep_both", "Beide behalten"),
     ("mine", "Meine"),
@@ -212,6 +218,8 @@ fn build_registry() -> Vec<SettingDef> {
         def("editor.cursor_blink", EDI, "Blinkender Cursor", "Der Textcursor blinkt, solange nichts markiert ist.", Bool, Value::Boolean(true), Syncable, &["cursor", "blinken", "caret"]),
         def("editor.cursor_style", EDI, "Cursor-Form", "Strich, Block oder Unterstrich.", Choice(CURSOR_STYLE), s("bar"), Syncable, &["cursor", "block", "strich", "unterstrich", "caret"]),
         def("editor.tab_width", EDI, "Tabulatorbreite", "Anzahl der Leerzeichen pro Einrückung.", Int { min: 2, max: 8 }, Value::Integer(4), Syncable, &["tab", "einrückung", "indent"]),
+        def("editor.git_gutter", EDI, "Änderungsmarken am Rand", "Zeigt links neben dem Text, welche Zeilen sich gegenüber dem letzten Commit geändert haben. Dezent ist schmal und blass, Deutlich kräftiger.", Choice(GUTTER), s("subtle"), Syncable, &["git", "gutter", "änderung", "markierung", "rand", "zeilen", "diff"]),
+        def("editor.git_gutter_deleted", EDI, "Gelöschte Zeilen markieren", "Ein kleines Dreieck zwischen den Zeilen zeigt, wo Zeilen entfernt wurden.", Bool, Value::Boolean(true), Syncable, &["git", "gutter", "gelöscht", "dreieck", "entfernt"]),
         def("editor.list_continue", EDI, "Listen fortsetzen", "Beim Zeilenumbruch in einer Liste den nächsten Punkt anlegen.", Bool, Value::Boolean(true), Syncable, &["liste", "list", "aufzählung"]),
         def("editor.spellcheck", EDI, "Rechtschreibprüfung", "Fehlerhafte Wörter markieren.", Bool, Value::Boolean(true), Syncable, &["rechtschreibung", "spell", "korrektur"]),
         def("editor.decimal_comma", EDI, "Dezimalkomma", "In Tabellen das Komma als Dezimaltrenner lesen.", Bool, Value::Boolean(true), Syncable, &["komma", "dezimal", "zahlen", "tabelle"]),
@@ -236,7 +244,8 @@ fn build_registry() -> Vec<SettingDef> {
         def("tree.confirm_delete", BAU, "Vor dem Löschen nachfragen", "Löschen von Notizen bestätigen lassen.", Bool, Value::Boolean(true), Syncable, &["löschen", "delete", "bestätigen"]),
         // Git und Sichern
         def("git.mode", GIT, "Sicherungsmodus", "Änderungen automatisch oder von Hand sichern.", Choice(GIT_MODE), s("auto"), Syncable, &["git", "sync", "sichern", "automatisch"]),
-        def("git.auto_interval_s", GIT, "Intervall der automatischen Sicherung", "Sekunden zwischen automatischen Sicherungen.", Int { min: 5, max: 600 }, Value::Integer(30), Syncable, &["intervall", "interval", "sekunden", "git"]),
+        def("git.auto_interval_s", GIT, "Intervall", "Sekunden zwischen automatischen Sicherungen (5 bis 3600); gilt beim Auslöser „Intervall“.", Int { min: 5, max: 3600 }, Value::Integer(30), Syncable, &["intervall", "interval", "sekunden", "git"]),
+        def("git.auto_trigger", GIT, "Auslöser der automatischen Sicherung", "Wann Staged im Modus „Automatisch“ sichert: im Intervall, nach jedem Speichern oder erst beim Schließen einer Notiz und der App.", Choice(GIT_TRIGGER), s("interval"), Syncable, &["auslöser", "trigger", "schließen", "speichern", "intervall", "commit", "git"]),
         def("git.conflict", GIT, "Bei Konflikten", "Wie Änderungen zusammengeführt werden, die sich widersprechen.", Choice(GIT_CONFLICT), s("keep_both"), Syncable, &["konflikt", "conflict", "merge"]),
         def("git.provider", GIT, "Anbieter", "Dienst, bei dem das Repository liegt.", Text, s(""), DeviceOnly, &["github", "gitlab", "provider", "git"]),
         def("git.repo_name", GIT, "Repository-Name", "Name des Repositorys beim Anbieter.", Text, s(""), DeviceOnly, &["repo", "repository", "git"]),
