@@ -159,6 +159,33 @@ pub fn place_at_point(
     }
 }
 
+/// Hält eine Platzierung im Fenster: Größe höchstens `Fenster − 2·margin`,
+/// Position so, dass nichts über den Rand ragt. Gilt bei jedem Zeichnen, damit
+/// auch ein verkleinertes Fenster nichts abschneidet.
+pub fn fit_placement(p: Placement, viewport: Size<Pixels>, margin: Pixels) -> Placement {
+    let max_w = (viewport.width - margin * 2.).max(px(0.));
+    let max_h = (viewport.height - margin * 2.).max(px(0.));
+    let size = Size {
+        width: p.size.width.min(max_w),
+        height: p.size.height.min(max_h),
+    };
+    let clamp = |v: Pixels, len: Pixels, total: Pixels| {
+        v.max(margin).min((total - margin - len).max(margin))
+    };
+    Placement {
+        origin: point(
+            clamp(p.origin.x, size.width, viewport.width),
+            clamp(p.origin.y, size.height, viewport.height),
+        ),
+        size,
+        scrolls: p.scrolls || size.height < p.size.height,
+        ..p
+    }
+}
+
+/// Rand zum Fenster, den Overlays einhalten.
+const FIT_MARGIN: f32 = 8.;
+
 /// Ein offenes Overlay mit dem Fokusziel, das beim Schließen den Fokus erhält.
 struct Entry {
     /// Laufende Nummer, damit Animationszustand nie zwischen Overlays wandert.
@@ -171,6 +198,8 @@ struct Entry {
     panel_focus: FocusHandle,
     /// Flächen außerhalb des Rahmens (z. B. Untermenüs), die als „innen“ gelten.
     areas: Option<HitAreas>,
+    /// Zeigt oben rechts einen Schließen-Knopf (X) zusätzlich zu `Esc`.
+    closable: bool,
 }
 
 /// Vom Overlay-Inhalt gepflegte Flächen, die zum Overlay gehören, obwohl sie
@@ -219,10 +248,11 @@ impl OverlayStack {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.push_entry(view.into(), None, None, restore_focus, window, cx);
+        self.push_entry(view.into(), None, None, true, restore_focus, window, cx);
     }
 
-    /// Öffnet ein Overlay an einer mit `place`/`place_at_point` berechneten Stelle.
+    /// Öffnet ein Overlay an einer mit `place`/`place_at_point` berechneten
+    /// Stelle, mit Schließen-Knopf (Dialoge, Paletten, Übersichten).
     pub fn push_placed(
         &mut self,
         view: impl Into<AnyView>,
@@ -235,13 +265,36 @@ impl OverlayStack {
             view.into(),
             Some(placement),
             None,
+            true,
             restore_focus,
             window,
             cx,
         );
     }
 
-    /// Wie `push_placed`; Klicks in `areas` zählen als Klicks ins Overlay.
+    /// Wie `push_placed`, aber ohne Schließen-Knopf: für kleine Auswahllisten,
+    /// die sich bei Auswahl oder Klick daneben schließen.
+    pub fn push_placed_popover(
+        &mut self,
+        view: impl Into<AnyView>,
+        placement: Placement,
+        restore_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_entry(
+            view.into(),
+            Some(placement),
+            None,
+            false,
+            restore_focus,
+            window,
+            cx,
+        );
+    }
+
+    /// Wie `push_placed`, aber für Menüs: ohne Schließen-Knopf; Klicks in
+    /// `areas` zählen als Klicks ins Overlay.
     pub fn push_placed_with_areas(
         &mut self,
         view: impl Into<AnyView>,
@@ -255,6 +308,7 @@ impl OverlayStack {
             view.into(),
             Some(placement),
             Some(areas),
+            false,
             restore_focus,
             window,
             cx,
@@ -266,6 +320,7 @@ impl OverlayStack {
         view: AnyView,
         placement: Option<Placement>,
         areas: Option<HitAreas>,
+        closable: bool,
         restore_focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -280,6 +335,7 @@ impl OverlayStack {
             restore_focus: restore_focus.downgrade(),
             panel_focus,
             areas,
+            closable,
         });
         cx.notify();
     }
@@ -350,10 +406,47 @@ impl OverlayStack {
     }
 }
 
+/// Größe des Schließen-Knopfs.
+pub const CLOSE_SIZE: f32 = 24.;
+/// Platz, den ein Kopfbereich rechts für den Schließen-Knopf freihält.
+pub const CLOSE_RESERVE: f32 = CLOSE_SIZE + 12.;
+
+/// X oben rechts in einem Overlay; schließt das Overlay wie `Esc`.
+fn close_button(
+    ix: usize,
+    theme: &crate::theme::Theme,
+    cx: &mut Context<OverlayStack>,
+) -> impl IntoElement {
+    let (hover, active, accent) = (theme.bg_hover, theme.bg_active, theme.accent);
+    div()
+        .id(("overlay-close", ix))
+        .debug_selector(move || format!("overlay-close-{ix}"))
+        .absolute()
+        .top(px(4.))
+        .right(px(4.))
+        .size(px(CLOSE_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tab_stop(true)
+        .cursor_pointer()
+        .text_color(theme.fg_muted)
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(active))
+        .focus_visible(move |s| s.border_2().border_color(accent))
+        .tooltip(crate::ui::controls::text_tooltip("Schließen (Esc)"))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.pop(window, cx);
+        }))
+        .child(crate::icons::icon("x").size(px(14.)).color(theme.fg_muted))
+}
+
 impl Render for OverlayStack {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let motion = Motion::of(cx);
+        let viewport = window.viewport_size();
+        let fit = |p: Option<Placement>| p.map(|p| fit_placement(p, viewport, px(FIT_MARGIN)));
         let top = self.entries.len().saturating_sub(1);
         let closing = self.closing.iter().map(|c| {
             let mut panel = div()
@@ -367,7 +460,7 @@ impl Render for OverlayStack {
                 // Fängt jede Mausbewegung ab: das ausblendende Overlay ist inert.
                 .child(div().absolute().top_0().left_0().size_full().occlude());
             let mut layer = anchored();
-            if let Some(p) = c.placement {
+            if let Some(p) = fit(c.placement) {
                 panel = panel.w(p.size.width).h(p.size.height);
                 if p.scrolls {
                     panel = panel.overflow_y_scroll();
@@ -388,8 +481,11 @@ impl Render for OverlayStack {
                     .border_color(theme.border_default)
                     .shadow(theme.popover_shadow())
                     .child(entry.view.clone());
+                if entry.closable {
+                    panel = panel.relative().child(close_button(ix, &theme, cx));
+                }
                 let mut layer = anchored();
-                if let Some(p) = entry.placement {
+                if let Some(p) = fit(entry.placement) {
                     panel = panel.w(p.size.width).h(p.size.height);
                     if p.scrolls {
                         panel = panel.overflow_y_scroll();
@@ -440,6 +536,37 @@ mod tests {
             && p.origin.y >= window.top() + px(margin)
             && p.origin.x + p.size.width <= window.right() - px(margin)
             && p.origin.y + p.size.height <= window.bottom() - px(margin)
+    }
+
+    #[test]
+    fn fit_placement_shrinks_and_moves_into_the_window() {
+        let vp = size(px(400.), px(300.));
+        let big = Placement {
+            origin: point(px(20.), px(250.)),
+            size: size(px(600.), px(500.)),
+            flipped_x: false,
+            flipped_y: false,
+            scrolls: false,
+        };
+        let p = fit_placement(big, vp, px(8.));
+        assert_eq!(p.size, size(px(384.), px(284.)));
+        assert_eq!(p.origin, point(px(8.), px(8.)));
+        assert!(p.scrolls);
+        // Passt schon: bleibt unverändert.
+        let ok = Placement {
+            origin: point(px(50.), px(40.)),
+            size: size(px(200.), px(100.)),
+            ..big
+        };
+        assert_eq!(fit_placement(ok, vp, px(8.)), ok);
+        // Ragt unten heraus: wird hochgeschoben, nicht gekürzt.
+        let low = Placement {
+            origin: point(px(50.), px(250.)),
+            ..ok
+        };
+        let p = fit_placement(low, vp, px(8.));
+        assert_eq!(p.size, ok.size);
+        assert_eq!(p.origin.y, px(300. - 8. - 100.));
     }
 
     #[test]

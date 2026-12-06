@@ -1,5 +1,6 @@
 pub mod context_menu;
 pub mod controls;
+pub mod measure;
 pub mod menu;
 pub mod motion;
 pub mod overlay;

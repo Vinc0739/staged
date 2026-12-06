@@ -122,7 +122,7 @@ impl ListPicker {
             keyboard: true,
         });
         overlay.update(cx, |stack, cx| {
-            stack.push_placed(view.clone(), placement, restore_focus, window, cx)
+            stack.push_placed_popover(view.clone(), placement, restore_focus, window, cx)
         });
         let focus = view.read(cx).focus.clone();
         window.focus(&focus, cx);
@@ -260,7 +260,7 @@ impl Render for ListPicker {
                 row
             })
             .collect::<Vec<_>>();
-        div()
+        let inner = div()
             .id("list-picker")
             .track_focus(&self.focus)
             .size_full()
@@ -279,7 +279,15 @@ impl Render for ListPicker {
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
             .children(rows)
-            .child(canvas(|_, _, _| {}, |_, _, _, _| {}).absolute().size_full())
+            .child(canvas(|_, _, _| {}, |_, _, _, _| {}).absolute().size_full());
+        div()
+            .relative()
+            .size_full()
+            .child(inner)
+            .child(crate::ui::scrollbar::scrollbar(
+                "picker-scrollbar",
+                &self.scroll,
+            ))
     }
 }
 

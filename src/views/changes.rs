@@ -928,15 +928,15 @@ impl Render for ChangesPanel {
             .text_size(ui)
             .child(header)
             .child(tabs)
-            .child(
+            .child(crate::ui::scrollbar::scroll_pane(
+                "changes-scrollbar",
+                &self.scroll,
                 div()
                     .id("changes-scroll")
-                    .flex_1()
-                    .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .child(content),
-            )
+            ))
             .child(composer)
             .child(footer)
     }

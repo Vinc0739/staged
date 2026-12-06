@@ -9,7 +9,8 @@ use crate::editor::buffer::format_timestamp;
 use crate::icons::{icon, ICON_SM};
 use crate::notes::trash::{InternalTrash, TrashListing};
 use crate::theme::{Fonts, ThemeExt};
-use crate::ui::overlay::{OverlayStack, Placement};
+use crate::ui::scrollbar::scrollbar;
+use crate::ui::overlay::{OverlayStack, Placement, CLOSE_RESERVE};
 use gpui::{
     div, point, prelude::*, px, size, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
     Focusable, KeyDownEvent, MouseMoveEvent, Render, ScrollHandle, Window,
@@ -370,7 +371,8 @@ impl Render for TrashView {
                     .items_center()
                     .flex_none()
                     .h(px(HEADER_H))
-                    .px_3()
+                    .pl_3()
+                    .pr(px(CLOSE_RESERVE))
                     .border_b_1()
                     .border_color(theme.border_default)
                     .child(div().flex_1().child("Papierkorb"))
@@ -383,25 +385,31 @@ impl Render for TrashView {
             )
             .child(
                 div()
-                    .id("trash-list")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .children(rows)
-                    .when(self.items.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .h(px(ROW_H))
-                                .px_3()
-                                .flex()
-                                .items_center()
-                                .text_color(theme.fg_muted)
-                                .child("Der Papierkorb ist leer."),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .id("trash-list")
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .children(rows)
+                            .when(self.items.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .h(px(ROW_H))
+                                        .px_3()
+                                        .flex()
+                                        .items_center()
+                                        .text_color(theme.fg_muted)
+                                        .child("Der Papierkorb ist leer."),
+                                )
+                            }),
+                    )
+                    .child(scrollbar("trash-scrollbar", &self.scroll)),
             )
             .children(confirm_bar)
             .child(

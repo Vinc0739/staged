@@ -521,7 +521,8 @@ impl Render for HistoryView {
             .items_center()
             .gap_3()
             .h(px(44.))
-            .px_3()
+            .pl_3()
+            .pr(px(crate::ui::overlay::CLOSE_RESERVE))
             .border_b_1()
             .border_color(theme.border_default)
             .child(icon("git-commit").size(px(16.)).color(theme.fg_muted))
@@ -617,12 +618,10 @@ impl Render for HistoryView {
                         .children(e.refs.iter().map(|r| ref_tag(r, cx))),
                 )
         });
-        let list =
+        let list_inner =
             div()
                 .id("history-list")
-                .flex_none()
-                .w(px(LIST_W))
-                .h_full()
+                .size_full()
                 .overflow_y_scroll()
                 .track_scroll(&self.list_scroll)
                 .border_r_1()
@@ -647,6 +646,16 @@ impl Render for HistoryView {
                     ))
                 })
                 .children(rows);
+        let list = div()
+            .relative()
+            .flex_none()
+            .w(px(LIST_W))
+            .h_full()
+            .child(list_inner)
+            .child(crate::ui::scrollbar::scrollbar(
+                "history-list-scrollbar",
+                &self.list_scroll,
+            ));
 
         // ---- Diff rechts
         let files_strip = self.selected_entry().map(|e| {

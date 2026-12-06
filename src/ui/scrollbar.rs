@@ -112,6 +112,22 @@ pub fn scrollbar(id: impl Into<ElementId>, handle: &ScrollHandle) -> Scrollbar {
     }
 }
 
+/// Füllt den Rest eines Flex-Containers mit dem scrollenden Element `inner`
+/// und legt die Leiste darüber. `inner` muss `track_scroll(handle)` tragen.
+pub fn scroll_pane(
+    id: impl Into<ElementId>,
+    handle: &ScrollHandle,
+    inner: impl IntoElement + Styled,
+) -> gpui::Div {
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .child(inner.size_full())
+        .child(scrollbar(id, handle))
+}
+
 /// Leiste für eine `uniform_list`.
 pub fn list_scrollbar(id: impl Into<ElementId>, handle: &UniformListScrollHandle) -> Scrollbar {
     Scrollbar {

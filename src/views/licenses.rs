@@ -64,7 +64,7 @@ impl Render for LicenseSheet {
         };
         let body = div()
             .id("license-text")
-            .flex_1()
+            .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .px_3()
@@ -87,13 +87,24 @@ impl Render for LicenseSheet {
             .child(
                 div()
                     .h(px(40.))
-                    .px_3()
+                    .pl_3()
+                    .pr(px(crate::ui::overlay::CLOSE_RESERVE))
                     .flex()
                     .items_center()
                     .border_b_1()
                     .border_color(theme.border_default)
                     .child("Über Staged: Lizenzen"),
             )
-            .child(body)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(body)
+                    .child(crate::ui::scrollbar::scrollbar(
+                        "licenses-scrollbar",
+                        &self.scroll,
+                    )),
+            )
     }
 }

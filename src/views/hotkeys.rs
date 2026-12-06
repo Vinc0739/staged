@@ -355,17 +355,18 @@ impl Render for HotkeySheet {
                     .flex()
                     .items_center()
                     .h(px(INPUT_H))
-                    .px_3()
+                    .pl_3()
+                    .pr(px(crate::ui::overlay::CLOSE_RESERVE))
                     .flex_none()
                     .border_b_1()
                     .border_color(theme.border_default)
                     .child(query_line.flex_1()),
             )
-            .child(
+            .child(crate::ui::scrollbar::scroll_pane(
+                "hotkey-scrollbar",
+                &self.scroll,
                 div()
                     .id("hotkey-list")
-                    .flex_1()
-                    .min_h_0()
                     .flex()
                     .flex_col()
                     .overflow_y_scroll()
@@ -382,7 +383,7 @@ impl Render for HotkeySheet {
                                 .child("Keine Treffer"),
                         )
                     }),
-            )
+            ))
             .child(
                 div()
                     .h(px(FOOTER_H))

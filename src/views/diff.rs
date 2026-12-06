@@ -489,8 +489,6 @@ impl Render for DiffView {
         };
         let mut body = div()
             .id(SharedString::from(format!("{}-scroll", self.id)))
-            .flex_1()
-            .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .when_some(mono, |d, m| d.font_family(m))
@@ -540,7 +538,11 @@ impl Render for DiffView {
                     ),
             );
         }
-        root = root.child(body);
+        root = root.child(crate::ui::scrollbar::scroll_pane(
+            SharedString::from(format!("{}-scrollbar", self.id)),
+            &self.scroll,
+            body,
+        ));
 
         // ---- Fußzeile: Position und Tasten
         let n = diff.hunks.len();

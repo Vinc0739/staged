@@ -712,7 +712,9 @@ impl Render for SearchView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .p_2()
+                    .py_2()
+                    .pl_2()
+                    .pr(px(crate::ui::overlay::CLOSE_RESERVE))
                     .child(icon("magnifying-glass").color(theme.fg_muted))
                     .child(self.query.clone())
                     .child(toggle("search-case", "Aa", self.case_sensitive, Toggle::Case, cx))
@@ -762,15 +764,15 @@ impl Render for SearchView {
                         )
                     }),
             )
-            .child(
+            .child(crate::ui::scrollbar::scroll_pane(
+                "search-scrollbar",
+                &self.scroll,
                 div()
                     .id("search-results")
-                    .flex_1()
-                    .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(results),
-            )
+            ))
             .child(
                 div()
                     .flex_none()

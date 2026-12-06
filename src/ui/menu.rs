@@ -108,12 +108,13 @@ impl MenuSize {
         }
     }
 
-    /// Breite einer Menüebene in Pixeln.
-    pub fn width(self) -> f32 {
+    /// Kleinste Breite einer Menüebene; die Breite kommt sonst aus dem Inhalt
+    /// (`level_width`).
+    pub fn min_width(self) -> f32 {
         match self {
-            MenuSize::Small => 208.,
-            MenuSize::Normal => MENU_W,
-            MenuSize::Large => 288.,
+            MenuSize::Small => MENU_MIN_W,
+            MenuSize::Normal => 180.,
+            MenuSize::Large => 220.,
         }
     }
 }
@@ -623,7 +624,6 @@ pub const ROW_H: f32 = 28.;
 pub const PAD: f32 = 4.;
 const HEADING_H: f32 = 24.;
 const SEPARATOR_H: f32 = 9.;
-const MENU_W: f32 = 240.;
 /// Unsichtbarer Hover-Steg zwischen Menü und Untermenü.
 const BRIDGE: f32 = 4.;
 const MARGIN: f32 = 8.;
@@ -639,6 +639,120 @@ pub fn level_height(items: &[MenuItem], row_h: f32) -> f32 {
                 MenuItem::Heading(_) => HEADING_H,
             })
             .sum::<f32>()
+}
+
+/// Gemessene Breiten (Pixel) der Spalten einer Zeile.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RowWidths {
+    pub label: f32,
+    pub keys: f32,
+    /// Grund eines gesperrten Eintrags (steht anstelle des Kürzels).
+    pub reason: f32,
+    pub submenu: bool,
+}
+
+/// Kleinste und größte Breite einer Menüebene.
+pub const MENU_MIN_W: f32 = 160.;
+pub const MENU_MAX_W: f32 = 440.;
+/// Seitlicher Innenabstand einer Zeile (`px_3`) und Lücke zwischen Spalten.
+const ROW_PAD_X: f32 = 12.;
+const COL_GAP: f32 = 8.;
+/// Mindestabstand zwischen Beschriftung und Kürzel.
+const KEYS_GAP: f32 = 24.;
+
+/// Breite einer Menüebene aus dem Inhalt: Rahmen, Innenabstand, Icon-Spalte
+/// (nur wenn ein Eintrag ein Icon hat), die breiteste Beschriftung samt
+/// Kürzel-Spalte rechtsbündig und Pfeil für Untermenüs. Zwischen `min` und
+/// `max`, nie breiter als das Fenster abzüglich der Ränder. Ab `max` kürzt die
+/// Beschriftung mit Auslassungspunkten.
+pub fn level_width(
+    rows: &[RowWidths],
+    has_icons: bool,
+    min: f32,
+    max: f32,
+    window_w: f32,
+    margin: f32,
+) -> f32 {
+    let icon_col = if has_icons { ICON_COL + COL_GAP } else { 0. };
+    let keys_col = rows
+        .iter()
+        .map(|r| r.keys.max(r.reason))
+        .fold(0., f32::max);
+    let caret_col = if rows.iter().any(|r| r.submenu) {
+        ICON_COL + COL_GAP
+    } else {
+        0.
+    };
+    let label_col = rows.iter().map(|r| r.label).fold(0., f32::max);
+    let gap = if keys_col > 0. { KEYS_GAP } else { 0. };
+    let content = 2. + 2. * ROW_PAD_X + icon_col + label_col + gap + keys_col + caret_col;
+    // Rundung nach oben: ein halber Pixel Messfehler darf nichts abschneiden.
+    let wanted = content.ceil().clamp(min, max.max(min));
+    wanted.min((window_w - 2. * margin).max(0.))
+}
+
+/// Breite der Icon-Spalte.
+const ICON_COL: f32 = 16.;
+
+/// Misst eine Menüebene mit den echten Schriften und liefert ihre Breite
+/// (ohne Fensterbegrenzung).
+pub fn measure_level(window: &Window, items: &[MenuItem], opts: &MenuOptions, cx: &App) -> f32 {
+    let (size, ui, mono) = match cx.try_global::<Fonts>() {
+        Some(f) => (
+            f.scale.ui,
+            f.families.ui.clone(),
+            f.families.mono.clone(),
+        ),
+        None => (px(14.), "sans-serif".into(), "monospace".into()),
+    };
+    let w = |text: &str, family: &SharedString| {
+        crate::ui::measure::text_width(window, text, family, size, gpui::FontWeight::NORMAL)
+    };
+    let mut has_icons = false;
+    let rows: Vec<RowWidths> = items
+        .iter()
+        .filter_map(|item| match item {
+            MenuItem::Action {
+                label,
+                icon,
+                keys,
+                disabled,
+                ..
+            } => {
+                has_icons |= icon.is_some();
+                Some(RowWidths {
+                    label: w(label, &ui),
+                    keys: keys
+                        .as_deref()
+                        .filter(|_| opts.show_shortcuts && disabled.is_none())
+                        .map_or(0., |k| w(k, &mono)),
+                    reason: disabled.as_deref().map_or(0., |r| w(r, &ui) + 8.),
+                    submenu: false,
+                })
+            }
+            MenuItem::Submenu { label, icon, .. } => {
+                has_icons |= icon.is_some();
+                Some(RowWidths {
+                    label: w(label, &ui),
+                    submenu: true,
+                    ..Default::default()
+                })
+            }
+            MenuItem::Heading(text) => Some(RowWidths {
+                label: w(text, &ui),
+                ..Default::default()
+            }),
+            MenuItem::Separator => None,
+        })
+        .collect();
+    level_width(
+        &rows,
+        has_icons,
+        opts.size.min_width(),
+        MENU_MAX_W,
+        f32::MAX,
+        0.,
+    )
 }
 
 /// Wo ein Menü erscheint.
@@ -662,6 +776,8 @@ pub struct MenuView {
     /// Gemessene Flächen der offenen Untermenüs samt Steg, Index = Ebene - 1.
     areas: HitAreas,
     hovered: HashSet<usize>,
+    /// Gemessene Breiten je Ebene (Pfad des Elterneintrags).
+    widths: RefCell<HashMap<Vec<usize>, f32>>,
     scroll: Vec<ScrollHandle>,
     /// Links/Rechts am Rand der obersten Ebene (`true` = rechts); die Menüleiste
     /// wechselt damit zum Nachbarmenü.
@@ -683,10 +799,12 @@ impl MenuView {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<MenuView> {
-        let (row_h, width) = (opts.size.row_h(), opts.size.width());
+        let row_h = opts.size.row_h();
+        let window_bounds = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+        let width = measure_level(window, &items, &opts, cx)
+            .min((f32::from(window_bounds.size.width) - 2. * MARGIN).max(0.));
         // Der Rahmen (je 1 px) gehört zur Fläche, sonst schrumpfen die Zeilen.
         let desired = size(px(width), px(level_height(&items, row_h) + 2.));
-        let window_bounds = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
         let placement = match anchor {
             MenuAnchor::Below(b) => place(b, desired, window_bounds, Side::Below, px(MARGIN)),
             MenuAnchor::AtPoint(p) => place_at_point(p, desired, window_bounds, px(MARGIN)),
@@ -699,6 +817,7 @@ impl MenuView {
             rows: Rc::default(),
             areas: areas.clone(),
             hovered: HashSet::new(),
+            widths: RefCell::default(),
             scroll: Vec::new(),
             on_edge: None,
         });
@@ -742,6 +861,18 @@ impl MenuView {
             }
             _ => false,
         }
+    }
+
+    /// Gemessene Breite einer Ebene, einmal pro Pfad.
+    fn level_width_of(&self, parent: &[usize], window: &Window, cx: &App) -> f32 {
+        let raw = *self
+            .widths
+            .borrow_mut()
+            .entry(parent.to_vec())
+            .or_insert_with(|| {
+                measure_level(window, self.model.level(parent), self.model.options(), cx)
+            });
+        raw.min((f32::from(window.viewport_size().width) - 2. * MARGIN).max(0.))
     }
 
     fn sync_bounds(&mut self) {
@@ -820,6 +951,13 @@ impl MenuView {
         let highlight = self.model.highlighted_path().to_vec();
         let open = self.model.open_path().to_vec();
         let items = self.model.level(&parent).to_vec();
+        let has_icons = items.iter().any(|i| {
+            matches!(
+                i,
+                MenuItem::Action { icon: Some(_), .. } | MenuItem::Submenu { icon: Some(_), .. }
+            )
+        });
+        let scroll_handle = self.scroll[depth].clone();
         let mut level = div()
             .id(SharedString::from(format!("menu-level-{depth}")))
             .flex()
@@ -843,7 +981,7 @@ impl MenuView {
                     .flex()
                     .items_center()
                     .on_mouse_move(self.hover_other(path.clone(), cx))
-                    .child(div().h(px(1.)).w_full().mx_2().bg(theme.border_default))
+                    .child(div().h(px(1.)).w_full().mx_3().bg(theme.border_default))
                     .into_any_element(),
                 MenuItem::Heading(text) => div()
                     .id(SharedString::from(format!("menu-row-{path:?}")))
@@ -852,6 +990,7 @@ impl MenuView {
                     .px_3()
                     .flex()
                     .items_center()
+                    .text_size((ui_size * 0.85).max(px(11.)))
                     .text_color(theme.fg_muted)
                     .child(text)
                     .into_any_element(),
@@ -886,15 +1025,29 @@ impl MenuView {
                         .px_3()
                         .when(is_highlight, |d| d.bg(theme.bg_hover))
                         .when(is_open_parent && !is_highlight, |d| d.bg(theme.bg_active))
-                        .child(
-                            div()
-                                .size(ICON_MD)
-                                .flex_none()
-                                .children(icon_name.map(|n| icon(n).color(theme.fg_muted))),
-                        )
+                        .when(disabled.is_none(), |d| {
+                            let active = theme.bg_active;
+                            d.cursor_pointer().active(move |s| s.bg(active))
+                        })
+                        .when(has_icons, |d| {
+                            let icon_color = if disabled.is_some() {
+                                theme.fg_disabled
+                            } else if is_highlight {
+                                theme.fg_default
+                            } else {
+                                theme.fg_muted
+                            };
+                            d.child(
+                                div()
+                                    .size(ICON_MD)
+                                    .flex_none()
+                                    .children(icon_name.map(|n| icon(n).color(icon_color))),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .truncate()
                                 .when(disabled.is_some(), |d| d.text_color(theme.fg_disabled))
                                 .child(label),
@@ -966,7 +1119,15 @@ impl MenuView {
             });
         }
         let _ = window;
-        level
+        div()
+            .id(SharedString::from(format!("menu-level-box-{depth}")))
+            .relative()
+            .size_full()
+            .child(level)
+            .child(crate::ui::scrollbar::scrollbar(
+                SharedString::from(format!("menu-scrollbar-{depth}")),
+                &scroll_handle,
+            ))
     }
 }
 
@@ -1005,9 +1166,10 @@ impl Render for MenuView {
             };
             let opts = self.model.options();
             let height = level_height(self.model.level(&parent), opts.size.row_h());
+            let width = self.level_width_of(&parent, window, cx);
             let placement = place(
                 anchor,
-                size(px(opts.size.width() + BRIDGE), px(height + 2.)),
+                size(px(width + BRIDGE), px(height + 2.)),
                 window_bounds,
                 Side::Right,
                 px(MARGIN),
@@ -2005,6 +2167,86 @@ mod tests {
             assert_eq!((o.size, o.show_shortcuts), (MenuSize::Large, false));
             let d = MenuOptions::default();
             assert_eq!((d.size, d.show_shortcuts), (MenuSize::Normal, true));
+        }
+
+        #[test]
+        fn level_width_follows_content_within_bounds() {
+            let row = |label, keys| RowWidths {
+                label,
+                keys,
+                ..Default::default()
+            };
+            // Breiteste Beschriftung plus Kürzel-Spalte, Innenabstand und Rahmen.
+            let w = level_width(&[row(100., 40.), row(60., 0.)], false, 100., 440., 2000., 8.);
+            assert_eq!(w, 2. + 24. + 100. + KEYS_GAP + 40.);
+            // Icon-Spalte und Pfeil kosten Platz, aber nur wenn es sie gibt.
+            let with_icons = level_width(&[row(100., 40.)], true, 100., 440., 2000., 8.);
+            assert_eq!(with_icons, w + ICON_COL + COL_GAP);
+            let sub = RowWidths {
+                submenu: true,
+                ..row(100., 40.)
+            };
+            assert_eq!(
+                level_width(&[sub], false, 100., 440., 2000., 8.),
+                w + ICON_COL + COL_GAP
+            );
+            // Ohne Kürzel entfällt die Lücke.
+            assert_eq!(
+                level_width(&[row(100., 0.)], false, 50., 440., 2000., 8.),
+                2. + 24. + 100.
+            );
+        }
+
+        #[test]
+        fn level_width_is_clamped_to_min_max_and_window() {
+            let row = |label| RowWidths {
+                label,
+                ..Default::default()
+            };
+            assert_eq!(level_width(&[row(10.)], false, 160., 440., 2000., 8.), 160.);
+            assert_eq!(level_width(&[row(900.)], false, 160., 440., 2000., 8.), 440.);
+            assert_eq!(level_width(&[row(900.)], false, 160., 440., 300., 8.), 284.);
+            assert_eq!(level_width(&[], false, 160., 440., 2000., 8.), 160.);
+            // Messfehler nach unten dürfen nichts abschneiden: aufrunden.
+            assert_eq!(level_width(&[row(100.2)], false, 10., 440., 2000., 8.), 127.);
+        }
+
+        #[gpui::test]
+        fn menu_width_comes_from_the_longest_label(cx: &mut gpui::TestAppContext) {
+            let (window, base, stack, _) = setup(cx);
+            let long = "Ein ziemlich langer Eintrag der Beschriftung";
+            let items = vec![
+                MenuItem::Action {
+                    action: "NewNote",
+                    label: long.into(),
+                    icon: None,
+                    keys: Some("Strg Umschalt N".into()),
+                    disabled: None,
+                },
+                MenuItem::Action {
+                    action: "NewFolder",
+                    label: "Kurz".into(),
+                    icon: Some("gear"),
+                    keys: None,
+                    disabled: None,
+                },
+            ];
+            let w = window
+                .update(cx, |_, window, cx| {
+                    MenuView::open(
+                        &stack,
+                        items.clone(),
+                        opts(),
+                        MenuAnchor::AtPoint(point(px(10.), px(10.))),
+                        base,
+                        window,
+                        cx,
+                    );
+                    measure_level(window, &items, &opts(), cx)
+                })
+                .unwrap();
+            // Die Schrift der Tests ist nicht festgelegt, aber breiter als nur Rand und Spalten.
+            assert!(w > MENU_MIN_W && w <= MENU_MAX_W, "{w}");
         }
 
         #[test]

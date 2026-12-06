@@ -137,6 +137,7 @@ pub struct OnboardingView {
     repos: Option<Vec<RemoteRepo>>,
     listing: bool,
     show_list: bool,
+    repo_scroll: gpui::ScrollHandle,
     busy: Option<String>,
     done: Option<(RemoteRepo, SyncReport)>,
     generation: u64,
@@ -216,6 +217,7 @@ impl OnboardingView {
                 repos: None,
                 listing: false,
                 show_list: false,
+                repo_scroll: gpui::ScrollHandle::new(),
                 busy: None,
                 done: None,
                 generation: 0,
@@ -1130,20 +1132,26 @@ impl Render for OnboardingView {
                     )
                     .children(self.show_list.then(|| {
                         div()
+                            .relative()
+                            .max_h(px(140.))
+                            .border_1()
+                            .border_color(theme.border_default)
+                            .child(crate::ui::scrollbar::scrollbar("repo-scrollbar", &self.repo_scroll))
+                            .child(
+                        div()
                             .id("repo-list")
                             .flex()
                             .flex_col()
-                            .max_h(px(140.))
+                            .max_h(px(138.))
                             .overflow_y_scroll()
-                            .border_1()
-                            .border_color(theme.border_default)
+                            .track_scroll(&self.repo_scroll)
                             .children(if self.listing {
                                 vec![div().p_2().text_color(theme.fg_muted).child("Lade deine Repos…").into_any_element()]
                             } else if repo_rows.is_empty() {
                                 vec![div().p_2().text_color(theme.fg_muted).child("Keine eigenen Repos gefunden.").into_any_element()]
                             } else {
                                 repo_rows
-                            })
+                            }))
                     }));
             }
             Step::Done => {

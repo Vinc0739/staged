@@ -190,11 +190,11 @@ impl Render for OutlineView {
                     .text_color(theme.fg_muted)
                     .child("Gliederung"),
             )
-            .child(
+            .child(crate::ui::scrollbar::scroll_pane(
+                "outline-scrollbar",
+                &self.scroll,
                 div()
                     .id("outline-list")
-                    .flex_1()
-                    .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(rows)
@@ -207,6 +207,6 @@ impl Render for OutlineView {
                                 .child("Diese Notiz hat keine Überschriften."),
                         )
                     }),
-            )
+            ))
     }
 }

@@ -118,22 +118,32 @@ pub fn slash_menu(
         anchored().position(placement.origin).child(fade_in(
             div()
                 .id("slash-menu")
+                .relative()
                 .w(placement.size.width)
                 .h(placement.size.height)
-                .py(px(4.))
-                .flex()
-                .flex_col()
-                .overflow_y_scroll()
-                .track_scroll(scroll)
                 .bg(theme.bg_overlay)
                 .border_1()
                 .border_color(theme.border_default)
                 .shadow(theme.popover_shadow())
-                .text_size(ui_size)
-                .text_color(theme.fg_default)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(move |_, window, cx| on_close(window, cx))
-                .children(body),
+                .child(
+                    div()
+                        .id("slash-menu-list")
+                        .size_full()
+                        .py(px(4.))
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .track_scroll(scroll)
+                        .text_size(ui_size)
+                        .text_color(theme.fg_default)
+                        .children(body),
+                )
+                .child(crate::ui::scrollbar::scrollbar(
+                    "slash-scrollbar",
+                    scroll,
+                )),
             "slash-menu-in",
             &motion,
         )),
