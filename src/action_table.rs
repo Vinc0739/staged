@@ -96,6 +96,8 @@ action_table! {
     ("Delete", "Löschen", NOTE, &["delete"], Some("Tree"), true, &["entfernen", "papierkorb", "delete"]),
     ("Duplicate", "Duplizieren", NOTE, &[], Some("Tree"), true, &["kopieren", "kopie", "duplicate"]),
     ("MoveEntry", "Verschieben nach…", NOTE, &[], Some("Tree"), true, &["ordner", "ziel", "move"]),
+    ("CutEntry", "Ausschneiden", NOTE, &["ctrl-x"], Some("Tree"), true, &["verschieben", "ausschneiden", "cut"]),
+    ("PasteEntry", "Einfügen", NOTE, &["ctrl-v"], Some("Tree"), true, &["verschieben", "einfügen", "paste", "ablegen"]),
     ("MoveUp", "Eintrag nach oben", NOTE, &["ctrl-up"], Some("Tree"), true, &["reihenfolge", "hoch", "verschieben"]),
     ("MoveDown", "Eintrag nach unten", NOTE, &["ctrl-down"], Some("Tree"), true, &["reihenfolge", "runter", "verschieben"]),
     ("PickIcon", "Icon wählen…", NOTE, &[], Some("Tree"), true, &["symbol", "emoji", "icon"]),

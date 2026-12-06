@@ -41,6 +41,10 @@ pub enum Effect {
 pub struct Outline {
     expanded: HashSet<EntryId>,
     selected: Option<EntryId>,
+    /// Mehrfachauswahl (Strg-/Umschalt-Klick); leer heißt: nur `selected`.
+    marked: HashSet<EntryId>,
+    /// Ausgangspunkt für Bereichsauswahl mit Umschalt.
+    anchor: Option<EntryId>,
     typed: String,
     typed_at: Option<Instant>,
 }
@@ -56,6 +60,56 @@ impl Outline {
 
     pub fn select(&mut self, id: EntryId) {
         self.selected = Some(id);
+        self.anchor = Some(id);
+        self.marked.clear();
+    }
+
+    /// Strg-Klick: nimmt `id` in die Auswahl auf oder heraus.
+    pub fn toggle_mark(&mut self, id: EntryId) {
+        if self.marked.is_empty() {
+            if let Some(s) = self.selected {
+                self.marked.insert(s);
+            }
+        }
+        if self.marked.remove(&id) {
+            self.selected = self.marked.iter().next().copied().or(Some(id));
+        } else {
+            self.marked.insert(id);
+            self.selected = Some(id);
+        }
+        self.anchor = Some(id);
+    }
+
+    /// Umschalt-Klick: wählt alle sichtbaren Zeilen vom Ausgangspunkt bis `id`.
+    pub fn extend_to(&mut self, tree: &NoteTree, id: EntryId) {
+        let rows = self.rows(tree);
+        let anchor = self.anchor.or(self.selected).unwrap_or(id);
+        let (Some(a), Some(b)) = (
+            rows.iter().position(|r| r.id == anchor),
+            rows.iter().position(|r| r.id == id),
+        ) else {
+            return self.select(id);
+        };
+        let (lo, hi) = (a.min(b), a.max(b));
+        self.marked = rows[lo..=hi].iter().map(|r| r.id).collect();
+        self.selected = Some(id);
+    }
+
+    /// Ob `id` zur Mehrfachauswahl gehört.
+    pub fn is_marked(&self, id: EntryId) -> bool {
+        self.marked.contains(&id)
+    }
+
+    /// Die gewählten Einträge in Baumreihenfolge; ohne Mehrfachauswahl nur die
+    /// einzelne Zeile.
+    pub fn selection(&self, tree: &NoteTree) -> Vec<EntryId> {
+        if self.marked.is_empty() {
+            return self.selected.into_iter().collect();
+        }
+        crate::notes::dragdrop::tree_order(tree)
+            .into_iter()
+            .filter(|id| self.marked.contains(id))
+            .collect()
     }
 
     pub fn is_expanded(&self, id: EntryId) -> bool {
@@ -114,6 +168,7 @@ impl Outline {
     /// gibt; ohne gültige Auswahl wird die erste Zeile gewählt.
     pub fn prune(&mut self, tree: &NoteTree) {
         self.expanded.retain(|id| tree.get(*id).is_some());
+        self.marked.retain(|id| tree.get(*id).is_some());
         if self.selected.is_some_and(|s| tree.get(s).is_none()) {
             self.selected = None;
         }
@@ -140,6 +195,7 @@ impl Outline {
         if rows.is_empty() {
             return None;
         }
+        self.marked.clear();
         let cur = self
             .selected
             .and_then(|s| rows.iter().position(|r| r.id == s));
@@ -412,6 +468,30 @@ mod tests {
 
     fn now() -> Instant {
         Instant::now()
+    }
+
+    #[test]
+    fn ctrl_click_toggles_and_shift_click_selects_a_range() {
+        let (_d, t, [alpha, leer, zeta, eins, zwei]) = fixture();
+        let mut o = Outline::new();
+        o.set_expanded(alpha, true);
+        o.select(eins);
+        o.toggle_mark(zeta);
+        assert_eq!(o.selection(&t), [eins, zeta]);
+        o.toggle_mark(eins);
+        assert_eq!(o.selection(&t), [zeta], "ein Eintrag bleibt ein Eintrag");
+        o.select(alpha);
+        o.extend_to(&t, leer);
+        assert_eq!(o.selection(&t), [alpha, eins, zwei, leer]);
+        assert!(o.is_marked(zwei) && !o.is_marked(zeta));
+        o.select(zeta);
+        assert_eq!(o.selection(&t), [zeta]);
+        assert!(!o.is_marked(alpha));
+        // Pfeiltasten beenden die Mehrfachauswahl
+        o.select(alpha);
+        o.extend_to(&t, leer);
+        o.handle(&t, Nav::Down, now());
+        assert_eq!(o.selection(&t).len(), 1);
     }
 
     #[test]

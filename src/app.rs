@@ -4891,6 +4891,46 @@ mod tests {
     }
 
     #[gpui::test]
+    fn open_tab_follows_moved_note(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, VisualTestContext};
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        std::fs::create_dir(d.path().join("Ordner")).unwrap();
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Eins", 2);
+        assert_eq!(tab_state(cx, w), ["Eins"]);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let eins = vcx.debug_bounds("row-Eins").expect("Zeile Eins").center();
+        let ordner = vcx
+            .debug_bounds("row-Ordner")
+            .expect("Zeile Ordner")
+            .center();
+        vcx.simulate_mouse_down(eins, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(
+            eins + gpui::point(px(0.), px(4.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        vcx.simulate_mouse_move(ordner, Some(MouseButton::Left), Modifiers::default());
+        vcx.simulate_mouse_up(ordner, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        assert!(d.path().join("Ordner/Eins.md").exists());
+        assert!(!d.path().join("Eins.md").exists());
+        assert_eq!(tab_state(&mut vcx, w), ["Eins"], "der Tab bleibt offen");
+        // Der Puffer folgt der Datei: Speichern landet am neuen Ort.
+        vcx.simulate_keystrokes("ctrl-1");
+        vcx.simulate_input("x");
+        vcx.simulate_keystrokes("ctrl-w");
+        vcx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("Ordner/Eins.md")).unwrap(),
+            "xText Eins"
+        );
+        assert!(!d.path().join("Eins.md").exists());
+    }
+
+    #[gpui::test]
     fn the_tab_bar_shows_state_and_reorders_by_mouse(cx: &mut TestAppContext) {
         use gpui::{Modifiers, MouseButton, VisualTestContext};
         init(cx);

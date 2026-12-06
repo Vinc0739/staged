@@ -561,6 +561,21 @@ impl NoteTree {
         Ok(())
     }
 
+    /// Kopiert Dateien von außen in den Ordner `parent` (nur `.md`, `.pdf`,
+    /// `.pptx`; siehe `import`) und liest den Baum neu ein.
+    pub fn import_into(
+        &mut self,
+        parent: EntryId,
+        sources: &[PathBuf],
+    ) -> Result<super::import::ImportReport> {
+        let dir = self.dir_of(parent)?;
+        let report = super::import::import_files(&dir, sources);
+        if !report.copied.is_empty() {
+            self.rescan(&[])?;
+        }
+        Ok(report)
+    }
+
     /// Legt `id` in den Papierkorb des Betriebssystems (nie hartes Löschen).
     pub fn delete(&mut self, id: EntryId) -> Result<Deleted> {
         let e = self.movable(id)?.clone();
@@ -810,6 +825,26 @@ mod tests {
             .iter()
             .map(|c| t.get(*c).unwrap().title.clone())
             .collect()
+    }
+
+    #[test]
+    fn imported_markdown_shows_up_in_the_tree_and_the_original_stays() {
+        let (d, mut t) = setup();
+        let ext = d.path().join("extern.md");
+        fs::write(&ext, "# Fremd").unwrap();
+        let r = t
+            .import_into(t.root_id(), std::slice::from_ref(&ext))
+            .unwrap();
+        assert_eq!(r.copied.len(), 1);
+        assert!(ext.exists());
+        assert_eq!(titles(&t, t.root_id()), ["extern"]);
+        let again = t.import_into(t.root_id(), &[ext]).unwrap();
+        assert_eq!(again.copied.len(), 1);
+        assert_eq!(
+            titles(&t, t.root_id()).len(),
+            2,
+            "zweite Kopie, nichts überschrieben"
+        );
     }
 
     #[test]

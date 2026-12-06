@@ -1,7 +1,9 @@
 //! Notizbaum auf der Platte: Ordner (Tree) und Markdown-Dateien (Node).
 //! Reine Logik ohne GPUI-Abhängigkeit.
 
+pub mod dragdrop;
 pub mod headings;
+pub mod import;
 pub mod links;
 pub mod outline;
 pub mod search;

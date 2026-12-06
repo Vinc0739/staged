@@ -3,10 +3,14 @@
 //! `notes::outline`, die Dateioperationen in `notes::tree`.
 
 use crate::actions::{
-    Delete, Duplicate, FocusSidebar, MoveDown, MoveEntry, MoveUp, NewNote, NewTree, PickIcon,
-    Rename, RevealInFiles, ShowContextMenu, ShowProperties, ShowTrash,
+    CutEntry, Delete, Duplicate, FocusSidebar, MoveDown, MoveEntry, MoveUp, NewNote, NewTree,
+    PasteEntry, PickIcon, Rename, RevealInFiles, ShowContextMenu, ShowProperties, ShowTrash,
 };
 use crate::icons::{icon, ICON_MD, ICON_SM};
+use crate::notes::dragdrop::{
+    apply_move, plan_drop, undo_move, DropOutcome, DropPlan, Hover, HoverTimer, Line, MoveUndo,
+    HOVER_EXPAND,
+};
 use crate::notes::outline::{mark_for, Effect, GitMark, LineEdit, Nav, Outline, Row};
 use crate::notes::storage::{watch_root, Coalescer, FsChange, Watcher};
 use crate::notes::tree::{Deleted, EntryId, IconChoice, NodeKind, NoteTree, SortMode};
@@ -20,8 +24,9 @@ use crate::ui::overlay::OverlayStack;
 use crate::ui::picker::{ListPicker, PickItem};
 use crate::views::icon_picker::{IconPick, IconPicker};
 use gpui::{
-    canvas, div, point, prelude::*, px, App, Bounds, ClickEvent, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, Render, ScrollHandle, SharedString,
+    canvas, div, point, prelude::*, px, App, Bounds, ClickEvent, Context, DispatchPhase,
+    DragMoveEvent, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyDownEvent,
+    Modifiers, MouseButton, MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString,
     Window,
 };
 use std::any::Any;
@@ -107,8 +112,46 @@ struct Editing {
 struct Notice {
     text: SharedString,
     undo: Option<Deleted>,
+    /// Die Hinweiszeile bietet „Rückgängig“ für die letzte Verschiebung an.
+    undo_move: bool,
     generation: u64,
 }
+
+/// Was beim Ziehen im Baum mitgenommen wird.
+#[derive(Clone, Debug)]
+struct DraggedEntries {
+    ids: Vec<EntryId>,
+    label: SharedString,
+}
+
+/// Der Zeiger beim Ziehen: nur der Titel (mit Anzahl) folgt der Maus.
+struct DragPreview {
+    label: SharedString,
+}
+
+impl Render for DragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        div()
+            .px_2()
+            .h(px(ROW_H))
+            .flex()
+            .items_center()
+            .bg(theme.bg_active)
+            .border_1()
+            .border_color(theme.accent)
+            .text_color(theme.fg_default)
+            .child(self.label.clone())
+    }
+}
+
+/// Zustand während eines laufenden Zugs.
+struct DragState {
+    outcome: DropOutcome,
+}
+
+/// Obergrenze für zurücknehmbare Verschiebungen.
+const MOVE_UNDO_DEPTH: usize = 20;
 
 pub struct SidebarView {
     tree: NoteTree,
@@ -123,6 +166,17 @@ pub struct SidebarView {
     notice_generation: u64,
     scroll: ScrollHandle,
     row_bounds: Rc<RefCell<HashMap<EntryId, Bounds<Pixels>>>>,
+    /// Fläche der Zeilenliste (für das Ziel beim Ziehen).
+    list_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// Laufender Zug im Baum (Ziel unter dem Zeiger).
+    drag: Option<DragState>,
+    hover: HoverTimer,
+    /// Abfang für `Esc`, solange gezogen wird.
+    drag_keys: Option<gpui::Subscription>,
+    /// Ausgeschnittene Einträge („Einfügen“ verschiebt sie).
+    cut: Vec<EntryId>,
+    /// Verschiebungen zum Zurücknehmen, die letzte zuletzt.
+    move_undos: Vec<MoveUndo>,
     _watcher: Option<Watcher>,
     /// Beobachten ist gewünscht (nicht in Tests); der Watcher startet, sobald der Ordner existiert.
     watch_wanted: bool,
@@ -204,6 +258,8 @@ fn menu_items(
                 up,
                 down,
                 action("MoveEntry", "Verschieben nach…", "folder-simple"),
+                action("CutEntry", "Ausschneiden", "scissors"),
+                action("PasteEntry", "Einfügen", "clipboard"),
             ],
         },
         action("Duplicate", "Duplizieren", "copy"),
@@ -282,6 +338,12 @@ impl SidebarView {
             notice_generation: 0,
             scroll: ScrollHandle::new(),
             row_bounds: Rc::default(),
+            list_bounds: Rc::default(),
+            drag: None,
+            hover: HoverTimer::default(),
+            drag_keys: None,
+            cut: Vec::new(),
+            move_undos: Vec::new(),
             _watcher: None,
             watch_wanted: false,
         }
@@ -423,6 +485,7 @@ impl SidebarView {
         self.notice = Some(Notice {
             text: text.into(),
             undo,
+            undo_move: false,
             generation,
         });
         cx.spawn(async move |this, cx| {
@@ -493,6 +556,7 @@ impl SidebarView {
 
     /// Klick auf eine Zeile: Ordner klappen nur auf/zu, Notizen öffnen eine
     /// Seite; ab dem zweiten Klick bleibt die Notiz als fester Tab.
+    #[cfg(test)]
     pub fn click_row_n(
         &mut self,
         id: EntryId,
@@ -500,8 +564,29 @@ impl SidebarView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.click_row_with(id, clicks, Modifiers::default(), window, cx)
+    }
+
+    /// Wie `click_row_n`; Strg/Cmd-Klick nimmt die Zeile in die Auswahl auf
+    /// oder heraus, Umschalt-Klick wählt den Bereich. Beides öffnet nichts.
+    pub fn click_row_with(
+        &mut self,
+        id: EntryId,
+        clicks: usize,
+        mods: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.commit_edit(cx);
         window.focus(&self.focus, cx);
+        if mods.shift {
+            self.outline.extend_to(&self.tree, id);
+            return cx.notify();
+        }
+        if mods.control || mods.platform {
+            self.outline.toggle_mark(id);
+            return cx.notify();
+        }
         self.outline.select(id);
         match self.tree.get(id).map(|e| e.kind) {
             Some(NodeKind::Tree) if clicks < 2 => self.outline.toggle(id),
@@ -675,7 +760,16 @@ impl SidebarView {
             if let Some(undo) = self.notice.as_ref().and_then(|n| n.undo.clone()) {
                 self.undo_delete(&undo, cx);
                 cx.stop_propagation();
+            } else if !self.move_undos.is_empty() {
+                self.undo_last_move(cx);
+                cx.stop_propagation();
             }
+            return;
+        }
+        if key == "escape" && !self.cut.is_empty() && !m.control && !m.platform {
+            self.cut.clear();
+            cx.notify();
+            cx.stop_propagation();
             return;
         }
         if m.control || m.platform || m.alt && ev.keystroke.key_char.is_none() {
@@ -773,6 +867,229 @@ impl SidebarView {
         cx.notify();
     }
 
+    // ------------------------------------------- Verschieben und Ziehen
+
+    /// Die gewählten Einträge (Mehrfachauswahl in Baumreihenfolge), ohne Wurzel.
+    fn selection_ids(&self) -> Vec<EntryId> {
+        let root = self.tree.root_id();
+        self.outline
+            .selection(&self.tree)
+            .into_iter()
+            .filter(|id| *id != root && self.tree.get(*id).is_some())
+            .collect()
+    }
+
+    /// Verschiebt `ids` unter `parent` an `index` (`usize::MAX`: ans Ende), mit
+    /// Pfadmeldung für offene Tabs und einem Undo-Schritt. `true`, wenn etwas
+    /// verschoben wurde.
+    pub fn move_entries(
+        &mut self,
+        ids: &[EntryId],
+        parent: EntryId,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let out = self.tracking_moves(cx, |t| apply_move(t, ids, parent, index));
+        let moved = out.undo.len();
+        if moved > 0 {
+            if parent != self.tree.root_id() {
+                self.outline.set_expanded(parent, true);
+            }
+            let text = match (moved, ids.first().and_then(|id| self.tree.get(*id))) {
+                (1, Some(e)) => format!("„{}“ verschoben.", e.title),
+                _ => format!("{moved} Einträge verschoben."),
+            };
+            self.move_undos.push(out.undo);
+            if self.move_undos.len() > MOVE_UNDO_DEPTH {
+                self.move_undos.remove(0);
+            }
+            self.say(text, None, cx);
+            if let Some(n) = self.notice.as_mut() {
+                n.undo_move = true;
+            }
+            self.scroll_to_selected();
+        }
+        if let Some(e) = out.error {
+            self.fail(format!("Verschieben nicht möglich: {e}"), None, cx);
+        }
+        cx.notify();
+        moved > 0
+    }
+
+    /// Nimmt die letzte Verschiebung zurück (`Strg+Z` im Baum, „Rückgängig“).
+    pub fn undo_last_move(&mut self, cx: &mut Context<Self>) {
+        let Some(undo) = self.move_undos.pop() else {
+            return self.say("Nichts zum Rückgängigmachen.", None, cx);
+        };
+        match self.tracking_moves(cx, |t| undo_move(t, &undo)) {
+            Ok(()) => self.say("Verschiebung rückgängig gemacht.", None, cx),
+            Err(e) => self.fail(format!("Rückgängig nicht möglich: {e}"), None, cx),
+        }
+        self.outline.prune(&self.tree);
+        cx.notify();
+    }
+
+    /// `Strg+X`: merkt die gewählten Einträge zum Verschieben.
+    pub fn cut_selected(&mut self, cx: &mut Context<Self>) {
+        let ids = self.selection_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let text = match (ids.len(), ids.first().and_then(|id| self.tree.get(*id))) {
+            (1, Some(e)) => format!("„{}“ ausgeschnitten. Mit Strg+V ablegen.", e.title),
+            (n, _) => format!("{n} Einträge ausgeschnitten. Mit Strg+V ablegen."),
+        };
+        self.cut = ids;
+        self.say(text, None, cx);
+    }
+
+    /// `Strg+V`: legt Ausgeschnittenes in den gewählten Ordner, bei einer
+    /// Notiz hinter ihr in deren Ordner.
+    pub fn paste_cut(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<EntryId> = self
+            .cut
+            .iter()
+            .copied()
+            .filter(|id| self.tree.get(*id).is_some())
+            .collect();
+        if ids.is_empty() {
+            self.cut.clear();
+            return self.say("Nichts ausgeschnitten. Erst mit Strg+X wählen.", None, cx);
+        }
+        let (parent, index) = match self
+            .selected()
+            .and_then(|s| self.tree.get(s).map(|e| (s, e.kind)))
+        {
+            Some((s, NodeKind::Tree)) => (s, usize::MAX),
+            Some((s, NodeKind::Node)) => {
+                let parent = self.tree.parent(s).unwrap_or(self.tree.root_id());
+                let pos = self.tree.children(parent).iter().position(|c| *c == s);
+                (parent, pos.map_or(usize::MAX, |p| p + 1))
+            }
+            None => (self.tree.root_id(), usize::MAX),
+        };
+        if self.move_entries(&ids, parent, index, cx) {
+            self.cut.clear();
+        }
+    }
+
+    /// Zeigerstellung über der Liste: Zeile und Höhe darin, sonst Leerraum.
+    /// `None`, wenn der Zeiger außerhalb der Liste ist.
+    fn hover_at(&self, pos: Point<Pixels>) -> Option<Hover> {
+        if !self.list_bounds.get().contains(&pos) {
+            return None;
+        }
+        let bounds = self.row_bounds.borrow();
+        for (ix, r) in self.outline.rows(&self.tree).iter().enumerate() {
+            if let Some(b) = bounds.get(&r.id).filter(|b| b.contains(&pos)) {
+                let frac = (pos.y - b.origin.y) / b.size.height;
+                return Some(Hover::Row { ix, frac });
+            }
+        }
+        Some(Hover::Empty)
+    }
+
+    fn outcome_at(&self, pos: Point<Pixels>, dragged: &[EntryId]) -> DropOutcome {
+        match self.hover_at(pos) {
+            Some(h) => plan_drop(&self.tree, &self.outline.rows(&self.tree), h, dragged),
+            None => DropOutcome::Nothing,
+        }
+    }
+
+    fn begin_drag(&mut self, cx: &mut Context<Self>) {
+        self.commit_edit(cx);
+        // `Esc` bricht den Zug ab, egal wohin der Fokus gerade zeigt.
+        let this = cx.entity().downgrade();
+        self.drag_keys = Some(cx.intercept_keystrokes(move |ev, window, cx| {
+            if ev.keystroke.key == "escape" && cx.has_active_drag() {
+                cx.stop_active_drag(window);
+                this.update(cx, |s, cx| s.cancel_drag(cx)).ok();
+                cx.stop_propagation();
+            }
+        }));
+        self.drag = Some(DragState {
+            outcome: DropOutcome::Nothing,
+        });
+        cx.notify();
+    }
+
+    /// Der Zeiger bewegt sich mit `dragged` (leer bei Dateien von außen) über
+    /// den Baum: Ziel neu berechnen, Ordner nach dem Verweilen aufklappen.
+    pub fn drag_over(&mut self, pos: Point<Pixels>, dragged: &[EntryId], cx: &mut Context<Self>) {
+        let outcome = self.outcome_at(pos, dragged);
+        let expand = match &outcome {
+            DropOutcome::Allowed(p) => p.expand,
+            _ => None,
+        };
+        if let Some(generation) = self.hover.update(expand) {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(HOVER_EXPAND).await;
+                this.update(cx, |this, cx| {
+                    if let Some(folder) = this.hover.fire(generation) {
+                        if this.drag.is_some() {
+                            this.outline.set_expanded(folder, true);
+                            cx.notify();
+                        }
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+        if self.drag.as_ref().map(|d| &d.outcome) != Some(&outcome) {
+            self.drag = Some(DragState { outcome });
+            cx.notify();
+        }
+    }
+
+    fn end_drag(&mut self, cx: &mut Context<Self>) {
+        self.drag_keys = None;
+        let was = self.drag.take().is_some();
+        self.hover.clear();
+        if was {
+            cx.notify();
+        }
+    }
+
+    /// `Esc` oder Loslassen außerhalb: nichts wird verändert.
+    pub fn cancel_drag(&mut self, cx: &mut Context<Self>) {
+        self.end_drag(cx);
+    }
+
+    /// Loslassen über dem Baum: verschiebt `ids` an die Zeigerstelle.
+    pub fn drop_entries(&mut self, ids: &[EntryId], pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let outcome = self.outcome_at(pos, ids);
+        self.end_drag(cx);
+        match outcome {
+            DropOutcome::Allowed(plan) => {
+                self.move_entries(ids, plan.parent, plan.index, cx);
+            }
+            DropOutcome::Refused(msg) => self.say(msg, None, cx),
+            DropOutcome::Nothing => {}
+        }
+    }
+
+    /// Dateien aus dem Dateimanager auf den Baum: `.md`, `.pdf`, `.pptx`
+    /// werden in den Zielordner kopiert, Originale bleiben.
+    pub fn drop_external(&mut self, paths: &[PathBuf], pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let outcome = self.outcome_at(pos, &[]);
+        self.end_drag(cx);
+        let DropOutcome::Allowed(plan) = outcome else {
+            return;
+        };
+        match self.tree.import_into(plan.parent, paths) {
+            Ok(report) => {
+                if !report.copied.is_empty() && plan.parent != self.tree.root_id() {
+                    self.outline.set_expanded(plan.parent, true);
+                }
+                self.after_tree_change(cx);
+                self.say(report.summary(), None, cx);
+            }
+            Err(e) => self.fail(format!("Importieren nicht möglich: {e}"), None, cx),
+        }
+        cx.notify();
+    }
+
     // ----------------------------------------------------- Weitere Aktionen
 
     fn move_selected(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -802,7 +1119,10 @@ impl SidebarView {
 
     fn pick_move_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.selected() else { return };
-        let parent = self.tree.parent(id);
+        let moving = self.selection_ids();
+        if moving.is_empty() {
+            return;
+        }
         let mut targets: Vec<(EntryId, usize)> = vec![(self.tree.root_id(), 0)];
         fn walk(t: &NoteTree, id: EntryId, depth: usize, out: &mut Vec<(EntryId, usize)>) {
             for &c in t.children(id) {
@@ -825,9 +1145,9 @@ impl SidebarView {
                         .unwrap_or_default()
                 };
                 let item = PickItem::new(format!("{}{name}", "  ".repeat(*depth))).icon("folder");
-                if self.tree.is_within(*t, id) {
+                if moving.iter().any(|m| self.tree.is_within(*t, *m)) {
                     item.disabled().detail("nicht möglich")
-                } else if Some(*t) == parent {
+                } else if moving.iter().all(|m| self.tree.parent(*m) == Some(*t)) {
                     item.disabled().detail("liegt hier")
                 } else {
                     item
@@ -847,15 +1167,10 @@ impl SidebarView {
             move |ix, _, cx| {
                 this.update(cx, |this, cx| {
                     let target = ids[ix];
-                    match this.tracking_moves(cx, |t| t.move_to(id, target, usize::MAX)) {
-                        Ok(()) => {
-                            this.outline.set_expanded(target, true);
-                            this.outline.reveal(&this.tree, id);
-                            this.scroll_to_selected();
-                        }
-                        Err(e) => this.fail(format!("Verschieben nicht möglich: {e}"), None, cx),
+                    if this.move_entries(&moving, target, usize::MAX, cx) {
+                        this.outline.reveal(&this.tree, id);
+                        this.scroll_to_selected();
                     }
-                    cx.notify();
                 })
                 .ok();
             },
@@ -1144,6 +1459,7 @@ impl SidebarView {
         &self,
         ix: usize,
         row: &Row,
+        selection: &[EntryId],
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1152,7 +1468,29 @@ impl SidebarView {
             return div().into_any_element();
         };
         let id = row.id;
-        let selected = self.outline.selected() == Some(id);
+        let selected = self.outline.selected() == Some(id) || self.outline.is_marked(id);
+        let dragging = self.drag.is_some() && cx.has_active_drag();
+        let plan: Option<&DropPlan> = match self.drag.as_ref().map(|d| &d.outcome) {
+            Some(DropOutcome::Allowed(p)) if dragging => Some(p),
+            _ => None,
+        };
+        let drop_into = plan.is_some_and(|p| p.highlight == Some(id));
+        let line_above = plan.is_some_and(|p| p.line == Some(Line::Above(ix)));
+        let line_below = plan.is_some_and(|p| p.line == Some(Line::Below(ix)));
+        let is_cut = self.cut.contains(&id);
+        let payload = {
+            let ids = if self.outline.is_marked(id) {
+                selection.to_vec()
+            } else {
+                vec![id]
+            };
+            let label: SharedString = match ids.len() {
+                1 => entry.title.clone().into(),
+                n => format!("{} +{}", entry.title, n - 1).into(),
+            };
+            DraggedEntries { ids, label }
+        };
+        let drag_me = cx.entity().downgrade();
         let focused = self.focus.is_focused(window);
         let is_open = self.open == Some(id);
         let editing = self.editing.as_ref().filter(|e| e.id == id);
@@ -1285,6 +1623,28 @@ impl SidebarView {
                 let hover = theme.bg_hover;
                 d.hover(move |s| s.bg(hover))
             })
+            .when(is_cut, |d| d.opacity(0.5))
+            .when(drop_into, |d| {
+                d.bg(theme.bg_hover).border_2().border_color(theme.accent)
+            })
+            .children(line_above.then(|| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.))
+                    .bg(theme.accent)
+            }))
+            .children(line_below.then(|| {
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.))
+                    .bg(theme.accent)
+            }))
             .children(guides)
             .child(caret)
             .child(glyph)
@@ -1331,8 +1691,13 @@ impl SidebarView {
             });
         let me = cx.entity().downgrade();
         with_context_menu(base, ("sidebar-row", ix), me, move || Box::new(id))
+            .on_drag(payload, move |p, _, _, cx| {
+                drag_me.update(cx, |s, cx| s.begin_drag(cx)).ok();
+                let label = p.label.clone();
+                cx.new(|_| DragPreview { label })
+            })
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                this.click_row_n(id, ev.click_count(), window, cx)
+                this.click_row_with(id, ev.click_count(), ev.modifiers(), window, cx)
             }))
             .into_any_element()
     }
@@ -1343,44 +1708,107 @@ impl Render for SidebarView {
         let theme = cx.theme().clone();
         let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
         let rows = self.outline.rows(&self.tree);
+        let selection = self.selection_ids();
         let row_elements: Vec<_> = rows
             .iter()
             .enumerate()
-            .map(|(ix, r)| self.render_row(ix, r, window, cx))
+            .map(|(ix, r)| self.render_row(ix, r, &selection, window, cx))
             .collect();
+        let dragging = self.drag.is_some() && cx.has_active_drag();
+        let drop_root = dragging
+            && matches!(
+                self.drag.as_ref().map(|d| &d.outcome),
+                Some(DropOutcome::Allowed(p)) if p.highlight == Some(self.tree.root_id())
+            );
+        let drag_hint: Option<&'static str> = match self.drag.as_ref().map(|d| &d.outcome) {
+            Some(DropOutcome::Refused(msg)) if dragging => Some(msg),
+            _ => None,
+        };
+        let list_bounds = self.list_bounds.clone();
+        let drag_watch = dragging.then(|| {
+            let this = cx.entity().downgrade();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let up = this.clone();
+                    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Capture {
+                            up.update(cx, |s, cx| s.end_drag(cx)).ok();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+        });
         let empty = rows.is_empty();
         let root = self.tree.root_id();
         let me = cx.entity().downgrade();
-        let notice = self.notice.as_ref().map(|n| {
-            let undo = n.undo.clone();
+        let notice = self
+            .notice
+            .as_ref()
+            .filter(|_| drag_hint.is_none())
+            .map(|n| {
+                let undo = n.undo.clone();
+                let undo_move = n.undo_move;
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_h(px(ROW_H))
+                    .px_3()
+                    .border_t_1()
+                    .border_color(theme.border_default)
+                    .child(div().flex_1().child(n.text.clone()))
+                    .children(undo.map(|u| {
+                        let accent = theme.accent;
+                        div()
+                            .id("undo")
+                            .tab_stop(true)
+                            .px_2()
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .border_1()
+                            .border_color(theme.border_strong)
+                            .cursor_pointer()
+                            .focus_visible(move |s| s.border_2().border_color(accent))
+                            .child("Rückgängig")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                window.focus(&this.focus, cx);
+                                this.undo_delete(&u, cx)
+                            }))
+                    }))
+                    .children(undo_move.then(|| {
+                        let accent = theme.accent;
+                        div()
+                            .id("undo-move")
+                            .tab_stop(true)
+                            .px_2()
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .border_1()
+                            .border_color(theme.border_strong)
+                            .cursor_pointer()
+                            .focus_visible(move |s| s.border_2().border_color(accent))
+                            .child("Rückgängig")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                window.focus(&this.focus, cx);
+                                this.undo_last_move(cx)
+                            }))
+                    }))
+            });
+        let hint = drag_hint.map(|msg| {
             div()
-                .flex()
-                .items_center()
-                .gap_2()
                 .min_h(px(ROW_H))
                 .px_3()
+                .flex()
+                .items_center()
                 .border_t_1()
                 .border_color(theme.border_default)
-                .child(div().flex_1().child(n.text.clone()))
-                .children(undo.map(|u| {
-                    let accent = theme.accent;
-                    div()
-                        .id("undo")
-                        .tab_stop(true)
-                        .px_2()
-                        .h(px(24.))
-                        .flex()
-                        .items_center()
-                        .border_1()
-                        .border_color(theme.border_strong)
-                        .cursor_pointer()
-                        .focus_visible(move |s| s.border_2().border_color(accent))
-                        .child("Rückgängig")
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            window.focus(&this.focus, cx);
-                            this.undo_delete(&u, cx)
-                        }))
-                }))
+                .text_color(theme.git_deleted)
+                .child(msg)
         });
         let header_button = |id: &'static str,
                              name: &'static str,
@@ -1445,6 +1873,8 @@ impl Render for SidebarView {
             .on_action(
                 cx.listener(|this, _: &MoveEntry, window, cx| this.pick_move_target(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &CutEntry, _, cx| this.cut_selected(cx)))
+            .on_action(cx.listener(|this, _: &PasteEntry, _, cx| this.paste_cut(cx)))
             .on_action(cx.listener(|this, _: &PickIcon, window, cx| this.pick_icon(window, cx)))
             .on_action(
                 cx.listener(|this, _: &ShowProperties, window, cx| {
@@ -1509,10 +1939,35 @@ impl Render for SidebarView {
                     .flex_col()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
+                    .when(drop_root, |d| d.border_2().border_color(theme.accent))
                     .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
                         let anchor = MenuAnchor::AtPoint(ev.position);
                         open_menu(&me, &root, anchor, window, cx);
                     })
+                    .on_drag_move::<DraggedEntries>(cx.listener(
+                        |this, ev: &DragMoveEvent<DraggedEntries>, _, cx| {
+                            let ids = ev.drag(cx).ids.clone();
+                            this.drag_over(ev.event.position, &ids, cx)
+                        },
+                    ))
+                    .on_drag_move::<ExternalPaths>(cx.listener(
+                        |this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
+                            this.drag_over(ev.event.position, &[], cx)
+                        },
+                    ))
+                    .on_drop::<DraggedEntries>(cx.listener(
+                        |this, d: &DraggedEntries, window, cx| {
+                            this.drop_entries(&d.ids, window.mouse_position(), cx)
+                        },
+                    ))
+                    .on_drop::<ExternalPaths>(cx.listener(|this, p: &ExternalPaths, window, cx| {
+                        this.drop_external(p.paths(), window.mouse_position(), cx)
+                    }))
+                    .child(
+                        canvas(move |b, _, _| list_bounds.set(b), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
                     .children(row_elements)
                     .when(empty, |d| {
                         d.child(
@@ -1523,7 +1978,9 @@ impl Render for SidebarView {
                         )
                     }),
             )
+            .children(hint)
             .children(notice)
+            .children(drag_watch)
     }
 }
 
@@ -1955,5 +2412,290 @@ mod tests {
         assert!(vcx.debug_bounds("git-letter-Zeta").is_some());
         // Zeilen ohne Git-Zustand haben keinen Kreis.
         assert!(vcx.debug_bounds("status-dot-Alpha").is_none());
+    }
+
+    // ------------------------------------------------ Ziehen und Ablegen
+
+    fn center_of(vcx: &mut VisualTestContext, title: &str) -> Point<Pixels> {
+        let selector: &'static str = Box::leak(format!("row-{title}").into_boxed_str());
+        vcx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Zeile {title}"))
+            .center()
+    }
+
+    /// Zieht die Zeile `from` mit der linken Taste bis `to` (ohne loszulassen).
+    fn drag_to(vcx: &mut VisualTestContext, from: &str, to: Point<Pixels>) {
+        let start = center_of(vcx, from);
+        vcx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        vcx.simulate_mouse_move(
+            start + point(px(0.), px(4.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        vcx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+    }
+
+    fn moved_paths(f: &Fixture) -> Vec<(PathBuf, PathBuf)> {
+        f.events
+            .borrow()
+            .iter()
+            .filter_map(|e| match e {
+                SidebarEvent::PathsMoved(m) => Some(m.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[gpui::test]
+    fn drag_note_onto_folder_moves_it(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(false));
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        let alpha = center_of(&mut vcx, "Alpha");
+        drag_to(&mut vcx, "Zeta", alpha);
+        vcx.simulate_mouse_up(alpha, MouseButton::Left, Default::default());
+        assert!(f.root.join("Alpha/Zeta.md").exists());
+        assert!(!f.root.join("Zeta.md").exists());
+        // offene Tabs folgen über PathsMoved
+        assert_eq!(
+            moved_paths(&f),
+            [(f.root.join("Zeta.md"), f.root.join("Alpha/Zeta.md"))]
+        );
+        assert_eq!(f.titles(&mut vcx), ["Alpha", "  Eins", "  Zwei", "  Zeta"]);
+    }
+
+    #[gpui::test]
+    fn move_is_undoable(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(false));
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        let alpha = center_of(&mut vcx, "Alpha");
+        drag_to(&mut vcx, "Zeta", alpha);
+        vcx.simulate_mouse_up(alpha, MouseButton::Left, Default::default());
+        assert!(f.root.join("Alpha/Zeta.md").exists());
+        vcx.simulate_keystrokes("ctrl-z");
+        assert!(f.root.join("Zeta.md").exists());
+        assert!(!f.root.join("Alpha/Zeta.md").exists());
+        assert_eq!(
+            moved_paths(&f).last(),
+            Some(&(f.root.join("Alpha/Zeta.md"), f.root.join("Zeta.md"))),
+            "auch die Rücknahme meldet die Pfade"
+        );
+    }
+
+    #[gpui::test]
+    fn drag_escape_cancels_without_change(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(false));
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        let alpha = center_of(&mut vcx, "Alpha");
+        drag_to(&mut vcx, "Zeta", alpha);
+        assert!(vcx.update(|_, cx| cx.has_active_drag()));
+        vcx.simulate_keystrokes("escape");
+        assert!(!vcx.update(|_, cx| cx.has_active_drag()), "Zug abgebrochen");
+        vcx.simulate_mouse_up(alpha, MouseButton::Left, Default::default());
+        assert!(f.root.join("Zeta.md").exists());
+        assert!(!f.root.join("Alpha/Zeta.md").exists());
+        assert!(moved_paths(&f).is_empty());
+        let sb = f.sidebar(&mut vcx);
+        assert!(sb.read_with(&vcx, |s, _| s.drag.is_none()));
+    }
+
+    #[gpui::test]
+    fn dropping_outside_the_tree_changes_nothing(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(false));
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        let outside = point(px(900.), px(300.));
+        drag_to(&mut vcx, "Zeta", outside);
+        vcx.simulate_mouse_up(outside, MouseButton::Left, Default::default());
+        assert!(f.root.join("Zeta.md").exists());
+        assert!(moved_paths(&f).is_empty());
+        let sb = f.sidebar(&mut vcx);
+        assert!(sb.read_with(&vcx, |s, _| s.drag.is_none()));
+    }
+
+    #[gpui::test]
+    fn hover_expands_folder_after_delay(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(false));
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        let alpha = center_of(&mut vcx, "Alpha");
+        drag_to(&mut vcx, "Zeta", alpha);
+        assert_eq!(f.titles(&mut vcx), ["Alpha", "Zeta"]);
+        vcx.executor().advance_clock(Duration::from_millis(599));
+        vcx.run_until_parked();
+        assert_eq!(f.titles(&mut vcx), ["Alpha", "Zeta"], "noch zu");
+        vcx.executor().advance_clock(Duration::from_millis(2));
+        vcx.run_until_parked();
+        assert_eq!(f.titles(&mut vcx), ["Alpha", "  Eins", "  Zwei", "Zeta"]);
+    }
+
+    #[gpui::test]
+    fn leaving_the_folder_before_the_delay_does_not_expand_it(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(false));
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        let alpha = center_of(&mut vcx, "Alpha");
+        let zeta = center_of(&mut vcx, "Zeta");
+        drag_to(&mut vcx, "Zeta", alpha);
+        vcx.executor().advance_clock(Duration::from_millis(300));
+        vcx.simulate_mouse_move(zeta, MouseButton::Left, Default::default());
+        vcx.executor().advance_clock(Duration::from_millis(400));
+        vcx.run_until_parked();
+        assert_eq!(f.titles(&mut vcx), ["Alpha", "Zeta"]);
+    }
+
+    #[gpui::test]
+    fn drag_folder_into_own_child_is_refused(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(false));
+        let sb = f.sidebar(cx);
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        let alpha_id = sb.read_with(&vcx, |s, _| s.tree().children(s.tree().root_id())[0]);
+        sb.update(&mut vcx, |s, cx| {
+            s.outline.set_expanded(alpha_id, true);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let eins = center_of(&mut vcx, "Eins");
+        drag_to(&mut vcx, "Alpha", eins);
+        let refused = sb.read_with(&vcx, |s, _| {
+            matches!(
+                s.drag.as_ref().map(|d| &d.outcome),
+                Some(DropOutcome::Refused(_))
+            )
+        });
+        assert!(refused, "schon beim Darüberfahren gesperrt");
+        vcx.simulate_mouse_up(eins, MouseButton::Left, Default::default());
+        assert!(f.root.join("Alpha/Eins.md").exists());
+        assert!(moved_paths(&f).is_empty());
+        let text = sb.read_with(&vcx, |s, _| s.notice.as_ref().map(|n| n.text.to_string()));
+        assert!(text.unwrap().contains("in sich selbst"));
+    }
+
+    #[gpui::test]
+    fn multi_select_drag_moves_all(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(false));
+        let sb = f.sidebar(cx);
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        let alpha_id = sb.read_with(&vcx, |s, _| s.tree().children(s.tree().root_id())[0]);
+        sb.update(&mut vcx, |s, cx| {
+            s.outline.set_expanded(alpha_id, true);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let eins = center_of(&mut vcx, "Eins");
+        vcx.simulate_click(eins, Default::default());
+        let zwei = center_of(&mut vcx, "Zwei");
+        vcx.simulate_click(
+            zwei,
+            gpui::Modifiers {
+                control: true,
+                ..Default::default()
+            },
+        );
+        // Ziehen: Zwei (gehört zur Auswahl) in den freien Raum unter der Liste.
+        let zeta = center_of(&mut vcx, "Zeta");
+        let empty = zeta + point(px(0.), px(120.));
+        drag_to(&mut vcx, "Zwei", empty);
+        vcx.simulate_mouse_up(empty, MouseButton::Left, Default::default());
+        assert!(f.root.join("Eins.md").exists() && f.root.join("Zwei.md").exists());
+        assert!(!f.root.join("Alpha/Eins.md").exists());
+        assert_eq!(moved_paths(&f).len(), 2);
+    }
+
+    #[gpui::test]
+    fn shift_click_selects_a_range_of_rows(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(false));
+        let sb = f.sidebar(cx);
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        let alpha = center_of(&mut vcx, "Alpha");
+        vcx.simulate_click(alpha, gpui::Modifiers::default());
+        let zeta = center_of(&mut vcx, "Zeta");
+        vcx.simulate_click(
+            zeta,
+            gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            sb.read_with(&vcx, |s, _| s.selection_ids().len()),
+            4,
+            "Alpha klappt auf, Bereich bis Zeta"
+        );
+        assert!(f
+            .events
+            .borrow()
+            .iter()
+            .all(|e| !matches!(e, SidebarEvent::Open(_))));
+    }
+
+    #[gpui::test]
+    fn ctrl_x_and_ctrl_v_move_without_the_mouse(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(false));
+        let sb = f.sidebar(cx);
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        // Zeta wählen, ausschneiden, Alpha wählen, einfügen
+        vcx.simulate_keystrokes("down ctrl-x up ctrl-v");
+        assert!(
+            f.root.join("Alpha/Zeta.md").exists(),
+            "{:?}",
+            f.titles(&mut vcx)
+        );
+        assert!(!f.root.join("Zeta.md").exists());
+        assert_eq!(
+            moved_paths(&f),
+            [(f.root.join("Zeta.md"), f.root.join("Alpha/Zeta.md"))]
+        );
+        assert!(sb.read_with(&vcx, |s, _| s.cut.is_empty()));
+        // Strg+Z macht es rückgängig
+        vcx.simulate_keystrokes("ctrl-z");
+        assert!(f.root.join("Zeta.md").exists());
+    }
+
+    #[gpui::test]
+    fn pasting_without_cut_says_so_and_changes_nothing(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(false));
+        let sb = f.sidebar(cx);
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        vcx.simulate_keystrokes("ctrl-v");
+        let text = sb.read_with(&vcx, |s, _| s.notice.as_ref().map(|n| n.text.to_string()));
+        assert!(text.unwrap().contains("Nichts ausgeschnitten"));
+        assert!(f.root.join("Zeta.md").exists());
+    }
+
+    #[gpui::test]
+    fn file_drop_imports_into_the_folder_under_the_pointer(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(false));
+        let sb = f.sidebar(cx);
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        let ext = f._dir.path().join("extern");
+        fs::create_dir_all(&ext).unwrap();
+        for n in ["a.md", "b.pdf", "c.pptx", "d.exe"] {
+            fs::write(ext.join(n), n).unwrap();
+        }
+        fs::write(f.root.join("Alpha/a.md"), "VORHANDEN").unwrap();
+        let alpha = center_of(&mut vcx, "Alpha");
+        let paths: Vec<PathBuf> = ["a.md", "b.pdf", "c.pptx", "d.exe"]
+            .iter()
+            .map(|n| ext.join(n))
+            .collect();
+        sb.update(&mut vcx, |s, cx| {
+            s.drag_over(alpha, &[], cx);
+            s.drop_external(&paths, alpha, cx)
+        });
+        assert_eq!(
+            fs::read_to_string(f.root.join("Alpha/a.md")).unwrap(),
+            "VORHANDEN"
+        );
+        assert_eq!(
+            fs::read_to_string(f.root.join("Alpha/a 2.md")).unwrap(),
+            "a.md"
+        );
+        assert!(f.root.join("Alpha/b.pdf").exists() && f.root.join("Alpha/c.pptx").exists());
+        assert!(!f.root.join("Alpha/d.exe").exists());
+        assert!(ext.join("a.md").exists(), "Original bleibt");
+        let text = sb.read_with(&vcx, |s, _| s.notice.as_ref().map(|n| n.text.to_string()));
+        let text = text.unwrap();
+        assert!(
+            text.contains("3 Dateien importiert") && text.contains("1 Datei ignoriert"),
+            "{text}"
+        );
     }
 }
