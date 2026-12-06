@@ -57,6 +57,7 @@ use crate::views::outline::{OutlineEvent, OutlineView};
 use crate::views::search::{SearchEvent, SearchView};
 use crate::views::settings::{SettingsEvent, SettingsView};
 use crate::views::sidebar::{breadcrumb, SidebarEvent, SidebarOptions, SidebarView, ToastUndo};
+use crate::views::start::{StartData, StartEvent, StartView};
 use crate::views::statusbar::{
     char_count, take_reported, word_count, Notice, NoticeAction, NoticeActionKind, NoticeQueue,
     StatusBar, StatusBarEvent, SyncState,
@@ -247,6 +248,7 @@ struct Snapshot {
     ui_zoom: i64,
     editor_zoom: i64,
     show_outline: bool,
+    show_start_view: bool,
     /// Fenstergröße und -zustand beim nächsten Start.
     window: (i64, i64, bool),
     trash_days: i64,
@@ -273,6 +275,7 @@ impl Snapshot {
             ui_zoom: store.get_i64("appearance.ui_zoom"),
             editor_zoom: store.get_i64("appearance.editor_zoom"),
             show_outline: store.get_bool("appearance.show_outline"),
+            show_start_view: store.get_bool("general.show_start_view"),
             window: (
                 store.get_i64("window.width"),
                 store.get_i64("window.height"),
@@ -539,6 +542,8 @@ pub struct Workspace {
     titlebar: Entity<TitleBar>,
     /// Icon und bearbeitbarer Titel über dem Text.
     note_header: Entity<NoteHeader>,
+    /// Startansicht ohne offene Notiz.
+    start: Entity<StartView>,
     /// Wie die nächste Seitenleisten-Öffnung als Tab erscheint.
     pending_mode: Option<OpenMode>,
     session_path: Option<PathBuf>,
@@ -623,6 +628,7 @@ impl Workspace {
         });
         let outline = cx.new(OutlineView::new);
         let note_header = cx.new(|cx| NoteHeader::new(window, cx));
+        let start = cx.new(StartView::new);
         let outline_visible = cx
             .try_global::<AppSettings>()
             .is_some_and(|s| s.0.get_bool("appearance.show_outline"));
@@ -640,6 +646,10 @@ impl Workspace {
                 this.on_tab_bar_event(ev, window, cx)
             }),
         );
+        subs.push(cx.subscribe(&start, |this, _, ev: &StartEvent, cx| {
+            let StartEvent::OpenNote(path) = ev;
+            this.open_path(path, None, cx);
+        }));
         subs.push(cx.subscribe_in(
             &note_header,
             window,
@@ -730,6 +740,7 @@ impl Workspace {
             tab_bar,
             titlebar,
             note_header,
+            start,
             pending_mode: None,
             session_path: session_path(cx),
             cycle_task: None,
@@ -1780,7 +1791,14 @@ impl Workspace {
                 .then_some(())
                 .filter(|_| self.sidebar_visible)
                 .map(|_| self.outline.read(cx).focus_handle(cx)),
-            Region::Editor => self.editor.as_ref().map(|e| e.focus_handle(cx)),
+            Region::Editor => self
+                .editor
+                .as_ref()
+                .map(|e| e.focus_handle(cx))
+                .or_else(|| {
+                    self.start_visible(cx)
+                        .then(|| self.start.read(cx).focus_handle(cx))
+                }),
             Region::StatusBar => Some(self.statusbar.focus_handle(cx)),
         }
     }
@@ -1816,6 +1834,49 @@ impl Workspace {
     }
 
     // ------------------------------------------------------------- Overlays
+
+    /// Ob statt der Notiz die Startansicht zu sehen ist.
+    fn start_visible(&self, cx: &App) -> bool {
+        self.editor.is_none() && snapshot(cx).is_none_or(|s| s.show_start_view)
+    }
+
+    /// Was die Startansicht zeigt: zuletzt geöffnete Notizen, Kürzel, Git-Stand.
+    fn start_data(&self, cx: &App) -> StartData {
+        let overrides = snapshot(cx).map(|s| s.overrides).unwrap_or_default();
+        let lookup = |id: &str| overrides.get(id).cloned();
+        let mac = cfg!(target_os = "macos");
+        let recent = match (&self.sidebar, &self.root) {
+            (Some(sb), Some(root)) => {
+                let tree = sb.read(cx).tree();
+                crate::views::start::recent_list(
+                    &self.recent,
+                    root,
+                    |p| {
+                        let e = tree.get(tree.find(p)?)?;
+                        (e.kind == NodeKind::Node).then(|| e.title.clone())
+                    },
+                    crate::views::start::RECENT_MAX,
+                )
+            }
+            _ => Vec::new(),
+        };
+        let git = self.git.settings.as_ref().map(|_| {
+            let bar = self.statusbar.read(cx);
+            let sync = bar.sync();
+            crate::views::start::GitSummary {
+                health: crate::git_status::Health::of(sync, self.git.behind),
+                branch: bar.branch().map(str::to_string),
+                sync_text: crate::views::statusbar::sync_text(sync, bar.branch().is_some()),
+            }
+        });
+        StartData {
+            root: self.root.clone(),
+            recent,
+            start: crate::views::start::rows_for(crate::views::start::START_ACTIONS, &lookup, mac),
+            shortcuts: crate::views::start::shortcut_rows(&lookup, mac),
+            git,
+        }
+    }
 
     fn key_lookup(cx: &App) -> KeyOverrides {
         overrides_fn(snapshot(cx).map(|s| s.overrides).unwrap_or_default())
@@ -3236,6 +3297,11 @@ impl Render for Workspace {
             let title = sb.read(cx).tree().get(id)?.title.clone();
             Some((sb.clone(), id, title))
         });
+        let show_start = self.start_visible(cx);
+        if show_start {
+            let data = self.start_data(cx);
+            self.start.update(cx, |v, cx| v.set_data(data, cx));
+        }
         let header = match page {
             Some((sb, id, title)) => {
                 let (icon, color) = sb
@@ -3307,8 +3373,7 @@ impl Render for Workspace {
                     .update(cx, |bar, cx| bar.toggle_focus(window, cx))
             }))
             .on_action(cx.listener(|this, _: &FocusEditor, window, cx| {
-                if let Some(editor) = &this.editor {
-                    let focus = editor.read(cx).focus_handle(cx);
+                if let Some(focus) = this.region_handle(Region::Editor, cx) {
                     window.focus(&focus, cx);
                 }
             }))
@@ -3589,18 +3654,21 @@ impl Render for Workspace {
                         .children(
                             (!self.tabs.is_empty() && !self.zen).then(|| self.tab_bar.clone()),
                         )
-                        .child(
+                        .children((!show_start).then(|| {
                             div().w_full().flex().justify_center().px_6().pt_6().child(
                                 div()
                                     .w_full()
                                     .max_w(px(self.editor_options.page_width))
                                     .child(header),
-                            ),
-                        )
+                            )
+                        }))
                         .children(
                             self.editor
                                 .clone()
                                 .map(|e| div().flex_1().min_h_0().child(e)),
+                        )
+                        .children(
+                            show_start.then(|| div().flex_1().min_h_0().child(self.start.clone())),
                         ),
                 )
                 .children(
@@ -3944,6 +4012,59 @@ mod tests {
         assert!(!w.read_with(cx, |s, _| s.sidebar_visible()).unwrap());
         cx.simulate_keystrokes(w.into(), "f6");
         assert_eq!(focused_region(cx, w), Some(Region::Editor));
+    }
+
+    fn start_is_drawn(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> bool {
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.debug_bounds("start-view").is_some()
+    }
+
+    #[gpui::test]
+    fn start_view_replaces_the_empty_page_and_opens_recent_notes_by_keyboard(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
+        let w = open_window(cx, d.path());
+        cx.run_until_parked();
+        assert!(
+            start_is_drawn(cx, w),
+            "ohne Notiz erscheint die Startansicht"
+        );
+        open_note(cx, w, "Eins");
+        assert!(!start_is_drawn(cx, w), "mit Notiz ist sie weg");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
+        cx.run_until_parked();
+        assert!(
+            start_is_drawn(cx, w),
+            "nach dem Schließen ist sie wieder da"
+        );
+        // Fokus per Ring, Pfeiltasten wählen, Eingabe öffnet die letzte Notiz.
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
+        let start = w.read_with(cx, |s, _| s.start.clone()).unwrap();
+        // Start: Neue Notiz, Neuer Ordner, Notiz öffnen, Repo verbinden, dann die Notiz.
+        cx.simulate_keystrokes(w.into(), "down down down down down");
+        assert!(matches!(
+            start.read_with(cx, |v, _| v.selected_item().cloned()),
+            Some(crate::views::start::StartItem::Note(p)) if p.ends_with("Eins.md")
+        ));
+        cx.simulate_keystrokes(w.into(), "enter");
+        cx.run_until_parked();
+        assert!(note_path(cx, w).ends_with("Eins.md"));
+        assert!(!start_is_drawn(cx, w));
+    }
+
+    #[gpui::test]
+    fn start_view_can_be_turned_off_in_the_settings(cx: &mut TestAppContext) {
+        init(cx);
+        let cfg = tempfile::tempdir().unwrap();
+        settings_store(cfg.path(), "[general]\nshow_start_view = false\n");
+        install_settings(cx, cfg.path());
+        let d = tempfile::tempdir().unwrap();
+        let w = open_window(cx, d.path());
+        cx.run_until_parked();
+        assert!(!start_is_drawn(cx, w), "aus: einfache leere Seite");
     }
 
     #[gpui::test]
