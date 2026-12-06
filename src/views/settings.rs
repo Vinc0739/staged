@@ -27,7 +27,7 @@ use crate::settings::transfer::{self, ImportPlan};
 use crate::settings::{SettingsNotice, SettingsStore, Source};
 use crate::theme::{FontFamilies, FontRole, ThemeExt};
 use crate::ui::controls::{
-    button, segmented_with_disabled, switch, tag, ButtonKind, OnSelect, CONTROL_H,
+    button, segmented_with_disabled, switch, ButtonKind, OnSelect, CONTROL_H,
 };
 use crate::ui::overlay::{OverlayStack, Placement};
 use crate::ui::text_field::{TextField, TextFieldEvent};
@@ -107,6 +107,15 @@ struct FontList {
     key: &'static str,
     selected: usize,
 }
+
+/// Zuletzt gesehene Kategorie und Scrollstand, beim nächsten Öffnen wieder da.
+#[derive(Default)]
+struct LastView {
+    category: Option<&'static str>,
+    offset: gpui::Point<gpui::Pixels>,
+}
+
+impl gpui::Global for LastView {}
 
 pub struct SettingsView {
     focus: FocusHandle,
@@ -289,9 +298,21 @@ impl SettingsView {
         overlay.update(cx, |stack, cx| {
             stack.push_placed(view.clone(), placement, restore_focus, window, cx)
         });
+        // Beim Schließen merken, wo man war.
+        let weak = view.downgrade();
+        let last_sub = cx.observe_release(&view, |this, cx| this.remember(cx));
+        view.update(cx, |this, _| this._subs.push(last_sub));
+        let _ = weak;
         view.update(cx, |this, cx| match key {
             Some(key) => this.go_to(key, window, cx),
             None => {
+                let last = cx.try_global::<LastView>();
+                if let Some((cat, off)) = last.and_then(|l| l.category.map(|c| (c, l.offset))) {
+                    if this.categories.contains(&cat) {
+                        this.category = cat;
+                        this.scroll.set_offset(off);
+                    }
+                }
                 let focus = this.search.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
             }
@@ -436,10 +457,19 @@ impl SettingsView {
         self.search.update(cx, |f, cx| f.set_text("", cx));
         self.font_list = None;
         self.scroll.set_offset(point(px(0.), px(0.)));
+        self.remember(cx);
         cx.notify();
     }
 
+    fn remember(&self, cx: &mut App) {
+        cx.set_global(LastView {
+            category: Some(self.category),
+            offset: self.scroll.offset(),
+        });
+    }
+
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember(cx);
         self.overlay
             .update(cx, |stack, cx| stack.pop(window, cx))
             .ok();
@@ -1303,41 +1333,27 @@ impl SettingsView {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let key = def.key;
-        let (value, source) = {
-            let s = settings(cx);
-            (s.get(key).clone(), s.source(key))
-        };
+        let value = settings(cx).get(key).clone();
         let handle = self.focus_of(key, cx);
         let highlighted = self.highlight == Some(key);
         let accent = theme.accent;
-        // Nur ein kleiner Punkt, wenn das Repo den Wert vorgibt; sonst keine Marken.
-        let mut tags = div().flex().items_center().gap_2().flex_none();
-        if source == Source::Repo {
-            tags = tags.child(
-                div()
-                    .id(SharedString::from(format!("origin-{key}")))
-                    .size(px(6.))
-                    .bg(accent)
-                    .tooltip(crate::ui::controls::text_tooltip("Wert aus dem Repo"))
-                    .debug_selector(move || format!("origin-{key}")),
-            );
-        }
         let deferred = browse::deferred(key);
-        if deferred.is_some() {
-            tags = tags.child(
-                tag("Noch ohne Wirkung", cx).debug_selector(move || format!("deferred-{key}")),
-            );
-        }
         let control = self.control(def, &value, window, cx);
         let reset = browse::differs_from_default(&value, def).then(|| {
-            button(
-                SharedString::from(format!("reset-{key}")),
-                "Zurücksetzen",
-                ButtonKind::Ghost,
-                cx,
-            )
-            .debug_selector(move || format!("reset-{key}"))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reset_key(key, cx)))
+            div()
+                .id(SharedString::from(format!("reset-{key}")))
+                .debug_selector(move || format!("reset-{key}"))
+                .flex_none()
+                .p_1()
+                .cursor_pointer()
+                .tab_stop(true)
+                .focus_visible(move |s| s.border_1().border_color(accent))
+                .hover(|s| s.bg(theme.bg_hover))
+                .tooltip(crate::ui::controls::text_tooltip(
+                    "Auf Standard zurücksetzen",
+                ))
+                .child(crate::icons::icon("arrow-counter-clockwise").color(theme.fg_muted))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reset_key(key, cx)))
         });
         let error = self.field_errors.get(key).cloned();
         let small = cx
@@ -1384,7 +1400,6 @@ impl SettingsView {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().child(def.label))
-                    .child(tags)
                     .children(reset),
             )
             .child(
@@ -1395,6 +1410,7 @@ impl SettingsView {
             )
             .children(deferred.map(|reason| {
                 div()
+                    .debug_selector(move || format!("deferred-{key}"))
                     .text_size(small)
                     .text_color(theme.git_modified)
                     .child(reason)
@@ -3844,8 +3860,8 @@ mod tests {
             "keine Textmarke „Im Repo“ mehr"
         );
         assert!(
-            vcx.debug_bounds("origin-appearance.theme").is_some(),
-            "kleiner Punkt, wenn das Repo den Wert vorgibt"
+            vcx.debug_bounds("origin-appearance.theme").is_none(),
+            "keine Herkunftsmarke pro Zeile"
         );
         // Wieder aus: erst fragen.
         goto(&view, &mut vcx, "git.settings_in_repo");
@@ -4303,6 +4319,26 @@ mod tests {
         // Esc schließt den Dialog.
         vcx.simulate_keystrokes("escape");
         assert_eq!(fx.stack.read_with(&vcx, |s, _| s.len()), 0);
+    }
+
+    #[gpui::test]
+    fn reopening_restores_last_category(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, None);
+        let cat = view.update(cx, |v, cx| {
+            let c = *v.categories.last().unwrap();
+            v.select_category(c, cx);
+            c
+        });
+        fx.window
+            .update(cx, |_, window, cx| {
+                fx.stack.update(cx, |s, cx| s.pop(window, cx))
+            })
+            .unwrap();
+        drop(view);
+        cx.run_until_parked();
+        let again = open(&fx, cx, None);
+        assert_eq!(again.read_with(cx, |v, _| v.category()), cat);
     }
 
     #[gpui::test]
