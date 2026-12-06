@@ -1956,12 +1956,29 @@ mod tests {
         // Beide Notizen offen, die vom Branch mit ungesichertem Text.
         open_eins(cx, r.w);
         let zwei = r.notes.join("Zwei.md");
+        r.w.update(cx, |ws, _, cx| ws.refresh_tree(cx)).unwrap();
+        settle(cx, 1);
         r.w.update(cx, |ws, _, cx| {
             ws.open_path(&zwei, None, cx);
         })
         .unwrap();
         cx.run_until_parked();
+        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
         cx.simulate_input(r.w.into(), "frisch ");
+        let typed =
+            r.w.read_with(cx, |s, cx| {
+                let active = s.tabs.active_path().unwrap();
+                assert_eq!(active.file_name(), zwei.file_name());
+                s.tab_views[&active]
+                    .view
+                    .read(cx)
+                    .note()
+                    .read(cx)
+                    .buffer()
+                    .text()
+            })
+            .unwrap();
+        assert_eq!(typed, "frisch nur hier", "der Text liegt im Puffer");
         // Wechsel zurück auf main, ohne vorher zu speichern.
         r.w.update(cx, |ws, _, cx| {
             ws.git_request(
@@ -1978,7 +1995,7 @@ mod tests {
         assert_eq!(branch_label(cx, &r).as_deref(), Some("main"));
         // Der getippte Text liegt als automatischer Commit auf zweig, nichts ging verloren.
         let kept = plain(&r.notes, &["show", "zweig:Zwei.md"]);
-        assert!(kept.contains("frisch") || kept == "nur hier", "{kept}");
+        assert_eq!(kept, "frisch nur hier");
         let msg = plain(&r.notes, &["log", "-n", "1", "--format=%B", "zweig"]);
         assert!(msg.contains("Staged-Auto: true"), "{msg}");
         // Die Datei gibt es auf main nicht: ihr Tab ist weg, die App steht.
