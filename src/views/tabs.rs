@@ -692,7 +692,8 @@ mod tests {
     fn tab_borders_never_take_the_accent_color() {
         // Eine Regel: der Akzent kommt nur über `edge_bar`, nie über Rahmen,
         // sonst färbt `border_color` auch die Seiten (dünnerer Rand rechts).
-        let src = include_str!("tabs.rs");
+        let src = include_str!("tabs.rs").replace("\r\n", "\n");
+        let src = src.as_str();
         let render = &src[src.find("impl Render for TabBar").unwrap()
             ..src.find("#[cfg(test)]\nmod tests").unwrap()];
         assert!(!render.contains("border_t_2"));

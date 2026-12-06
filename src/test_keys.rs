@@ -71,3 +71,23 @@ fn one(k: &str) -> String {
     };
     mapped.to_string()
 }
+
+/// Ein Temp-Ordner mit kanonischem Pfad: so sieht ihn die App (macOS:
+/// `/private/var/...`, Windows: lange Namen mit `\\?\`), und Pfadvergleiche in
+/// den Tests gehen auf.
+pub(crate) struct Tmp {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+}
+
+impl Tmp {
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+pub(crate) fn tempdir() -> Tmp {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    Tmp { _dir: dir, path }
+}

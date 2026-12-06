@@ -343,6 +343,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn targets_resolve_relative_to_the_note_then_the_root() {
         let root = Path::new("/n");
         let dir = Path::new("/n/ord");
@@ -399,7 +400,9 @@ mod tests {
         );
     }
 
+    // Die Pfade im Test sind Unix-Pfade (`/n/ord`).
     #[test]
+    #[cfg(unix)]
     fn backlinks_listed() {
         let root = Path::new("/n");
         let exists =

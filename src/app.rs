@@ -3994,7 +3994,7 @@ mod tests {
     #[gpui::test]
     fn f6_cycles_focus_sidebar_editor_statusbar(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
         let w = open_window(cx, d.path());
         open_note(cx, w, "Eins");
@@ -4025,7 +4025,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
         let w = open_window(cx, d.path());
         cx.run_until_parked();
@@ -4059,10 +4059,10 @@ mod tests {
     #[gpui::test]
     fn start_view_can_be_turned_off_in_the_settings(cx: &mut TestAppContext) {
         init(cx);
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         settings_store(cfg.path(), "[general]\nshow_start_view = false\n");
         install_settings(cx, cfg.path());
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let w = open_window(cx, d.path());
         cx.run_until_parked();
         assert!(!start_is_drawn(cx, w), "aus: einfache leere Seite");
@@ -4071,7 +4071,7 @@ mod tests {
     #[gpui::test]
     fn alt_left_returns_to_previous_note_and_cursor(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("Eins.md"), "Hallo Welt").unwrap();
         std::fs::write(d.path().join("Zwei.md"), "Zwei").unwrap();
         let w = open_window(cx, d.path());
@@ -4112,7 +4112,7 @@ mod tests {
     #[gpui::test]
     fn recent_notes_come_first_in_the_palette_and_open_by_path(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         for n in ["Alpha", "Beta", "Gamma"] {
             std::fs::write(d.path().join(format!("{n}.md")), n).unwrap();
         }
@@ -4143,7 +4143,7 @@ mod tests {
             cx.set_global(crate::theme::ActiveTheme(Theme::dark()));
             init_fonts(cx);
         });
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         settings_store(cfg.path(), "[keymap]\nOpenPalette = \"ctrl-shift-p\"\n");
         install_settings(cx, cfg.path());
         let w = cx.add_window(Workspace::new);
@@ -4397,12 +4397,12 @@ mod tests {
     #[gpui::test]
     fn every_workspace_action_has_a_keyboard_path_without_mouse(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let root = d.path().join("Notizen");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("Eins.md"), "Eins").unwrap();
         std::fs::write(root.join("Zwei.md"), "Zwei").unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, &root);
         let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
@@ -4532,7 +4532,7 @@ mod tests {
     #[gpui::test]
     fn tree_and_statusbar_work_by_keyboard_with_real_outcomes(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let root = d.path().join("Notizen");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("Eins.md"), "Hallo").unwrap();
@@ -4582,7 +4582,7 @@ mod tests {
     #[gpui::test]
     fn a_save_that_fails_again_shows_its_notice_again(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
         let w = open_window(cx, d.path());
         open_note(cx, w, "Eins");
@@ -4611,7 +4611,7 @@ mod tests {
     #[gpui::test]
     fn flush_errors_and_backup_copies_on_release_become_notices(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let p = d.path().join("Eins.md");
         std::fs::write(&p, "Hallo").unwrap();
         let note = cx
@@ -4638,8 +4638,8 @@ mod tests {
     #[gpui::test]
     fn own_settings_writes_are_acknowledged_and_drained(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         w.update(cx, |s, _, cx| s.set_sidebar_width(300., true, cx))
@@ -4654,7 +4654,7 @@ mod tests {
             cx.set_global(crate::theme::ActiveTheme(Theme::dark()));
             init_fonts(cx);
         });
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         settings_store(cfg.path(), "[keymap]\nNewNote = \"ctrl-k\"\n");
         install_settings(cx, cfg.path());
         let w = cx.add_window(Workspace::new);
@@ -4685,8 +4685,8 @@ mod tests {
     #[gpui::test]
     fn reload_does_not_reset_the_sidebar_width_during_a_drag(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         w.update(cx, |s, _, cx| {
@@ -4702,10 +4702,10 @@ mod tests {
     #[gpui::test]
     fn changing_the_root_with_a_dirty_note_loses_nothing(cx: &mut TestAppContext) {
         init(cx);
-        let a = tempfile::tempdir().unwrap();
-        let b = tempfile::tempdir().unwrap();
+        let a = crate::test_keys::tempdir();
+        let b = crate::test_keys::tempdir();
         std::fs::write(a.path().join("Eins.md"), "Hallo").unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         settings_store(
             cfg.path(),
             &format!("[files]\nroot = {:?}\n", a.path().display().to_string()),
@@ -4770,7 +4770,7 @@ mod tests {
     #[test]
     fn every_non_deferred_setting_changes_what_the_app_reads() {
         for def in crate::settings::REGISTRY.iter() {
-            let d = tempfile::tempdir().unwrap();
+            let d = crate::test_keys::tempdir();
             let (mut store, _) = SettingsStore::load(
                 d.path().join("settings.toml"),
                 Some(d.path().join("notes/.staged/settings.toml")),
@@ -4799,8 +4799,8 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-,"));
@@ -4823,8 +4823,8 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         settings_store(cfg.path(), "[appearance]\ntheme = \"dark\"\n");
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
@@ -4861,8 +4861,8 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         settings_store(cfg.path(), "[background]\npattern = \"dots\"\n");
         install_settings(cx, cfg.path());
         std::fs::write(d.path().join("Eins.md"), "---\ntitle: \"Eins\"\n---\nHallo").unwrap();
@@ -4901,8 +4901,8 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         settings_store(cfg.path(), "[appearance]\ntheme = \"dark\"\n");
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
@@ -4936,8 +4936,8 @@ mod tests {
     #[gpui::test]
     fn outline_setting_applies_live(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         assert!(!w.read_with(cx, |s, _| s.outline_visible).unwrap());
@@ -4950,8 +4950,8 @@ mod tests {
     #[gpui::test]
     fn font_size_families_and_accent_settings_apply_live(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         settings_store(cfg.path(), "[appearance]\ntheme = \"dark\"\n");
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
@@ -4977,7 +4977,7 @@ mod tests {
     #[gpui::test]
     fn going_back_keeps_the_cursor_of_the_note_you_return_to(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("Eins.md"), "Hallo Welt").unwrap();
         std::fs::write(d.path().join("Zwei.md"), "Zwei").unwrap();
         let w = open_window(cx, d.path());
@@ -4997,12 +4997,12 @@ mod tests {
     fn trash_fixture(
         cx: &mut TestAppContext,
         retention: Option<i64>,
-    ) -> (tempfile::TempDir, PathBuf, tempfile::TempDir) {
+    ) -> (crate::test_keys::Tmp, PathBuf, crate::test_keys::Tmp) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let root = d.path().canonicalize().unwrap();
         std::fs::write(root.join("Eins.md"), "Hallo").unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         let ret = retention.map_or(String::new(), |r| {
             format!("[files]\ntrash_retention_days = {r}\n")
         });
@@ -5109,7 +5109,7 @@ mod tests {
 
     #[test]
     fn delete_mode_setting_selects_the_system_trash() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let path = d.path().join("s.toml");
         let (mut store, _) = SettingsStore::load(path, None);
         assert!(!SidebarOptions::from_settings(&store).system_trash);
@@ -5121,8 +5121,8 @@ mod tests {
     #[gpui::test]
     fn sidebar_toggle_keeps_its_width_and_width_is_persisted(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         w.update(cx, |s, _, cx| s.set_sidebar_width(360., true, cx))
@@ -5142,8 +5142,8 @@ mod tests {
     #[gpui::test]
     fn window_size_and_state_are_saved_to_window_settings(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         cx.simulate_window_resize(w.into(), gpui::size(px(901.), px(555.)));
@@ -5161,9 +5161,9 @@ mod tests {
     #[gpui::test]
     fn changed_settings_reach_menus_editor_and_root(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         settings_store(
             cfg.path(),
             "[menus]\nclose_on_leave = true\nleave_grace_ms = 500\n[appearance]\npage_width = 900\n",
@@ -5208,10 +5208,10 @@ mod tests {
     #[gpui::test]
     fn files_root_setting_decides_the_notes_folder(cx: &mut TestAppContext) {
         init(cx);
-        let a = tempfile::tempdir().unwrap();
-        let b = tempfile::tempdir().unwrap();
+        let a = crate::test_keys::tempdir();
+        let b = crate::test_keys::tempdir();
         std::fs::write(b.path().join("InB.md"), "x").unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         settings_store(
             cfg.path(),
             &format!("[files]\nroot = {:?}\n", b.path().display().to_string()),
@@ -5242,7 +5242,7 @@ mod tests {
     #[gpui::test]
     fn unreadable_root_surfaces_a_notice_with_actions(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let file = d.path().join("keinordner");
         std::fs::write(&file, "x").unwrap();
         let w = open_window(cx, &file);
@@ -5258,7 +5258,7 @@ mod tests {
     #[gpui::test]
     fn a_failed_save_shows_a_notice_and_retry_saves_again(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
         let w = open_window(cx, d.path());
         open_note(cx, w, "Eins");
@@ -5291,7 +5291,7 @@ mod tests {
     #[gpui::test]
     fn sidebar_failures_and_queued_reports_reach_the_statusbar(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         cx.update(|cx| {
             crate::views::statusbar::report(
                 crate::views::statusbar::Notice::new("Vorab gemeldet.", vec![]),
@@ -5331,7 +5331,7 @@ mod tests {
     #[gpui::test]
     fn statusbar_shows_words_and_conflict_in_words(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("Eins.md"), "eins zwei drei").unwrap();
         let w = open_window(cx, d.path());
         let bar = w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
@@ -5371,7 +5371,7 @@ mod tests {
     #[gpui::test]
     fn startup_with_a_missing_notes_root_does_not_touch_the_disk(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let root = d.path().join("Notizen");
         let w = open_window(cx, &root);
         assert!(!root.exists(), "Start legt nichts an");
@@ -5396,7 +5396,7 @@ mod tests {
     #[gpui::test]
     fn opening_a_note_shows_the_editor_and_typing_autosaves(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let root = d.path().to_path_buf();
         std::fs::write(root.join("Eins.md"), "Hallo").unwrap();
         let w = open_window(cx, &root);
@@ -5431,7 +5431,7 @@ mod tests {
     #[gpui::test]
     fn renaming_the_open_note_in_the_tree_redirects_the_editor(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let root = d.path().to_path_buf();
         std::fs::write(root.join("Eins.md"), "Hallo").unwrap();
         let w = open_window(cx, &root);
@@ -5551,8 +5551,8 @@ mod tests {
         .unwrap()
     }
 
-    fn notes_fixture(names: &[&str]) -> tempfile::TempDir {
-        let d = tempfile::tempdir().unwrap();
+    fn notes_fixture(names: &[&str]) -> crate::test_keys::Tmp {
+        let d = crate::test_keys::tempdir();
         for n in names {
             std::fs::write(d.path().join(format!("{n}.md")), format!("Text {n}")).unwrap();
         }
@@ -5861,7 +5861,7 @@ mod tests {
     #[gpui::test]
     fn search_sees_unsaved_text_and_the_jump_survives_changes(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("A.md"), "eins\nzwei\n").unwrap();
         let w = open_window(cx, d.path());
         click_note(cx, w, "A", 2);
@@ -5899,7 +5899,7 @@ mod tests {
         init(cx);
         let a = notes_fixture(&["A1", "A2"]);
         let b = notes_fixture(&["B1"]);
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, a.path());
         click_note(cx, w, "A1", 2);
@@ -5946,7 +5946,7 @@ mod tests {
     fn tabs_restore_after_restart(cx: &mut TestAppContext) {
         init(cx);
         let d = notes_fixture(&["A", "B", "C"]);
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         for n in ["A", "B", "C"] {
@@ -6394,8 +6394,8 @@ mod tests {
         w.read_with(cx, |s, _| s.search.clone().unwrap()).unwrap()
     }
 
-    fn many_notes(count: usize) -> tempfile::TempDir {
-        let d = tempfile::tempdir().unwrap();
+    fn many_notes(count: usize) -> crate::test_keys::Tmp {
+        let d = crate::test_keys::tempdir();
         for i in 0..count {
             std::fs::write(
                 d.path().join(format!("n{i:04}.md")),
@@ -6480,7 +6480,7 @@ mod tests {
     #[gpui::test]
     fn the_outline_follows_headings_and_jumps(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(
             d.path().join("N.md"),
             "# Eins\ntext\n## Zwei\ntext\ntext\n# Drei\nende",
@@ -6861,7 +6861,7 @@ mod tests {
         use gpui::{Modifiers, VisualTestContext};
         init(cx);
         let d = notes_fixture(&["Eins", "Zwei"]);
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         click_note(cx, w, "Eins", 2);
