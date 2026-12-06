@@ -1268,8 +1268,14 @@ impl TitleBar {
         } else {
             theme.fg_default
         };
+        let active_bg = if danger {
+            theme.git_deleted.opacity(0.8)
+        } else {
+            theme.bg_active
+        };
         div()
             .id(id)
+            .group(id)
             .occlude()
             .flex()
             .flex_none()
@@ -1279,7 +1285,13 @@ impl TitleBar {
             .h_full()
             .text_color(theme.fg_default)
             .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-            .child(icon(name).size(px(12.)))
+            .active(move |s| s.bg(active_bg))
+            .child(
+                icon(name)
+                    .size(px(14.))
+                    .color(theme.fg_default)
+                    .group_hover_color(id, hover_fg),
+            )
             .when(native, |d| d.window_control_area(area))
             .when(!native, |d| {
                 d.cursor_pointer()

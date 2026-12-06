@@ -12,6 +12,7 @@ pub struct Icon {
     name: &'static str,
     size: Pixels,
     color: Option<Hsla>,
+    hover: Option<(SharedString, Hsla)>,
 }
 
 /// Erzeugt ein Icon nach Phosphor-Name, z. B. `icon("git-branch")`.
@@ -20,6 +21,7 @@ pub fn icon(name: &'static str) -> Icon {
         name,
         size: ICON_MD,
         color: None,
+        hover: None,
     }
 }
 
@@ -34,18 +36,31 @@ impl Icon {
         self
     }
 
+    /// Farbe, solange der Zeiger auf einem Element der Gruppe `group` liegt.
+    /// Nötig, weil ein SVG die Farbe nicht vom Elternelement erbt.
+    pub fn group_hover_color(mut self, group: impl Into<SharedString>, color: Hsla) -> Self {
+        self.hover = Some((group.into(), color));
+        self
+    }
+
     fn path(&self) -> SharedString {
         format!("icons/{}.svg", self.name).into()
     }
 }
 
 impl RenderOnce for Icon {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        // Ein SVG erbt die Textfarbe nicht selbst; ohne eigene Farbe nehmen wir
+        // die des umgebenden Textes, sonst bliebe das Icon unsichtbar.
+        let color = Some(self.color.unwrap_or_else(|| window.text_style().color));
         svg()
             .path(self.path())
             .size(self.size)
             .flex_none()
-            .when_some(self.color, |s, c| s.text_color(c))
+            .when_some(color, |s, c| s.text_color(c))
+            .when_some(self.hover.clone(), |s, (group, c)| {
+                s.group_hover(group, move |st| st.text_color(c))
+            })
     }
 }
 

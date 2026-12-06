@@ -5,4 +5,5 @@ pub mod motion;
 pub mod overlay;
 pub mod palette;
 pub mod picker;
+pub mod scrollbar;
 pub mod text_field;
