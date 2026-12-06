@@ -1824,7 +1824,8 @@ mod tests {
         std::fs::create_dir_all(&remote).unwrap();
         plain(&remote, &["init", "-q", "--bare"]);
         plain(&remote, &["symbolic-ref", "HEAD", "refs/heads/main"]);
-        let notes = tmp.path().join("notes");
+        // Kanonisch, damit Pfade der App (macOS: /private/var) zu denen des Tests passen.
+        let notes = tmp.path().canonicalize().unwrap().join("notes");
         std::fs::create_dir_all(&notes).unwrap();
         std::fs::write(notes.join("Eins.md"), "Hallo").unwrap();
         let url = remote_url

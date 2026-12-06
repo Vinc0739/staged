@@ -5611,7 +5611,13 @@ mod tests {
         };
         cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-f"));
         cx.simulate_input(w.into(), "hello wor");
-        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-backspace"));
+        // Textfelder löschen ein Wort mit Strg (auf dem Mac mit Alt) + Rücktaste.
+        let word_back = if cfg!(target_os = "macos") {
+            "alt-backspace"
+        } else {
+            "ctrl-backspace"
+        };
+        cx.simulate_keystrokes(w.into(), word_back);
         assert_eq!(
             query(&w, cx),
             "hello ",

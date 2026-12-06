@@ -157,6 +157,7 @@ fn rename_of_an_open_tree_keeps_ids_and_content() {
 
 // ---------------------------------------------------------------- echter Papierkorb
 
+#[cfg(all(unix, not(target_os = "macos")))]
 mod os_trash {
     use super::*;
     use notes::storage::OsTrash;

@@ -100,8 +100,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-${{ runner.os }}
-          # Only this job writes the per-OS cache; it is restored by later runs.
+          # Only this job writes the per-OS cache; later runs restore it.
           save-if: ${{ github.event_name != 'workflow_dispatch' }}
+          cache-on-failure: "true"
       - name: Clippy
         if: runner.os == 'Linux'
         run: cargo clippy --locked --all-targets --profile ci -- -D warnings
@@ -130,6 +131,7 @@ jobs:
           shared-key: ci-deny
           cache-targets: "false"
           save-if: ${{ github.event_name != 'workflow_dispatch' }}
+          cache-on-failure: "true"
       - run: cargo deny --locked check
 
   audit:

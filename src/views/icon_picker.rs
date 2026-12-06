@@ -456,7 +456,7 @@ impl IconPicker {
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
-        if m.control && !m.alt && key == "e" {
+        if (m.control || m.platform) && !m.alt && key == "e" {
             let to = match self.mode {
                 Mode::Icons => Mode::Emoji,
                 Mode::Emoji => Mode::Icons,

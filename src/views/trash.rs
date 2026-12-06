@@ -186,10 +186,11 @@ impl TrashView {
 
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let m = ev.keystroke.modifiers;
-        if m.alt || m.platform {
+        if m.alt {
             return;
         }
-        match (ev.keystroke.key.as_str(), m.control) {
+        // Haupttaste der Plattform: Strg, auf dem Mac Cmd.
+        match (ev.keystroke.key.as_str(), m.control || m.platform) {
             ("enter", false) => {
                 if self.confirm.is_some() {
                     self.confirm_yes(cx)

@@ -924,9 +924,18 @@ impl SettingsView {
             cx.notify();
             return true;
         }
-        let Some(keys) =
-            keys_from_press((m.control, m.alt, m.shift, m.platform, m.function), &ev.key)
-        else {
+        // `ctrl` im Text ist die Haupttaste der Plattform: auf dem Mac Cmd.
+        // Eine reine Control-Taste dort lässt sich so nicht ausdrücken.
+        let mac = cfg!(target_os = "macos");
+        if mac && m.control && !m.platform {
+            return true;
+        }
+        let (ctrl, cmd) = if mac {
+            (m.platform, false)
+        } else {
+            (m.control, m.platform)
+        };
+        let Some(keys) = keys_from_press((ctrl, m.alt, m.shift, cmd, m.function), &ev.key) else {
             return true;
         };
         self.recording = None;
