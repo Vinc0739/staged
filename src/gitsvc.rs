@@ -159,6 +159,9 @@ fn explain(e: &GitError) -> String {
 pub enum Op {
     /// Nur den Zustand lesen (Marken im Baum).
     Status,
+    /// Ungesicherte Änderungen lokal committen (Start im Auslöser „Beim
+    /// Schließen“, falls das letzte Beenden den Commit nicht mehr schaffte).
+    CommitLeftovers,
     /// Planen und abgleichen, wie der Modus es vorsieht.
     Sync,
     /// Abholen auf Wunsch.
@@ -220,6 +223,9 @@ fn run_op(git: &Git, op: &Op, opts: &SyncOptions) -> OpResult {
     let done = |r: sync::Result<OpDone>| (None, Some(r.map_err(|e| explain(&e))));
     match op {
         Op::Status => (None, None),
+        Op::CommitLeftovers => {
+            sync_report(sync::commit_pending_guarded(git, opts.include_settings))
+        }
         Op::Sync => sync_report(sync::sync_once(git, opts)),
         Op::Pull => sync_report(sync::pull_now(git, opts)),
         Op::Push => sync_report(sync::push_now(git, opts)),
@@ -424,7 +430,8 @@ pub struct CloseJob {
 }
 
 impl CloseJob {
-    /// Wartet höchstens `wait` auf das Ende des Auftrags.
+    /// Wartet höchstens `wait` auf das Ende des Auftrags (Push inklusive).
+    #[cfg(test)]
     pub fn wait(&self, wait: Duration) -> Option<CloseReport> {
         let guard = self.done.lock().unwrap_or_else(|p| p.into_inner());
         let (guard, _) = self
@@ -450,17 +457,17 @@ fn close_slots() -> &'static CloseSlots {
     &SLOTS
 }
 
-/// Sichert beim Schließen: erst alle ungesicherten Notizen committen (einheitliche
-/// Nachricht mit `Staged-Auto`), dann den Push im Hintergrund mit Wartezeit
-/// `push_wait`. Scheitert der Push (offline, Zeitablauf), bleibt der Commit lokal
-/// und geht beim nächsten Start hoch. Der Aufrufer hat die offenen Notizen
-/// vorher geschrieben. Läuft im Hintergrund-Thread; ein bereits laufender
-/// Auftrag wird weiterverwendet.
+/// Sichert beim Schließen. Der lokale Commit (einheitliche Nachricht mit
+/// `Staged-Auto`, mit den Schutzprüfungen von `sync_once`) läuft sofort und
+/// im Aufrufer, weil das Beenden kaum Zeit lässt (GPUI wartet ~200 ms); nur
+/// der Push läuft im Hintergrund weiter. Scheitert er oder ist die Maschine
+/// offline, bleibt der Commit lokal und geht beim nächsten Start hoch. Der
+/// Aufrufer hat die offenen Notizen vorher geschrieben. Ein laufender Auftrag
+/// für denselben Ordner wird weiterverwendet.
 pub fn start_close_commit(
     root: PathBuf,
     settings: GitSettings,
     tokens: Arc<dyn TokenStore>,
-    push_wait: Duration,
 ) -> Arc<CloseJob> {
     let mut slots = close_slots().lock().unwrap_or_else(|p| p.into_inner());
     slots.retain(|(r, j)| *r != root || !j.is_done());
@@ -472,16 +479,43 @@ pub fn start_close_commit(
         cv: std::sync::Condvar::new(),
     });
     slots.push((root.clone(), job.clone()));
+    drop(slots);
+    let mut rep = CloseReport::default();
+    let has_remote = {
+        let _busy = crate::git::cli::busy();
+        let _gate = gate();
+        match open_for_view(&root, &settings, &*tokens) {
+            None => false,
+            Some(git) => {
+                match sync::commit_pending_guarded(&git, settings.settings_in_repo) {
+                    Ok(r) => {
+                        rep.committed = r.synced;
+                        rep.error = r.blocked;
+                    }
+                    Err(e) => rep.error = Some(explain(&e)),
+                }
+                git.remote_url().is_some()
+            }
+        }
+    };
     let out = job.clone();
     std::thread::spawn(move || {
-        let report = commit_on_close(&root, &settings, tokens, push_wait);
-        *out.done.lock().unwrap_or_else(|p| p.into_inner()) = Some(report);
+        if has_remote && rep.error.is_none() {
+            let o = execute(&root, &settings, &*tokens, &Op::Push);
+            rep.unpushed = o.ahead;
+            rep.pushed = o.ahead == 0
+                && matches!(&o.report, Some(Ok(r)) if !r.offline && !r.needs_login && r.blocked.is_none());
+            if let Some(Err(e)) = o.report {
+                rep.error = Some(e);
+            }
+        }
+        *out.done.lock().unwrap_or_else(|p| p.into_inner()) = Some(rep);
         out.cv.notify_all();
     });
     job
 }
 
-/// Der Schließen-Auftrag dieses Notizordners (zum Warten beim App-Ende).
+/// Der Schließen-Auftrag dieses Notizordners.
 pub fn close_job(root: &Path) -> Option<Arc<CloseJob>> {
     close_slots()
         .lock()
@@ -489,51 +523,6 @@ pub fn close_job(root: &Path) -> Option<Arc<CloseJob>> {
         .iter()
         .find(|(r, _)| r == root)
         .map(|(_, j)| j.clone())
-}
-
-fn commit_on_close(
-    root: &Path,
-    settings: &GitSettings,
-    tokens: Arc<dyn TokenStore>,
-    push_wait: Duration,
-) -> CloseReport {
-    let mut rep = CloseReport::default();
-    let local = {
-        let _busy = crate::git::cli::busy();
-        let _gate = gate();
-        let git = match open_for_view(root, settings, &*tokens) {
-            Some(g) => g,
-            None => return rep,
-        };
-        let r = sync::pending_paths(&git, settings.settings_in_repo)
-            .and_then(|paths| sync::commit_changes(&git, &paths));
-        match r {
-            Ok(n) => rep.committed = n,
-            Err(e) => rep.error = Some(explain(&e)),
-        }
-        git.remote_url().is_some()
-    };
-    if !local {
-        return rep;
-    }
-    let (tx, rx) = std::sync::mpsc::channel();
-    let (root, settings) = (root.to_path_buf(), settings.clone());
-    std::thread::spawn(move || {
-        let out = execute(&root, &settings, &*tokens, &Op::Push);
-        tx.send(out).ok();
-    });
-    match rx.recv_timeout(push_wait) {
-        Ok(out) => {
-            rep.pushed = out.ahead == 0
-                && matches!(&out.report, Some(Ok(r)) if !r.offline && !r.needs_login && r.blocked.is_none());
-            rep.unpushed = out.ahead;
-            if let Some(Err(e)) = out.report {
-                rep.error.get_or_insert(e);
-            }
-        }
-        Err(_) => rep.unpushed = rep.unpushed.max(1),
-    }
-    rep
 }
 
 /// Status der Statusleiste für ein Ergebnis.
@@ -547,6 +536,7 @@ pub fn sync_state(out: &SyncOutcome) -> SyncState {
             SyncState::Unsynced(out.unsynced.max(1))
         }
         Some(Ok(r)) if r.needs_login => SyncState::Unsynced(out.unsynced.max(1)),
+        Some(Ok(r)) if r.offline && out.ahead > 0 => SyncState::OfflineUnpushed(out.ahead),
         Some(Ok(r)) if r.offline => SyncState::Offline,
         _ if out.unsynced > 0 => SyncState::Unsynced(out.unsynced),
         // „Gesichert“ gilt erst, wenn auch alles beim Remote liegt.
@@ -831,7 +821,7 @@ mod tests {
         };
         let mut o = out(Some(Ok(off)), 0);
         o.ahead = 3;
-        assert_eq!(sync_state(&o), SyncState::Offline);
+        assert_eq!(sync_state(&o), SyncState::OfflineUnpushed(3));
     }
 
     #[test]

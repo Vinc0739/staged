@@ -1269,7 +1269,7 @@ pub fn run(actions: &[SyncAction], git: &Git, opts: &SyncOptions) -> Result<Sync
     Ok(rep)
 }
 
-fn clean_stale_index_lock(git: &Git) {
+pub(crate) fn clean_stale_index_lock(git: &Git) {
     super::cli::clean_stale_lock(
         &git_path(git, "index.lock"),
         super::cli::children_running(),
@@ -1317,6 +1317,35 @@ pub fn sync_once(git: &Git, opts: &SyncOptions) -> Result<SyncReport> {
     };
     let actions = plan_sync(&state, &remote, opts.mode, opts.conflict);
     run(&actions, git, opts)
+}
+
+/// Sichert alle ungesicherten Notizänderungen lokal (einheitliche Nachricht),
+/// mit denselben Schutzprüfungen wie `sync_once`: verwaiste Sperre, fremde
+/// oder offene Zusammenführung, losgelöster HEAD. Ohne Netz, nie ein Push.
+pub fn commit_pending_guarded(git: &Git, include_settings: bool) -> Result<SyncReport> {
+    clean_stale_index_lock(git);
+    let blocked = |m: &str| {
+        Ok(SyncReport {
+            blocked: Some(m.into()),
+            ..Default::default()
+        })
+    };
+    match merge_state(git)? {
+        MergeState::Foreign => return blocked(FOREIGN_MERGE_MSG),
+        MergeState::Staged => return blocked(ASK_MSG),
+        MergeState::Clean => {}
+    }
+    ensure_ignore(git.dir())?;
+    if gather_state(git, include_settings)?.detached {
+        return blocked(DETACHED_MSG);
+    }
+    let paths = pending_paths(git, include_settings)?;
+    let mut rep = SyncReport {
+        synced: commit_changes(git, &paths)?,
+        ..Default::default()
+    };
+    fill_unpushed(git, &mut rep);
+    Ok(rep)
 }
 
 /// Abholen auf Wunsch (auch im Modus „Manuell“).

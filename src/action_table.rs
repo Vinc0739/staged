@@ -89,7 +89,7 @@ action_table! {
     ("ShowContextMenu", "Kontextmenü öffnen", NAV, &["shift-f10"], None, true, &["menü", "rechtsklick", "kontext"]),
     ("GoBack", "Zurück", NAV, per_os!(&["ctrl-["], &["alt-left"]), None, true, &["verlauf", "zurück", "back"]),
     ("GoForward", "Vor", NAV, per_os!(&["ctrl-]"], &["alt-right"]), None, true, &["verlauf", "vor", "forward"]),
-    ("SyncNow", "Jetzt sichern", GIT, &["ctrl-shift-s"], None, true, &["git", "sync", "speichern", "hochladen"]),
+    ("SyncNow", "Jetzt abgleichen", GIT, &["ctrl-shift-s"], None, true, &["git", "sync", "speichern", "hochladen"]),
     ("ConnectGit", "Mit GitHub oder GitLab verbinden…", GIT, &[], None, true, &["git", "anmelden", "login", "repo", "repository", "github", "gitlab", "token"]),
     ("DisconnectGit", "Von Git trennen und abmelden", GIT, &[], None, true, &["git", "abmelden", "logout", "trennen", "token"]),
     ("GitPull", "Pull: Änderungen aus dem Repo holen", GIT, &[], None, true, &["git", "pull", "fetch", "abrufen", "holen"]),

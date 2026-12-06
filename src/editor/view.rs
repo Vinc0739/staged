@@ -1309,8 +1309,10 @@ struct GutterState {
     popover_hovered: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct GutterPopover {
+    /// Originaltext der Änderung, einmal beim Öffnen berechnet.
+    original: Rc<str>,
     /// Zeile, auf die sich Zurücksetzen bezieht.
     line: usize,
     /// Vom Tastenkürzel geöffnet: bleibt, bis Esc oder eine Eingabe es schließt.
@@ -2884,16 +2886,13 @@ impl EditorView {
         match target {
             Some(ix) => {
                 let line = self.gutter.changes[ix].first_line();
-                let open = self.gutter.popover.is_some_and(|p| p.line == line);
+                let open = self.gutter.popover.as_ref().is_some_and(|p| p.line == line);
                 if !open {
                     self.gutter_hover_task = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(gutter::HOVER_DELAY).await;
                         this.update(cx, |v, cx| {
                             if v.gutter.hover == Some(ix) {
-                                v.gutter.popover = Some(GutterPopover {
-                                    line,
-                                    pinned: false,
-                                });
+                                v.gutter.popover = v.new_popover(ix, false);
                                 cx.notify();
                             }
                         })
@@ -2907,7 +2906,7 @@ impl EditorView {
 
     /// Schließt ein vom Zeiger geöffnetes Popover kurz nach dem Verlassen.
     fn gutter_close_soon(&mut self, cx: &mut Context<Self>) {
-        if !self.gutter.popover.is_some_and(|p| !p.pinned) {
+        if !self.gutter.popover.as_ref().is_some_and(|p| !p.pinned) {
             return;
         }
         self.gutter_hover_task = Some(cx.spawn(async move |this, cx| {
@@ -2924,9 +2923,20 @@ impl EditorView {
         }));
     }
 
+    fn new_popover(&self, ix: usize, pinned: bool) -> Option<GutterPopover> {
+        let c = self.gutter.changes.get(ix)?;
+        Some(GutterPopover {
+            original: gutter::original_text(&self.gutter.base, c).into(),
+            line: c.first_line(),
+            pinned,
+        })
+    }
+
+    /// Zeile des Cursors, nur an `\n` gezählt wie Vergleich und Textfluss
+    /// (Ropey zählt auch U+2028, Seitenvorschub u. a.).
     fn cursor_line(&self, cx: &App) -> usize {
         let b = self.note.read(cx).buffer();
-        b.line_of(b.selection().head)
+        b.slice(0..b.selection().head).matches('\n').count()
     }
 
     /// Springt zur nächsten (`forward`) oder vorherigen Änderung.
@@ -2939,7 +2949,11 @@ impl EditorView {
             return;
         };
         let target = self.gutter.changes[ix].first_line();
-        let at = self.note.read(cx).buffer().line_start(target);
+        let text = self.note.read(cx).buffer().text();
+        let at = linediff::line_starts(&text)
+            .get(target)
+            .copied()
+            .unwrap_or(text.len());
         self.set_selection(Selection::caret(at), window, cx);
         self.reveal = true;
         cx.notify();
@@ -2954,10 +2968,7 @@ impl EditorView {
         let ix = gutter::change_at_line(&self.gutter.changes, line)
             .or_else(|| gutter::step_change(&self.gutter.changes, line, true));
         if let Some(ix) = ix {
-            self.gutter.popover = Some(GutterPopover {
-                line: self.gutter.changes[ix].first_line(),
-                pinned: true,
-            });
+            self.gutter.popover = self.new_popover(ix, true);
             cx.notify();
         }
     }
@@ -2990,7 +3001,7 @@ impl EditorView {
     }
 
     fn gutter_revert_here(&mut self, cx: &mut Context<Self>) {
-        let line = match self.gutter.popover {
+        let line = match &self.gutter.popover {
             Some(p) => p.line,
             None => self.cursor_line(cx),
         };
@@ -3004,7 +3015,7 @@ impl EditorView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let pop = self.gutter.popover?;
+        let pop = self.gutter.popover.clone()?;
         let ix = gutter::change_at_line(&self.gutter.changes, pop.line)?;
         let change = self.gutter.changes[ix].clone();
         let flow = self.flow.clone()?;
@@ -3016,7 +3027,7 @@ impl EditorView {
             point(self.text_bounds.origin.x - px(gutter::BAR_OFFSET), top),
             size(px(gutter::TRIANGLE), line.height),
         );
-        let original = gutter::original_text(&self.gutter.base, &change);
+        let original = pop.original.to_string();
         let can_revert = self.gutter.base.text().is_some();
         let n_lines = original.lines().count().max(1) as f32;
         let height =

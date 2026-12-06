@@ -25,9 +25,6 @@ use std::time::Duration;
 
 /// Ruhe nach dem letzten Schreiben, bevor abgeglichen wird.
 pub(super) const SYNC_DEBOUNCE: Duration = Duration::from_secs(3);
-/// So lange wartet das Beenden höchstens auf den Push (danach bleibt der
-/// Commit lokal und geht beim nächsten Start hoch).
-pub(super) const CLOSE_PUSH_WAIT: Duration = Duration::from_secs(6);
 /// Marken im Baum (Modus „Manuell“) aktualisieren sich schneller.
 pub(super) const STATUS_DEBOUNCE: Duration = Duration::from_millis(1200);
 
@@ -55,6 +52,10 @@ pub(super) struct GitState {
     /// Nummer des letzten vollständigen Ladens der Basistexte (Änderungsmarken);
     /// ältere Antworten fallen weg.
     pub base_serial: u64,
+    /// Der Commit der Reste eines abgebrochenen Beendens lief in dieser Sitzung schon.
+    pub leftovers_done: bool,
+    /// Letzte Ladenummer je Notiz (Basis der Änderungsmarken).
+    pub base_seen: HashMap<PathBuf, u64>,
     pub load_task: Option<Task<()>>,
     /// Der Branch, den die App zuletzt gesehen hat (`None`: noch unbekannt).
     pub known_branch: Option<String>,
@@ -138,6 +139,11 @@ impl Workspace {
         // beim letzten Beenden lokal geblieben ist.
         if !manual && trigger == SyncTrigger::OnClose {
             self.git_request(Op::Status, false, cx);
+            // Einmal pro Start: was ein abgebrochenes Beenden nicht mehr committet hat.
+            if !self.git.leftovers_done {
+                self.git.leftovers_done = true;
+                self.git_request(Op::CommitLeftovers, false, cx);
+            }
             self.git_request(Op::Pull, false, cx);
             self.git_request(Op::Push, false, cx);
         } else {
@@ -216,7 +222,7 @@ impl Workspace {
             return;
         }
         self.save_all(cx);
-        gitsvc::start_close_commit(root, settings, self.git.tokens.0.clone(), CLOSE_PUSH_WAIT);
+        gitsvc::start_close_commit(root, settings, self.git.tokens.0.clone());
     }
 
     /// Reiht einen Auftrag ein (läuft nie parallel zu einem anderen).
@@ -644,11 +650,11 @@ impl Workspace {
         };
         let tokens = self.git.tokens.0.clone();
         let paths: Vec<PathBuf> = views.iter().map(|(p, _)| p.clone()).collect();
-        let full = only.is_none();
-        if full {
-            self.git.base_serial += 1;
-        }
+        self.git.base_serial += 1;
         let serial = self.git.base_serial;
+        for p in &paths {
+            self.git.base_seen.insert(p.clone(), serial);
+        }
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_spawn(
@@ -656,10 +662,11 @@ impl Workspace {
                 )
                 .await;
             this.update(cx, |this, cx| {
-                if full && this.git.base_serial != serial {
-                    return;
-                }
                 for (path, view) in views {
+                    // Eine neuere Ladung für diese Notiz gilt mehr als diese.
+                    if this.git.base_seen.get(&path) != Some(&serial) {
+                        continue;
+                    }
                     let base = loaded
                         .as_ref()
                         .and_then(|l| l.iter().find(|(p, _)| *p == path))
@@ -1903,7 +1910,14 @@ mod tests {
             "provider = \"github\"\nauto_trigger = \"on_save\"\n",
             Some("http://127.0.0.1:1/x/notizen.git"),
         );
-        assert_eq!(sync_state(cx, r.w), SyncState::Offline);
+        assert!(
+            matches!(
+                sync_state(cx, r.w),
+                SyncState::Offline | SyncState::OfflineUnpushed(_)
+            ),
+            "{:?}",
+            sync_state(cx, r.w)
+        );
         let bar = r.w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
         assert!(
             bar.read_with(cx, |b, _| b.notices().is_empty()),
@@ -1915,7 +1929,14 @@ mod tests {
         cx.simulate_input(r.w.into(), "offline ");
         settle(cx, 5);
         assert_eq!(plain(&r.notes, &["show", "HEAD:Eins.md"]), "offline Hallo");
-        assert_eq!(sync_state(cx, r.w), SyncState::Offline);
+        assert!(
+            matches!(
+                sync_state(cx, r.w),
+                SyncState::Offline | SyncState::OfflineUnpushed(_)
+            ),
+            "{:?}",
+            sync_state(cx, r.w)
+        );
     }
 
     #[gpui::test]
@@ -2614,6 +2635,25 @@ mod tests {
             "offline Hallo",
             "nichts geht verloren"
         );
+        // Start ohne Netz: die Statusleiste nennt die lokalen Commits.
+        let notes0 = r.notes.clone();
+        let w_off = cx.add_window(move |window, cx| {
+            let mut ws = Workspace::new(window, cx);
+            ws.git.tokens = Tokens(Arc::new(crate::git::auth::MemoryStore::default()));
+            ws.open_root(&notes0, window, cx);
+            ws
+        });
+        cx.run_until_parked();
+        settle(cx, 5);
+        assert_eq!(
+            sync_state(cx, w_off),
+            SyncState::OfflineUnpushed(2),
+            "der erste Commit und der vom Schließen"
+        );
+        assert_eq!(
+            SyncState::OfflineUnpushed(1).label(),
+            "Offline · 1 Commit nicht gepusht"
+        );
         // Nächster Start: das Remote ist wieder erreichbar, der Commit geht hoch.
         plain(
             &r.notes,
@@ -2745,5 +2785,63 @@ mod tests {
         cx.simulate_input(r.w.into(), "neu ");
         settle(cx, 2);
         assert_eq!(gutter_len(cx, r.w), 0);
+    }
+
+    #[gpui::test]
+    fn start_in_close_mode_commits_what_a_killed_close_left_behind_once(cx: &mut TestAppContext) {
+        let r = rig(
+            cx,
+            "provider = \"github\"\nauto_trigger = \"on_close\"\n",
+            None,
+        );
+        let head = head_of(&r);
+        // Wie nach einem beendeten Prozess: Text auf der Platte, Sperre übrig.
+        std::fs::write(r.notes.join("Eins.md"), "liegengeblieben").unwrap();
+        std::fs::write(r.notes.join(".git/index.lock"), "").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(600);
+        std::fs::File::options()
+            .write(true)
+            .open(r.notes.join(".git/index.lock"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let notes = r.notes.clone();
+        let _w2 = cx.add_window(move |window, cx| {
+            let mut ws = Workspace::new(window, cx);
+            ws.git.tokens = Tokens(Arc::new(crate::git::auth::MemoryStore::default()));
+            ws.open_root(&notes, window, cx);
+            ws
+        });
+        cx.run_until_parked();
+        settle(cx, 5);
+        assert_ne!(head_of(&r), head, "der Start sichert die Reste");
+        assert_eq!(
+            plain(&r.notes, &["show", "HEAD:Eins.md"]),
+            "liegengeblieben"
+        );
+        let msg = plain(&r.notes, &["log", "-n", "1", "--format=%B"]);
+        assert!(msg.contains("Staged-Auto: true"), "{msg}");
+        assert_eq!(remote_head(&r), head_of(&r));
+    }
+
+    #[gpui::test]
+    fn close_commit_respects_a_detached_head_and_reports_it(cx: &mut TestAppContext) {
+        let r = rig(
+            cx,
+            "provider = \"github\"\nauto_trigger = \"on_close\"\n",
+            None,
+        );
+        plain(&r.notes, &["checkout", "-q", "--detach"]);
+        type_into_eins(cx, &r, "detached ");
+        let head = head_of(&r);
+        let rep = quit_now(cx, &r);
+        assert_eq!(rep.committed, 0, "{rep:?}");
+        assert!(rep.error.is_some(), "{rep:?}");
+        assert_eq!(head_of(&r), head, "kein Commit auf dem losgelösten HEAD");
+        assert_eq!(
+            std::fs::read_to_string(r.notes.join("Eins.md")).unwrap(),
+            "detached Hallo",
+            "Text bleibt"
+        );
     }
 }

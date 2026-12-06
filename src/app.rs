@@ -619,15 +619,19 @@ impl Workspace {
         ));
         subs.push(cx.on_app_quit(|this, cx| {
             this.save_session(cx);
-            // Auslöser „Beim Schließen“: erst alles schreiben, dann committen und pushen.
-            this.git_close_commit(cx);
-            let close = this.root.as_deref().and_then(crate::gitsvc::close_job);
-            // Keine neuen Netzwerkbefehle mehr; einen laufenden Abgleich kurz zu Ende lassen.
-            let wait = cx.background_spawn(async move {
-                if let Some(job) = close {
-                    job.wait(git::CLOSE_PUSH_WAIT + std::time::Duration::from_secs(2));
-                }
-                crate::git::cli::shutdown_and_wait(std::time::Duration::from_secs(8))
+            // Auslöser „Beim Schließen“: der lokale Commit läuft hier sofort (GPUI
+            // wartet nur ~200 ms); im Fenster-Hook ist er schon erledigt, wenn nichts mehr offen ist.
+            let done = this
+                .root
+                .as_deref()
+                .and_then(crate::gitsvc::close_job)
+                .is_some_and(|j| j.is_done());
+            if !(done && !this.any_dirty(cx)) {
+                this.git_close_commit(cx);
+            }
+            // Keine neuen Netzwerkbefehle mehr; höchstens kurz auf einen laufenden Abgleich warten.
+            let wait = cx.background_spawn(async {
+                crate::git::cli::shutdown_and_wait(std::time::Duration::from_millis(150))
             });
             async move {
                 wait.await;

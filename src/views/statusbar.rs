@@ -30,6 +30,8 @@ pub enum SyncState {
     /// So viele Commits liegen lokal, aber noch nicht beim Remote.
     Unpushed(usize),
     Offline,
+    /// Offline, und so viele Commits liegen noch nur lokal.
+    OfflineUnpushed(usize),
     Conflict,
 }
 
@@ -42,6 +44,8 @@ impl SyncState {
             SyncState::Unpushed(1) => "1 Commit nicht gepusht".to_string(),
             SyncState::Unpushed(n) => format!("{n} Commits nicht gepusht"),
             SyncState::Offline => "Offline".to_string(),
+            SyncState::OfflineUnpushed(1) => "Offline · 1 Commit nicht gepusht".to_string(),
+            SyncState::OfflineUnpushed(n) => format!("Offline · {n} Commits nicht gepusht"),
             SyncState::Conflict => "Konflikt".to_string(),
         }
     }
@@ -54,7 +58,8 @@ impl SyncState {
             | SyncState::Syncing
             | SyncState::Unsynced(_)
             | SyncState::Unpushed(_)
-            | SyncState::Offline => Some("SyncNow"),
+            | SyncState::Offline
+            | SyncState::OfflineUnpushed(_) => Some("SyncNow"),
             SyncState::Conflict => Some("FocusEditor"),
         }
     }
