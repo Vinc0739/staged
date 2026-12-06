@@ -88,6 +88,40 @@ pub fn check_message(check: &NameCheck, slug: &str) -> Option<(String, Tone)> {
     }
 }
 
+/// Welche Handlung „Erneut versuchen“ nach einem Fehler wiederholt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retry {
+    Login,
+    Token,
+    Connect,
+}
+
+/// Die Wiederholung zum Schritt, in dem der Fehler steht (`None`: nichts
+/// Sinnvolles zu wiederholen, etwa ein leeres Tokenfeld).
+pub fn retry_for(step: Step, token_typed: bool, can_submit: bool) -> Option<Retry> {
+    match step {
+        Step::Login | Step::Wait => Some(Retry::Login),
+        Step::Token => token_typed.then_some(Retry::Token),
+        Step::Repo => can_submit.then_some(Retry::Connect),
+        Step::Connecting | Step::Done => None,
+    }
+}
+
+/// Indizes der Repos, die zur Suche passen: jedes Wort muss in „Besitzer/Name“
+/// vorkommen (Groß-/Kleinschreibung egal). Eine leere Suche lässt alle durch.
+pub fn filter_repos(repos: &[RemoteRepo], query: &str) -> Vec<usize> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    repos
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            let hay = format!("{}/{}", r.owner, r.name).to_lowercase();
+            words.iter().all(|w| hay.contains(w.as_str()))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     Good,
@@ -138,6 +172,9 @@ pub struct OnboardingView {
     listing: bool,
     show_list: bool,
     repo_scroll: gpui::ScrollHandle,
+    body_scroll: gpui::ScrollHandle,
+    repo_filter: Entity<TextField>,
+    list_error: Option<String>,
     busy: Option<String>,
     done: Option<(RemoteRepo, SyncReport)>,
     generation: u64,
@@ -194,6 +231,9 @@ impl OnboardingView {
             let sub = cx.subscribe(&name_field, |this: &mut Self, _, _: &TextFieldEvent, cx| {
                 this.name_changed(cx)
             });
+            let repo_filter =
+                cx.new(|cx| TextField::new("onboarding-repo-filter", "Repos durchsuchen", cx));
+            let filter_sub = cx.subscribe(&repo_filter, |_, _, _: &TextFieldEvent, cx| cx.notify());
             let private = settings.visibility != "public";
             OnboardingView {
                 step: Step::Login,
@@ -218,6 +258,9 @@ impl OnboardingView {
                 listing: false,
                 show_list: false,
                 repo_scroll: gpui::ScrollHandle::new(),
+                body_scroll: gpui::ScrollHandle::new(),
+                repo_filter,
+                list_error: None,
                 busy: None,
                 done: None,
                 generation: 0,
@@ -226,7 +269,7 @@ impl OnboardingView {
                 work_task: None,
                 focus: cx.focus_handle(),
                 overlay: weak,
-                _subs: vec![sub],
+                _subs: vec![sub, filter_sub],
             }
         });
         overlay.update(cx, |stack, cx| {
@@ -245,6 +288,24 @@ impl OnboardingView {
     #[cfg(test)]
     pub fn token_field(&self) -> Entity<TextField> {
         self.token_field.clone()
+    }
+
+    #[cfg(test)]
+    pub fn show_token_for_test(&mut self, cx: &mut Context<Self>) {
+        self.step = Step::Token;
+        self.error = None;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn retry_for_test(&mut self, cx: &mut Context<Self>) {
+        let r = retry_for(self.step, true, true).unwrap();
+        self.retry(r, cx);
+    }
+
+    #[cfg(test)]
+    pub fn repo_count(&self) -> Option<usize> {
+        self.repos.as_ref().map(Vec::len)
     }
 
     #[cfg(test)]
@@ -520,6 +581,7 @@ impl OnboardingView {
 
     pub fn show_existing_repos(&mut self, cx: &mut Context<Self>) {
         self.show_list = true;
+        self.list_error = None;
         if self.repos.is_some() || self.listing {
             cx.notify();
             return;
@@ -538,10 +600,7 @@ impl OnboardingView {
                 this.listing = false;
                 match result {
                     Ok(list) => this.repos = Some(list),
-                    Err(e) => {
-                        this.show_list = false;
-                        this.error = Some(e.to_string());
-                    }
+                    Err(e) => this.list_error = Some(e.to_string()),
                 }
                 cx.notify();
             })
@@ -555,7 +614,6 @@ impl OnboardingView {
         self.private = repo.private;
         self.picked = Some(repo);
         self.use_existing = true;
-        self.show_list = false;
         self.check = NameCheck::Taken;
         self.check_task = None;
         cx.notify();
@@ -641,6 +699,16 @@ impl OnboardingView {
             })
             .ok();
         }));
+    }
+
+    /// „Erneut versuchen“ nach einem Fehler.
+    fn retry(&mut self, what: Retry, cx: &mut Context<Self>) {
+        self.error = None;
+        match what {
+            Retry::Login => self.begin_browser_login(self.provider, cx),
+            Retry::Token => self.submit_token(cx),
+            Retry::Connect => self.create_or_connect(cx),
+        }
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
@@ -745,22 +813,48 @@ impl Render for OnboardingView {
                         )
                 }))
         };
+        let retry = retry_for(
+            self.step,
+            !self.token_field.read(cx).text().trim().is_empty(),
+            !self.slug(cx).is_empty() && self.check.can_submit(self.use_existing),
+        );
         let error = self.error.clone().map(|e| {
             div()
+                .id("onboarding-error")
+                .debug_selector(|| "onboarding-error".into())
                 .flex()
+                .flex_col()
                 .gap_2()
-                .text_color(theme.danger)
-                .child(icon("warning-circle").size(ICON_SM).color(theme.danger))
-                .child(div().flex_1().child(SharedString::from(e)))
+                .p_3()
+                .border_1()
+                .border_color(theme.danger)
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .text_color(theme.danger)
+                        .child(icon("warning-circle").size(ICON_SM).color(theme.danger))
+                        .child(div().flex_1().min_w_0().child(SharedString::from(e))),
+                )
+                .children(retry.map(|r| {
+                    div().flex().child(
+                        button(
+                            "onboarding-retry",
+                            "Erneut versuchen",
+                            ButtonKind::Secondary,
+                            cx,
+                        )
+                        .debug_selector(|| "onboarding-retry".into())
+                        .on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| this.retry(r, cx)),
+                        ),
+                    )
+                }))
         });
-        let busy = self.busy.clone().map(|b| {
-            div()
-                .flex()
-                .gap_2()
-                .text_color(theme.fg_muted)
-                .child(icon("arrows-clockwise").size(ICON_SM).color(theme.fg_muted))
-                .child(SharedString::from(b))
-        });
+        let busy = self
+            .busy
+            .clone()
+            .map(|b| crate::ui::spinner::spinner("onboarding-busy", SharedString::from(b), cx));
         let cancel = |cx: &mut Context<Self>| {
             button("onboarding-cancel", "Abbrechen", ButtonKind::Ghost, cx)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close(window, cx)))
@@ -917,21 +1011,11 @@ impl Render for OnboardingView {
                                     })),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .text_color(theme.fg_muted)
-                            .child(icon(match provider {
-                                Provider::GitHub => "github-logo",
-                                Provider::GitLab => "gitlab-logo",
-                            }).size(ICON_SM).color(theme.fg_muted))
-                            .child(SharedString::from(format!(
-                                "Warte auf {} · {} s",
-                                provider.name(),
-                                self.waited
-                            ))),
-                    )
+                    .child(crate::ui::spinner::spinner(
+                        "onboarding-wait",
+                        SharedString::from(format!("Warte auf {} · {} s", provider.name(), self.waited)),
+                        cx,
+                    ))
                     .child(
                         button("reopen", "", ButtonKind::Ghost, cx)
                             .gap_2()
@@ -983,13 +1067,21 @@ impl Render for OnboardingView {
                         .flex_col()
                         .children(lines.into_iter().map(|l| div().truncate().child(SharedString::from(l))))
                 });
-                let repo_rows: Vec<gpui::AnyElement> = self
-                    .repos
+                let picked_name = self
+                    .picked
+                    .as_ref()
+                    .map(|r| (r.owner.clone(), r.name.clone()));
+                let filter_text = self.repo_filter.read(cx).text().to_string();
+                let all_repos = self.repos.clone().unwrap_or_default();
+                let shown = filter_repos(&all_repos, &filter_text);
+                let repo_rows: Vec<gpui::AnyElement> = shown
                     .iter()
-                    .flatten()
-                    .enumerate()
-                    .map(|(i, r)| {
+                    .map(|&i| {
+                        let r = &all_repos[i];
                         let repo = r.clone();
+                        let chosen = picked_name
+                            .as_ref()
+                            .is_some_and(|(o, n)| *o == r.owner && *n == r.name);
                         div()
                             .id(("existing-repo", i))
                             .flex()
@@ -999,6 +1091,7 @@ impl Render for OnboardingView {
                             .px_2()
                             .flex_none()
                             .cursor_pointer()
+                            .when(chosen, |d| d.bg(theme.accent_subtle))
                             .hover(|s| s.bg(theme.bg_hover))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.pick_repo(repo.clone(), cx)
@@ -1011,11 +1104,13 @@ impl Render for OnboardingView {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .truncate()
                                     .child(SharedString::from(format!("{}/{}", r.owner, r.name))),
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .text_size(small)
                                     .text_color(theme.fg_muted)
                                     .child(if r.private { "privat" } else { "öffentlich" }),
@@ -1023,45 +1118,47 @@ impl Render for OnboardingView {
                             .into_any_element()
                     })
                     .collect();
-                body = body
-                    .child(steps)
-                    .child(heading("Wie soll dein Notiz-Repo heißen?"))
-                    .child(para(
-                        "Hier liegen alle Notizen als Markdown-Dateien. Du kannst den Namen später in den Einstellungen ändern.".into(),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .p_2()
-                            .bg(theme.bg_sidebar)
-                            .border_1()
-                            .border_color(theme.border_default)
-                            .child(icon(match provider {
-                                Provider::GitHub => "github-logo",
-                                Provider::GitLab => "gitlab-logo",
-                            }).size(px(16.)))
-                            .child(SharedString::from(format!("Angemeldet als {user} bei {}", provider.name()))),
-                    )
+                let section = |id: &'static str, title: &'static str| {
+                    div()
+                        .id(id)
+                        .debug_selector(move || id.to_string())
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .p_3()
+                        .border_1()
+                        .border_color(theme.border_default)
+                        .child(div().text_color(theme.fg_default).child(title))
+                };
+                let new_section = section("section-new-repo", "Neues Repo anlegen")
                     .children(preview_box)
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(div().text_color(theme.fg_muted).text_size(small).child("Name des Repos"))
+                            .child(
+                                div()
+                                    .text_color(theme.fg_muted)
+                                    .text_size(small)
+                                    .child("Name des Repos"),
+                            )
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
+                                    .child(div().text_color(theme.fg_muted).child(
+                                        SharedString::from(format!("{}/{user}/", provider.host())),
+                                    ))
                                     .child(
                                         div()
-                                            .text_color(theme.fg_muted)
-                                            .child(SharedString::from(format!("{}/{user}/", provider.host()))),
-                                    )
-                                    .child(self.name_field.clone()),
+                                            .flex_1()
+                                            .min_w(px(140.))
+                                            .flex()
+                                            .child(self.name_field.clone()),
+                                    ),
                             ),
                     )
                     .children(msg.map(|(t, tone)| {
@@ -1071,7 +1168,12 @@ impl Render for OnboardingView {
                             .text_color(tone_color(tone, &theme))
                             .child(SharedString::from(t))
                     }))
-                    .children(note.map(|n| div().text_size(small).text_color(theme.fg_muted).child(SharedString::from(n))))
+                    .children(note.map(|n| {
+                        div()
+                            .text_size(small)
+                            .text_color(theme.fg_muted)
+                            .child(SharedString::from(n))
+                    }))
                     .children(taken.then(|| {
                         let on = self.use_existing;
                         div()
@@ -1093,7 +1195,9 @@ impl Render for OnboardingView {
                                     .border_1()
                                     .border_color(theme.border_strong)
                                     .when(on, |d| d.bg(theme.accent).border_color(theme.accent))
-                                    .children(on.then(|| icon("check").size(px(12.)).color(theme.on_accent))),
+                                    .children(on.then(|| {
+                                        icon("check").size(px(12.)).color(theme.on_accent)
+                                    })),
                             )
                             .child("Vorhandenes Repo verwenden")
                     }))
@@ -1102,57 +1206,152 @@ impl Render for OnboardingView {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(div().text_color(theme.fg_muted).text_size(small).child("Sichtbarkeit"))
                             .child(
-                                div().flex().child(segmented(
-                                    "onboarding-visibility",
-                                    &["Privat", "Öffentlich"],
-                                    usize::from(!self.private),
-                                    Some(std::rc::Rc::new({
-                                        let me = cx.entity();
-                                        move |ix, _, cx| {
-                                            me.update(cx, |this, cx| {
-                                                this.private = ix == 0;
-                                                cx.notify();
-                                            })
-                                        }
+                                div()
+                                    .text_color(theme.fg_muted)
+                                    .text_size(small)
+                                    .child("Sichtbarkeit"),
+                            )
+                            .child(div().flex().child(segmented(
+                                "onboarding-visibility",
+                                &["Privat", "Öffentlich"],
+                                usize::from(!self.private),
+                                Some(std::rc::Rc::new({
+                                    let me = cx.entity();
+                                    move |ix, _, cx| {
+                                        me.update(cx, |this, cx| {
+                                            this.private = ix == 0;
+                                            cx.notify();
+                                        })
+                                    }
+                                })),
+                                cx,
+                            ))),
+                    );
+                // Die Auswahl eines vorhandenen Repos hat einen eigenen Abschnitt.
+                let existing_section = {
+                    let mut sec = section("section-existing-repo", "Vorhandenes Repo nehmen")
+                        .child(div().text_size(small).text_color(theme.fg_muted).child(
+                            "Schon ein Repo mit Notizen? Wähle es aus, statt ein neues anzulegen.",
+                        ));
+                    if !self.show_list {
+                        sec = sec.child(
+                            div().flex().child(
+                                button("pick-existing", "", ButtonKind::Secondary, cx)
+                                    .gap_2()
+                                    .child(icon("git-branch").size(ICON_SM))
+                                    .child("Meine Repos laden")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.show_existing_repos(cx)
                                     })),
-                                    cx,
-                                )),
                             ),
-                    )
+                        );
+                    } else if self.listing {
+                        sec = sec.child(crate::ui::spinner::spinner(
+                            "repos-loading",
+                            "Lade deine Repos…",
+                            cx,
+                        ));
+                    } else if let Some(e) = self.list_error.clone() {
+                        sec = sec
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .text_color(theme.danger)
+                                    .child(icon("warning-circle").size(ICON_SM).color(theme.danger))
+                                    .child(div().flex_1().min_w_0().child(SharedString::from(e))),
+                            )
+                            .child(
+                                div().flex().child(
+                                    button(
+                                        "repos-retry",
+                                        "Erneut versuchen",
+                                        ButtonKind::Secondary,
+                                        cx,
+                                    )
+                                    .debug_selector(|| "repos-retry".into())
+                                    .on_click(cx.listener(
+                                        |this, _: &ClickEvent, _, cx| this.show_existing_repos(cx),
+                                    )),
+                                ),
+                            );
+                    } else {
+                        let count = if all_repos.is_empty() {
+                            "Keine eigenen Repos gefunden.".to_string()
+                        } else if shown.len() == all_repos.len() {
+                            format!("{} Repos", all_repos.len())
+                        } else {
+                            format!("{} von {} Repos", shown.len(), all_repos.len())
+                        };
+                        sec = sec
+                            .child(div().flex().child(self.repo_filter.clone()))
+                            .child(
+                                div()
+                                    .relative()
+                                    .h(px(168.))
+                                    .border_1()
+                                    .border_color(theme.border_default)
+                                    .child(crate::ui::scrollbar::scrollbar(
+                                        "repo-scrollbar",
+                                        &self.repo_scroll,
+                                    ))
+                                    .child(
+                                        div()
+                                            .id("repo-list")
+                                            .size_full()
+                                            .flex()
+                                            .flex_col()
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.repo_scroll)
+                                            .children(if repo_rows.is_empty() {
+                                                vec![div()
+                                                    .p_2()
+                                                    .text_color(theme.fg_muted)
+                                                    .child(if all_repos.is_empty() {
+                                                        "Keine eigenen Repos gefunden."
+                                                    } else {
+                                                        "Nichts passt zur Suche."
+                                                    })
+                                                    .into_any_element()]
+                                            } else {
+                                                repo_rows
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(small)
+                                    .text_color(theme.fg_muted)
+                                    .child(SharedString::from(count)),
+                            );
+                    }
+                    sec
+                };
+                body = body
+                    .gap_4()
+                    .child(steps)
+                    .child(heading("Wie soll dein Notiz-Repo heißen?"))
+                    .child(para(
+                        "Hier liegen alle Notizen als Markdown-Dateien. Du kannst den Namen später in den Einstellungen ändern.".into(),
+                    ))
                     .child(
-                        button("pick-existing", "", ButtonKind::Ghost, cx)
-                            .gap_2()
-                            .child(icon("git-branch").size(ICON_SM))
-                            .child("Vorhandenes Repo nehmen")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.show_existing_repos(cx)
-                            })),
-                    )
-                    .children(self.show_list.then(|| {
                         div()
-                            .relative()
-                            .max_h(px(140.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .p_2()
+                            .bg(theme.bg_sidebar)
                             .border_1()
                             .border_color(theme.border_default)
-                            .child(crate::ui::scrollbar::scrollbar("repo-scrollbar", &self.repo_scroll))
-                            .child(
-                        div()
-                            .id("repo-list")
-                            .flex()
-                            .flex_col()
-                            .max_h(px(138.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.repo_scroll)
-                            .children(if self.listing {
-                                vec![div().p_2().text_color(theme.fg_muted).child("Lade deine Repos…").into_any_element()]
-                            } else if repo_rows.is_empty() {
-                                vec![div().p_2().text_color(theme.fg_muted).child("Keine eigenen Repos gefunden.").into_any_element()]
-                            } else {
-                                repo_rows
-                            }))
-                    }));
+                            .child(icon(match provider {
+                                Provider::GitHub => "github-logo",
+                                Provider::GitLab => "gitlab-logo",
+                            }).size(px(16.)))
+                            .child(div().min_w_0().truncate().child(SharedString::from(format!("Angemeldet als {user} bei {}", provider.name())))),
+                    )
+                    .child(new_section)
+                    .child(existing_section);
             }
             Step::Done => {
                 let (repo, report) = self.done.clone().unwrap_or_else(|| {
@@ -1280,18 +1479,22 @@ impl Render for OnboardingView {
             .p_5()
             .overflow_hidden()
             .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| this.confirm(window, cx)))
-            .child(
+            .child(crate::ui::scrollbar::scroll_pane(
+                "onboarding-scrollbar",
+                &self.body_scroll,
                 div()
-                    .flex_1()
-                    .min_h_0()
+                    .id("onboarding-body")
+                    .size_full()
                     .flex()
                     .flex_col()
                     .gap_3()
                     .pr(px(12.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.body_scroll)
                     .child(body)
                     .children(busy)
                     .children(error),
-            )
+            ))
             .child(footer)
     }
 }
@@ -1299,6 +1502,42 @@ impl Render for OnboardingView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn repo(owner: &str, name: &str) -> RemoteRepo {
+        RemoteRepo {
+            name: name.into(),
+            owner: owner.into(),
+            clone_url: String::new(),
+            web_url: String::new(),
+            private: true,
+        }
+    }
+
+    #[test]
+    fn repo_search_needs_every_word_and_ignores_case() {
+        let all = [
+            repo("Vinc", "Notizen"),
+            repo("vinc", "uni-2026"),
+            repo("team", "docs"),
+        ];
+        assert_eq!(filter_repos(&all, ""), vec![0, 1, 2]);
+        assert_eq!(filter_repos(&all, "  "), vec![0, 1, 2]);
+        assert_eq!(filter_repos(&all, "NOTIZ"), vec![0]);
+        assert_eq!(filter_repos(&all, "vinc uni"), vec![1]);
+        assert_eq!(filter_repos(&all, "team/do"), vec![2]);
+        assert!(filter_repos(&all, "nichts da").is_empty());
+    }
+
+    #[test]
+    fn retry_depends_on_the_step_and_never_offers_nothing_useful() {
+        assert_eq!(retry_for(Step::Login, false, false), Some(Retry::Login));
+        assert_eq!(retry_for(Step::Wait, false, false), Some(Retry::Login));
+        assert_eq!(retry_for(Step::Token, true, false), Some(Retry::Token));
+        assert_eq!(retry_for(Step::Token, false, false), None);
+        assert_eq!(retry_for(Step::Repo, false, true), Some(Retry::Connect));
+        assert_eq!(retry_for(Step::Repo, false, false), None);
+        assert_eq!(retry_for(Step::Done, true, true), None);
+    }
 
     #[test]
     fn taken_name_needs_the_explicit_choice() {

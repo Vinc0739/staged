@@ -2118,6 +2118,9 @@ mod tests {
         }
         let cfg_file = std::fs::read_to_string(r._cfg.path().join("settings.toml")).unwrap();
         assert!(!cfg_file.contains("ghp_testtoken"), "{cfg_file}");
+        // Die README des Notiz-Repos entsteht beim Einrichten.
+        let readme = std::fs::read_to_string(r.notes.join("README.md")).unwrap();
+        assert!(readme.contains(".staged/") && readme.contains("Staged-Auto"));
         let seen = seen.lock().unwrap();
         assert!(
             seen[2].2.contains(r#""private":true"#),
@@ -2128,6 +2131,70 @@ mod tests {
             .1
             .to_lowercase()
             .contains("authorization: bearer ghp_testtoken"));
+    }
+
+    #[gpui::test]
+    fn onboarding_repo_step_has_two_sections_a_searchable_list_and_errors_offer_retry(
+        cx: &mut TestAppContext,
+    ) {
+        let r = rig(cx, "", None);
+        let repos: &'static str = r#"[
+            {"name":"notizen","owner":{"login":"vinc"},"clone_url":"x","html_url":"https://github.com/vinc/notizen","private":true},
+            {"name":"uni","owner":{"login":"vinc"},"clone_url":"y","html_url":"https://github.com/vinc/uni","private":false}
+        ]"#;
+        let (base, _seen) = mock(vec![
+            (401, r#"{"message":"Bad credentials"}"#),
+            (200, r#"{"login":"vinc"}"#),
+            (404, r#"{"message":"Not Found"}"#),
+            (500, r#"{"message":"kaputt"}"#),
+            (200, repos),
+        ]);
+        r.w.update(cx, |ws, window, cx| {
+            ws.git.overrides = mock_overrides(&base);
+            ws.open_onboarding(window, cx)
+        })
+        .unwrap();
+        let view =
+            r.w.read_with(cx, |s, _| {
+                s.git.onboarding.clone().unwrap().upgrade().unwrap()
+            })
+            .unwrap();
+        view.update(cx, |v, cx| v.show_token_for_test(cx));
+        // Falscher Token: klarer Fehler und „Erneut versuchen“.
+        view.update(cx, |v, cx| {
+            v.token_field()
+                .update(cx, |f, cx| f.set_text("schlecht", cx));
+            v.submit_token(cx)
+        });
+        cx.run_until_parked();
+        {
+            let mut vcx = gpui::VisualTestContext::from_window(r.w.into(), cx);
+            assert!(vcx.debug_bounds("onboarding-error").is_some());
+            assert!(vcx.debug_bounds("onboarding-retry").is_some());
+        }
+        // Erneut versuchen: der zweite Zugang gilt, es geht weiter zum Schritt „Repo“.
+        view.update(cx, |v, cx| v.retry_for_test(cx));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.step()), Step::Repo);
+        settle(cx, 1);
+        let mut vcx = gpui::VisualTestContext::from_window(r.w.into(), cx);
+        assert!(vcx.debug_bounds("section-new-repo").is_some());
+        assert!(vcx.debug_bounds("section-existing-repo").is_some());
+        let (a, b) = (
+            vcx.debug_bounds("section-new-repo").unwrap(),
+            vcx.debug_bounds("section-existing-repo").unwrap(),
+        );
+        assert!(
+            b.origin.y >= a.origin.y + a.size.height,
+            "Abschnitte überlappen nicht"
+        );
+        // Die Liste lädt auf Wunsch; ein Fehler bleibt im Abschnitt mit eigenem Retry.
+        view.update(&mut vcx, |v, cx| v.show_existing_repos(cx));
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("repos-retry").is_some());
+        view.update(&mut vcx, |v, cx| v.show_existing_repos(cx));
+        vcx.run_until_parked();
+        assert_eq!(view.read_with(&vcx, |v, _| v.repo_count()), Some(2));
     }
 
     #[gpui::test]
