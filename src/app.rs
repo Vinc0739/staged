@@ -19,8 +19,8 @@ use crate::actions::{
     PrevTab, QuickOpen, RecentNotes, RenameBranch, ReopenClosedTab, RestoreFileVersion,
     RestoreFromTrash, RevealInTree, RevertCommit, SaveAll, ShowAllTabs, ShowBacklinks, ShowHistory,
     ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash, SwitchBranch, SyncNow, TabLeft,
-    TabRight, ToggleChanges, ToggleFullscreen, ToggleOutline, ToggleSidebar, ToggleViewMode,
-    ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
+    TabRight, ToggleChanges, ToggleFullscreen, ToggleInlineDiff, ToggleOutline, ToggleSidebar,
+    ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
 };
 use crate::actions::{
     SetSyncInterval, SyncModeAuto, SyncModeManual, SyncTriggerInterval, SyncTriggerOnClose,
@@ -51,7 +51,7 @@ use crate::ui::palette::{
     registry_items, take_prefill, take_prefill_for, Palette, PaletteEvent, PaletteItem, PaletteKind,
 };
 use crate::ui::picker::{ListPicker, PickItem};
-use crate::views::changes::{ChangesPanel, PANEL_W};
+use crate::views::changes::{clamp_panel_width, panel_width_for_pointer, ChangesPanel, PANEL_W};
 use crate::views::goto::{GotoEvent, GotoLine as GotoLineView};
 use crate::views::hotkeys::{HotkeyEvent, HotkeySheet};
 use crate::views::note_header::{NoteHeader, NoteHeaderEvent};
@@ -477,6 +477,8 @@ pub fn next_region(current: Option<Region>, available: &[Region], back: bool) ->
 const MAX_RECENT: usize = 10;
 /// Entprellzeit, bevor die Fenstergröße gespeichert wird.
 /// Höhe des Gliederungs-Abschnitts in der Seitenleiste.
+/// Breite des Ziehgriffs zwischen Editor und Git-Panel.
+const CHANGES_HANDLE_W: f32 = 5.;
 const OUTLINE_H: f32 = 220.;
 const WINDOW_SAVE_DELAY: Duration = Duration::from_millis(500);
 /// So lange bleibt die Tab-Liste nach dem letzten Strg Tab, falls das Loslassen
@@ -523,6 +525,10 @@ pub struct Workspace {
     sidebar_visible: bool,
     sidebar_width: f32,
     resizing: bool,
+    /// Breite des Git-Panels rechts (`None`: Standard); in `session.toml`.
+    changes_width: Option<f32>,
+    /// Der Griff des Git-Panels wird gerade gezogen.
+    changes_resizing: bool,
     focus: FocusHandle,
     overlay: Entity<OverlayStack>,
     sidebar: Option<Entity<SidebarView>>,
@@ -728,6 +734,8 @@ impl Workspace {
             sidebar_visible: true,
             sidebar_width: width,
             resizing: false,
+            changes_width: None,
+            changes_resizing: false,
             focus,
             overlay,
             sidebar: None,
@@ -1753,6 +1761,26 @@ impl Workspace {
         self.sidebar_width
     }
 
+    /// Breite des Git-Panels im Fenster der Breite `window_w` (Pixel).
+    fn changes_panel_width(&self, window_w: f32) -> f32 {
+        clamp_panel_width(self.changes_width.unwrap_or(PANEL_W), window_w)
+    }
+
+    /// Setzt die Breite des Git-Panels (`None`: Standard); `persist` merkt sie
+    /// in `session.toml`.
+    pub fn set_changes_width(&mut self, width: Option<f32>, persist: bool, cx: &mut Context<Self>) {
+        self.changes_width = width.map(|w| w.max(crate::views::changes::PANEL_MIN_W));
+        if persist {
+            self.save_session(cx);
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn changes_width(&self) -> Option<f32> {
+        self.changes_width
+    }
+
     /// Setzt die Breite der Seitenleiste (200 bis 480 px); `persist` merkt sie
     /// in `appearance.sidebar_width`. Aus- und Einblenden behält sie.
     pub fn set_sidebar_width(&mut self, width: f32, persist: bool, cx: &mut Context<Self>) {
@@ -2203,6 +2231,7 @@ impl Workspace {
         };
         let mut state = self.tabs.session(&root, &|p| self.cursor_of(p, cx));
         state.recent = recent_to_rel(&self.recent, &root, MAX_RECENT);
+        state.panel_width = self.changes_width.map(|w| w.round().max(0.) as u32);
         for (path, mode) in &self.view_modes {
             let rel = path.strip_prefix(&root).ok().map(|r| {
                 r.components()
@@ -2256,6 +2285,7 @@ impl Workspace {
             return;
         };
         let (model, cursors) = TabModel::restore(&state, &root, &|p| p.is_file());
+        self.changes_width = state.panel_width.map(|w| w as f32);
         self.view_modes = state
             .modes
             .iter()
@@ -2865,6 +2895,24 @@ impl Workspace {
             .update(cx, |o, cx| o.set_items(items, current, cx));
     }
 
+    /// „Inline-Diff umschalten“: Aus wird „Immer“, alles andere wird „Aus“; die
+    /// Wahl steht in `editor.inline_diff`.
+    fn toggle_inline_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = cx
+            .try_global::<AppSettings>()
+            .map(|s| {
+                crate::editor::gutter::InlineDiff::from_setting(s.0.get_str("editor.inline_diff"))
+            })
+            .unwrap_or(crate::editor::gutter::InlineDiff::Off);
+        let next = now.toggled();
+        self.persist(
+            "editor.inline_diff",
+            Value::String(next.id().to_string()),
+            cx,
+        );
+        self.apply_settings(window, cx);
+    }
+
     fn toggle_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.outline_visible = !self.outline_visible;
         if self.outline_visible {
@@ -3472,6 +3520,9 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &OpenFileDiff, window, cx| this.open_file_diff(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ToggleInlineDiff, window, cx| {
+                this.toggle_inline_diff(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &SyncModeAuto, _, cx| {
                 this.set_sync_option("git.mode", "auto", cx)
             }))
@@ -3576,9 +3627,14 @@ impl Render for Workspace {
                 this.commit_cycle(cx);
             }
         }))
-        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
             if this.resizing {
                 this.set_sidebar_width(f32::from(ev.position.x), false, cx);
+            }
+            if this.changes_resizing {
+                let win = f32::from(window.viewport_size().width);
+                let w = panel_width_for_pointer(f32::from(ev.position.x), win);
+                this.set_changes_width(Some(w), false, cx);
             }
         }))
         .on_mouse_up(
@@ -3588,6 +3644,11 @@ impl Render for Workspace {
                     this.resizing = false;
                     let w = this.sidebar_width;
                     this.set_sidebar_width(w, true, cx);
+                }
+                if this.changes_resizing {
+                    this.changes_resizing = false;
+                    this.save_session(cx);
+                    cx.notify();
                 }
             }),
         )
@@ -3678,11 +3739,48 @@ impl Render for Workspace {
                             show_start.then(|| div().flex_1().min_h_0().child(self.start.clone())),
                         ),
                 )
-                .children(
-                    self.changes
-                        .clone()
-                        .filter(|_| self.changes_visible && !self.zen)
-                        .map(|p| div().h_full().w(px(PANEL_W)).flex_none().child(p)),
+                .when(
+                    self.changes.is_some() && self.changes_visible && !self.zen,
+                    |d| {
+                        let win = f32::from(window.viewport_size().width);
+                        let width = self.changes_panel_width(win);
+                        let active = self.changes_resizing;
+                        d.child(
+                            div()
+                                .id("changes-resize")
+                                .w(px(CHANGES_HANDLE_W))
+                                .h_full()
+                                .flex_none()
+                                .cursor_col_resize()
+                                .bg(if active {
+                                    theme.accent
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .hover(|s| s.bg(theme.accent))
+                                .tooltip(crate::ui::controls::text_tooltip(
+                                    "Breite ziehen, Doppelklick setzt zurück",
+                                ))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                        if ev.click_count >= 2 {
+                                            this.changes_resizing = false;
+                                            this.set_changes_width(None, true, cx);
+                                        } else {
+                                            this.changes_resizing = true;
+                                        }
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .children(
+                            self.changes
+                                .clone()
+                                .map(|p| div().h_full().w(px(width)).flex_none().child(p)),
+                        )
+                    },
                 ),
         )
         .children(
@@ -4331,6 +4429,10 @@ mod tests {
         (
             "SetSyncInterval",
             "per Menü Git, Statusleiste und Befehlspalette; Tests in app::git::tests",
+        ),
+        (
+            "ToggleInlineDiff",
+            "per Menü Git und Befehlspalette; Test toggle_inline_diff_flips_the_setting_and_the_editors",
         ),
         (
             "OpenFileDiff",
@@ -5984,6 +6086,58 @@ mod tests {
         let other = notes_fixture(&["X"]);
         let w3 = open_window(cx, other.path());
         assert!(tab_state(cx, w3).is_empty());
+    }
+
+    #[gpui::test]
+    fn changes_panel_width_is_remembered_in_the_session_and_resets_to_default(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let d = notes_fixture(&["A"]);
+        let cfg = crate::test_keys::tempdir();
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "A", 2);
+        assert_eq!(w.read_with(cx, |s, _| s.changes_width()).unwrap(), None);
+        w.update(cx, |s, _, cx| s.set_changes_width(Some(420.), true, cx))
+            .unwrap();
+        let text = std::fs::read_to_string(cfg.path().join("session.toml")).unwrap();
+        assert!(text.contains("panel_width = 420"), "{text}");
+        let w2 = open_window(cx, d.path());
+        cx.run_until_parked();
+        assert_eq!(
+            w2.read_with(cx, |s, _| s.changes_width()).unwrap(),
+            Some(420.),
+            "nach dem Neustart"
+        );
+        // Doppelklick auf den Griff: zurück auf die Standardbreite.
+        w2.update(cx, |s, _, cx| s.set_changes_width(None, true, cx))
+            .unwrap();
+        let text = std::fs::read_to_string(cfg.path().join("session.toml")).unwrap();
+        assert!(!text.contains("panel_width"), "{text}");
+    }
+
+    #[gpui::test]
+    fn toggle_inline_diff_flips_the_setting_and_the_editors(cx: &mut TestAppContext) {
+        use crate::editor::gutter::InlineDiff;
+        init(cx);
+        let d = notes_fixture(&["A"]);
+        let cfg = crate::test_keys::tempdir();
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        let inline = |cx: &mut TestAppContext| {
+            w.read_with(cx, |s, _| s.editor_options.gutter.inline)
+                .unwrap()
+        };
+        assert_eq!(inline(cx), InlineDiff::Off);
+        w.update(cx, |s, window, cx| s.toggle_inline_diff(window, cx))
+            .unwrap();
+        assert_eq!(inline(cx), InlineDiff::Always);
+        let text = std::fs::read_to_string(cfg.path().join("settings.toml")).unwrap();
+        assert!(text.contains("inline_diff = \"always\""), "{text}");
+        w.update(cx, |s, window, cx| s.toggle_inline_diff(window, cx))
+            .unwrap();
+        assert_eq!(inline(cx), InlineDiff::Off);
     }
 
     #[gpui::test]

@@ -2,7 +2,7 @@
 //! UI-Thread. Grundsätze: nie `reset --hard`, nie `clean`, nie Force-Push;
 //! bei Zweifel bleibt der lokale Text unangetastet; Offline ist ein Zustand.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::cli::{Git, GitError, Output};
@@ -230,12 +230,37 @@ pub fn status(git: &Git) -> Result<Vec<StatusEntry>> {
 }
 
 /// Git-Marken für den Baum: absolute Pfade mit M, A oder D.
+#[allow(
+    dead_code,
+    reason = "die App nutzt `marks_with_untracked`; die Integrationstests diese Kurzform"
+)]
 pub fn marks(git: &Git) -> Result<HashMap<PathBuf, ChangeKind>> {
-    Ok(status(git)?
+    Ok(marks_with_untracked(git)?.0)
+}
+
+/// Wie [`marks`], dazu die Pfade, die Git noch nicht kennt (`??`).
+pub fn marks_with_untracked(git: &Git) -> Result<(HashMap<PathBuf, ChangeKind>, HashSet<PathBuf>)> {
+    Ok(marks_of(status(git)?, git.dir()))
+}
+
+/// Rechenteil von [`marks`].
+fn marks_of(
+    entries: Vec<StatusEntry>,
+    dir: &Path,
+) -> (HashMap<PathBuf, ChangeKind>, HashSet<PathBuf>) {
+    let mut untracked = HashSet::new();
+    let marks = entries
         .into_iter()
         .filter(|e| !is_transient(&e.path) && !slash(&e.path).starts_with(".staged/trash/"))
-        .map(|e| (git.dir().join(&e.path), e.kind()))
-        .collect())
+        .map(|e| {
+            let path = dir.join(&e.path);
+            if (e.x, e.y) == ('?', '?') {
+                untracked.insert(path.clone());
+            }
+            (path, e.kind())
+        })
+        .collect();
+    (marks, untracked)
 }
 
 /// Branch von HEAD; `None` bei losgelöstem HEAD.
@@ -1467,6 +1492,15 @@ pub fn connect(git: &Git, url: &str, opts: &SyncOptions) -> Result<SyncReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_marks_split_untracked_from_added() {
+        let e = parse_status(b"?? neu.md\0A  add.md\0 M alt.md\0");
+        let (marks, untracked) = marks_of(e, Path::new("/n"));
+        assert_eq!(marks.len(), 3);
+        assert_eq!(marks[Path::new("/n/neu.md")], ChangeKind::Added);
+        assert_eq!(untracked, HashSet::from([PathBuf::from("/n/neu.md")]));
+    }
 
     #[test]
     fn status_parser_reads_codes_and_paths_with_spaces() {

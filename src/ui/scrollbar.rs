@@ -71,6 +71,29 @@ pub fn page_target(viewport: f32, max_offset: f32, scrolled: f32, click: f32, th
     target.clamp(0., max_offset)
 }
 
+/// Richtung der Leiste.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
+    Vertical,
+    Horizontal,
+}
+
+impl Axis {
+    fn along(self, p: Point<Pixels>) -> f32 {
+        match self {
+            Axis::Vertical => f32::from(p.y),
+            Axis::Horizontal => f32::from(p.x),
+        }
+    }
+
+    fn length(self, s: gpui::Size<Pixels>) -> f32 {
+        match self {
+            Axis::Vertical => f32::from(s.height),
+            Axis::Horizontal => f32::from(s.width),
+        }
+    }
+}
+
 /// Zustand der Leiste über Frames.
 struct State {
     hovered: bool,
@@ -99,21 +122,25 @@ pub type SetScroll = std::rc::Rc<dyn Fn(f32, &mut Window, &mut App)>;
 
 impl Source {
     /// (größter Scrollstand, aktueller Stand), jeweils in Pixeln.
-    fn metrics(&self) -> (f32, f32) {
+    fn metrics(&self, axis: Axis) -> (f32, f32) {
+        let of = |h: &ScrollHandle| match axis {
+            Axis::Vertical => (f32::from(h.max_offset().y), -f32::from(h.offset().y)),
+            Axis::Horizontal => (f32::from(h.max_offset().x), -f32::from(h.offset().x)),
+        };
         match self {
-            Source::Plain(h) => (f32::from(h.max_offset().y), -f32::from(h.offset().y)),
-            Source::List(l) => {
-                let h = l.0.borrow().base_handle.clone();
-                (f32::from(h.max_offset().y), -f32::from(h.offset().y))
-            }
-            Source::Virtual { max, scrolled, .. } => (*max, *scrolled),
+            Source::Plain(h) => of(h),
+            Source::List(l) => of(&l.0.borrow().base_handle.clone()),
+            Source::Virtual { max, scrolled, .. } if axis == Axis::Vertical => (*max, *scrolled),
+            Source::Virtual { .. } => (0., 0.),
         }
     }
 
-    fn set(&self, scrolled: f32, window: &mut Window, cx: &mut App) {
+    fn set(&self, axis: Axis, scrolled: f32, window: &mut Window, cx: &mut App) {
         match self {
-            Source::Plain(h) => set_handle(h, scrolled, window),
-            Source::List(l) => set_handle(&l.0.borrow().base_handle.clone(), scrolled, window),
+            Source::Plain(h) => set_handle(h, axis, scrolled, window),
+            Source::List(l) => {
+                set_handle(&l.0.borrow().base_handle.clone(), axis, scrolled, window)
+            }
             Source::Virtual { set, .. } => set(scrolled, window, cx),
         }
     }
@@ -128,11 +155,17 @@ impl Source {
     }
 }
 
-fn set_handle(h: &ScrollHandle, scrolled: f32, window: &mut Window) {
+fn set_handle(h: &ScrollHandle, axis: Axis, scrolled: f32, window: &mut Window) {
     let cur = h.offset();
-    h.set_offset(Point {
-        x: cur.x,
-        y: px(-scrolled),
+    h.set_offset(match axis {
+        Axis::Vertical => Point {
+            x: cur.x,
+            y: px(-scrolled),
+        },
+        Axis::Horizontal => Point {
+            x: px(-scrolled),
+            y: cur.y,
+        },
     });
     window.refresh();
 }
@@ -141,6 +174,7 @@ fn set_handle(h: &ScrollHandle, scrolled: f32, window: &mut Window) {
 pub struct Scrollbar {
     id: ElementId,
     source: Source,
+    axis: Axis,
 }
 
 /// Leiste für ein Element mit `ScrollHandle`.
@@ -148,7 +182,36 @@ pub fn scrollbar(id: impl Into<ElementId>, handle: &ScrollHandle) -> Scrollbar {
     Scrollbar {
         id: id.into(),
         source: Source::Plain(handle.clone()),
+        axis: Axis::Vertical,
     }
+}
+
+/// Waagerechte Leiste für ein Element mit `ScrollHandle` (liegt unten).
+pub fn hscrollbar(id: impl Into<ElementId>, handle: &ScrollHandle) -> Scrollbar {
+    Scrollbar {
+        id: id.into(),
+        source: Source::Plain(handle.clone()),
+        axis: Axis::Horizontal,
+    }
+}
+
+/// Wie [`scroll_pane`], mit zusätzlicher waagerechter Leiste. `inner` muss
+/// in beide Richtungen scrollen (`overflow_scroll`) und `track_scroll(handle)`
+/// tragen.
+pub fn scroll_pane_xy(
+    id: impl Into<ElementId>,
+    handle: &ScrollHandle,
+    inner: impl IntoElement + Styled,
+) -> gpui::Div {
+    let id: ElementId = id.into();
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .child(inner.size_full())
+        .child(scrollbar(id.clone(), handle))
+        .child(hscrollbar(ElementId::from((id, "x")), handle))
 }
 
 /// Füllt den Rest eines Flex-Containers mit dem scrollenden Element `inner`
@@ -177,6 +240,7 @@ pub fn virtual_scrollbar(
     Scrollbar {
         id: id.into(),
         source: Source::Virtual { max, scrolled, set },
+        axis: Axis::Vertical,
     }
 }
 
@@ -185,6 +249,7 @@ pub fn list_scrollbar(id: impl Into<ElementId>, handle: &UniformListScrollHandle
     Scrollbar {
         id: id.into(),
         source: Source::List(handle.clone()),
+        axis: Axis::Vertical,
     }
 }
 
@@ -198,7 +263,8 @@ impl RenderOnce for Scrollbar {
             last_offset: 0.,
             last_change: None,
         });
-        let offset = source.metrics().1;
+        let axis = self.axis;
+        let offset = source.metrics(axis).1;
         let now = Instant::now();
         let changed = state.read(cx).last_offset != offset;
         if changed {
@@ -240,35 +306,38 @@ impl RenderOnce for Scrollbar {
         } else {
             gpui::transparent_black()
         };
-        div()
-            .absolute()
-            .top_0()
-            .right_0()
-            .bottom_0()
-            .w(px(WIDTH))
-            .bg(track_bg)
-            .child(
-                canvas(
-                    move |bounds, _, _| bounds,
-                    move |track: Bounds<Pixels>, _, window, _| {
-                        let viewport = f32::from(track.size.height);
-                        let (max, scrolled) = source.metrics();
-                        let Some(t) = thumb(viewport, max, scrolled) else {
-                            return;
-                        };
-                        let thumb_bounds = Bounds::new(
-                            point(
-                                track.origin.x + px((WIDTH - THUMB_W) / 2.),
-                                track.origin.y + px(t.top),
-                            ),
+        let bar = div().absolute().bg(track_bg);
+        let bar = match axis {
+            // Rechts, oben bis unten; die waagerechte Leiste lässt die Ecke frei.
+            Axis::Vertical => bar.top_0().right_0().bottom_0().w(px(WIDTH)),
+            Axis::Horizontal => bar.left_0().bottom_0().right(px(WIDTH)).h(px(WIDTH)),
+        };
+        bar.child(
+            canvas(
+                move |bounds, _, _| bounds,
+                move |track: Bounds<Pixels>, _, window, _| {
+                    let viewport = axis.length(track.size);
+                    let (max, scrolled) = source.metrics(axis);
+                    let Some(t) = thumb(viewport, max, scrolled) else {
+                        return;
+                    };
+                    let pad = px((WIDTH - THUMB_W) / 2.);
+                    let thumb_bounds = match axis {
+                        Axis::Vertical => Bounds::new(
+                            point(track.origin.x + pad, track.origin.y + px(t.top)),
                             size(px(THUMB_W), px(t.len)),
-                        );
-                        window.paint_quad(fill(thumb_bounds, thumb_color));
-                        install_input(window, &state, &source, track, t);
-                    },
-                )
-                .size_full(),
+                        ),
+                        Axis::Horizontal => Bounds::new(
+                            point(track.origin.x + px(t.top), track.origin.y + pad),
+                            size(px(t.len), px(THUMB_W)),
+                        ),
+                    };
+                    window.paint_quad(fill(thumb_bounds, thumb_color));
+                    install_input(window, &state, &source, axis, track, t);
+                },
             )
+            .size_full(),
+        )
     }
 }
 
@@ -277,14 +346,16 @@ fn install_input(
     window: &mut Window,
     state: &gpui::Entity<State>,
     source: &Source,
+    axis: Axis,
     track: Bounds<Pixels>,
     t: Thumb,
 ) {
-    let viewport = f32::from(track.size.height);
-    let (max, _) = source.metrics();
+    let viewport = axis.length(track.size);
+    let (max, _) = source.metrics(axis);
     // Zeiger über dem Scrollbereich oder der Leiste: Daumen zeigen. Ohne
     // bekannten Bereich gilt die Fläche links der Leiste mit gleicher Höhe.
     let area = source.area().unwrap_or_else(|| {
+        // Nur die senkrechte Leiste einer eigenen Scroll-Logik kommt hierher.
         Bounds::new(
             point(track.origin.x - px(400.), track.origin.y),
             size(px(400. + WIDTH), track.size.height),
@@ -297,9 +368,9 @@ fn install_input(
             let on_area = area.contains(&ev.position) || track.contains(&ev.position);
             let drag = state.read(cx).drag;
             if let Some(grab) = drag {
-                let top = f32::from(ev.position.y - track.origin.y) - grab;
+                let top = axis.along(ev.position - track.origin) - grab;
                 let scrolled = offset_for_thumb_top(viewport, max, top);
-                source.set(scrolled, window, cx);
+                source.set(axis, scrolled, window, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -318,16 +389,16 @@ fn install_input(
             if ev.button != MouseButton::Left || !phase.bubble() || !track.contains(&ev.position) {
                 return;
             }
-            let rel = f32::from(ev.position.y - track.origin.y);
+            let rel = axis.along(ev.position - track.origin);
             if rel >= t.top && rel <= t.top + t.len {
                 state.update(cx, |s, cx| {
                     s.drag = Some(rel - t.top);
                     cx.notify();
                 });
             } else {
-                let scrolled = source.metrics().1;
+                let scrolled = source.metrics(axis).1;
                 let target = page_target(viewport, max, scrolled, rel, t);
-                source.set(target, window, cx);
+                source.set(axis, target, window, cx);
             }
             cx.stop_propagation();
         }

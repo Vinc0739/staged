@@ -283,6 +283,8 @@ pub enum GitMark {
     Modified,
     Added,
     Deleted,
+    /// Neue Datei, die Git noch nicht kennt.
+    Untracked,
 }
 
 impl GitMark {
@@ -291,6 +293,7 @@ impl GitMark {
             GitMark::Modified => "M",
             GitMark::Added => "A",
             GitMark::Deleted => "D",
+            GitMark::Untracked => "U",
         }
     }
 
@@ -304,12 +307,25 @@ impl GitMark {
             GitMark::Modified => "geändert",
             GitMark::Added => "neu",
             GitMark::Deleted => "gelöscht",
+            GitMark::Untracked => "neu, noch nicht verfolgt",
         }
     }
 }
 
-/// Marke einer Zeile: Notizen zeigen ihre eigene, Ordner „M“, sobald darunter
-/// etwas geändert ist.
+/// Zustand eines Ordners aus den Zuständen darunter: alle gleich, dann dieser,
+/// sonst „geändert“. Ohne Einträge `None`.
+pub fn aggregate(marks: impl IntoIterator<Item = GitMark>) -> Option<GitMark> {
+    let mut it = marks.into_iter();
+    let first = it.next()?;
+    Some(if it.all(|m| m == first) {
+        first
+    } else {
+        GitMark::Modified
+    })
+}
+
+/// Marke einer Zeile: Notizen zeigen ihre eigene, Ordner den gemeinsamen
+/// Zustand ihres Inhalts (`aggregate`), sobald darunter etwas geändert ist.
 pub fn mark_for(
     tree: &NoteTree,
     marks: &HashMap<PathBuf, GitMark>,
@@ -318,10 +334,12 @@ pub fn mark_for(
     let e = tree.get(id)?;
     match e.kind {
         NodeKind::Node => marks.get(&e.path).copied(),
-        NodeKind::Tree => marks
-            .keys()
-            .any(|p| p.starts_with(&e.path) && p != Path::new(&e.path))
-            .then_some(GitMark::Modified),
+        NodeKind::Tree => aggregate(
+            marks
+                .iter()
+                .filter(|(p, _)| p.starts_with(&e.path) && *p != Path::new(&e.path))
+                .map(|(_, m)| *m),
+        ),
     }
 }
 
@@ -488,16 +506,44 @@ mod tests {
 
     #[test]
     fn git_marks_have_letters_and_folders_inherit_changes() {
-        let (_d, t, [alpha, leer, zeta, eins, _]) = fixture();
+        let (_d, t, [alpha, leer, zeta, eins, zwei]) = fixture();
         let mut marks = HashMap::new();
         marks.insert(t.get(eins).unwrap().path.clone(), GitMark::Added);
         assert_eq!(mark_for(&t, &marks, eins), Some(GitMark::Added));
-        assert_eq!(mark_for(&t, &marks, alpha), Some(GitMark::Modified));
+        assert_eq!(
+            mark_for(&t, &marks, alpha),
+            Some(GitMark::Added),
+            "ein Zustand darunter: der Ordner zeigt ihn"
+        );
         assert_eq!(mark_for(&t, &marks, leer), None);
         assert_eq!(mark_for(&t, &marks, zeta), None);
+        marks.insert(t.get(zwei).unwrap().path.clone(), GitMark::Deleted);
         assert_eq!(
-            [GitMark::Modified, GitMark::Added, GitMark::Deleted].map(GitMark::letter),
-            ["M", "A", "D"]
+            mark_for(&t, &marks, alpha),
+            Some(GitMark::Modified),
+            "gemischt: geändert"
         );
+        assert_eq!(
+            [
+                GitMark::Modified,
+                GitMark::Added,
+                GitMark::Deleted,
+                GitMark::Untracked
+            ]
+            .map(GitMark::letter),
+            ["M", "A", "D", "U"]
+        );
+    }
+
+    #[test]
+    fn folder_state_aggregates_equal_marks_and_mixes_to_modified() {
+        use GitMark::*;
+        assert_eq!(aggregate([]), None);
+        assert_eq!(aggregate([Untracked]), Some(Untracked));
+        assert_eq!(aggregate([Untracked, Untracked]), Some(Untracked));
+        assert_eq!(aggregate([Deleted, Deleted, Deleted]), Some(Deleted));
+        assert_eq!(aggregate([Added, Untracked]), Some(Modified));
+        assert_eq!(aggregate([Modified, Modified]), Some(Modified));
+        assert_eq!(aggregate([Modified, Added, Deleted]), Some(Modified));
     }
 }

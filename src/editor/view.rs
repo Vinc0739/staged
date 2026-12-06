@@ -526,6 +526,24 @@ struct FlowStyle {
     reveal: Option<usize>,
     emphasis: Hsla,
     code: Hsla,
+    /// Inline-Diff: alter Text über geänderten Zeilen (leer, wenn aus).
+    ghosts: Vec<gutter::GhostBlock>,
+    /// Inline-Diff: neue und geänderte Zeilen mit grünem Streifen.
+    tinted: Vec<Range<usize>>,
+    ghost_bg: Hsla,
+    ghost_fg: Hsla,
+    added_bg: Hsla,
+}
+
+impl FlowStyle {
+    /// Höhe einer Zeile alten Textes.
+    fn ghost_row(&self) -> Pixels {
+        self.body * self.line_spacing * 0.9
+    }
+
+    fn ghost_size(&self) -> Pixels {
+        self.body * 0.85
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -540,6 +558,9 @@ struct FlowLine {
     start: usize,
     end: usize,
     y: Pixels,
+    /// Höhe des alten Textes (Inline-Diff) direkt über der Zeile; `y` liegt
+    /// dahinter.
+    gap: Pixels,
     line_height: Pixels,
     height: Pixels,
     block: Block,
@@ -558,6 +579,8 @@ struct FlowLine {
 /// umbrochen.
 struct Flow {
     lines: Vec<FlowLine>,
+    /// Orte der Blöcke alten Textes: Oberkante und Index in `FlowStyle::ghosts`.
+    ghosts: Vec<(Pixels, usize)>,
     width: Pixels,
     height: Pixels,
 }
@@ -625,7 +648,17 @@ fn build_flow(
     let mut active: Vec<&StyledSpan> = Vec::new();
     let mut widest = px(0.);
     let mut fence = crate::editor::markdown::FenceTracker::default();
-    for raw in text.split('\n') {
+    let mut ghosts: Vec<(Pixels, usize)> = Vec::new();
+    let mut next_ghost = 0;
+    for (line_ix, raw) in text.split('\n').enumerate() {
+        // Alter Text steht über der Zeile; die Zeile rückt entsprechend nach unten.
+        let mut gap = px(0.);
+        while next_ghost < st.ghosts.len() && st.ghosts[next_ghost].before_line <= line_ix {
+            ghosts.push((y + gap, next_ghost));
+            gap += st.ghost_row() * st.ghosts[next_ghost].lines.len() as f32;
+            next_ghost += 1;
+        }
+        y += gap;
         let content = raw.strip_suffix('\r').unwrap_or(raw);
         let end = start + content.len();
         while next < spans.len() && spans[next].range.start < end {
@@ -808,6 +841,7 @@ fn build_flow(
             start,
             end,
             y,
+            gap,
             line_height,
             height,
             block,
@@ -820,8 +854,15 @@ fn build_flow(
         y += height;
         start = start + raw.len() + 1;
     }
+    // Blöcke hinter dem letzten Zeilenende (veralteter Vergleich).
+    while next_ghost < st.ghosts.len() {
+        ghosts.push((y, next_ghost));
+        y += st.ghost_row() * st.ghosts[next_ghost].lines.len() as f32;
+        next_ghost += 1;
+    }
     Flow {
         lines,
+        ghosts,
         width: width.unwrap_or(widest),
         height: y,
     }
@@ -1146,6 +1187,7 @@ impl gpui::Element for FlowElement {
         if let Some(g) = &self.gutter {
             paint_gutter(g, flow, origin, window);
         }
+        paint_inline_diff(&self.style, flow, bounds, window, cx);
         // Treffer der Suche; nur die sichtbaren werden gezeichnet.
         let visible = window.content_mask().bounds;
         for (i, range) in self.highlights.iter().enumerate() {
@@ -1242,6 +1284,70 @@ impl gpui::Element for FlowElement {
     }
 }
 
+/// Inline-Diff: grüner Streifen hinter neuen und geänderten Zeilen, roter
+/// Grund mit dem alten Text (Mono, nicht wählbar) in den Lücken über den Zeilen.
+fn paint_inline_diff(
+    st: &FlowStyle,
+    flow: &Flow,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if st.ghosts.is_empty() && st.tinted.is_empty() {
+        return;
+    }
+    let origin = bounds.origin;
+    let full = |y: Pixels, h: Pixels| {
+        Bounds::new(
+            point(origin.x - px(8.), origin.y + y),
+            size(bounds.size.width + px(16.), h),
+        )
+    };
+    for r in &st.tinted {
+        let end = r.end.min(flow.lines.len());
+        for l in flow.lines.get(r.start.min(end)..end).unwrap_or(&[]) {
+            window.paint_quad(fill(full(l.y, l.height), st.added_bg));
+        }
+    }
+    let (row_h, font_size) = (st.ghost_row(), st.ghost_size());
+    for (top, ix) in &flow.ghosts {
+        let block = &st.ghosts[*ix];
+        let area = full(*top, row_h * block.lines.len() as f32);
+        window.paint_quad(fill(area, st.ghost_bg));
+        window.with_content_mask(Some(gpui::ContentMask { bounds: area }), |window| {
+            for (i, line) in block.lines.iter().enumerate() {
+                if line.is_empty() {
+                    continue;
+                }
+                let run = TextRun {
+                    len: line.len(),
+                    font: Font {
+                        family: st.mono.clone(),
+                        features: FontFeatures::default(),
+                        fallbacks: None,
+                        weight: FontWeight::NORMAL,
+                        style: FontStyle::Normal,
+                    },
+                    color: st.ghost_fg,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(line.clone()),
+                    font_size,
+                    &[run],
+                    None,
+                );
+                let at = point(origin.x, origin.y + *top + row_h * i as f32);
+                shaped
+                    .paint(at, row_h, TextAlign::Left, None, window, cx)
+                    .ok();
+            }
+        });
+    }
+}
+
 /// Zeichnet die Marken in den Seitenrand links vom Text: Leisten für neue
 /// und geänderte Zeilen, ein Dreieck (Pfad, keine runde Form) für Lücken.
 fn paint_gutter(g: &GutterPaint, flow: &Flow, origin: Point<Pixels>, window: &mut Window) {
@@ -1252,8 +1358,9 @@ fn paint_gutter(g: &GutterPaint, flow: &Flow, origin: Point<Pixels>, window: &mu
         .lines
         .iter()
         .map(|l| LineBox {
-            y: f32::from(l.y),
-            height: f32::from(l.height),
+            // Der alte Text über der Zeile gehört zur Marke.
+            y: f32::from(l.y - l.gap),
+            height: f32::from(l.height + l.gap),
         })
         .collect();
     let alpha = g.options.mode.opacity();
@@ -1347,6 +1454,8 @@ pub struct EditorView {
 struct GutterState {
     base: GutterBase,
     changes: Rc<Vec<LineChange>>,
+    /// Alter Text der Änderungen für den Inline-Diff (leer, wenn aus).
+    ghosts: Rc<Vec<gutter::GhostBlock>>,
     /// Revision des Textes, zu der `changes` gehört.
     diffed_rev: Option<u64>,
     /// Zuletzt gesehene Revision (löst den entprellten Vergleich aus).
@@ -1680,6 +1789,15 @@ impl EditorView {
             lh + px(1.)
         };
         let y = p.y + dy;
+        // Alter Text (Inline-Diff) ist kein Ziel des Cursors.
+        let y = px(gutter::skip_gap(
+            flow.lines
+                .iter()
+                .filter(|l| l.gap > px(0.))
+                .map(|l| (f32::from(l.y - l.gap), f32::from(l.y))),
+            f32::from(y),
+            rows < 0,
+        ));
         if y < px(0.) {
             return 0;
         }
@@ -2901,7 +3019,9 @@ impl EditorView {
     }
 
     fn gutter_active(&self) -> bool {
-        self.options.gutter.mode != gutter::GutterMode::Off && self.gutter.base != GutterBase::Off
+        (self.options.gutter.mode != gutter::GutterMode::Off
+            || self.options.gutter.inline != gutter::InlineDiff::Off)
+            && self.gutter.base != GutterBase::Off
     }
 
     /// Vergleicht den Text im Hintergrund mit der Basis (nach `delay`); ein
@@ -2911,6 +3031,7 @@ impl EditorView {
         if !self.gutter_active() {
             if !self.gutter.changes.is_empty() {
                 self.gutter.changes = Rc::default();
+                self.gutter.ghosts = Rc::default();
                 cx.notify();
             }
             return;
@@ -2919,22 +3040,37 @@ impl EditorView {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
             }
-            let Ok((base, text, rev)) = this.update(cx, |v, cx| {
+            let Ok((base, text, rev, inline)) = this.update(cx, |v, cx| {
                 let b = v.note.read(cx).buffer();
                 let text = (b.len() <= gutter::MAX_NOTE_BYTES).then(|| b.text());
-                (v.gutter.base.clone(), text, b.revision())
+                (
+                    v.gutter.base.clone(),
+                    text,
+                    b.revision(),
+                    v.options.gutter.inline != gutter::InlineDiff::Off,
+                )
             }) else {
                 return;
             };
-            let changes = match text {
+            // Der alte Text (nur mit Inline-Diff) entsteht mit im Hintergrund.
+            let (changes, ghosts) = match text {
                 Some(t) => {
-                    cx.background_spawn(async move { gutter::compute(&base, &t) })
-                        .await
+                    cx.background_spawn(async move {
+                        let changes = gutter::compute(&base, &t);
+                        let ghosts = if inline {
+                            gutter::ghost_blocks(&base, &changes)
+                        } else {
+                            Vec::new()
+                        };
+                        (changes, ghosts)
+                    })
+                    .await
                 }
-                None => Vec::new(),
+                None => (Vec::new(), Vec::new()),
             };
             this.update(cx, |v, cx| {
                 v.gutter.changes = Rc::new(changes);
+                v.gutter.ghosts = Rc::new(ghosts);
                 v.gutter.diffed_rev = Some(rev);
                 cx.notify();
             })
@@ -2965,7 +3101,8 @@ impl EditorView {
             return None;
         }
         let line = flow.line_at_offset(flow.offset_for_point(point(px(0.), local.y)));
-        let top = flow.lines.get(line).map_or(px(0.), |l| l.y);
+        // Das Dreieck sitzt über dem alten Text, wenn der erscheint.
+        let top = flow.lines.get(line).map_or(px(0.), |l| l.y - l.gap);
         self.gutter.changes.iter().position(|c| {
             c.covers(line)
                 && match c.kind {
@@ -3507,6 +3644,11 @@ fn style_for(
         reveal,
         emphasis: theme.git_modified,
         code: theme.git_added,
+        ghosts: Vec::new(),
+        tinted: Vec::new(),
+        ghost_bg: theme.git_deleted.opacity(0.12),
+        ghost_fg: Theme::mix(theme.fg_default, theme.git_deleted, 0.55),
+        added_bg: theme.git_added.opacity(0.10),
     }
 }
 
@@ -3522,13 +3664,19 @@ impl Render for EditorView {
             let head = selection.head.min(text.len());
             text[..head].rfind('\n').map_or(0, |i| i + 1)
         });
-        let style = Rc::new(style_for(
+        let mut style = style_for(
             &theme,
             cx.global::<Fonts>(),
             &self.options,
             self.mode,
             reveal,
-        ));
+        );
+        if self.gutter_active() && self.options.gutter.inline != gutter::InlineDiff::Off {
+            let (mode, hover) = (self.options.gutter.inline, self.gutter.hover);
+            style.ghosts = gutter::visible_blocks(&self.gutter.ghosts, mode, hover);
+            style.tinted = gutter::tinted_lines(&self.gutter.changes, mode, hover);
+        }
+        let style = Rc::new(style);
         let page = px(self.options.page_width);
         let accent = theme.accent;
         let (highlights, current_highlight) = match &self.find {
@@ -4382,6 +4530,11 @@ mod tests {
             reveal: None,
             emphasis: gpui::hsla(0.1, 1., 0.5, 1.),
             code: gpui::hsla(0.3, 1., 0.5, 1.),
+            ghosts: Vec::new(),
+            tinted: Vec::new(),
+            ghost_bg: gpui::hsla(0., 1., 0.5, 0.1),
+            ghost_fg: gpui::hsla(0., 1., 0.7, 1.),
+            added_bg: gpui::hsla(0.3, 1., 0.5, 0.1),
         };
         let none = Flags::default();
         assert_eq!(raw_color(&none, Block::Plain, 0, &st), st.fg);
@@ -6384,6 +6537,94 @@ mod tests {
             "die Marken verschieben den Text nicht"
         );
         assert_eq!(caret_on, caret_off);
+    }
+
+    fn gaps(w: &WindowHandle<EditorView>, cx: &mut TestAppContext) -> Vec<Pixels> {
+        w.read_with(cx, |v, _| {
+            v.flow
+                .clone()
+                .unwrap()
+                .lines
+                .iter()
+                .map(|l| l.gap)
+                .collect()
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn inline_diff_inserts_old_text_above_the_changed_line_only(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\nNEU\nc\n");
+        let inline = |m| options(move |o| o.gutter.inline = m);
+        // Aus: keine Lücke.
+        let off = open_view(&mut *cx, &p, inline(gutter::InlineDiff::Off));
+        set_base(&off, GutterBase::Text("a\nALT\nc\n".into()), cx);
+        draw(&off, cx);
+        assert!(gaps(&off, cx).iter().all(|g| *g == px(0.)));
+        // Immer: eine Zeile alten Textes über Zeile 1, der Text selbst bleibt.
+        let on = open_view(&mut *cx, &p, inline(gutter::InlineDiff::Always));
+        set_base(&on, GutterBase::Text("a\nALT\nc\n".into()), cx);
+        draw(&on, cx);
+        let g = gaps(&on, cx);
+        assert_eq!(g[0], px(0.));
+        assert!(g[1] > px(0.), "Platz für den alten Text: {g:?}");
+        assert_eq!(g[2], px(0.));
+        assert_eq!(text(&on, cx), "a\nNEU\nc\n", "der Text bleibt unberührt");
+        let (y0, y1) = on
+            .read_with(cx, |v, _| {
+                let f = v.flow.clone().unwrap();
+                (f.lines[0].y, f.lines[1].y)
+            })
+            .unwrap();
+        assert_eq!(
+            y1 - y0,
+            px(15.) * 1.6 + g[1],
+            "Zeile 1 rückt um die Lücke nach unten"
+        );
+        // Bei Hover ohne Zeiger im Streifen: nichts.
+        let hover = open_view(&mut *cx, &p, inline(gutter::InlineDiff::Hover));
+        set_base(&hover, GutterBase::Text("a\nALT\nc\n".into()), cx);
+        draw(&hover, cx);
+        assert!(gaps(&hover, cx).iter().all(|g| *g == px(0.)));
+        // Ohne Zeilenmarken (Aus) funktioniert der Inline-Diff trotzdem.
+        let only = open_view(
+            &mut *cx,
+            &p,
+            options(|o| {
+                o.gutter.mode = gutter::GutterMode::Off;
+                o.gutter.inline = gutter::InlineDiff::Always;
+            }),
+        );
+        set_base(&only, GutterBase::Text("a\nALT\nc\n".into()), cx);
+        draw(&only, cx);
+        assert!(gaps(&only, cx)[1] > px(0.));
+    }
+
+    #[gpui::test]
+    fn cursor_skips_the_old_text_when_moving_up_and_down(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\nNEU\nc\n");
+        let w = open_view(
+            &mut *cx,
+            &p,
+            options(|o| o.gutter.inline = gutter::InlineDiff::Always),
+        );
+        set_base(&w, GutterBase::Text("a\nALT\nc\n".into()), cx);
+        draw(&w, cx);
+        w.update(cx, |v, _, cx| {
+            v.note.update(cx, |n, cx| {
+                n.edit(cx, |b| b.set_selection(Selection::caret(2)))
+            })
+        })
+        .unwrap();
+        draw(&w, cx);
+        cx.simulate_keystrokes(w.into(), "up");
+        assert_eq!(selection(&w, cx), Selection::caret(0), "Zeile davor");
+        cx.simulate_keystrokes(w.into(), "down");
+        assert_eq!(selection(&w, cx), Selection::caret(2), "wieder Zeile 1");
+        cx.simulate_keystrokes(w.into(), "down");
+        assert_eq!(selection(&w, cx), Selection::caret(6), "Zeile 2");
     }
 
     #[gpui::test]

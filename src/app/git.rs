@@ -475,7 +475,7 @@ impl Workspace {
             }
         } else {
             if let Some(sb) = self.sidebar.clone() {
-                let marks = gitsvc::marks_for_tree(&out.marks);
+                let marks = gitsvc::marks_for_tree(&out.marks, &out.untracked);
                 sb.update(cx, |sb, cx| sb.set_git_marks(marks, cx));
             }
             let state = gitsvc::sync_state(&out);

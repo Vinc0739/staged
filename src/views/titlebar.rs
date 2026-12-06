@@ -163,6 +163,8 @@ const CHANGES: &[Entry] = &[
     A("editor::PrevChange"),
     A("editor::ShowChange"),
     A("editor::RevertChange"),
+    Sep,
+    A("ToggleInlineDiff"),
 ];
 
 const EDIT: &[Entry] = &[

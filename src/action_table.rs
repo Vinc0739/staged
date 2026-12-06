@@ -97,6 +97,7 @@ action_table! {
     ("DisconnectGit", "Von Git trennen und abmelden", GIT, &[], None, true, &["git", "abmelden", "logout", "trennen", "token"]),
     ("GitPull", "Pull: Änderungen aus dem Repo holen", GIT, &[], None, true, &["git", "pull", "fetch", "abrufen", "holen"]),
     ("GitPush", "Push: Commits hochladen", GIT, &[], None, true, &["git", "push", "hochladen", "senden"]),
+    ("ToggleInlineDiff", "Inline-Diff umschalten", GIT, &[], None, true, &["git", "diff", "inline", "alt", "original", "änderung", "zeilen", "vergleich"]),
     ("OpenFileDiff", "Diff dieser Notiz öffnen", GIT, &[], None, true, &["git", "diff", "änderung", "zeilen", "notiz", "vergleich"]),
     ("SyncModeAuto", "Sicherung: Automatisch", GIT, &[], None, true, &["git", "sync", "modus", "automatisch", "auto", "sichern"]),
     ("SyncModeManual", "Sicherung: Manuell", GIT, &[], None, true, &["git", "sync", "modus", "manuell", "von hand", "sichern"]),

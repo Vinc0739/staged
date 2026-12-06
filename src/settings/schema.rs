@@ -156,6 +156,7 @@ const GIT_TRIGGER: &[(&str, &str)] = &[
     ("on_save", "Nach jedem Speichern"),
     ("on_close", "Beim Schließen"),
 ];
+const INLINE_DIFF: &[(&str, &str)] = &[("off", "Aus"), ("hover", "Bei Hover"), ("always", "Immer")];
 const GUTTER: &[(&str, &str)] = &[("off", "Aus"), ("subtle", "Dezent"), ("strong", "Deutlich")];
 const GIT_CONFLICT: &[(&str, &str)] = &[
     ("keep_both", "Beide behalten"),
@@ -246,6 +247,7 @@ fn build_registry() -> Vec<SettingDef> {
         def("editor.cursor_style", EDI, "Cursor-Form", "Strich, Block oder Unterstrich.", Choice(CURSOR_STYLE), s("bar"), Syncable, &["cursor", "block", "strich", "unterstrich", "caret"]),
         def("editor.tab_width", EDI, "Tabulatorbreite", "Anzahl der Leerzeichen pro Einrückung.", Int { min: 2, max: 8 }, Value::Integer(4), Syncable, &["tab", "einrückung", "indent"]),
         def("editor.git_gutter", EDI, "Änderungsmarken am Rand", "Zeigt links neben dem Text, welche Zeilen sich gegenüber dem letzten Commit geändert haben. Dezent ist schmal und blass, Deutlich kräftiger.", Choice(GUTTER), s("subtle"), Syncable, &["git", "gutter", "änderung", "markierung", "rand", "zeilen", "diff"]),
+        def("editor.inline_diff", EDI, "Inline-Diff", "Zeigt den alten Text geänderter Zeilen direkt über ihnen (rot) und färbt neue Zeilen grün. „Bei Hover“ zeigt nur die Änderung, über der der Zeiger im Randstreifen steht. Der alte Text ist nicht wählbar und gehört nicht zur Notiz.", Choice(INLINE_DIFF), s("off"), Syncable, &["git", "diff", "inline", "alt", "original", "änderung", "zeilen", "vergleich"]),
         def("editor.git_gutter_deleted", EDI, "Gelöschte Zeilen markieren", "Ein kleines Dreieck zwischen den Zeilen zeigt, wo Zeilen entfernt wurden.", Bool, Value::Boolean(true), Syncable, &["git", "gutter", "gelöscht", "dreieck", "entfernt"]),
         def("editor.list_continue", EDI, "Listen fortsetzen", "Beim Zeilenumbruch in einer Liste den nächsten Punkt anlegen.", Bool, Value::Boolean(true), Syncable, &["liste", "list", "aufzählung"]),
         def("editor.spellcheck", EDI, "Rechtschreibprüfung", "Fehlerhafte Wörter markieren.", Bool, Value::Boolean(true), Syncable, &["rechtschreibung", "spell", "korrektur"]),
@@ -278,6 +280,7 @@ fn build_registry() -> Vec<SettingDef> {
         def("git.repo_name", GIT, "Repository-Name", "Name des Repositorys beim Anbieter.", Text, s(""), DeviceOnly, &["repo", "repository", "git"]),
         def("git.remote_visibility", GIT, "Sichtbarkeit", "Ob das Repository privat oder öffentlich angelegt wird.", Choice(VISIBILITY), s("private"), DeviceOnly, &["privat", "öffentlich", "private", "public"]),
         def("git.branch", GIT, "Branch", "Der Branch, auf dem Staged sichert und abgleicht. Wechseln, anlegen und löschen geht im Menü Git unter Branch; ein hier geänderter Name wechselt den Branch, falls es ihn gibt.", Text, s(""), DeviceOnly, &["branch", "zweig", "version", "git", "wechseln"]),
+        def("git.tree_status", GIT, "Git-Zustand im Notizbaum", "Färbt Notizen und Ordner im Baum nach ihrem Git-Zustand und zeigt M, A, D oder U dahinter. Ordner zeigen nur einen Punkt.", Bool, Value::Boolean(true), Syncable, &["baum", "git", "status", "farbe", "markierung", "punkt", "tree"]),
         def("git.settings_in_repo", GIT, "Einstellungen im Repo ablegen", "Einstellungen zusammen mit den Notizen im Repository sichern.", Bool, Value::Boolean(false), DeviceOnly, &["einstellungen", "repo", "sync", "teilen"]),
         // Fenster
         def("general.show_start_view", FEN, "Startansicht zeigen", "Zeigt ohne offene Notiz eine Startansicht mit Schnellzugriff, zuletzt geöffneten Notizen und dem Git-Stand.", Bool, Value::Boolean(true), Syncable, &["start", "willkommen", "welcome", "leer", "übersicht"]),

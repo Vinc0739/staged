@@ -2,7 +2,7 @@
 //! einen Abgleich im Hintergrund-Thread aus und übersetzt das Ergebnis in
 //! den Status der Statusleiste und in Meldungen. Reine Logik; GPUI-frei.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -158,6 +158,8 @@ pub struct SyncOutcome {
     pub connected: bool,
     pub report: Option<Result<SyncReport, String>>,
     pub marks: HashMap<PathBuf, ChangeKind>,
+    /// Pfade aus `marks`, die Git noch nicht kennt (Buchstabe „U“).
+    pub untracked: HashSet<PathBuf>,
     /// Noch nicht gesicherte Dateien.
     pub unsynced: usize,
     pub ahead: usize,
@@ -450,7 +452,7 @@ pub fn execute_with(
     }
     out.branch = sync::current_branch(&git).ok().flatten();
     out.pending = sync::pending_conflicts(&git).unwrap_or_default();
-    out.marks = sync::marks(&git).unwrap_or_default();
+    (out.marks, out.untracked) = sync::marks_with_untracked(&git).unwrap_or_default();
     out
 }
 
@@ -596,10 +598,20 @@ pub fn mark_of(kind: ChangeKind) -> GitMark {
     }
 }
 
-pub fn marks_for_tree(marks: &HashMap<PathBuf, ChangeKind>) -> HashMap<PathBuf, GitMark> {
+pub fn marks_for_tree(
+    marks: &HashMap<PathBuf, ChangeKind>,
+    untracked: &HashSet<PathBuf>,
+) -> HashMap<PathBuf, GitMark> {
     marks
         .iter()
-        .map(|(p, k)| (p.clone(), mark_of(*k)))
+        .map(|(p, k)| {
+            let mark = if untracked.contains(p) {
+                GitMark::Untracked
+            } else {
+                mark_of(*k)
+            };
+            (p.clone(), mark)
+        })
         .collect()
 }
 
@@ -868,6 +880,19 @@ mod tests {
         assert_eq!(mark_of(ChangeKind::Added).letter(), "A");
         assert_eq!(mark_of(ChangeKind::Modified).letter(), "M");
         assert_eq!(mark_of(ChangeKind::Deleted).letter(), "D");
+    }
+
+    #[test]
+    fn untracked_files_get_their_own_mark() {
+        let p = PathBuf::from("/n/neu.md");
+        let q = PathBuf::from("/n/add.md");
+        let marks = HashMap::from([
+            (p.clone(), ChangeKind::Added),
+            (q.clone(), ChangeKind::Added),
+        ]);
+        let tree = marks_for_tree(&marks, &HashSet::from([p.clone()]));
+        assert_eq!(tree[&p], GitMark::Untracked);
+        assert_eq!(tree[&q], GitMark::Added);
     }
 
     #[test]

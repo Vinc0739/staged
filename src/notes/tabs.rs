@@ -431,6 +431,7 @@ impl TabModel {
             mru: self.mru.iter().filter_map(|p| index(p)).collect(),
             modes: BTreeMap::new(),
             recent: Vec::new(),
+            panel_width: None,
         }
     }
 
@@ -523,6 +524,9 @@ pub struct WindowSession {
     /// zuerst, begrenzt) für die Startseite.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent: Vec<String>,
+    /// Breite des Git-Panels rechts in Pixeln; fehlt sie, gilt die Standardbreite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_width: Option<u32>,
 }
 
 /// Die zuletzt geöffneten Notizen als Pfade relativ zu `root` (höchstens

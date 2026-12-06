@@ -61,6 +61,8 @@ pub struct SidebarOptions {
     pub sort: SortMode,
     /// Papierkorb des Betriebssystems statt des internen (`files.delete_mode`).
     pub system_trash: bool,
+    /// Git-Zustand im Baum zeigen (`git.tree_status`).
+    pub git_status: bool,
 }
 
 impl Default for SidebarOptions {
@@ -70,6 +72,7 @@ impl Default for SidebarOptions {
             confirm_delete: true,
             sort: SortMode::Name,
             system_trash: false,
+            git_status: true,
         }
     }
 }
@@ -81,6 +84,7 @@ impl SidebarOptions {
             confirm_delete: store.get_bool("tree.confirm_delete"),
             sort: SortMode::from_setting(store.get_str("tree.sort")),
             system_trash: store.get_str("files.delete_mode") == "system",
+            git_status: store.get_bool("git.tree_status"),
         }
     }
 }
@@ -1821,20 +1825,25 @@ fn folder_icon_name(expanded: bool) -> &'static str {
 
 /// Anteil der Statusfarbe im Text einer Zeile mit Git-Zustand.
 const GIT_TINT: f32 = 0.7;
+/// Auf gewählten und geöffneten Zeilen (dunklerer Grund) bleibt der Text
+/// lesbar: weniger Statusfarbe.
+const GIT_TINT_ACTIVE: f32 = 0.45;
 /// Durchmesser des Status-Kreises am Zeilenende.
 const STATUS_DOT: f32 = 6.;
 
 fn git_status_color(mark: GitMark, theme: &Theme) -> gpui::Hsla {
     match mark {
         GitMark::Modified => theme.git_modified,
-        GitMark::Added => theme.git_added,
+        GitMark::Added | GitMark::Untracked => theme.git_added,
         GitMark::Deleted => theme.git_deleted,
     }
 }
 
-/// Textfarbe einer Zeile mit Git-Zustand: 70 % Richtung Statusfarbe.
-fn git_text_color(mark: GitMark, theme: &Theme) -> gpui::Hsla {
-    Theme::mix(theme.fg_default, git_status_color(mark, theme), GIT_TINT)
+/// Textfarbe einer Zeile mit Git-Zustand: 70 % Richtung Statusfarbe, auf
+/// gewählten Zeilen (`active`) 45 %.
+fn git_text_color(mark: GitMark, theme: &Theme, active: bool) -> gpui::Hsla {
+    let amount = if active { GIT_TINT_ACTIVE } else { GIT_TINT };
+    Theme::mix(theme.fg_default, git_status_color(mark, theme), amount)
 }
 
 /// Der Status-Kreis (6 px, volle Statusfarbe). Neben dem Node-Kreis die einzige
@@ -1899,7 +1908,11 @@ impl SidebarView {
         let focused = self.focus.is_focused(window);
         let is_open = self.open == Some(id);
         let editing = self.editing.as_ref().filter(|e| e.id == id);
-        let mark = mark_for(&self.tree, &self.marks, id);
+        let mark = self
+            .options
+            .git_status
+            .then(|| mark_for(&self.tree, &self.marks, id))
+            .flatten();
         let custom = entry.icon.as_ref();
         let custom_color = entry
             .icon_color
@@ -1982,14 +1995,17 @@ impl SidebarView {
             None => div()
                 .flex_1()
                 .truncate()
-                .when_some(mark, |d, m| d.text_color(git_text_color(m, &theme)))
+                .when_some(mark, |d, m| {
+                    d.text_color(git_text_color(m, &theme, selected || is_open))
+                })
                 .child(SharedString::from(entry.title.clone()))
                 .into_any_element(),
         };
         let count = (self.options.show_counts && row.kind == NodeKind::Tree)
             .then(|| self.tree.note_count(id));
         let mono = cx.try_global::<Fonts>().map(|f| f.families.mono.clone());
-        let letter = mark.map(|m| {
+        // Ordner zeigen den gemeinsamen Zustand nur als Punkt, Notizen auch den Buchstaben.
+        let letter = mark.filter(|_| row.kind == NodeKind::Node).map(|m| {
             let l = div()
                 .flex_none()
                 .w(px(16.))
@@ -2858,14 +2874,90 @@ mod tests {
             (GitMark::Modified, t.git_modified),
             (GitMark::Added, t.git_added),
             (GitMark::Deleted, t.git_deleted),
+            (GitMark::Untracked, t.git_added),
         ] {
-            let got = gpui::Rgba::from(git_text_color(mark, &t));
+            let got = gpui::Rgba::from(git_text_color(mark, &t, false));
             let (a, b) = (gpui::Rgba::from(t.fg_default), gpui::Rgba::from(status));
             let want = |x: f32, y: f32| x * 0.3 + y * 0.7;
             assert!((got.r - want(a.r, b.r)).abs() < 0.01, "{mark:?} r");
             assert!((got.g - want(a.g, b.g)).abs() < 0.01, "{mark:?} g");
             assert!((got.b - want(a.b, b.b)).abs() < 0.01, "{mark:?} b");
         }
+    }
+
+    #[test]
+    fn selected_rows_keep_tinted_text_readable_in_both_themes() {
+        fn lum(c: gpui::Hsla) -> f32 {
+            let c = gpui::Rgba::from(c);
+            let lin = |v: f32| {
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+        }
+        fn contrast(a: gpui::Hsla, b: gpui::Hsla) -> f32 {
+            let (x, y) = (lum(a), lum(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        }
+        for t in [Theme::dark(), Theme::light()] {
+            for mark in [
+                GitMark::Modified,
+                GitMark::Added,
+                GitMark::Deleted,
+                GitMark::Untracked,
+            ] {
+                let active = git_text_color(mark, &t, true);
+                let plain = git_text_color(mark, &t, false);
+                assert!(contrast(active, t.bg_active) >= 4.5, "{mark:?} gewählt");
+                assert!(contrast(plain, t.bg_sidebar) >= 3., "{mark:?} normal");
+                assert!(
+                    contrast(active, t.bg_active) >= contrast(plain, t.bg_active) - 0.01,
+                    "{mark:?}: gewählt ist nie schwächer"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn folders_show_the_aggregated_state_as_a_dot_only(cx: &mut TestAppContext) {
+        let f = fixture(cx, SidebarOptions::default());
+        let sb = f.sidebar(cx);
+        let marks = HashMap::from([
+            (f.root.join("Alpha/Eins.md"), GitMark::Untracked),
+            (f.root.join("Alpha/Zwei.md"), GitMark::Untracked),
+        ]);
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        sb.update(&mut vcx, |s, cx| s.set_git_marks(marks, cx));
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("status-dot-Alpha").is_some(),
+            "Punkt am Ordner"
+        );
+        assert!(
+            vcx.debug_bounds("git-letter-Alpha").is_none(),
+            "kein Buchstabe am Ordner"
+        );
+    }
+
+    #[gpui::test]
+    fn tree_status_off_hides_letters_and_dots(cx: &mut TestAppContext) {
+        let f = fixture(
+            cx,
+            SidebarOptions {
+                git_status: false,
+                ..Default::default()
+            },
+        );
+        let sb = f.sidebar(cx);
+        let marks = HashMap::from([(f.root.join("Zeta.md"), GitMark::Modified)]);
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        sb.update(&mut vcx, |s, cx| s.set_git_marks(marks, cx));
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("status-dot-Zeta").is_none());
+        assert!(vcx.debug_bounds("git-letter-Zeta").is_none());
     }
 
     #[gpui::test]
