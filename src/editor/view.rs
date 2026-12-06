@@ -3909,13 +3909,13 @@ mod tests {
         assert_eq!(text(&w, cx), "hallo");
         cx.simulate_keystrokes(w.into(), "backspace");
         assert_eq!(text(&w, cx), "hall");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "hallo", "Rückwärtslöschen ist eigene Gruppe");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "");
-        cx.simulate_keystrokes(w.into(), "ctrl-y");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-y"));
         assert_eq!(text(&w, cx), "hallo");
-        cx.simulate_keystrokes(w.into(), "ctrl-y ctrl-y");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-y ctrl-y"));
         assert_eq!(text(&w, cx), "hall", "Redo bis zum Ende, dann nichts mehr");
     }
 
@@ -3926,19 +3926,19 @@ mod tests {
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "ein zwei\ndrei äö", cx);
         let head = |cx: &mut TestAppContext| selection(&w, cx).head;
-        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home"));
         assert_eq!(head(cx), 0);
-        cx.simulate_keystrokes(w.into(), "ctrl-right");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-right"));
         assert_eq!(head(cx), 4);
-        cx.simulate_keystrokes(w.into(), "ctrl-right ctrl-left");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-right ctrl-left"));
         assert_eq!(head(cx), 4);
-        cx.simulate_keystrokes(w.into(), "end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("end"));
         assert_eq!(head(cx), 8);
         cx.simulate_keystrokes(w.into(), "right");
         assert_eq!(head(cx), 9, "über den Zeilenumbruch");
-        cx.simulate_keystrokes(w.into(), "ctrl-end left");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end left"));
         assert_eq!(head(cx), "ein zwei\ndrei ä".len());
-        cx.simulate_keystrokes(w.into(), "home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("home"));
         assert_eq!(head(cx), 9);
         cx.simulate_keystrokes(w.into(), "shift-right shift-right");
         assert_eq!(
@@ -3954,7 +3954,7 @@ mod tests {
             Selection::caret(9),
             "Links löst die Auswahl am Anfang"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-right");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-right"));
         assert_eq!(selection(&w, cx).range(), 9..14);
     }
 
@@ -3964,7 +3964,10 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "abcd\nx\nefgh", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home right right right");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-home right right right"),
+        );
         assert_eq!(selection(&w, cx).head, 3);
         cx.simulate_keystrokes(w.into(), "down");
         assert_eq!(selection(&w, cx).head, 6, "kurze Zeile: ans Ende");
@@ -3982,13 +3985,13 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "eins zwei drei", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-backspace");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-backspace"));
         assert_eq!(text(&w, cx), "eins zwei ");
-        cx.simulate_keystrokes(w.into(), "ctrl-left ctrl-delete");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-left ctrl-delete"));
         assert_eq!(text(&w, cx), "eins ");
-        cx.simulate_keystrokes(w.into(), "ctrl-home delete");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home delete"));
         assert_eq!(text(&w, cx), "ins ");
-        cx.simulate_keystrokes(w.into(), "ctrl-a backspace");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a backspace"));
         assert_eq!(text(&w, cx), "");
         cx.simulate_keystrokes(w.into(), "backspace delete");
         assert_eq!(text(&w, cx), "");
@@ -4000,21 +4003,21 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "alpha beta", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-a ctrl-c");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a ctrl-c"));
         assert_eq!(
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
             Some("alpha beta")
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-x");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-x"));
         assert_eq!(text(&w, cx), "");
         cx.write_to_clipboard(ClipboardItem::new_string("a\r\nb".into()));
-        cx.simulate_keystrokes(w.into(), "ctrl-v");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-v"));
         assert_eq!(
             text(&w, cx),
             "a\nb",
             "Windows-Zeilenenden werden normalisiert"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "", "Einfügen ist eine Gruppe");
     }
 
@@ -4061,16 +4064,16 @@ mod tests {
         put(&w, "text", cx);
         cx.simulate_keystrokes(w.into(), "tab");
         assert_eq!(text(&w, cx), "text    ");
-        cx.simulate_keystrokes(w.into(), "ctrl-a backspace");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a backspace"));
         put(&w, "- a\nb", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-a tab");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a tab"));
         assert_eq!(text(&w, cx), "    - a\n    b");
         cx.simulate_keystrokes(w.into(), "shift-tab");
         assert_eq!(text(&w, cx), "- a\nb");
         assert_eq!(selection(&w, cx).range(), 0..5, "Auswahl wandert mit");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "    - a\n    b", "Ausrücken war eine Gruppe");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "- a\nb");
     }
 
@@ -4343,7 +4346,9 @@ mod tests {
         assert_eq!(flow_lines, Some(1), "leere Datei hat eine Zeile");
         cx.simulate_keystrokes(
             w.into(),
-            "up down left right home end pageup pagedown backspace delete enter ctrl-z ctrl-y",
+            &crate::test_keys::editor_keys(
+                "up down left right home end pageup pagedown backspace delete enter ctrl-z ctrl-y",
+            ),
         );
         let (_d2, p2) = note_file(&format!("{}\n# ä😀 **x**", "wort ".repeat(8_000)));
         let w2 = open_view(cx, &p2, EditorOptions::default());
@@ -4351,7 +4356,10 @@ mod tests {
             .read_with(cx, |v, _| v.flow.as_ref().unwrap().lines[0].rows.len())
             .unwrap();
         assert!(rows > 100, "lange Zeile bricht um: {rows}");
-        cx.simulate_keystrokes(w2.into(), "ctrl-end up pageup ctrl-home pagedown");
+        cx.simulate_keystrokes(
+            w2.into(),
+            &crate::test_keys::keys("ctrl-end up pageup ctrl-home pagedown"),
+        );
         assert!(selection(&w2, cx).head > 0);
     }
 
@@ -4370,13 +4378,16 @@ mod tests {
             .read_with(cx, |v, _| v.flow.as_ref().unwrap().lines[0].rows.clone())
             .unwrap();
         assert!(rows.len() > 2, "bricht um: {rows:?}");
-        cx.simulate_keystrokes(w.into(), "ctrl-home down home");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::editor_keys("ctrl-home down home"),
+        );
         assert_eq!(
             selection(&w, cx).head,
             rows[1],
             "Pos1 der zweiten sichtbaren Zeile"
         );
-        cx.simulate_keystrokes(w.into(), "end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("end"));
         assert!(selection(&w, cx).head < rows[2], "Ende bleibt in der Zeile");
         cx.simulate_keystrokes(w.into(), "up");
         assert!(selection(&w, cx).head < rows[1]);
@@ -4610,7 +4621,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         cx.simulate_input(w.into(), "a");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "");
         cx.simulate_input(w.into(), "a");
         w.update(cx, |v, window, cx| {
@@ -4621,9 +4632,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!(text(&w, cx), "aké");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "a", "Eingabe und Bestätigung zusammen");
-        cx.simulate_keystrokes(w.into(), "ctrl-y");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-y"));
         assert_eq!(text(&w, cx), "aké");
     }
 
@@ -4651,11 +4662,11 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, &"zeile\n".repeat(300), cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end"));
         cx.run_until_parked();
         let offset = w.read_with(cx, |v, _| v.scroll.offset()).unwrap();
         assert!(offset.y < px(-100.), "nach unten gescrollt: {offset:?}");
-        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home"));
         cx.run_until_parked();
         let offset = w.read_with(cx, |v, _| v.scroll.offset()).unwrap();
         assert_eq!(offset.y, px(0.), "und wieder nach oben");
@@ -4815,7 +4826,7 @@ mod tests {
         let lh = w
             .read_with(cx, |v, _| v.flow.as_ref().unwrap().lines[0].line_height)
             .unwrap();
-        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home"));
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
         let m = gpui::Modifiers::default();
         mouse(&mut vcx, "down", origin + point(px(10.), lh * 0.5), 1, m);
@@ -4825,7 +4836,7 @@ mod tests {
         assert_eq!(sel.anchor, 1);
         assert!(sel.head > 20, "bis in die dritte Zeile: {sel:?}");
         // Ziehen weit außerhalb des Fensters behält die Auswahl bei.
-        vcx.simulate_keystrokes("ctrl-home");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-home"));
         let len = text(&w, &mut vcx).len();
         mouse(&mut vcx, "down", origin + point(px(10.), lh * 0.5), 1, m);
         mouse(&mut vcx, "move", point(px(5000.), px(5000.)), 1, m);
@@ -4903,7 +4914,7 @@ mod tests {
         mouse(&mut vcx, "move", drop, 1, none);
         mouse(&mut vcx, "up", drop, 1, none);
         assert_eq!(text(&w, &mut vcx), "eins  dreizwei");
-        vcx.simulate_keystrokes("ctrl-z");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, &mut vcx), "eins zwei drei", "ein Undo-Schritt");
         w.update(&mut vcx, |v, _, cx| {
             v.edit(cx, |b| b.set_selection(Selection { anchor: 5, head: 9 }))
@@ -4953,15 +4964,15 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "eins\nzwei\ndrei", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home down ctrl-c");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home down ctrl-c"));
         assert_eq!(
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
             Some("zwei\n")
         );
         assert_eq!(text(&w, cx), "eins\nzwei\ndrei");
-        cx.simulate_keystrokes(w.into(), "ctrl-x");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-x"));
         assert_eq!(text(&w, cx), "eins\ndrei");
-        cx.simulate_keystrokes(w.into(), "ctrl-v");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-v"));
         assert_eq!(
             text(&w, cx),
             "eins\nzwei\ndrei",
@@ -4975,17 +4986,20 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "eins\nzwei\ndrei", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home down right alt-up");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-home down right alt-up"),
+        );
         assert_eq!(text(&w, cx), "zwei\neins\ndrei");
         assert_eq!(selection(&w, cx), Selection::caret(1));
         cx.simulate_keystrokes(w.into(), "alt-down alt-down");
         assert_eq!(text(&w, cx), "eins\ndrei\nzwei");
         assert_eq!(selection(&w, cx), Selection::caret(11));
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-d");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-d"));
         assert_eq!(text(&w, cx), "eins\ndrei\nzwei\nzwei");
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-k");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-k"));
         assert_eq!(text(&w, cx), "eins\ndrei\nzwei");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(
             text(&w, cx),
             "eins\ndrei\nzwei\nzwei",
@@ -5001,7 +5015,7 @@ mod tests {
         put(&w, "ein wort", cx);
         cx.simulate_keystrokes(
             w.into(),
-            "ctrl-end shift-left shift-left shift-left shift-left",
+            &crate::test_keys::keys("ctrl-end shift-left shift-left shift-left shift-left"),
         );
         cx.simulate_input(w.into(), "[");
         assert_eq!(text(&w, cx), "ein [wort]");
@@ -5011,7 +5025,7 @@ mod tests {
             "ein [*wort*]",
             "Auswahl bleibt für die nächste Hülle"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-z ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z ctrl-z"));
         assert_eq!(text(&w, cx), "ein wort");
     }
 
@@ -5046,12 +5060,12 @@ mod tests {
         cx.write_to_clipboard(ClipboardItem::new_string("https://example.org/a".into()));
         cx.simulate_keystrokes(
             w.into(),
-            "ctrl-end shift-left shift-left shift-left shift-left ctrl-v",
+            &crate::test_keys::keys("ctrl-end shift-left shift-left shift-left shift-left ctrl-v"),
         );
         assert_eq!(text(&w, cx), "siehe [Doku](https://example.org/a)");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "siehe Doku");
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-v");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-v"));
         assert_eq!(
             text(&w, cx),
             "siehe https://example.org/a",
@@ -5065,9 +5079,9 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "- [ ] eins\n- [x] zwei", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home ctrl-enter");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home ctrl-enter"));
         assert_eq!(text(&w, cx), "- [x] eins\n- [x] zwei");
-        cx.simulate_keystrokes(w.into(), "down ctrl-enter");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("down ctrl-enter"));
         assert_eq!(text(&w, cx), "- [x] eins\n- [ ] zwei");
         // Klick auf das Kästchen schaltet ebenfalls um.
         let origin = w.read_with(cx, |v, _| v.text_bounds.origin).unwrap();
@@ -5091,11 +5105,11 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "wort", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-a ctrl-b");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a ctrl-b"));
         assert_eq!(text(&w, cx), "**wort**");
-        cx.simulate_keystrokes(w.into(), "ctrl-b ctrl-i");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-b ctrl-i"));
         assert_eq!(text(&w, cx), "*wort*");
-        cx.simulate_keystrokes(w.into(), "ctrl-i ctrl-shift-l");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-i ctrl-shift-l"));
         assert_eq!(text(&w, cx), "[wort]()");
         assert_eq!(selection(&w, cx), Selection::caret(7));
         let action = crate::actions::action_by_id("editor::Heading2").unwrap();
@@ -5146,10 +5160,13 @@ mod tests {
             src.as_bytes(),
             "unverändert gespeichert"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-end up end enter");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::editor_keys("ctrl-end up end enter"),
+        );
         cx.simulate_input(w.into(), "drei");
         cx.write_to_clipboard(ClipboardItem::new_string("a\nb".into()));
-        cx.simulate_keystrokes(w.into(), "ctrl-end ctrl-v");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end ctrl-v"));
         let t = text(&w, cx);
         assert_eq!(
             t.matches('\n').count(),
@@ -5158,7 +5175,7 @@ mod tests {
         );
         assert!(t.contains("- drei\r\n"));
         // Cursor-Bewegung über CRLF zählt ein Zeichen.
-        cx.simulate_keystrokes(w.into(), "ctrl-home down right");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home down right"));
         assert_eq!(
             selection(&w, cx),
             Selection::caret(9 + 2),
@@ -5192,7 +5209,7 @@ mod tests {
             ]);
         });
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end"));
         // Windows meldet AltGr als Strg+Alt und bevorzugt die Zeicheneingabe;
         // die Plattform reicht das Zeichen danach an den Eingabe-Handler.
         for (keys, ch) in [
@@ -5239,7 +5256,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "Haus und haus und HAUS", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-f"));
         cx.simulate_input(w.into(), "haus");
         cx.run_until_parked();
         let (count, label, hl) = w
@@ -5277,7 +5294,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "a b a b a", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-h");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-h"));
         cx.simulate_input(w.into(), "a");
         w.update(cx, |v, _, cx| {
             let fb = v.find.clone().unwrap();
@@ -5289,7 +5306,7 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert_eq!(text(&w, cx), "xyz b xyz b xyz");
-        cx.simulate_keystrokes(w.into(), "escape ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("escape ctrl-z"));
         assert_eq!(text(&w, cx), "a b a b a", "ein einziger Undo-Schritt");
     }
 
@@ -5299,7 +5316,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "a(b", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-f"));
         w.update(cx, |v, _, cx| {
             let fb = v.find.clone().unwrap();
             fb.update(cx, |fb, cx| {
@@ -5355,7 +5372,10 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "ab ab ab", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home right right right right ctrl-f");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-home right right right right ctrl-f"),
+        );
         cx.simulate_input(w.into(), "ab");
         assert_eq!(
             selection(&w, cx).range(),
@@ -5369,7 +5389,7 @@ mod tests {
         // Ein Suchwort ohne Treffer: Esc stellt den alten Cursor wieder her.
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(selection(&w, cx).range(), 0..2, "mit Treffer bleibt er");
-        cx.simulate_keystrokes(w.into(), "ctrl-end ctrl-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end ctrl-f"));
         cx.simulate_input(w.into(), "zzz");
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(
@@ -5392,9 +5412,9 @@ mod tests {
             })
             .unwrap()
         };
-        cx.simulate_keystrokes(w.into(), "ctrl-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-f"));
         cx.simulate_input(w.into(), "hello wor");
-        cx.simulate_keystrokes(w.into(), "ctrl-backspace");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-backspace"));
         assert_eq!(
             query(&w, cx),
             "hello ",
@@ -5403,18 +5423,27 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "left left");
         cx.simulate_input(w.into(), "X");
         assert_eq!(query(&w, cx), "hellXo ");
-        cx.simulate_keystrokes(w.into(), "home delete");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("home delete"));
         assert_eq!(query(&w, cx), "ellXo ");
-        cx.simulate_keystrokes(w.into(), "end shift-left shift-left");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::editor_keys("end shift-left shift-left"),
+        );
         cx.simulate_input(w.into(), "!");
         assert_eq!(query(&w, cx), "ellX!");
         cx.write_to_clipboard(ClipboardItem::new_string("AB\nCD".into()));
-        cx.simulate_keystrokes(w.into(), "home right ctrl-v");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::editor_keys("home right ctrl-v"),
+        );
         assert_eq!(query(&w, cx), "eABllX!", "erste Zeile, am Cursor");
-        cx.simulate_keystrokes(w.into(), "ctrl-a");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a"));
         cx.simulate_input(w.into(), "ü");
         assert_eq!(query(&w, cx), "ü");
-        cx.simulate_keystrokes(w.into(), "ctrl-left ctrl-right ctrl-a ctrl-x");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-left ctrl-right ctrl-a ctrl-x"),
+        );
         assert_eq!(query(&w, cx), "");
         assert_eq!(
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
@@ -5428,7 +5457,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, options(|o| o.wrap = false));
         put(&w, &"wort ".repeat(80), cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end"));
         cx.run_until_parked();
         let x = w.read_with(cx, |v, _| v.scroll.offset().x).unwrap();
         assert!(x < px(-200.), "seitlich gescrollt: {x:?}");
@@ -5439,7 +5468,7 @@ mod tests {
             x2 < x,
             "tippen über den rechten Rand hinaus folgt dem Cursor"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home"));
         cx.run_until_parked();
         assert_eq!(w.read_with(cx, |v, _| v.scroll.offset().x).unwrap(), px(0.));
         // Umschalt+Mausrad und waagerechtes Rad scrollen seitwärts.
@@ -5503,7 +5532,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "äx\r\nüx€\r\nx", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-h");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-h"));
         w.update(cx, |v, _, cx| {
             let fb = v.find.clone().unwrap();
             fb.update(cx, |fb, cx| {
@@ -5522,7 +5551,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(text(&w, cx), "ä1\r\n2\r\nü1\r\n2€\r\n1\r\n2");
         assert_eq!(selection(&w, cx), Selection::caret(text(&w, cx).len()));
-        cx.simulate_keystrokes(w.into(), "escape ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("escape ctrl-z"));
         assert_eq!(text(&w, cx), "äx\r\nüx€\r\nx");
     }
 
@@ -5532,7 +5561,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, &"zeile\n".repeat(300), cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home"));
         let (view_h, lh) = w
             .read_with(cx, |v, _| {
                 (
@@ -5653,13 +5682,13 @@ mod tests {
         cx.simulate_input(w.into(), "/code");
         cx.simulate_keystrokes(w.into(), "enter");
         assert_eq!(text(&w, cx), "```\n\n```");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(
             text(&w, cx),
             "/code",
             "ein Schritt macht das Einfügen rückgängig"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-y");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-y"));
         assert_eq!(text(&w, cx), "```\n\n```");
     }
 
@@ -5740,7 +5769,7 @@ mod tests {
         // Im Code-Block.
         let (_d, p) = note_file("```\n");
         let w = open_view(cx, &p, EditorOptions::default());
-        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end"));
         cx.simulate_input(w.into(), "/");
         assert!(!slash_open(&w, cx), "Code-Block");
         // Ein normaler Fall bleibt ein Menü: Befehl, dann Text dahinter.
@@ -5820,7 +5849,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(n, 0, "im Code-Block kein Icon");
-        cx.simulate_keystrokes(w.into(), "ctrl-home down end backspace");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::editor_keys("ctrl-home down end backspace"),
+        );
         assert_eq!(text(&w, cx), "```\n:ph-star\n```", "nur ein Zeichen");
     }
 
@@ -5874,13 +5906,13 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "Text", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end"));
         let action = crate::actions::action_by_id("editor::InsertTable").unwrap();
         w.update(cx, |_, window, cx| window.dispatch_action(action, cx))
             .unwrap();
         let t = text(&w, cx);
         assert!(t.starts_with("Text\n| Spalte 1 |"), "{t}");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "Text");
         let action = crate::actions::action_by_id("editor::InsertDateTime").unwrap();
         w.update(cx, |_, window, cx| window.dispatch_action(action, cx))
@@ -5957,7 +5989,7 @@ mod tests {
             shaped, "\u{2003} Stern",
             "der Platzhalter ersetzt die Syntax"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-home right");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home right"));
         assert_eq!(selection(&w, cx), Selection::caret(9), "ein Zeichen");
         cx.simulate_keystrokes(w.into(), "left");
         assert_eq!(selection(&w, cx), Selection::caret(0));
@@ -5991,13 +6023,16 @@ mod tests {
         setup(cx);
         let (_d, p) = note_file("x :ph-star: y");
         let w = open_view(cx, &p, EditorOptions::default());
-        cx.simulate_keystrokes(w.into(), "ctrl-home right right shift-right");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-home right right shift-right"),
+        );
         assert_eq!(
             selection(&w, cx).range(),
             2..11,
             "Umschalt+Rechts wählt das Icon"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-c");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-c"));
         assert_eq!(
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
             Some(":ph-star:")
@@ -6012,7 +6047,7 @@ mod tests {
         let (n, shaped) = line_slots(&w, cx);
         assert_eq!(n, 0);
         assert_eq!(shaped, ":ph-gibtesnicht: x");
-        cx.simulate_keystrokes(w.into(), "ctrl-home right");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home right"));
         assert_eq!(selection(&w, cx), Selection::caret(1));
     }
 

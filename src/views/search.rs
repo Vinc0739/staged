@@ -858,6 +858,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg(unix)]
     fn a_symlinked_folder_may_not_lead_out_of_the_notes_folder() {
         let d = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();

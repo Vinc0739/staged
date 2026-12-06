@@ -135,7 +135,13 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("readme.MD"), "x").unwrap();
         assert!(!ensure_readme(d.path()).unwrap());
-        assert!(!d.path().join("README.md").exists() || cfg!(windows));
+        // Auf einem Dateisystem ohne Groß-/Kleinschreibung findet `exists()`
+        // `readme.MD` auch unter dem anderen Namen: nach echten Namen suchen.
+        let names: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
     }
 
     #[test]

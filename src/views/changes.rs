@@ -1019,7 +1019,7 @@ mod tests {
             .any(|e| matches!(e, ChangesEvent::LoadDiff { path, kind, full }
             if path == Path::new("b.md") && *kind == ChangeKind::Added && !*full)));
         panel.update(cx, |p, cx| p.set_message("Text", cx));
-        cx.simulate_keystrokes("ctrl-enter");
+        cx.simulate_keystrokes(&crate::test_keys::keys("ctrl-enter"));
         let commit = events
             .borrow()
             .iter()
@@ -1044,7 +1044,7 @@ mod tests {
             p.set_all(false, cx);
         });
         events.borrow_mut().clear();
-        cx.simulate_keystrokes("ctrl-enter");
+        cx.simulate_keystrokes(&crate::test_keys::keys("ctrl-enter"));
         assert!(!events
             .borrow()
             .iter()

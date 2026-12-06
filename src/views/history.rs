@@ -892,7 +892,7 @@ mod tests {
                 full: false
             }]
         );
-        cx.simulate_keystrokes("end");
+        cx.simulate_keystrokes(&crate::test_keys::keys("end"));
         assert_eq!(view.read_with(cx, |v, _| v.selected_index()), 2);
         cx.simulate_keystrokes("down down");
         assert_eq!(
@@ -900,7 +900,7 @@ mod tests {
             2,
             "bleibt am Ende"
         );
-        cx.simulate_keystrokes("home up");
+        cx.simulate_keystrokes(&crate::test_keys::keys("home up"));
         assert_eq!(view.read_with(cx, |v, _| v.selected_index()), 0);
     }
 

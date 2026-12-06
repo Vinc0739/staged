@@ -21,6 +21,8 @@ mod repo_info;
 mod reveal;
 mod roadmap;
 mod settings;
+#[cfg(test)]
+mod test_keys;
 mod theme;
 mod ui;
 mod views;

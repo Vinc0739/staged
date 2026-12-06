@@ -1252,7 +1252,7 @@ mod tests {
     #[gpui::test]
     fn emoji_tab_picks_an_emoji(cx: &mut TestAppContext) {
         let (w, picks) = setup(cx, None, &[]);
-        cx.simulate_keystrokes(w.into(), "ctrl-e");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-e"));
         cx.simulate_input(w.into(), "stern");
         cx.simulate_keystrokes(w.into(), "enter");
         assert_eq!(*picks.borrow(), [IconPick::Emoji("⭐".into())]);

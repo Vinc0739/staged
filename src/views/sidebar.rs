@@ -2468,7 +2468,9 @@ mod tests {
     /// Wurzel: Ordner `Alpha` (Notizen `Eins`, `Zwei`), Notiz `Zeta`.
     fn fixture(cx: &mut TestAppContext, options: SidebarOptions) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("notes");
+        // Kanonisch, damit Pfade in Meldungen nicht über `/var` -> `/private/var`
+        // (macOS) von den erwarteten abweichen.
+        let root = dir.path().canonicalize().unwrap().join("notes");
         fs::create_dir_all(root.join("Alpha")).unwrap();
         fs::write(root.join("Alpha/Eins.md"), "eins").unwrap();
         fs::write(root.join("Alpha/Zwei.md"), "zwei").unwrap();
@@ -2668,7 +2670,7 @@ mod tests {
         assert!(!f.root.join("Zeta.md").exists());
         assert_eq!(f.overlay_len(cx), 0, "kein Dialog");
         assert_eq!(f.selected_title(cx).as_deref(), Some("Alpha"));
-        cx.simulate_keystrokes(f.window.into(), "ctrl-z");
+        cx.simulate_keystrokes(f.window.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(f.titles(cx), ["Alpha", "Zeta"]);
         assert_eq!(fs::read_to_string(f.root.join("Zeta.md")).unwrap(), "zeta");
         assert_eq!(f.selected_title(cx).as_deref(), Some("Zeta"));
@@ -2690,19 +2692,22 @@ mod tests {
     #[gpui::test]
     fn ctrl_down_and_up_reorder_siblings(cx: &mut TestAppContext) {
         let f = fixture(cx, opts(true));
-        cx.simulate_keystrokes(f.window.into(), "ctrl-down");
+        cx.simulate_keystrokes(f.window.into(), &crate::test_keys::keys("ctrl-down"));
         assert_eq!(f.titles(cx), ["Zeta", "Alpha"]);
         assert_eq!(f.selected_title(cx).as_deref(), Some("Alpha"));
-        cx.simulate_keystrokes(f.window.into(), "ctrl-up");
+        cx.simulate_keystrokes(f.window.into(), &crate::test_keys::keys("ctrl-up"));
         assert_eq!(f.titles(cx), ["Alpha", "Zeta"]);
-        cx.simulate_keystrokes(f.window.into(), "ctrl-up");
+        cx.simulate_keystrokes(f.window.into(), &crate::test_keys::keys("ctrl-up"));
         assert_eq!(f.titles(cx), ["Alpha", "Zeta"], "oben: nichts verschoben");
     }
 
     #[gpui::test]
     fn ctrl_n_creates_a_note_and_starts_naming_it(cx: &mut TestAppContext) {
         let f = fixture(cx, opts(true));
-        cx.simulate_keystrokes(f.window.into(), "right ctrl-n p l a n enter");
+        cx.simulate_keystrokes(
+            f.window.into(),
+            &crate::test_keys::keys("right ctrl-n p l a n enter"),
+        );
         assert!(f.root.join("Alpha/plan.md").exists());
         assert!(!f.root.join("Alpha/Neue Notiz.md").exists());
         assert!(f.titles(cx).contains(&"  plan".to_string()));
@@ -2942,7 +2947,7 @@ mod tests {
         drag_to(&mut vcx, "Zeta", alpha);
         vcx.simulate_mouse_up(alpha, MouseButton::Left, Default::default());
         assert!(f.root.join("Alpha/Zeta.md").exists());
-        vcx.simulate_keystrokes("ctrl-z");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-z"));
         assert!(f.root.join("Zeta.md").exists());
         assert!(!f.root.join("Alpha/Zeta.md").exists());
         assert_eq!(
@@ -3102,7 +3107,7 @@ mod tests {
         let sb = f.sidebar(cx);
         let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
         // Zeta wählen, ausschneiden, Alpha wählen, einfügen
-        vcx.simulate_keystrokes("down ctrl-x up ctrl-v");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("down ctrl-x up ctrl-v"));
         assert!(
             f.root.join("Alpha/Zeta.md").exists(),
             "{:?}",
@@ -3115,7 +3120,7 @@ mod tests {
         );
         assert!(sb.read_with(&vcx, |s, _| s.cut.is_empty()));
         // Strg+Z macht es rückgängig
-        vcx.simulate_keystrokes("ctrl-z");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-z"));
         assert!(f.root.join("Zeta.md").exists());
     }
 
@@ -3124,7 +3129,7 @@ mod tests {
         let f = fixture(cx, opts(false));
         let sb = f.sidebar(cx);
         let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
-        vcx.simulate_keystrokes("ctrl-v");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-v"));
         let text = sb.read_with(&vcx, |s, _| s.notice.as_ref().map(|n| n.text.to_string()));
         assert!(text.unwrap().contains("Nichts ausgeschnitten"));
         assert!(f.root.join("Zeta.md").exists());

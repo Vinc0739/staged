@@ -35,6 +35,28 @@ fn plain(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// Ein Merge „im Terminal“. Die Identität kommt per `-c`: neuere git-Versionen
+/// verlangen sie schon beim Start, und CI-Runner haben keine globale.
+fn external_merge(dir: &Path) -> std::process::Output {
+    Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=Extern",
+            "-c",
+            "user.email=extern@example.com",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "commit.gpgsign=false",
+            "merge",
+            "origin/main",
+        ])
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap()
+}
+
 fn bare(root: &Path, default_branch: &str) -> String {
     let dir = root.join("remote.git");
     fs::create_dir_all(&dir).unwrap();
@@ -282,11 +304,7 @@ fn externally_started_conflicted_merge_stays_untouched() {
     plain(&a_dir, &["add", "-A"]);
     plain(&a_dir, &["commit", "-q", "-m", "lokal"]);
     plain(&a_dir, &["fetch", "-q", "origin"]);
-    let o = Command::new("git")
-        .current_dir(&a_dir)
-        .args(["merge", "origin/main"])
-        .output()
-        .unwrap();
+    let o = external_merge(&a_dir);
     assert!(!o.status.success(), "der Merge soll Konflikte haben");
     let on_disk = read(&a_dir, "n.md");
     assert!(on_disk.contains("<<<<<<<"));
@@ -318,11 +336,7 @@ fn externally_resolved_but_uncommitted_merge_is_not_committed_by_staged() {
     plain(&a_dir, &["add", "-A"]);
     plain(&a_dir, &["commit", "-q", "-m", "lokal"]);
     plain(&a_dir, &["fetch", "-q", "origin"]);
-    let _ = Command::new("git")
-        .current_dir(&a_dir)
-        .args(["merge", "origin/main"])
-        .output()
-        .unwrap();
+    let _ = external_merge(&a_dir);
     write(&a_dir, "n.md", "Von Hand gelöst\n");
     plain(&a_dir, &["add", "n.md"]);
     let head = plain(&a_dir, &["rev-parse", "HEAD"]);

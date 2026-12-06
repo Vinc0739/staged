@@ -265,6 +265,7 @@ mod os_trash {
     }
 
     #[test]
+    #[cfg(unix)]
     fn restore_works_when_notes_root_is_reached_through_a_symlink() {
         with_os_trash(|base| {
             // Der Notizordner existiert noch nicht (Erststart) und liegt hinter
