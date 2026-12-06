@@ -94,6 +94,16 @@ pub fn browser_url(remote: &str) -> Option<String> {
     (valid_host && valid_path).then(|| format!("https://{host}/{path}"))
 }
 
+/// Anbieter-Host und Repo-Name (letzter Pfadteil) aus der `origin`-URL, auch
+/// für `http://` und `file://`-freie Formen; `None`, wenn nichts erkennbar ist.
+pub fn host_and_repo(remote: &str) -> Option<(String, String)> {
+    let url = browser_url(remote)?;
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = rest.split_once('/')?;
+    let name = path.rsplit('/').next()?;
+    (!name.is_empty()).then(|| (host.to_ascii_lowercase(), name.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,5 +168,21 @@ mod tests {
         ] {
             assert_eq!(b(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn host_and_repo_come_from_any_origin_form() {
+        for url in [
+            "https://github.com/o/notizen.git",
+            "git@github.com:o/notizen.git",
+            "ssh://git@github.com/o/notizen",
+        ] {
+            assert_eq!(
+                host_and_repo(url),
+                Some(("github.com".into(), "notizen".into())),
+                "{url}"
+            );
+        }
+        assert_eq!(host_and_repo("/tmp/remote.git"), None);
     }
 }

@@ -76,6 +76,9 @@ pub(super) struct GitState {
     pub onboarding: Option<WeakEntity<OnboardingView>>,
     /// Andere Endpunkte für die Anmeldung (Tests mit lokalem Server).
     pub overrides: Overrides,
+    /// Zählt Notizordner-Wechsel: Antworten für einen früheren Ordner fallen weg.
+    pub root_epoch: u64,
+    pub probe_task: Option<Task<()>>,
 }
 
 fn settings_now(cx: &App) -> GitSettings {
@@ -296,6 +299,110 @@ impl Workspace {
         }
     }
 
+    /// Nach einem Wechsel des Notizordners: alter Git-Zustand fällt weg, der
+    /// neue Ordner wird angesehen. Ein vorhandenes Repo wird erkannt (Remote,
+    /// Anbieter, gespeicherter Token); ohne Repo bietet die App Verbinden oder
+    /// Klonen an, statt still nichts zu zeigen.
+    pub(super) fn git_root_changed(&mut self, cx: &mut Context<Self>) {
+        self.git.root_epoch += 1;
+        self.git.queue.clear();
+        self.git.running = false;
+        self.git.task = None;
+        self.git.known_branch = None;
+        self.git.prev_branch = None;
+        self.git.pending = 0;
+        self.git.behind = 0;
+        self.git.base_seen.clear();
+        self.git.last_notice = None;
+        self.statusbar.update(cx, |b, cx| {
+            b.set_branch(None, cx);
+            b.set_behind(0, cx);
+        });
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let epoch = self.git.root_epoch;
+        self.git.probe_task = Some(cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn(async move { gitsvc::probe_root(&root) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.git.root_epoch == epoch {
+                    this.git_adopt_root(found, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn git_adopt_root(&mut self, found: gitsvc::RootRepo, cx: &mut Context<Self>) {
+        use gitsvc::RootRepo;
+        let current = settings_now(cx).provider();
+        match found {
+            RootRepo::None => {
+                self.set_sync_state(SyncState::Saved, cx);
+                self.git_notice(
+                    "Dieser Notizordner ist noch kein Git-Repository. Verbinde ihn mit einem Repo oder klone ein vorhandenes.",
+                    vec![NoticeAction::new(
+                        "Repo verbinden / Klonen",
+                        NoticeActionKind::ConnectGit,
+                    )],
+                    cx,
+                );
+            }
+            RootRepo::Broken(why) => {
+                self.git_notice(&why, vec![], cx);
+            }
+            RootRepo::Repo {
+                provider: Some(p),
+                repo_name,
+                ..
+            } => {
+                let has_token = gitsvc::credentials_for(p, &*self.git.tokens.0).is_some();
+                if current != Some(p) {
+                    self.persist("git.provider", Value::String(p.key().into()), cx);
+                }
+                if let Some(name) = repo_name {
+                    if settings_now(cx).repo_name != name {
+                        self.persist("git.repo_name", Value::String(name), cx);
+                    }
+                }
+                self.git_restart(cx);
+                if !has_token {
+                    self.git_notice(
+                        &format!(
+                            "Der Ordner gehört zu einem {}-Repo, aber hier ist kein Zugang gespeichert. Melde dich an, damit Staged abgleichen kann.",
+                            p.name()
+                        ),
+                        vec![NoticeAction::new("Anmelden", NoticeActionKind::ConnectGit)],
+                        cx,
+                    );
+                }
+            }
+            RootRepo::Repo {
+                provider: None,
+                remote,
+                ..
+            } => {
+                if current.is_none() {
+                    let text = if remote.is_some() {
+                        "Der Ordner ist ein Git-Repo bei einem unbekannten Anbieter. Verbinde ihn mit GitHub oder GitLab, um abzugleichen."
+                    } else {
+                        "Der Ordner ist ein lokales Git-Repo ohne Remote. Verbinde ihn mit GitHub oder GitLab, um abzugleichen."
+                    };
+                    self.git_notice(
+                        text,
+                        vec![NoticeAction::new(
+                            "Repo verbinden / Klonen",
+                            NoticeActionKind::ConnectGit,
+                        )],
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
     fn git_not_connected(&mut self, cx: &mut Context<Self>) {
         self.git_notice(
             "Git ist noch nicht verbunden. Melde dich bei GitHub oder GitLab an, damit Staged deine Notizen committen und pushen kann.",
@@ -331,12 +438,21 @@ impl Workspace {
         self.git.running = true;
         let tokens = self.git.tokens.0.clone();
         let run = op.clone();
+        let epoch = self.git.root_epoch;
         self.git.task = Some(cx.spawn(async move |this, cx| {
             let out = cx
                 .background_spawn(async move { gitsvc::execute(&root, &settings, &*tokens, &run) })
                 .await;
-            this.update(cx, |this, cx| this.git_finished(&op, user, out, cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                if this.git.root_epoch != epoch {
+                    // Der Notizordner wechselte währenddessen: Antwort gehört nicht mehr hierher.
+                    this.git.running = false;
+                    this.git_next(cx);
+                    return;
+                }
+                this.git_finished(&op, user, out, cx)
+            })
+            .ok();
         }));
     }
 
@@ -3109,5 +3225,130 @@ mod tests {
             "detached Hallo",
             "Text bleibt"
         );
+    }
+
+    /// Zweiter Notizordner mit eigenem Repo und lokalem „Remote“.
+    fn second_repo(r: &Rig, name: &str) -> PathBuf {
+        let remote = r._tmp.path().join(format!("{name}-remote.git"));
+        std::fs::create_dir_all(&remote).unwrap();
+        plain(&remote, &["init", "-q", "--bare"]);
+        plain(&remote, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let notes = r._tmp.path().join(name);
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("Zwei.md"), "Zweite").unwrap();
+        let g = gsync::open_or_init(&notes).unwrap();
+        gsync::connect(&g, &remote.to_string_lossy(), &Default::default()).unwrap();
+        notes
+    }
+
+    fn switch_to(cx: &mut TestAppContext, r: &Rig, to: &Path) {
+        let to = to.to_path_buf();
+        r.w.update(cx, |ws, window, cx| ws.switch_root(&to, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        settle(cx, 5);
+    }
+
+    fn notices(cx: &mut TestAppContext, r: &Rig) -> Vec<crate::views::statusbar::Notice> {
+        let bar = r.w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        bar.read_with(cx, |b, _| b.notices().to_vec())
+    }
+
+    #[gpui::test]
+    fn switching_the_notes_folder_to_another_repo_keeps_git_working(cx: &mut TestAppContext) {
+        let r = rig(
+            cx,
+            "provider = \"github\"\nauto_trigger = \"on_save\"\n",
+            None,
+        );
+        let other = second_repo(&r, "zweit");
+        switch_to(cx, &r, &other);
+        let (root, git_on, branch) =
+            r.w.read_with(cx, |s, _| {
+                (
+                    s.root.clone(),
+                    s.git.settings.is_some(),
+                    s.git.known_branch.clone(),
+                )
+            })
+            .unwrap();
+        assert_eq!(root.as_deref(), Some(other.as_path()));
+        assert!(git_on, "Git bleibt aktiv, der Anbieter bleibt gemerkt");
+        assert_eq!(branch.as_deref(), Some("main"), "Zustand des neuen Repos");
+        assert!(
+            notices(cx, &r).iter().all(|n| !n.text.contains("kein Git")),
+            "{:?}",
+            notices(cx, &r)
+        );
+        // Ein Commit im neuen Ordner landet im neuen Remote, nicht im alten.
+        let old_remote = remote_head(&r);
+        std::fs::write(other.join("Zwei.md"), "geaendert").unwrap();
+        r.w.update(cx, |ws, _, cx| ws.git_request(Op::Sync, true, cx))
+            .unwrap();
+        settle(cx, 5);
+        assert_eq!(remote_head(&r), old_remote);
+        assert_eq!(
+            plain(&other, &["log", "-n1", "--format=%B"]).contains("Staged-Auto"),
+            true
+        );
+    }
+
+    #[gpui::test]
+    fn switching_to_a_folder_without_a_repo_offers_connect_or_clone(cx: &mut TestAppContext) {
+        let r = rig(cx, "provider = \"github\"\n", None);
+        let empty = r._tmp.path().join("leer");
+        std::fs::create_dir_all(&empty).unwrap();
+        switch_to(cx, &r, &empty);
+        let n = notices(cx, &r);
+        let hit = n
+            .iter()
+            .find(|n| n.text.contains("noch kein Git-Repository"))
+            .unwrap_or_else(|| panic!("{n:?}"));
+        assert!(hit
+            .actions
+            .iter()
+            .any(|a| a.kind == NoticeActionKind::ConnectGit && a.label.contains("Klonen")));
+        let branch =
+            r.w.read_with(cx, |s, _| s.git.known_branch.clone())
+                .unwrap();
+        assert_eq!(branch, None, "kein Zustand vom alten Ordner");
+    }
+
+    #[gpui::test]
+    fn a_repo_with_a_known_host_sets_the_provider_and_asks_for_login_without_token(
+        cx: &mut TestAppContext,
+    ) {
+        let r = rig(cx, "provider = \"github\"\n", None);
+        let found = gitsvc::RootRepo::Repo {
+            remote: Some("https://gitlab.com/o/privat.git".into()),
+            provider: Some(Provider::GitLab),
+            repo_name: Some("privat".into()),
+        };
+        r.w.update(cx, |ws, _, cx| ws.git_adopt_root(found.clone(), cx))
+            .unwrap();
+        let (p, name) =
+            r.w.read_with(cx, |_, cx| {
+                let g = settings_now(cx);
+                (g.provider, g.repo_name)
+            })
+            .unwrap();
+        assert_eq!((p.as_str(), name.as_str()), ("gitlab", "privat"));
+        assert!(notices(cx, &r)
+            .iter()
+            .any(|n| n.text.contains("kein Zugang")));
+        // Mit gespeichertem Token keine Rückfrage.
+        let r2 = rig(cx, "provider = \"github\"\n", None);
+        r2.w.update(cx, |ws, _, cx| {
+            ws.git
+                .tokens
+                .0
+                .save(Provider::GitLab, &crate::git::auth::Token::new("abc"))
+                .unwrap();
+            ws.git_adopt_root(found, cx)
+        })
+        .unwrap();
+        assert!(notices(cx, &r2)
+            .iter()
+            .all(|n| !n.text.contains("kein Zugang")));
     }
 }

@@ -835,11 +835,13 @@ impl Workspace {
                 self.saved_cursors.clear();
                 self.tab_bar
                     .update(cx, |bar, _| bar.set_root(Some(root.to_path_buf())));
+                self.view_modes.clear();
                 self.history = NavHistory::default();
                 self.refresh_status(cx);
                 self.attach_sidebar(sidebar, window, cx);
                 self.purge_old_trash(cx);
                 self.restore_tabs(stored, cx);
+                self.git_root_changed(cx);
                 self.git_restart(cx);
             }
             Err(err) => self.say(
@@ -1587,18 +1589,25 @@ impl Workspace {
             ),
             (false, false) => format!("Notizordner gewechselt: {}.", root.display()),
         };
-        self.open_root(root, window, cx);
+        // Die Repo-Schicht der Einstellungen gehört zum neuen Ordner; sie gilt
+        // schon beim Aufbau (Git-Einstellungen) und wird danach angewendet.
+        let mut layer_changed = false;
         if cx.try_global::<AppSettings>().is_some() {
             let repo = root.join(".staged").join("settings.toml");
             let (notices, file) = cx.update_global::<AppSettings, _>(|s, _| {
                 (s.0.set_repo_path(Some(repo)), s.0.user_path().to_path_buf())
             });
+            layer_changed = true;
             for n in notices {
                 self.say(settings_notice(&n, &file), cx);
             }
             if self.watching_settings {
                 self.start_settings_watch(window, cx);
             }
+        }
+        self.open_root(root, window, cx);
+        if layer_changed {
+            self.apply_settings(window, cx);
         }
         self.say(Notice::info(text, vec![]), cx);
     }
