@@ -159,6 +159,12 @@ pub struct MenuModel {
     device: Device,
     pointer: Option<Point<Pixels>>,
     pointer_prev: Option<Point<Pixels>>,
+    /// Zeile unter dem Zeiger (letztes `PointerEnter`).
+    hover: Vec<usize>,
+    /// Letzter Zeigerpunkt auf der Zeile, die das Untermenü geöffnet hat: die
+    /// Spitze des Safe-Triangles. Der letzte Mausschritt allein taugt nicht, weil
+    /// einzelne senkrechte oder waagerechte Schritte das Dreieck verlassen.
+    anchor: Option<Point<Pixels>>,
     sub_bounds: Option<Bounds<Pixels>>,
     /// Zeile, auf die der Zeiger im Safe-Triangle gewechselt ist.
     deferred_enter: Option<(Vec<usize>, Instant)>,
@@ -232,6 +238,8 @@ impl MenuModel {
             device: Device::Keyboard,
             pointer: None,
             pointer_prev: None,
+            hover: Vec::new(),
+            anchor: None,
             sub_bounds: None,
             deferred_enter: None,
             pending_open: None,
@@ -284,6 +292,7 @@ impl MenuModel {
         }
         if self.open.is_empty() {
             self.sub_bounds = None;
+            self.anchor = None;
         }
     }
 
@@ -319,6 +328,7 @@ impl MenuModel {
         }
         self.truncate_open(path.len() - 1, fx);
         if self.open != path {
+            self.anchor = None;
             self.open = path.clone();
             fx.push(MenuEffect::OpenSub(path.clone()));
         }
@@ -344,6 +354,7 @@ impl MenuModel {
         ) {
             (true, Some(prev), Some(cur), Some(b)) if !self.open.is_empty() => {
                 in_safe_triangle(prev, cur, b)
+                    || self.anchor.is_some_and(|a| in_safe_triangle(a, cur, b))
             }
             _ => false,
         }
@@ -469,6 +480,10 @@ impl MenuModel {
                 self.leave_deadline = None;
                 if self.pointer != Some(pos) {
                     self.device = Device::Pointer;
+                    if !self.open.is_empty() && self.hover == self.open {
+                        // Zuletzt auf der öffnenden Zeile gesehener Punkt.
+                        self.anchor = self.pointer.or(Some(pos));
+                    }
                     self.pointer_prev = self.pointer;
                     self.pointer = Some(pos);
                     if let Some((_, due)) = &mut self.deferred_enter {
@@ -483,6 +498,7 @@ impl MenuModel {
             }
             MenuEvent::PointerEnter(path) => {
                 self.leave_deadline = None;
+                self.hover = path.clone();
                 let usable = self.item(&path).is_some_and(selectable);
                 if self.device == Device::Pointer && !usable && self.item(&path).is_some() {
                     // Andere Zeile unter dem Zeiger: ausstehendes Öffnen entfällt.
@@ -1600,6 +1616,41 @@ mod tests {
         );
         assert!(fx.contains(&MenuEffect::CloseSub(1)));
         assert!(fx.contains(&MenuEffect::Highlight(vec![5])));
+    }
+
+    #[test]
+    fn a_stepwise_diagonal_with_axis_aligned_mouse_steps_keeps_the_submenu() {
+        let t = Instant::now() + ms(1000);
+        let mut m = model();
+        open_sub_via_pointer(&mut m, t);
+        // Auf der öffnenden Zeile, dann in kleinen, achsparallelen Schritten
+        // schräg nach unten rechts über die nächste Zeile.
+        m.handle(
+            MenuEvent::PointerMove(point(px(100.), px(10.))),
+            t + ms(200),
+        );
+        m.handle(MenuEvent::PointerEnter(vec![4]), t + ms(200));
+        let mut now = t + ms(210);
+        let mut pos = (140., 20.);
+        for step in 0..12 {
+            // senkrecht, waagerecht, senkrecht, …: nie schräg zum letzten Punkt
+            if step % 2 == 0 {
+                pos.1 += 2.;
+            } else {
+                pos.0 += 2.;
+            }
+            m.handle(MenuEvent::PointerMove(point(px(pos.0), px(pos.1))), now);
+            if step == 5 {
+                let fx = m.handle(MenuEvent::PointerEnter(vec![5]), now);
+                assert!(!fx.contains(&MenuEffect::CloseSub(1)), "{fx:?}");
+            }
+            now += ms(8);
+        }
+        assert_eq!(m.open_path(), &[4], "Untermenü bleibt offen");
+        assert_eq!(m.highlighted_path(), &[4]);
+        // Wendet sich der Zeiger klar ab (nach unten, weg vom Untermenü), wechselt die Zeile.
+        let fx = m.handle(MenuEvent::PointerMove(point(px(140.), px(400.))), now);
+        assert!(fx.contains(&MenuEffect::CloseSub(1)), "{fx:?}");
     }
 
     #[test]
