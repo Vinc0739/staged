@@ -166,6 +166,8 @@ pub struct OnboardingView {
     /// Das Repo, das „Vorhandenes Repo nehmen“ gewählt hat.
     picked: Option<RemoteRepo>,
     use_existing: bool,
+    /// Statt der Liste vorhandener Repos: ein neues Repo anlegen.
+    new_mode: bool,
     /// Dateien, die die erste Sicherung hochladen würde.
     preview: Option<crate::git::sync::Preview>,
     repos: Option<Vec<RemoteRepo>>,
@@ -253,6 +255,7 @@ impl OnboardingView {
                 check: NameCheck::Unchecked,
                 picked: None,
                 use_existing: false,
+                new_mode: false,
                 preview: None,
                 repos: None,
                 listing: false,
@@ -512,8 +515,10 @@ impl OnboardingView {
                         this.token = Some(token);
                         this.busy = None;
                         this.step = Step::Repo;
+                        this.new_mode = false;
                         this.token_field.update(cx, |f, cx| f.set_text("", cx));
                         this.name_changed(cx);
+                        this.show_existing_repos(cx);
                         cx.notify();
                     }
                     Err(e) => this.fail(e, cx),
@@ -579,6 +584,11 @@ impl OnboardingView {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub fn set_new_mode_for_test(&mut self, on: bool) {
+        self.new_mode = on;
+    }
+
     pub fn show_existing_repos(&mut self, cx: &mut Context<Self>) {
         self.show_list = true;
         self.list_error = None;
@@ -623,6 +633,10 @@ impl OnboardingView {
         let (Some(token), Some(user)) = (self.token.clone(), self.user.clone()) else {
             return;
         };
+        // In der Liste verbindet nur ein gewähltes Repo; Eingabe legt nie still an.
+        if !self.new_mode && self.picked.is_none() {
+            return;
+        }
         let slug = self.slug(cx);
         if slug.is_empty() || !self.check.can_submit(self.use_existing) {
             return;
@@ -1118,19 +1132,27 @@ impl Render for OnboardingView {
                             .into_any_element()
                     })
                     .collect();
-                let section = |id: &'static str, title: &'static str| {
-                    div()
-                        .id(id)
-                        .debug_selector(move || id.to_string())
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .p_3()
-                        .border_1()
-                        .border_color(theme.border_default)
-                        .child(div().text_color(theme.fg_default).child(title))
-                };
-                let new_section = section("section-new-repo", "Neues Repo anlegen")
+                let link =
+                    |id: &'static str, text: &'static str, to_new: bool, cx: &mut Context<Self>| {
+                        div()
+                            .id(id)
+                            .debug_selector(move || id.to_string())
+                            .cursor_pointer()
+                            .text_size(small)
+                            .text_color(theme.accent)
+                            .hover(|s| s.underline())
+                            .child(text)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.new_mode = to_new;
+                                cx.notify();
+                            }))
+                    };
+                let new_section = div()
+                    .id("section-new-repo")
+                    .debug_selector(|| "section-new-repo".to_string())
+                    .flex()
+                    .flex_col()
+                    .gap_4()
                     .children(preview_box)
                     .child(
                         div()
@@ -1201,52 +1223,36 @@ impl Render for OnboardingView {
                             )
                             .child("Vorhandenes Repo verwenden")
                     }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_color(theme.fg_muted)
-                                    .text_size(small)
-                                    .child("Sichtbarkeit"),
-                            )
-                            .child(div().flex().child(segmented(
-                                "onboarding-visibility",
-                                &["Privat", "Öffentlich"],
-                                usize::from(!self.private),
-                                Some(std::rc::Rc::new({
-                                    let me = cx.entity();
-                                    move |ix, _, cx| {
-                                        me.update(cx, |this, cx| {
-                                            this.private = ix == 0;
-                                            cx.notify();
-                                        })
-                                    }
-                                })),
-                                cx,
-                            ))),
-                    );
-                // Die Auswahl eines vorhandenen Repos hat einen eigenen Abschnitt.
+                    .child(div().flex().child(segmented(
+                        "onboarding-visibility",
+                        &["Privat", "Öffentlich"],
+                        usize::from(!self.private),
+                        Some(std::rc::Rc::new({
+                            let me = cx.entity();
+                            move |ix, _, cx| {
+                                me.update(cx, |this, cx| {
+                                    this.private = ix == 0;
+                                    cx.notify();
+                                })
+                            }
+                        })),
+                        cx,
+                    )))
+                    .child(link(
+                        "link-existing",
+                        "Stattdessen ein vorhandenes Repo wählen",
+                        false,
+                        cx,
+                    ));
+                // Vorhandene Repos: großes Suchfeld, einfache Zeilen, eine Aktion.
                 let existing_section = {
-                    let mut sec = section("section-existing-repo", "Vorhandenes Repo nehmen")
-                        .child(div().text_size(small).text_color(theme.fg_muted).child(
-                            "Schon ein Repo mit Notizen? Wähle es aus, statt ein neues anzulegen.",
-                        ));
-                    if !self.show_list {
-                        sec = sec.child(
-                            div().flex().child(
-                                button("pick-existing", "", ButtonKind::Secondary, cx)
-                                    .gap_2()
-                                    .child(icon("git-branch").size(ICON_SM))
-                                    .child("Meine Repos laden")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.show_existing_repos(cx)
-                                    })),
-                            ),
-                        );
-                    } else if self.listing {
+                    let mut sec = div()
+                        .id("section-existing-repo")
+                        .debug_selector(|| "section-existing-repo".to_string())
+                        .flex()
+                        .flex_col()
+                        .gap_3();
+                    if self.listing || (!self.show_list && self.list_error.is_none()) {
                         sec = sec.child(crate::ui::spinner::spinner(
                             "repos-loading",
                             "Lade deine Repos…",
@@ -1277,36 +1283,24 @@ impl Render for OnboardingView {
                                 ),
                             );
                     } else {
-                        let count = if all_repos.is_empty() {
-                            "Keine eigenen Repos gefunden.".to_string()
-                        } else if shown.len() == all_repos.len() {
-                            format!("{} Repos", all_repos.len())
-                        } else {
-                            format!("{} von {} Repos", shown.len(), all_repos.len())
-                        };
                         sec = sec
                             .child(div().flex().child(self.repo_filter.clone()))
                             .child(
-                                div()
-                                    .relative()
-                                    .h(px(168.))
-                                    .border_1()
-                                    .border_color(theme.border_default)
-                                    .child(crate::ui::scrollbar::scrollbar(
+                                div().h(px(224.)).flex().flex_col().child(
+                                    crate::ui::scrollbar::scroll_pane(
                                         "repo-scrollbar",
                                         &self.repo_scroll,
-                                    ))
-                                    .child(
                                         div()
                                             .id("repo-list")
-                                            .size_full()
                                             .flex()
                                             .flex_col()
+                                            // Platz für die Leiste: Zeilen liegen nie darunter.
+                                            .pr(px(12.))
                                             .overflow_y_scroll()
                                             .track_scroll(&self.repo_scroll)
                                             .children(if repo_rows.is_empty() {
                                                 vec![div()
-                                                    .p_2()
+                                                    .py_2()
                                                     .text_color(theme.fg_muted)
                                                     .child(if all_repos.is_empty() {
                                                         "Keine eigenen Repos gefunden."
@@ -1318,40 +1312,42 @@ impl Render for OnboardingView {
                                                 repo_rows
                                             }),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(small)
-                                    .text_color(theme.fg_muted)
-                                    .child(SharedString::from(count)),
+                                ),
                             );
                     }
-                    sec
+                    sec.child(link("link-new", "Neues Repo anlegen", true, cx))
                 };
-                body = body
-                    .gap_4()
-                    .child(steps)
-                    .child(heading("Wie soll dein Notiz-Repo heißen?"))
-                    .child(para(
-                        "Hier liegen alle Notizen als Markdown-Dateien. Du kannst den Namen später in den Einstellungen ändern.".into(),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .p_2()
-                            .bg(theme.bg_sidebar)
-                            .border_1()
-                            .border_color(theme.border_default)
-                            .child(icon(match provider {
-                                Provider::GitHub => "github-logo",
-                                Provider::GitLab => "gitlab-logo",
-                            }).size(px(16.)))
-                            .child(div().min_w_0().truncate().child(SharedString::from(format!("Angemeldet als {user} bei {}", provider.name())))),
-                    )
-                    .child(new_section)
-                    .child(existing_section);
+                let creating = self.new_mode;
+                body =
+                    body.gap_4()
+                        .child(steps)
+                        .child(heading(if creating {
+                            "Neues Repo anlegen"
+                        } else {
+                            "Welches Repo soll es sein?"
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_color(theme.fg_muted)
+                                .child(
+                                    icon(match provider {
+                                        Provider::GitHub => "github-logo",
+                                        Provider::GitLab => "gitlab-logo",
+                                    })
+                                    .size(px(16.)),
+                                )
+                                .child(div().min_w_0().truncate().child(SharedString::from(
+                                    format!("Angemeldet als {user} bei {}", provider.name()),
+                                ))),
+                        )
+                        .child(if creating {
+                            new_section
+                        } else {
+                            existing_section
+                        });
             }
             Step::Done => {
                 let (repo, report) = self.done.clone().unwrap_or_else(|| {
@@ -1440,8 +1436,15 @@ impl Render for OnboardingView {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.back(cx))),
             ),
             Step::Repo => {
-                let label = self.check.action_label(self.use_existing);
-                let enabled = self.check.can_submit(self.use_existing) && self.busy.is_none();
+                let (label, can) = if self.new_mode {
+                    (
+                        self.check.action_label(self.use_existing),
+                        self.check.can_submit(self.use_existing),
+                    )
+                } else {
+                    ("Verbinden", self.picked.is_some() && self.use_existing)
+                };
+                let enabled = can && self.busy.is_none();
                 let mut primary = button("create", label, ButtonKind::Primary, cx);
                 if enabled {
                     primary = primary.on_click(

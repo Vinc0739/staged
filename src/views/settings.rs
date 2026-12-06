@@ -22,18 +22,23 @@ use crate::keymap::{conflict_with_slot, effective_keys_at};
 use crate::keyspec::{format_keys, keys_from_press};
 use crate::settings::browse::{self, ABOUT, GENERAL, KEYS_TAB};
 use crate::settings::repo_sync::{self, EnableChoice, RepoSyncPlan};
-use crate::settings::schema::{find, Kind, Scope, SettingDef, REGISTRY};
+use crate::settings::schema::{find, Kind, SettingDef, REGISTRY};
 use crate::settings::transfer::{self, ImportPlan};
 use crate::settings::{SettingsNotice, SettingsStore, Source};
 use crate::theme::{FontFamilies, FontRole, ThemeExt};
-use crate::ui::controls::{button, segmented, switch, tag, ButtonKind, OnSelect, CONTROL_H};
+use crate::ui::controls::{
+    button, segmented_with_disabled, switch, ButtonKind, OnSelect, CONTROL_H,
+};
 use crate::ui::overlay::{OverlayStack, Placement};
 use crate::ui::text_field::{TextField, TextFieldEvent};
 
 const DIALOG_W: f32 = 960.;
 const NAV_W: f32 = 208.;
 const FONT_ROW_H: f32 = 28.;
-const KEY_CELL_W: f32 = 168.;
+const KEY_CELL_W: f32 = 176.;
+const KEY_RESET_W: f32 = 112.;
+/// Feste Zeilenhöhe der Kürzel-Tabelle (Voraussetzung der virtuellen Liste).
+const KEY_ROW_H: f32 = 40.;
 const GITHUB_URL: &str = "https://github.com/Vinc0739/staged";
 const GITHUB_URL_LABEL: &str = "github.com/Vinc0739/staged";
 const FONT_LIST_ROWS: f32 = 8.;
@@ -103,6 +108,15 @@ struct FontList {
     selected: usize,
 }
 
+/// Zuletzt gesehene Kategorie und Scrollstand, beim nächsten Öffnen wieder da.
+#[derive(Default)]
+struct LastView {
+    category: Option<&'static str>,
+    offset: gpui::Point<gpui::Pixels>,
+}
+
+impl gpui::Global for LastView {}
+
 pub struct SettingsView {
     focus: FocusHandle,
     search: Entity<TextField>,
@@ -132,6 +146,11 @@ pub struct SettingsView {
     import: Option<ImportPlan>,
     /// Zeilen der Kürzel-Tabelle im letzten Bild (für Sprünge und Fokus).
     table_cache: Vec<&'static crate::action_table::ActionInfo>,
+    /// Fertig berechnete Zeilen (Kürzel, Änderung, Konflikt); nur neu, wenn sich
+    /// Filter oder Kürzel ändern.
+    key_rows: Vec<browse::KeyRow>,
+    table_stamp: Option<u64>,
+    key_scroll: UniformListScrollHandle,
     /// Spur und Ziehen der Schieberegler.
     slider_bounds: HashMap<&'static str, Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>>,
     slider_drag: Option<&'static str>,
@@ -267,6 +286,9 @@ impl SettingsView {
                 key_query: String::new(),
                 import: None,
                 table_cache: Vec::new(),
+                key_rows: Vec::new(),
+                table_stamp: None,
+                key_scroll: UniformListScrollHandle::new(),
                 slider_bounds: HashMap::new(),
                 slider_drag: None,
                 overlay: overlay_weak,
@@ -276,9 +298,21 @@ impl SettingsView {
         overlay.update(cx, |stack, cx| {
             stack.push_placed(view.clone(), placement, restore_focus, window, cx)
         });
+        // Beim Schließen merken, wo man war.
+        let weak = view.downgrade();
+        let last_sub = cx.observe_release(&view, |this, cx| this.remember(cx));
+        view.update(cx, |this, _| this._subs.push(last_sub));
+        let _ = weak;
         view.update(cx, |this, cx| match key {
             Some(key) => this.go_to(key, window, cx),
             None => {
+                let last = cx.try_global::<LastView>();
+                if let Some((cat, off)) = last.and_then(|l| l.category.map(|c| (c, l.offset))) {
+                    if this.categories.contains(&cat) {
+                        this.category = cat;
+                        this.scroll.set_offset(off);
+                    }
+                }
                 let focus = this.search.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
             }
@@ -322,32 +356,12 @@ impl SettingsView {
         !self.query.trim().is_empty()
     }
 
-    /// Die Aktionen der Kürzel-Tabelle, die der Filter durchlässt.
-    fn table_actions(&self, cx: &App) -> Vec<&'static crate::action_table::ActionInfo> {
-        let overrides = self.keymap_lookup(cx);
-        let lookup = |id: &str| overrides.get(id).cloned();
-        browse::keymap_rows(&self.key_query, &|a| {
-            [0, 1]
-                .iter()
-                .filter_map(|slot| effective_keys_at(&lookup, a.id, *slot))
-                .map(|k| format_keys(&k, cfg!(target_os = "macos")))
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-    }
-
     /// Index der Zeile unter den Kindern der Liste (die Kopfzeile zählt mit).
     fn child_index(&self, key: &str) -> Option<usize> {
         let header = usize::from(!self.searching());
         if key.starts_with("keymap") && !self.searching() {
-            // Kopfzeile, Einstellungen des Reiters, Spaltenkopf, Tabelle.
-            let id = key.split_once('.').map(|(_, id)| id)?;
-            let before = header + browse::defs_in(self.category).len() + 1;
-            return self
-                .table_cache
-                .iter()
-                .position(|a| a.id == id)
-                .map(|ix| ix + before);
+            // Die Tabelle ist eine eigene virtuelle Liste (`key_index`).
+            return None;
         }
         self.visible()
             .iter()
@@ -368,6 +382,9 @@ impl SettingsView {
             self.key_filter.update(cx, |f, cx| f.set_text("", cx));
         }
         self.refresh_table(cx);
+        if let Some(ix) = self.key_index(def.key) {
+            self.key_scroll.scroll_to_item(ix, ScrollStrategy::Center);
+        }
         self.highlight = Some(def.key);
         self.font_list = None;
         let handle = self.focus_of(def.key, cx);
@@ -384,8 +401,47 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Baut die Tabelle neu, wenn sich Filter oder Kürzel geändert haben; sonst
+    /// bleibt der Zwischenspeicher (kein Rechnen pro Bild).
     fn refresh_table(&mut self, cx: &App) {
-        self.table_cache = self.table_actions(cx);
+        use std::hash::{Hash, Hasher};
+        let overrides = self.keymap_lookup(cx);
+        let mut sorted: Vec<(&String, &String)> = overrides.iter().collect();
+        sorted.sort();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.key_query.hash(&mut h);
+        sorted.hash(&mut h);
+        let stamp = h.finish();
+        if self.table_stamp == Some(stamp) {
+            return;
+        }
+        self.table_stamp = Some(stamp);
+        let lookup = |id: &str| overrides.get(id).cloned();
+        let mac = cfg!(target_os = "macos");
+        let keys_of = |id: &str, slot: usize| {
+            effective_keys_at(&lookup, id, slot).map(|k| format_keys(&k, mac))
+        };
+        let actions = browse::keymap_rows(&self.key_query, &|a| {
+            [0, 1]
+                .iter()
+                .filter_map(|slot| keys_of(a.id, *slot))
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        let store = settings(cx);
+        let changed = |id: &str| {
+            [0, 1]
+                .iter()
+                .any(|slot| slot_key(id, *slot).is_some_and(|k| store.source(k) != Source::Default))
+        };
+        self.key_rows = browse::build_key_rows(&actions, &keys_of, &changed);
+        self.table_cache = actions;
+    }
+
+    /// Zeilennummer der Aktion in der Tabelle (für Sprünge in die virtuelle Liste).
+    fn key_index(&self, key: &str) -> Option<usize> {
+        let id = key.split_once('.').map(|(_, id)| id)?;
+        self.table_cache.iter().position(|a| a.id == id)
     }
 
     fn focus_of(&mut self, key: &'static str, cx: &mut Context<Self>) -> FocusHandle {
@@ -401,10 +457,19 @@ impl SettingsView {
         self.search.update(cx, |f, cx| f.set_text("", cx));
         self.font_list = None;
         self.scroll.set_offset(point(px(0.), px(0.)));
+        self.remember(cx);
         cx.notify();
     }
 
+    fn remember(&self, cx: &mut App) {
+        cx.set_global(LastView {
+            category: Some(self.category),
+            offset: self.scroll.offset(),
+        });
+    }
+
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember(cx);
         self.overlay
             .update(cx, |stack, cx| stack.pop(window, cx))
             .ok();
@@ -455,8 +520,8 @@ impl SettingsView {
     fn reset_category(&mut self, category: &'static str, cx: &mut Context<Self>) {
         let keys: Vec<&'static str> = browse::defs_in(category)
             .iter()
+            .filter(|d| browse::differs_from_default(settings(cx).get(d.key), d))
             .map(|d| d.key)
-            .filter(|k| settings(cx).source(k) != Source::Default)
             .collect();
         for key in keys {
             self.reset_key(key, cx);
@@ -746,6 +811,12 @@ impl SettingsView {
         if let Some(ix) = key.and_then(|k| self.child_index(k)) {
             self.scroll.scroll_to_item(ix);
         }
+        if let Some(ix) = key
+            .filter(|k| k.starts_with("keymap"))
+            .and_then(|k| self.key_index(k))
+        {
+            self.key_scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
     }
 
     fn row_with_focus(&self, window: &Window, cx: &App) -> Option<&'static str> {
@@ -1031,6 +1102,16 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Die Maus über einer Zeile bewegt die Hervorhebung dorthin (wie die Pfeiltasten).
+    fn highlight_font(&mut self, key: &'static str, ix: usize, cx: &mut Context<Self>) {
+        if let Some(list) = &mut self.font_list {
+            if list.key == key && list.selected != ix {
+                list.selected = ix;
+                cx.notify();
+            }
+        }
+    }
+
     fn step_font_list(
         &mut self,
         delta: isize,
@@ -1213,7 +1294,7 @@ impl SettingsView {
         let category = self.category;
         let changed = browse::defs_in(category)
             .iter()
-            .filter(|d| settings(cx).source(d.key) != Source::Default)
+            .filter(|d| browse::differs_from_default(settings(cx).get(d.key), d))
             .count();
         div()
             .flex()
@@ -1252,40 +1333,27 @@ impl SettingsView {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let key = def.key;
-        let (value, source, repo_on) = {
-            let s = settings(cx);
-            (
-                s.get(key).clone(),
-                s.source(key),
-                s.get_bool("git.settings_in_repo") && s.repo_path().is_some(),
-            )
-        };
+        let value = settings(cx).get(key).clone();
         let handle = self.focus_of(key, cx);
         let highlighted = self.highlight == Some(key);
         let accent = theme.accent;
-        let mut tags = div().flex().items_center().gap_2().flex_none();
-        tags = tags.child(
-            tag(browse::origin_label(source), cx).debug_selector(move || format!("origin-{key}")),
-        );
-        if repo_on && def.scope == Scope::Syncable {
-            tags = tags.child(tag("Im Repo", cx).debug_selector(move || format!("in-repo-{key}")));
-        }
         let deferred = browse::deferred(key);
-        if deferred.is_some() {
-            tags = tags.child(
-                tag("Noch ohne Wirkung", cx).debug_selector(move || format!("deferred-{key}")),
-            );
-        }
         let control = self.control(def, &value, window, cx);
-        let reset = (source != Source::Default).then(|| {
-            button(
-                SharedString::from(format!("reset-{key}")),
-                "Zurücksetzen",
-                ButtonKind::Ghost,
-                cx,
-            )
-            .debug_selector(move || format!("reset-{key}"))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reset_key(key, cx)))
+        let reset = browse::differs_from_default(&value, def).then(|| {
+            div()
+                .id(SharedString::from(format!("reset-{key}")))
+                .debug_selector(move || format!("reset-{key}"))
+                .flex_none()
+                .p_1()
+                .cursor_pointer()
+                .tab_stop(true)
+                .focus_visible(move |s| s.border_1().border_color(accent))
+                .hover(|s| s.bg(theme.bg_hover))
+                .tooltip(crate::ui::controls::text_tooltip(
+                    "Auf Standard zurücksetzen",
+                ))
+                .child(crate::icons::icon("arrow-counter-clockwise").color(theme.fg_muted))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reset_key(key, cx)))
         });
         let error = self.field_errors.get(key).cloned();
         let small = cx
@@ -1332,7 +1400,6 @@ impl SettingsView {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().child(def.label))
-                    .child(tags)
                     .children(reset),
             )
             .child(
@@ -1343,6 +1410,7 @@ impl SettingsView {
             )
             .children(deferred.map(|reason| {
                 div()
+                    .debug_selector(move || format!("deferred-{key}"))
                     .text_size(small)
                     .text_color(theme.git_modified)
                     .child(reason)
@@ -1355,7 +1423,11 @@ impl SettingsView {
                     .debug_selector(move || format!("error-{key}"))
                     .child(e)
             }));
+        // Wachsen darf die Hülle nur in der Sync-Reihe: dort füllen beide Zeilen
+        // die Reihenhöhe, damit ihre Trennlinien auf einer Höhe liegen.
         div()
+            .debug_selector(move || format!("rowbox-{key}"))
+            .flex_grow_1()
             .border_b_1()
             .border_color(theme.border_default)
             .child(row)
@@ -1398,10 +1470,17 @@ impl SettingsView {
                     me.update(cx, |this, cx| this.set_value(key, value, cx))
                         .ok();
                 });
-                segmented(
+                let off: Vec<usize> = options
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (v, _))| browse::disabled_choices(key).contains(v))
+                    .map(|(ix, _)| ix)
+                    .collect();
+                segmented_with_disabled(
                     SharedString::from(format!("seg-{key}")),
                     &labels,
                     selected,
+                    &off,
                     Some(on_select),
                     cx,
                 )
@@ -1941,6 +2020,7 @@ impl SettingsView {
                             };
                         div()
                             .id(("font-row", ix))
+                            .debug_selector(move || format!("font-row-{ix}"))
                             .flex()
                             .items_center()
                             .gap_2()
@@ -1951,6 +2031,11 @@ impl SettingsView {
                             .font_family(SharedString::from(name))
                             .child(div().w(px(16.)).flex_none().child(mark))
                             .child(div().flex_1().truncate().child(label))
+                            .on_mouse_move(cx.listener(
+                                move |this, _: &gpui::MouseMoveEvent, _, cx| {
+                                    this.highlight_font(key, ix, cx)
+                                },
+                            ))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.pick_font(key, ix, window, cx)
                             }))
@@ -2177,75 +2262,98 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn key_table(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// Die Kürzel-Tabelle: Spaltenkopf mit festen Breiten und eine virtuelle Liste,
+    /// die nur die sichtbaren Zeilen baut.
+    fn key_table(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let small = cx
             .try_global::<crate::theme::Fonts>()
             .map_or(px(12.), |f| f.scale.ui_small);
         let head = div()
+            .debug_selector(|| "key-table-head".into())
             .flex()
+            .flex_none()
             .items_center()
             .gap_2()
             .px_3()
             .h(px(28.))
+            .border_b_1()
+            .border_color(theme.border_strong)
             .text_size(small)
             .text_color(theme.fg_muted)
-            .child(div().flex_1().child("Aktion"))
-            .child(div().w(px(KEY_CELL_W)).child("Kürzel"))
-            .child(div().w(px(KEY_CELL_W)).child("Zweites Kürzel"))
-            .child(div().w(px(96.)))
-            .into_any_element();
-        let mut out = vec![head];
-        let actions = self.table_cache.clone();
-        if actions.is_empty() {
-            out.push(
-                div()
-                    .p_3()
-                    .text_color(theme.fg_muted)
-                    .child(format!("Kein Kürzel zu „{}“.", self.key_query.trim()))
-                    .into_any_element(),
-            );
-        }
-        for action in actions {
-            out.push(self.key_row(action, cx));
-        }
-        out
+            .child(div().flex_1().min_w_0().child("Aktion"))
+            .child(div().w(px(KEY_CELL_W)).flex_none().child("Primär"))
+            .child(div().w(px(KEY_CELL_W)).flex_none().child("Sekundär"))
+            .child(div().w(px(KEY_RESET_W)).flex_none().child("Zurücksetzen"));
+        let body: AnyElement = if self.key_rows.is_empty() {
+            div()
+                .p_3()
+                .text_color(theme.fg_muted)
+                .child(format!("Kein Kürzel zu „{}“.", self.key_query.trim()))
+                .into_any_element()
+        } else {
+            let list = uniform_list(
+                "key-table-list",
+                self.key_rows.len(),
+                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .filter_map(|ix| this.key_rows.get(ix).cloned())
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .map(|row| this.key_row(row, cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.key_scroll)
+            .size_full();
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(list)
+                .child(crate::ui::scrollbar::list_scrollbar(
+                    "key-table-scrollbar",
+                    &self.key_scroll,
+                ))
+                .into_any_element()
+        };
+        div()
+            .debug_selector(|| "key-table".into())
+            .flex_1()
+            .min_h(px(120.))
+            .flex()
+            .flex_col()
+            .child(head)
+            .child(body)
+            .into_any_element()
     }
 
-    fn key_row(
-        &mut self,
-        action: &'static crate::action_table::ActionInfo,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// Rückfrage bei einem Kürzel, das schon einer anderen Aktion gehört.
+    fn swap_banner(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme().clone();
         let small = cx
             .try_global::<crate::theme::Fonts>()
             .map_or(px(12.), |f| f.scale.ui_small);
-        let id = action.id;
-        let primary = slot_key(id, 0).expect("Schlüssel");
-        let secondary = slot_key(id, 1).expect("Schlüssel");
-        let changed = settings(cx).source(primary) != Source::Default
-            || settings(cx).source(secondary) != Source::Default;
-        let highlighted = self.highlight == Some(primary) || self.highlight == Some(secondary);
-        let cells = [primary, secondary].map(|k| self.key_cell(k, id, cx));
-        let swap = self
+        let (key, keys, other) = self
             .swap
             .as_ref()
-            .filter(|s| s.key == primary || s.key == secondary)
-            .map(|s| (s.key, s.keys.clone(), s.other));
-        let swap_bar = swap.map(|(key, keys, other)| {
-            let other_label = crate::action_table::find(other).map_or(other, |a| a.label);
-            let text = format!(
-                "{} gehört schon zu „{other_label}“. Tauschen gibt dieser Aktion deren bisheriges Kürzel.",
-                format_keys(&keys, cfg!(target_os = "macos"))
-            );
+            .map(|s| (s.key, s.keys.clone(), s.other))?;
+        let other_label = crate::action_table::find(other).map_or(other, |a| a.label);
+        let text = format!(
+            "{} gehört schon zu „{other_label}“. Tauschen gibt dieser Aktion deren bisheriges Kürzel.",
+            format_keys(&keys, cfg!(target_os = "macos"))
+        );
+        Some(
             div()
                 .debug_selector(move || format!("swap-{key}"))
                 .flex()
+                .flex_none()
                 .items_center()
                 .gap_2()
                 .px_3()
-                .pb_2()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border_default)
                 .child(
                     div()
                         .flex_1()
@@ -2277,50 +2385,84 @@ impl SettingsView {
                         cx.notify();
                     })),
                 )
+                .into_any_element(),
+        )
+    }
+
+    fn key_row(&mut self, row: browse::KeyRow, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let small = cx
+            .try_global::<crate::theme::Fonts>()
+            .map_or(px(12.), |f| f.scale.ui_small);
+        let action = row.action;
+        let id = action.id;
+        let primary = slot_key(id, 0).expect("Schlüssel");
+        let secondary = slot_key(id, 1).expect("Schlüssel");
+        let highlighted = self.highlight == Some(primary) || self.highlight == Some(secondary);
+        let cells = [primary, secondary].map(|k| {
+            let shown = if k == primary {
+                row.primary.clone()
+            } else {
+                row.secondary.clone()
+            };
+            self.key_cell(k, shown, cx)
         });
         div()
+            .id(SharedString::from(format!("keyrow-{id}")))
             .debug_selector(move || format!("row-{primary}"))
+            .flex()
+            .flex_none()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .h(px(KEY_ROW_H))
             .border_b_1()
             .border_color(theme.border_default)
             .when(highlighted, |d| d.bg(theme.accent_subtle))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .items_center()
+                    .items_baseline()
                     .gap_2()
-                    .px_3()
-                    .py_1()
-                    .child(
-                        div().flex_1().min_w_0().child(action.label).child(
-                            div()
-                                .text_size(small)
-                                .text_color(theme.fg_muted)
-                                .child(action.category),
-                        ),
-                    )
-                    .children(cells)
+                    .child(div().truncate().child(action.label))
                     .child(
                         div()
-                            .w(px(96.))
-                            .flex()
-                            .justify_end()
-                            .children(changed.then(|| {
-                                button(
-                                    SharedString::from(format!("reset-{primary}")),
-                                    "Zurücksetzen",
-                                    ButtonKind::Ghost,
-                                    cx,
-                                )
-                                .debug_selector(move || format!("reset-{primary}"))
-                                .on_click(cx.listener(
-                                    move |this, _: &ClickEvent, _, cx| {
-                                        this.reset_action_keys(id, cx)
-                                    },
-                                ))
-                            })),
-                    ),
+                            .flex_none()
+                            .text_size(small)
+                            .text_color(theme.fg_muted)
+                            .child(action.category),
+                    )
+                    .children(row.conflict.then(|| {
+                        div()
+                            .flex_none()
+                            .debug_selector(move || format!("conflict-{primary}"))
+                            .text_size(small)
+                            .text_color(theme.git_modified)
+                            .child("Konflikt")
+                    })),
             )
-            .children(swap_bar)
+            .children(cells)
+            .child(
+                div()
+                    .w(px(KEY_RESET_W))
+                    .flex_none()
+                    .flex()
+                    .children(row.changed.then(|| {
+                        button(
+                            SharedString::from(format!("reset-{primary}")),
+                            "Zurücksetzen",
+                            ButtonKind::Ghost,
+                            cx,
+                        )
+                        .debug_selector(move || format!("reset-{primary}"))
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| this.reset_action_keys(id, cx),
+                        ))
+                    })),
+            )
             .into_any_element()
     }
 
@@ -2328,19 +2470,16 @@ impl SettingsView {
     fn key_cell(
         &mut self,
         key: &'static str,
-        action: &'static str,
+        keys: Option<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let accent = theme.accent;
-        let overrides = self.keymap_lookup(cx);
-        let lookup = |id: &str| overrides.get(id).cloned();
-        let keys = effective_keys_at(&lookup, action, slot_of(key));
         let recording = self.recording.as_ref().is_some_and(|r| r.key == key);
         let handle = self.focus_of(key, cx);
         let shown = match (&keys, recording) {
             (_, true) => "Taste drücken …".to_string(),
-            (Some(k), _) => format_keys(k, cfg!(target_os = "macos")),
+            (Some(k), _) => k.clone(),
             (None, _) => "–".to_string(),
         };
         let mono = cx
@@ -2948,11 +3087,36 @@ impl Render for SettingsView {
                 }
             }
             children.extend(sync_options_row(group));
-            if keys_tab {
-                children.extend(self.key_table(window, cx));
+            if self.category == "Git" && !self.searching() {
+                children.push(
+                    div()
+                        .flex()
+                        .px_3()
+                        .py_2()
+                        .child(
+                            button(
+                                "open-repo-in-browser",
+                                "Repo im Browser öffnen",
+                                ButtonKind::Secondary,
+                                cx,
+                            )
+                            .debug_selector(|| "open-repo-in-browser".into())
+                            .on_click(cx.listener(
+                                |_, _: &ClickEvent, window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(crate::actions::OpenRepoInBrowser),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .into_any_element(),
+                );
             }
         }
         let toolbar = keys_tab.then(|| self.key_toolbar(cx));
+        let swap_banner = if keys_tab { self.swap_banner(cx) } else { None };
+        let key_table = keys_tab.then(|| self.key_table(cx));
         let banner = self.banner(cx);
         let repo_panel = self.repo_panel(cx);
         let nav = self.nav(cx);
@@ -3031,19 +3195,30 @@ impl Render for SettingsView {
                                     .text_color(theme.fg_muted)
                                     .child(n)
                             }))
-                            .child(crate::ui::scrollbar::scroll_pane(
-                                "settings-scrollbar",
-                                &self.scroll,
+                            .child(
+                                // Auf dem Kürzel-Reiter bleibt für die Einstellungen
+                                // des Reiters wenig Platz; die Tabelle füllt den Rest.
                                 div()
-                                    .id("settings-list")
-                                    .debug_selector(|| "settings-list".into())
+                                    .when(!keys_tab, |d| d.flex_1().min_h_0())
+                                    .when(keys_tab, |d| d.flex_none().max_h(px(188.)))
                                     .flex()
                                     .flex_col()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.scroll)
-                                    .children(children)
-                                    .child(body),
-                            )),
+                                    .child(crate::ui::scrollbar::scroll_pane(
+                                        "settings-scrollbar",
+                                        &self.scroll,
+                                        div()
+                                            .id("settings-list")
+                                            .debug_selector(|| "settings-list".into())
+                                            .flex()
+                                            .flex_col()
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.scroll)
+                                            .children(children)
+                                            .child(body),
+                                    )),
+                            )
+                            .children(swap_banner)
+                            .children(key_table),
                     ),
             )
             .child(
@@ -3076,7 +3251,7 @@ fn sync_options_row(group: Vec<AnyElement>) -> Option<AnyElement> {
                 .children(
                     group
                         .into_iter()
-                        .map(|el| div().flex_1().min_w(px(300.)).child(el)),
+                        .map(|el| div().flex_1().min_w(px(300.)).flex().flex_col().child(el)),
                 )
                 .into_any_element(),
         ),
@@ -3222,7 +3397,10 @@ mod tests {
         let view = open(&fx, cx, Some("editor.wrap"));
         let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
         vcx.run_until_parked();
-        assert!(vcx.debug_bounds("origin-editor.wrap").is_some());
+        assert!(
+            vcx.debug_bounds("origin-editor.wrap").is_none(),
+            "keine Herkunftsmarke bei Standard"
+        );
         assert!(
             vcx.debug_bounds("reset-editor.wrap").is_none(),
             "Zurücksetzen nur bei Abweichung vom Standard"
@@ -3261,6 +3439,15 @@ mod tests {
     }
 
     #[gpui::test]
+    fn git_settings_offer_the_repo_in_the_browser(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let _view = open(&fx, cx, Some("git.mode"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("open-repo-in-browser").is_some());
+    }
+
+    #[gpui::test]
     fn interval_setting_sits_next_to_mode_and_is_clamped(cx: &mut TestAppContext) {
         let fx = fixture(cx, "");
         let view = open(&fx, cx, Some("git.mode"));
@@ -3277,6 +3464,15 @@ mod tests {
             "{mode:?} {interval:?}"
         );
         assert!((mode.top() - interval.top()).abs() < px(2.));
+        let box_of = |cx: &mut VisualTestContext, key: &str| {
+            cx.debug_bounds(Box::leak(format!("rowbox-{key}").into_boxed_str()))
+                .expect("Zeilenhülle")
+        };
+        assert_eq!(
+            box_of(&mut vcx, "git.mode").bottom(),
+            box_of(&mut vcx, "git.auto_interval_s").bottom(),
+            "Trennlinien von Modus und Intervall auf einer Höhe"
+        );
         assert!(trigger.top() >= mode.bottom() - px(1.), "Auslöser darunter");
         // Der Auslöser wählt sich per Klick; Zahlen werden auf 5 bis 3600 begrenzt.
         goto(&view, &mut vcx, "git.auto_trigger");
@@ -3288,14 +3484,14 @@ mod tests {
         view.update_in(&mut vcx, |v, window, cx| {
             v.activate("git.auto_interval_s", window, cx)
         });
-        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a"));
         vcx.simulate_input("99999");
         vcx.simulate_keystrokes("enter");
         assert_eq!(store(&mut vcx, |s| s.get_i64("git.auto_interval_s")), 3600);
         view.update_in(&mut vcx, |v, window, cx| {
             v.activate("git.auto_interval_s", window, cx)
         });
-        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a"));
         vcx.simulate_input("1");
         vcx.simulate_keystrokes("enter");
         assert_eq!(store(&mut vcx, |s| s.get_i64("git.auto_interval_s")), 5);
@@ -3309,7 +3505,7 @@ mod tests {
         view.update_in(&mut vcx, |v, window, cx| {
             v.activate("appearance.page_width", window, cx)
         });
-        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a"));
         vcx.simulate_input("900");
         assert_eq!(
             store(&mut vcx, |s| s.get_i64("appearance.page_width")),
@@ -3321,7 +3517,7 @@ mod tests {
         view.update_in(&mut vcx, |v, window, cx| {
             v.activate("appearance.page_width", window, cx)
         });
-        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a"));
         vcx.simulate_input("breit");
         vcx.simulate_keystrokes("enter");
         assert_eq!(store(&mut vcx, |s| s.get_i64("appearance.page_width")), 900);
@@ -3349,7 +3545,7 @@ mod tests {
             v.visible().iter().map(|d| d.category).collect()
         });
         assert!(!cats.is_empty());
-        vcx.simulate_keystrokes("ctrl-a backspace");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a backspace"));
         vcx.simulate_input("keine ahnung wonach");
         vcx.run_until_parked();
         assert!(view.read_with(&vcx, |v, _| v.visible().is_empty()));
@@ -3372,7 +3568,7 @@ mod tests {
             Some("keymap.ToggleZen")
         );
         let row = vcx.debug_bounds("row-keymap.ToggleZen").expect("Zeile");
-        let list = vcx.debug_bounds("settings-list").expect("Liste");
+        let list = vcx.debug_bounds("key-table").expect("Liste");
         assert!(
             row.top() >= list.top() && row.bottom() <= list.bottom(),
             "Zeile {row:?} liegt in der Liste {list:?}"
@@ -3389,7 +3585,7 @@ mod tests {
         let _view = open(&fx, cx, Some("keymap.NewNote"));
         let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
         click(&mut vcx, "keys-keymap.NewNote");
-        vcx.simulate_keystrokes("ctrl-k");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-k"));
         vcx.run_until_parked();
         assert_eq!(
             fx.palettes.get(),
@@ -3414,7 +3610,7 @@ mod tests {
         );
         // Tauschen: NewNote bekommt Strg K, die Palette Strg N.
         click(&mut vcx, "keys-keymap.NewNote");
-        vcx.simulate_keystrokes("ctrl-k");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-k"));
         click(&mut vcx, "swap-yes-keymap.NewNote");
         assert_eq!(
             store(&mut vcx, |s| s.get_str("keymap.NewNote").to_string()),
@@ -3433,7 +3629,7 @@ mod tests {
             Source::Default
         );
         click(&mut vcx, "keys-keymap.NewTree");
-        vcx.simulate_keystrokes("ctrl-alt-shift-9");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-alt-shift-9"));
         assert_eq!(
             store(&mut vcx, |s| s.get_str("keymap.NewTree").to_string()),
             "ctrl-alt-shift-9"
@@ -3448,7 +3644,7 @@ mod tests {
         let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
         // Zweites Kürzel aufnehmen: gilt sofort, das erste bleibt.
         click(&mut vcx, "keys-keymap2.NewNote");
-        vcx.simulate_keystrokes("ctrl-alt-shift-8");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-alt-shift-8"));
         assert_eq!(
             store(&mut vcx, |s| s.get_str("keymap2.NewNote").to_string()),
             "ctrl-alt-shift-8"
@@ -3465,7 +3661,7 @@ mod tests {
         // Zeilen-Zurücksetzen holt beide Plätze zurück.
         goto(&view, &mut vcx, "keymap.NewNote");
         click(&mut vcx, "keys-keymap.NewNote");
-        vcx.simulate_keystrokes("ctrl-alt-shift-7");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-alt-shift-7"));
         click(&mut vcx, "reset-keymap.NewNote");
         for key in ["keymap.NewNote", "keymap2.NewNote"] {
             assert_eq!(store(&mut vcx, |s| s.source(key)), Source::Default, "{key}");
@@ -3481,7 +3677,7 @@ mod tests {
         // „Alle Tastenkürzel zurücksetzen“ fragt erst nach.
         goto(&view, &mut vcx, "keymap.NewTree");
         click(&mut vcx, "keys-keymap.NewTree");
-        vcx.simulate_keystrokes("ctrl-alt-shift-6");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-alt-shift-6"));
         click(&mut vcx, "reset-keys");
         assert_ne!(
             store(&mut vcx, |s| s.source("keymap.NewTree")),
@@ -3515,7 +3711,7 @@ mod tests {
         });
         vcx.run_until_parked();
         click(&mut vcx, "keys-keymap2.NewNote");
-        vcx.simulate_keystrokes("ctrl-k");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-k"));
         assert!(vcx.debug_bounds("swap-keymap2.NewNote").is_some());
         click(&mut vcx, "swap-yes-keymap2.NewNote");
         assert_eq!(
@@ -3660,10 +3856,13 @@ mod tests {
             .contains("dark"));
         goto(&view, &mut vcx, "appearance.theme");
         assert!(
-            vcx.debug_bounds("in-repo-appearance.theme").is_some(),
-            "Marke „Im Repo“"
+            vcx.debug_bounds("in-repo-appearance.theme").is_none(),
+            "keine Textmarke „Im Repo“ mehr"
         );
-        assert!(vcx.debug_bounds("origin-appearance.theme").is_some());
+        assert!(
+            vcx.debug_bounds("origin-appearance.theme").is_none(),
+            "keine Herkunftsmarke pro Zeile"
+        );
         // Wieder aus: erst fragen.
         goto(&view, &mut vcx, "git.settings_in_repo");
         click(&mut vcx, "switch-git.settings_in_repo");
@@ -3738,6 +3937,49 @@ mod tests {
                 .get_str("appearance.font_editor")
                 .to_string()),
             names[1]
+        );
+    }
+
+    #[gpui::test]
+    fn clicking_a_font_row_picks_that_row_not_the_highlighted_one(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("appearance.font_editor"));
+        install_fonts(&view, cx, &["Geist Mono", "Fira Code", "JetBrains Mono"]);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        click(&mut vcx, "fonts-appearance.font_editor");
+        let names = view.read_with(&vcx, |v, cx| v.font_names("appearance.font_editor", cx));
+        // Tastatur: Hervorhebung auf Zeile 1.
+        view.update_in(&mut vcx, |v, window, cx| {
+            let h = v.focus_of("appearance.font_editor", cx);
+            window.focus(&h, cx);
+            assert!(v.step_font_list(1, window, cx));
+        });
+        vcx.run_until_parked();
+        let selected = |vcx: &mut VisualTestContext| {
+            view.read_with(vcx, |v, _| v.font_list.as_ref().map(|l| l.selected))
+        };
+        assert_eq!(selected(&mut vcx), Some(1));
+        // Maus über Zeile 2 bewegt die Hervorhebung.
+        let two = vcx.debug_bounds("font-row-2").expect("Zeile 2");
+        vcx.simulate_mouse_move(two.center(), None, Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(selected(&mut vcx), Some(2), "Hover bewegt die Hervorhebung");
+        // Pfeil danach bewegt von dort weiter.
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.step_font_list(-1, window, cx);
+        });
+        assert_eq!(selected(&mut vcx), Some(1));
+        // Klick auf Zeile 2 wählt Zeile 2, nicht die hervorgehobene 1.
+        click(&mut vcx, "font-row-2");
+        assert_eq!(
+            store(&mut vcx, |s| s
+                .get_str("appearance.font_editor")
+                .to_string()),
+            names[2]
+        );
+        assert!(
+            view.read_with(&vcx, |v, _| v.font_list.is_none()),
+            "Liste schließt nach der Wahl"
         );
     }
 
@@ -3877,6 +4119,48 @@ mod tests {
     }
 
     #[gpui::test]
+    fn shortcut_table_is_virtual_with_a_header_and_caches_its_rows(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("keymap.NewNote"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        for _ in 0..3 {
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+        }
+        let head = vcx.debug_bounds("key-table-head").expect("Kopfzeile");
+        let row = vcx.debug_bounds("row-keymap.NewNote").expect("Zeile");
+        assert_eq!(row.size.width, head.size.width, "Spalten wie der Kopf");
+        assert_eq!(row.size.height, px(KEY_ROW_H), "feste Zeilenhöhe");
+        // Spalten stehen links bündig untereinander.
+        let c1 = vcx.debug_bounds("keys-keymap.NewNote").expect("Primär");
+        let c2 = vcx.debug_bounds("keys-keymap.NewTree").expect("Primär 2");
+        assert_eq!(c1.left(), c2.left());
+        // Ein Bild später rechnet nichts neu: gleicher Stand, gleiche Zeilen.
+        let stamp = view.read_with(&vcx, |v, _| v.table_stamp);
+        let rows = view.read_with(&vcx, |v, _| v.key_rows.clone());
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        assert_eq!(view.read_with(&vcx, |v, _| v.table_stamp), stamp);
+        assert_eq!(view.read_with(&vcx, |v, _| v.key_rows.clone()), rows);
+        // Eine Änderung baut neu und markiert die Zeile (samt Konflikt).
+        view.update(&mut vcx, |v, cx| {
+            v.set_value("keymap.NewTree", Value::String("ctrl-n".into()), cx)
+        });
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        assert_ne!(view.read_with(&vcx, |v, _| v.table_stamp), stamp);
+        let (changed, conflicts) = view.read_with(&vcx, |v, _| {
+            let find = |id: &str| v.key_rows.iter().find(|r| r.action.id == id).cloned();
+            (
+                find("NewTree").unwrap().changed,
+                find("NewNote").unwrap().conflict,
+            )
+        });
+        assert!(changed && conflicts);
+        assert!(vcx.debug_bounds("conflict-keymap.NewNote").is_some());
+    }
+
+    #[gpui::test]
     fn every_registry_entry_has_a_control_row(cx: &mut TestAppContext) {
         let fx = fixture(cx, "");
         let view = open(&fx, cx, None);
@@ -3900,16 +4184,32 @@ mod tests {
             .filter(|d| d.key.starts_with("keymap"))
             .count();
         assert_eq!(seen + shortcuts, REGISTRY.len());
-        // Die Tabelle hat eine Zeile je Aktion (ohne interne Menütasten).
+        // Die Tabelle kennt eine Zeile je Aktion (ohne interne Menütasten), baut
+        // aber nur die sichtbaren.
         view.update(&mut vcx, |v, cx| v.select_category(KEYS_TAB, cx));
-        vcx.run_until_parked();
-        for action in crate::action_table::ACTIONS
+        for _ in 0..3 {
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+        }
+        let wanted = crate::action_table::ACTIONS
             .iter()
             .filter(|a| !a.id.starts_with("menu::"))
-        {
-            let id: &'static str = Box::leak(format!("row-keymap.{}", action.id).into_boxed_str());
-            assert!(vcx.debug_bounds(id).is_some(), "{id}");
-        }
+            .count();
+        assert_eq!(view.read_with(&vcx, |v, _| v.key_rows.len()), wanted);
+        let drawn = crate::action_table::ACTIONS
+            .iter()
+            .filter(|a| !a.id.starts_with("menu::"))
+            .filter(|a| {
+                let id: &'static str = Box::leak(format!("row-keymap.{}", a.id).into_boxed_str());
+                vcx.debug_bounds(id).is_some()
+            })
+            .count();
+        assert!(
+            drawn > 0 && drawn < wanted / 2,
+            "{drawn} von {wanted} gebaut; Tabelle {:?}, Liste {:?}",
+            vcx.debug_bounds("key-table"),
+            vcx.debug_bounds("settings-list")
+        );
         // Der Reiter „Allgemein“ zeigt Datei, Neuladen und Zurücksetzen.
         view.update(&mut vcx, |v, cx| v.select_category(GENERAL, cx));
         vcx.run_until_parked();
@@ -3991,7 +4291,7 @@ mod tests {
             view.read_with(&vcx, |v, cx| v.search.read(cx).text().to_string()),
             "@€ wrap"
         );
-        vcx.simulate_keystrokes("ctrl-a backspace");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a backspace"));
         // Pfeil runter geht zur ersten Zeile, Eingabe löst sie aus, Pfeil rauf zurück.
         let first = view.read_with(&vcx, |v, _| v.visible()[0].key);
         vcx.simulate_keystrokes("down");
@@ -4008,7 +4308,7 @@ mod tests {
         });
         assert!(in_search);
         // Strg K erreicht die Palette, auch mit offenem Dialog.
-        vcx.simulate_keystrokes("ctrl-k");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-k"));
         assert_eq!(fx.palettes.get(), 1);
         // Pfeile ändern eine Zeile mit Schalter ohne Maus.
         goto(&view, &mut vcx, "editor.cursor_blink");
@@ -4019,6 +4319,26 @@ mod tests {
         // Esc schließt den Dialog.
         vcx.simulate_keystrokes("escape");
         assert_eq!(fx.stack.read_with(&vcx, |s, _| s.len()), 0);
+    }
+
+    #[gpui::test]
+    fn reopening_restores_last_category(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, None);
+        let cat = view.update(cx, |v, cx| {
+            let c = *v.categories.last().unwrap();
+            v.select_category(c, cx);
+            c
+        });
+        fx.window
+            .update(cx, |_, window, cx| {
+                fx.stack.update(cx, |s, cx| s.pop(window, cx))
+            })
+            .unwrap();
+        drop(view);
+        cx.run_until_parked();
+        let again = open(&fx, cx, None);
+        assert_eq!(again.read_with(cx, |v, _| v.category()), cat);
     }
 
     #[gpui::test]

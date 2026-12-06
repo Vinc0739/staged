@@ -76,6 +76,9 @@ pub(super) struct GitState {
     pub onboarding: Option<WeakEntity<OnboardingView>>,
     /// Andere Endpunkte für die Anmeldung (Tests mit lokalem Server).
     pub overrides: Overrides,
+    /// Zählt Notizordner-Wechsel: Antworten für einen früheren Ordner fallen weg.
+    pub root_epoch: u64,
+    pub probe_task: Option<Task<()>>,
 }
 
 fn settings_now(cx: &App) -> GitSettings {
@@ -296,6 +299,114 @@ impl Workspace {
         }
     }
 
+    /// Nach einem Wechsel des Notizordners: alter Git-Zustand fällt weg, der
+    /// neue Ordner wird angesehen. Ein vorhandenes Repo wird erkannt (Remote,
+    /// Anbieter, gespeicherter Token); ohne Repo bietet die App Verbinden oder
+    /// Klonen an, statt still nichts zu zeigen.
+    pub(super) fn git_root_changed(&mut self, cx: &mut Context<Self>) {
+        self.git.root_epoch += 1;
+        self.git.queue.clear();
+        self.git.running = false;
+        self.git.task = None;
+        self.git.known_branch = None;
+        self.git.prev_branch = None;
+        self.git.pending = 0;
+        self.git.behind = 0;
+        self.git.base_seen.clear();
+        self.git.last_notice = None;
+        self.statusbar.update(cx, |b, cx| {
+            b.set_branch(None, cx);
+            b.set_behind(0, cx);
+        });
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let epoch = self.git.root_epoch;
+        self.git.probe_task = Some(cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn(async move { gitsvc::probe_root(&root) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.git.root_epoch == epoch {
+                    this.git_adopt_root(found, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn git_adopt_root(&mut self, found: gitsvc::RootRepo, cx: &mut Context<Self>) {
+        use gitsvc::RootRepo;
+        let current = settings_now(cx).provider();
+        match found {
+            RootRepo::None => {
+                self.set_sync_state(SyncState::Saved, cx);
+                // Wer Git nie verbunden hat, wird nicht bei jedem Start angesprochen.
+                if current.is_none() {
+                    return;
+                }
+                self.git_notice(
+                    "Dieser Notizordner ist noch kein Git-Repository. Verbinde ihn mit einem Repo oder klone ein vorhandenes.",
+                    vec![NoticeAction::new(
+                        "Repo verbinden / Klonen",
+                        NoticeActionKind::ConnectGit,
+                    )],
+                    cx,
+                );
+            }
+            RootRepo::Broken(why) => {
+                self.git_notice(&why, vec![], cx);
+            }
+            RootRepo::Repo {
+                provider: Some(p),
+                repo_name,
+                ..
+            } => {
+                let has_token = gitsvc::credentials_for(p, &*self.git.tokens.0).is_some();
+                if current != Some(p) {
+                    self.persist("git.provider", Value::String(p.key().into()), cx);
+                }
+                if let Some(name) = repo_name {
+                    if settings_now(cx).repo_name != name {
+                        self.persist("git.repo_name", Value::String(name), cx);
+                    }
+                }
+                self.git_restart(cx);
+                if !has_token {
+                    self.git_notice(
+                        &format!(
+                            "Der Ordner gehört zu einem {}-Repo, aber hier ist kein Zugang gespeichert. Melde dich an, damit Staged abgleichen kann.",
+                            p.name()
+                        ),
+                        vec![NoticeAction::new("Anmelden", NoticeActionKind::ConnectGit)],
+                        cx,
+                    );
+                }
+            }
+            RootRepo::Repo {
+                provider: None,
+                remote,
+                ..
+            } => {
+                if current.is_none() {
+                    let text = if remote.is_some() {
+                        "Der Ordner ist ein Git-Repo bei einem unbekannten Anbieter. Verbinde ihn mit GitHub oder GitLab, um abzugleichen."
+                    } else {
+                        "Der Ordner ist ein lokales Git-Repo ohne Remote. Verbinde ihn mit GitHub oder GitLab, um abzugleichen."
+                    };
+                    self.git_notice(
+                        text,
+                        vec![NoticeAction::new(
+                            "Repo verbinden / Klonen",
+                            NoticeActionKind::ConnectGit,
+                        )],
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
     fn git_not_connected(&mut self, cx: &mut Context<Self>) {
         self.git_notice(
             "Git ist noch nicht verbunden. Melde dich bei GitHub oder GitLab an, damit Staged deine Notizen committen und pushen kann.",
@@ -331,12 +442,21 @@ impl Workspace {
         self.git.running = true;
         let tokens = self.git.tokens.0.clone();
         let run = op.clone();
+        let epoch = self.git.root_epoch;
         self.git.task = Some(cx.spawn(async move |this, cx| {
             let out = cx
                 .background_spawn(async move { gitsvc::execute(&root, &settings, &*tokens, &run) })
                 .await;
-            this.update(cx, |this, cx| this.git_finished(&op, user, out, cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                if this.git.root_epoch != epoch {
+                    // Der Notizordner wechselte währenddessen: Antwort gehört nicht mehr hierher.
+                    this.git.running = false;
+                    this.git_next(cx);
+                    return;
+                }
+                this.git_finished(&op, user, out, cx)
+            })
+            .ok();
         }));
     }
 
@@ -1774,7 +1894,7 @@ mod tests {
             None,
         );
         open_eins(cx, r.w);
-        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(r.w.into(), "neu ");
         // Autosave, Entprellung, Abgleich im Hintergrund.
         settle(cx, 5);
@@ -1802,7 +1922,7 @@ mod tests {
     fn an_unsaved_buffer_is_written_before_git_looks_at_the_folder(cx: &mut TestAppContext) {
         let r = rig(cx, "provider = \"github\"\n", None);
         open_eins(cx, r.w);
-        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(r.w.into(), "ungesichert ");
         // Kein Warten auf Autosave: der Abgleich selbst schreibt zuerst.
         r.w.update(cx, |ws, _, cx| ws.git_request(Op::Sync, true, cx))
@@ -1817,7 +1937,7 @@ mod tests {
         let r = rig(cx, "provider = \"github\"\nmode = \"manual\"\n", None);
         let head = plain(&r.notes, &["rev-parse", "HEAD"]);
         open_eins(cx, r.w);
-        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(r.w.into(), "x ");
         settle(cx, 5);
         assert_eq!(
@@ -1978,7 +2098,7 @@ mod tests {
         );
         // Nach dem Schreiben wird lokal committet, der Status bleibt Offline.
         open_eins(cx, r.w);
-        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(r.w.into(), "offline ");
         settle(cx, 5);
         assert_eq!(plain(&r.notes, &["show", "HEAD:Eins.md"]), "offline Hallo");
@@ -2081,6 +2201,7 @@ mod tests {
         );
         let (base, seen) = mock(vec![
             (200, r#"{"login":"vinc"}"#),
+            (200, "[]"),
             (404, r#"{"message":"Not Found"}"#),
             (201, repo_json),
         ]);
@@ -2114,7 +2235,10 @@ mod tests {
             view.read_with(cx, |v, _| v.check().clone()),
             crate::views::onboarding::NameCheck::Free
         );
-        view.update(cx, |v, cx| v.create_or_connect(cx));
+        view.update(cx, |v, cx| {
+            v.set_new_mode_for_test(true);
+            v.create_or_connect(cx)
+        });
         cx.run_until_parked();
         assert_eq!(
             view.read_with(cx, |v, _| v.step()),
@@ -2147,7 +2271,7 @@ mod tests {
         assert!(readme.contains(".staged/") && readme.contains("Staged-Auto"));
         let seen = seen.lock().unwrap();
         assert!(
-            seen[2].2.contains(r#""private":true"#),
+            seen[3].2.contains(r#""private":true"#),
             "Standard ist privat: {}",
             seen[2].2
         );
@@ -2202,22 +2326,20 @@ mod tests {
         assert_eq!(view.read_with(cx, |v, _| v.step()), Step::Repo);
         settle(cx, 1);
         let mut vcx = gpui::VisualTestContext::from_window(r.w.into(), cx);
-        assert!(vcx.debug_bounds("section-new-repo").is_some());
+        // Ein Schritt nach dem anderen: zuerst die Liste, „Neues Repo“ ist ein Link.
         assert!(vcx.debug_bounds("section-existing-repo").is_some());
-        let (a, b) = (
-            vcx.debug_bounds("section-new-repo").unwrap(),
-            vcx.debug_bounds("section-existing-repo").unwrap(),
-        );
-        assert!(
-            b.origin.y >= a.origin.y + a.size.height,
-            "Abschnitte überlappen nicht"
-        );
-        // Die Liste lädt auf Wunsch; ein Fehler bleibt im Abschnitt mit eigenem Retry.
-        view.update(&mut vcx, |v, cx| v.show_existing_repos(cx));
-        vcx.run_until_parked();
-        assert!(vcx.debug_bounds("repos-retry").is_some());
-        view.update(&mut vcx, |v, cx| v.show_existing_repos(cx));
-        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("section-new-repo").is_none());
+        assert!(vcx.debug_bounds("link-new").is_some());
+        // Die Liste lädt beim Betreten; ein Fehler bleibt mit eigenem Retry stehen.
+        for _ in 0..4 {
+            vcx.run_until_parked();
+            if view.read_with(&vcx, |v, _| v.repo_count()) == Some(2) {
+                break;
+            }
+            if vcx.debug_bounds("repos-retry").is_some() {
+                view.update(&mut vcx, |v, cx| v.show_existing_repos(cx));
+            }
+        }
         assert_eq!(view.read_with(&vcx, |v, _| v.repo_count()), Some(2));
     }
 
@@ -2332,7 +2454,7 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(r.w.into(), "frisch ");
         let typed =
             r.w.read_with(cx, |s, cx| {
@@ -2407,7 +2529,7 @@ mod tests {
         let r = rig(cx, "provider = \"github\"\n", None);
         settle(cx, 5);
         for keys in ["ctrl-alt-b", "ctrl-alt-shift-b"] {
-            cx.simulate_keystrokes(r.w.into(), keys);
+            cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys(keys));
             settle(cx, 1);
             assert_eq!(overlays(cx, r.w), 1, "{keys}");
             cx.simulate_keystrokes(r.w.into(), "escape");
@@ -2460,7 +2582,7 @@ mod tests {
         let r = rig(cx, "provider = \"github\"\n", None);
         settle(cx, 5);
         open_eins(cx, r.w);
-        cx.simulate_keystrokes(r.w.into(), "ctrl-shift-h");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-shift-h"));
         settle(cx, 2);
         assert_eq!(overlays(cx, r.w), 1);
         let n =
@@ -2477,7 +2599,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(overlays(cx, r.w), 0);
         // Die History einer Notiz ist über die Aktion erreichbar.
-        cx.simulate_keystrokes(r.w.into(), "ctrl-alt-h");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-alt-h"));
         settle(cx, 2);
         assert_eq!(overlays(cx, r.w), 1);
     }
@@ -2486,7 +2608,7 @@ mod tests {
     fn new_branch_dialog_slugs_the_name_and_enter_creates_it(cx: &mut TestAppContext) {
         let r = rig(cx, "provider = \"github\"\n", None);
         settle(cx, 5);
-        cx.simulate_keystrokes(r.w.into(), "ctrl-alt-shift-b");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-alt-shift-b"));
         settle(cx, 1);
         cx.simulate_input(r.w.into(), "Mein Zweig");
         cx.simulate_keystrokes(r.w.into(), "enter");
@@ -2538,7 +2660,7 @@ mod tests {
         settle(cx, 3);
         assert_eq!(overlays(cx, r.w), 1);
         // Die Werkzeugleiste und die Aktion fragen zuerst nach; Esc ändert nichts.
-        cx.simulate_keystrokes(r.w.into(), "ctrl-alt-shift-r");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-alt-shift-r"));
         settle(cx, 1);
         assert_eq!(overlays(cx, r.w), 2, "Tastenkürzel fragt nach");
         cx.simulate_keystrokes(r.w.into(), "escape");
@@ -2571,7 +2693,7 @@ mod tests {
             v.set_filter(crate::git::history::HistoryFilter::All, cx)
         });
         settle(cx, 3);
-        cx.simulate_keystrokes(r.w.into(), "end");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("end"));
         settle(cx, 3);
         let id = view.read_with(cx, |v, _| v.selected_entry().map(|e| e.id.clone()));
         let oldest = plain(&r.notes, &["rev-list", "--max-parents=0", "HEAD"])
@@ -2619,7 +2741,7 @@ mod tests {
 
     fn type_into_eins(cx: &mut TestAppContext, r: &Rig, text: &str) {
         open_eins(cx, r.w);
-        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(r.w.into(), text);
     }
 
@@ -2697,7 +2819,7 @@ mod tests {
             "zu Hallo",
             "gespeichert ist es trotzdem"
         );
-        cx.simulate_keystrokes(r.w.into(), "ctrl-w");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-w"));
         settle(cx, 5);
         assert_ne!(head_of(&r), head, "das Schließen sichert");
         assert_eq!(plain(&r.notes, &["show", "HEAD:Eins.md"]), "zu Hallo");
@@ -3005,7 +3127,7 @@ mod tests {
         );
         open_eins(cx, r.w);
         assert_eq!(gutter_len(cx, r.w), 0, "sauber: keine Marken");
-        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(r.w.into(), "neu ");
         settle(cx, 1);
         assert_eq!(gutter_len(cx, r.w), 1, "die geänderte Zeile ist markiert");
@@ -3036,7 +3158,7 @@ mod tests {
     fn no_repo_means_no_gutter_marks_in_the_workspace(cx: &mut TestAppContext) {
         let r = rig(cx, "", None);
         open_eins(cx, r.w);
-        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(r.w.into(), "neu ");
         settle(cx, 2);
         assert_eq!(gutter_len(cx, r.w), 0);
@@ -3068,7 +3190,18 @@ mod tests {
             ws
         });
         cx.run_until_parked();
-        settle(cx, 5);
+        // Git läuft in echten Hintergrund-Threads: auf die Bedingung warten
+        // (Commit da und gepusht), nicht auf eine feste Zeit.
+        let mut done = false;
+        for _ in 0..400 {
+            settle(cx, 1);
+            if head_of(&r) != head && remote_head(&r) == head_of(&r) {
+                done = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(done, "der Start sichert und pusht die Reste");
         assert_ne!(head_of(&r), head, "der Start sichert die Reste");
         assert_eq!(
             plain(&r.notes, &["show", "HEAD:Eins.md"]),
@@ -3098,5 +3231,127 @@ mod tests {
             "detached Hallo",
             "Text bleibt"
         );
+    }
+
+    /// Zweiter Notizordner mit eigenem Repo und lokalem „Remote“.
+    fn second_repo(r: &Rig, name: &str) -> PathBuf {
+        let remote = r._tmp.path().join(format!("{name}-remote.git"));
+        std::fs::create_dir_all(&remote).unwrap();
+        plain(&remote, &["init", "-q", "--bare"]);
+        plain(&remote, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let notes = r._tmp.path().join(name);
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("Zwei.md"), "Zweite").unwrap();
+        let g = gsync::open_or_init(&notes).unwrap();
+        gsync::connect(&g, &remote.to_string_lossy(), &Default::default()).unwrap();
+        notes
+    }
+
+    fn switch_to(cx: &mut TestAppContext, r: &Rig, to: &Path) {
+        let to = to.to_path_buf();
+        r.w.update(cx, |ws, window, cx| ws.switch_root(&to, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        settle(cx, 5);
+    }
+
+    fn notices(cx: &mut TestAppContext, r: &Rig) -> Vec<crate::views::statusbar::Notice> {
+        let bar = r.w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        bar.read_with(cx, |b, _| b.notices().to_vec())
+    }
+
+    #[gpui::test]
+    fn switching_the_notes_folder_to_another_repo_keeps_git_working(cx: &mut TestAppContext) {
+        let r = rig(
+            cx,
+            "provider = \"github\"\nauto_trigger = \"on_save\"\n",
+            None,
+        );
+        let other = second_repo(&r, "zweit");
+        switch_to(cx, &r, &other);
+        let (root, git_on, branch) =
+            r.w.read_with(cx, |s, _| {
+                (
+                    s.root.clone(),
+                    s.git.settings.is_some(),
+                    s.git.known_branch.clone(),
+                )
+            })
+            .unwrap();
+        assert_eq!(root.as_deref(), Some(other.as_path()));
+        assert!(git_on, "Git bleibt aktiv, der Anbieter bleibt gemerkt");
+        assert_eq!(branch.as_deref(), Some("main"), "Zustand des neuen Repos");
+        assert!(
+            notices(cx, &r).iter().all(|n| !n.text.contains("kein Git")),
+            "{:?}",
+            notices(cx, &r)
+        );
+        // Ein Commit im neuen Ordner landet im neuen Remote, nicht im alten.
+        let old_remote = remote_head(&r);
+        std::fs::write(other.join("Zwei.md"), "geaendert").unwrap();
+        r.w.update(cx, |ws, _, cx| ws.git_request(Op::Sync, true, cx))
+            .unwrap();
+        settle(cx, 5);
+        assert_eq!(remote_head(&r), old_remote);
+        assert!(plain(&other, &["log", "-n1", "--format=%B"]).contains("Staged-Auto"));
+    }
+
+    #[gpui::test]
+    fn switching_to_a_folder_without_a_repo_offers_connect_or_clone(cx: &mut TestAppContext) {
+        let r = rig(cx, "provider = \"github\"\n", None);
+        let empty = r._tmp.path().join("leer");
+        std::fs::create_dir_all(&empty).unwrap();
+        switch_to(cx, &r, &empty);
+        let n = notices(cx, &r);
+        let hit = n
+            .iter()
+            .find(|n| n.text.contains("noch kein Git-Repository"))
+            .unwrap_or_else(|| panic!("{n:?}"));
+        assert!(hit
+            .actions
+            .iter()
+            .any(|a| a.kind == NoticeActionKind::ConnectGit && a.label.contains("Klonen")));
+        let branch =
+            r.w.read_with(cx, |s, _| s.git.known_branch.clone())
+                .unwrap();
+        assert_eq!(branch, None, "kein Zustand vom alten Ordner");
+    }
+
+    #[gpui::test]
+    fn a_repo_with_a_known_host_sets_the_provider_and_asks_for_login_without_token(
+        cx: &mut TestAppContext,
+    ) {
+        let r = rig(cx, "provider = \"github\"\n", None);
+        let found = gitsvc::RootRepo::Repo {
+            remote: Some("https://gitlab.com/o/privat.git".into()),
+            provider: Some(Provider::GitLab),
+            repo_name: Some("privat".into()),
+        };
+        r.w.update(cx, |ws, _, cx| ws.git_adopt_root(found.clone(), cx))
+            .unwrap();
+        let (p, name) =
+            r.w.read_with(cx, |_, cx| {
+                let g = settings_now(cx);
+                (g.provider, g.repo_name)
+            })
+            .unwrap();
+        assert_eq!((p.as_str(), name.as_str()), ("gitlab", "privat"));
+        assert!(notices(cx, &r)
+            .iter()
+            .any(|n| n.text.contains("kein Zugang")));
+        // Mit gespeichertem Token keine Rückfrage.
+        let r2 = rig(cx, "provider = \"github\"\n", None);
+        r2.w.update(cx, |ws, _, cx| {
+            ws.git
+                .tokens
+                .0
+                .save(Provider::GitLab, &crate::git::auth::Token::new("abc"))
+                .unwrap();
+            ws.git_adopt_root(found, cx)
+        })
+        .unwrap();
+        assert!(notices(cx, &r2)
+            .iter()
+            .all(|n| !n.text.contains("kein Zugang")));
     }
 }

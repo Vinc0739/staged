@@ -13,7 +13,7 @@ use crate::notes::dragdrop::{
     apply_move, plan_drop, undo_move, DropOutcome, DropPlan, Hover, HoverTimer, Line, MoveUndo,
     HOVER_EXPAND,
 };
-use crate::notes::outline::{mark_for, Effect, GitMark, LineEdit, Nav, Outline, Row};
+use crate::notes::outline::{mark_for, Effect, GitMark, Nav, Outline, Row};
 use crate::notes::storage::{watch_root, Coalescer, FsChange, Watcher};
 use crate::notes::tree::{Deleted, EntryId, IconChoice, NodeKind, NoteTree, SortMode};
 use crate::settings::store::SettingsStore;
@@ -25,6 +25,7 @@ use crate::ui::menu::{MenuAnchor, MenuItem, ROW_H};
 use crate::ui::motion::{self, Motion, MotionKind};
 use crate::ui::overlay::OverlayStack;
 use crate::ui::picker::{ListPicker, PickItem};
+use crate::ui::text_field::TextField;
 use crate::views::icon_picker::{ColorOptions, IconPick, IconPicker};
 use gpui::{
     canvas, div, point, prelude::*, px, App, Bounds, ClickEvent, Context, DispatchPhase,
@@ -100,17 +101,32 @@ pub enum SidebarEvent {
     Failed(String),
     /// Die History dieser Notiz soll geöffnet werden.
     ShowHistory(PathBuf),
+    /// Eine Rückmeldung zu einer Aktion im Baum, die der Arbeitsbereich als
+    /// Meldung zeigt (mit „Rückgängig“, wo es das gibt).
+    Toast {
+        text: String,
+        undo: Option<ToastUndo>,
+    },
+}
+
+/// Was „Rückgängig“ an einer Meldung des Baums tut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastUndo {
+    Delete,
+    Move,
+    Rename,
 }
 
 struct Editing {
     id: EntryId,
-    edit: LineEdit,
+    edit: Entity<TextField>,
     /// Frisch angelegt: Esc behält den Standardnamen.
     creating: bool,
 }
 
 /// Hinweiszeile unten; mit `undo` bietet sie „Rückgängig“ an.
 struct Notice {
+    #[cfg_attr(not(test), allow(dead_code))]
     text: SharedString,
     undo: Option<Deleted>,
     /// Die Hinweiszeile bietet „Rückgängig“ für die letzte Verschiebung an.
@@ -128,16 +144,25 @@ struct DraggedEntries {
 /// Der Zeiger beim Ziehen: nur der Titel (mit Anzahl) folgt der Maus.
 struct DragPreview {
     label: SharedString,
+    /// Greifpunkt innerhalb der gezogenen Zeile.
+    grab: gpui::Point<gpui::Pixels>,
 }
 
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let (size, family) = crate::ui::overlay::ui_text_base(cx);
+        // GPUI setzt das Bild an „Zeiger minus Greifpunkt“, also an die Stelle der
+        // Zeile. Der Rand gleicht den Greifpunkt aus und rückt es neben den Zeiger.
         div()
+            .ml(self.grab.x + px(GHOST_GAP))
+            .mt(self.grab.y + px(GHOST_GAP))
             .px_2()
-            .h(px(ROW_H))
+            .h(px(ROW_H - 4.))
             .flex()
             .items_center()
+            .text_size(size)
+            .when_some(family, |d, f| d.font_family(f))
             .bg(theme.bg_active)
             .border_1()
             .border_color(theme.accent)
@@ -145,6 +170,9 @@ impl Render for DragPreview {
             .child(self.label.clone())
     }
 }
+
+/// Abstand des Zieh-Bildes zum Zeiger.
+const GHOST_GAP: f32 = 10.;
 
 /// Zustand während eines laufenden Zugs.
 struct DragState {
@@ -161,6 +189,8 @@ pub struct SidebarView {
     focus: FocusHandle,
     overlay: Entity<OverlayStack>,
     editing: Option<Editing>,
+    /// Das Namensfeld war fokussiert und ist weg: der Fokus geht an den Baum zurück.
+    refocus: Option<FocusHandle>,
     marks: HashMap<PathBuf, GitMark>,
     open: Option<EntryId>,
     notice: Option<Notice>,
@@ -178,6 +208,10 @@ pub struct SidebarView {
     cut: Vec<EntryId>,
     /// Verschiebungen zum Zurücknehmen, die letzte zuletzt.
     move_undos: Vec<MoveUndo>,
+    /// Der zuletzt gelöschte Eintrag (für „Rückgängig“ an der Meldung).
+    last_delete: Option<Deleted>,
+    /// Zuletzt umbenannt: Eintrag und sein früherer Name.
+    rename_undo: Option<(EntryId, String)>,
     _watcher: Option<Watcher>,
     /// Beobachten ist gewünscht (nicht in Tests); der Watcher startet, sobald der Ordner existiert.
     watch_wanted: bool,
@@ -410,6 +444,7 @@ impl SidebarView {
             focus: cx.focus_handle(),
             overlay,
             editing: None,
+            refocus: None,
             marks: HashMap::new(),
             open: None,
             notice: None,
@@ -422,6 +457,8 @@ impl SidebarView {
             drag_keys: None,
             cut: Vec::new(),
             move_undos: Vec::new(),
+            last_delete: None,
+            rename_undo: None,
             _watcher: None,
             watch_wanted: false,
             prev_rows: Vec::new(),
@@ -651,7 +688,7 @@ impl SidebarView {
     // ------------------------------------------------------------- Hinweise
 
     /// Wie `say`, meldet den Fehler aber zusätzlich dem Arbeitsbereich, der
-    /// ihn am unteren Rand mit einer Handlung zeigt.
+    /// ihn mit einer Handlung zeigt (statt als gewöhnliche Rückmeldung).
     fn fail(
         &mut self,
         text: impl Into<SharedString>,
@@ -660,10 +697,49 @@ impl SidebarView {
     ) {
         let text: SharedString = text.into();
         cx.emit(SidebarEvent::Failed(text.to_string()));
-        self.say(text, undo, cx);
+        self.remember(text, undo, cx);
     }
 
+    /// Rückmeldung zu einer Aktion: der Arbeitsbereich zeigt sie als Meldung
+    /// am rechten Rand.
     fn say(
+        &mut self,
+        text: impl Into<SharedString>,
+        undo: Option<Deleted>,
+        cx: &mut Context<Self>,
+    ) {
+        let text: SharedString = text.into();
+        let kind = undo.is_some().then_some(ToastUndo::Delete);
+        if let Some(d) = &undo {
+            self.last_delete = Some(d.clone());
+        }
+        self.remember(text.clone(), undo, cx);
+        cx.emit(SidebarEvent::Toast {
+            text: text.to_string(),
+            undo: kind,
+        });
+    }
+
+    /// Wie `say` mit „Rückgängig“ für das letzte Verschieben oder Umbenennen.
+    fn say_undoable(
+        &mut self,
+        text: impl Into<SharedString>,
+        kind: ToastUndo,
+        cx: &mut Context<Self>,
+    ) {
+        let text: SharedString = text.into();
+        self.remember(text.clone(), None, cx);
+        if let Some(n) = self.notice.as_mut() {
+            n.undo_move = kind == ToastUndo::Move;
+        }
+        cx.emit(SidebarEvent::Toast {
+            text: text.to_string(),
+            undo: Some(kind),
+        });
+    }
+
+    /// Hält die letzte Rückmeldung eine Weile vor (für `Strg+Z` im Baum).
+    fn remember(
         &mut self,
         text: impl Into<SharedString>,
         undo: Option<Deleted>,
@@ -805,13 +881,33 @@ impl SidebarView {
         }
     }
 
+    /// Textfeld für das Benennen im Baum: alles markiert, mit Fokus.
+    fn edit_field(
+        &mut self,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextField> {
+        let title = title.to_string();
+        let field = cx.new(|cx| {
+            let mut f = TextField::new("tree-rename", "", cx).bare();
+            f.set_text(&title, cx);
+            f.select_all(cx);
+            f
+        });
+        let focus = field.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        field
+    }
+
     pub fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.selected() else { return };
         let Some(e) = self.tree.get(id) else { return };
-        window.focus(&self.focus, cx);
+        let title = e.title.clone();
+        let edit = self.edit_field(&title, window, cx);
         self.editing = Some(Editing {
             id,
-            edit: LineEdit::new(&e.title),
+            edit,
             creating: false,
         });
         cx.notify();
@@ -842,9 +938,10 @@ impl SidebarView {
                     .get(id)
                     .map(|e| e.title.clone())
                     .unwrap_or_default();
+                let edit = self.edit_field(&title, window, cx);
                 self.editing = Some(Editing {
                     id,
-                    edit: LineEdit::new(&title),
+                    edit,
                     creating: true,
                 });
             }
@@ -882,21 +979,51 @@ impl SidebarView {
         if text.is_empty() || self.tree.get(id).is_none_or(|e| e.title == text) {
             return;
         }
-        if let Err(e) = self.tracking_moves(cx, |t| t.rename(id, text)) {
-            self.fail(format!("Umbenennen nicht möglich: {e}"), None, cx);
+        let old = self.tree.get(id).map(|e| e.title.to_string());
+        match self.tracking_moves(cx, |t| t.rename(id, text)) {
+            Err(e) => self.fail(format!("Umbenennen nicht möglich: {e}"), None, cx),
+            Ok(_) => self.renamed(id, old, false, cx),
         }
         cx.notify();
+    }
+
+    /// Merkt das Umbenennen für „Rückgängig“ und meldet es (nicht beim ersten
+    /// Benennen eines neuen Eintrags).
+    fn renamed(
+        &mut self,
+        id: EntryId,
+        old: Option<String>,
+        creating: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(old) = old.filter(|_| !creating) else {
+            return;
+        };
+        let new = self
+            .tree
+            .get(id)
+            .map(|e| e.title.to_string())
+            .unwrap_or_default();
+        self.rename_undo = Some((id, old.clone()));
+        self.say_undoable(
+            format!("„{old}“ umbenannt in „{new}“."),
+            ToastUndo::Rename,
+            cx,
+        );
     }
 
     fn commit_edit(&mut self, cx: &mut Context<Self>) {
         let Some(Editing { id, edit, creating }) = self.editing.take() else {
             return;
         };
-        let text = edit.text().trim().to_string();
+        self.refocus = Some(edit.read(cx).focus_handle(cx));
+        let text = edit.read(cx).text().trim().to_string();
         let unchanged = self.tree.get(id).is_none_or(|e| e.title == text);
         if !text.is_empty() && !unchanged {
-            if let Err(e) = self.tracking_moves(cx, |t| t.rename(id, &text)) {
-                self.fail(format!("Umbenennen nicht möglich: {e}"), None, cx);
+            let old = self.tree.get(id).map(|e| e.title.to_string());
+            match self.tracking_moves(cx, |t| t.rename(id, &text)) {
+                Err(e) => self.fail(format!("Umbenennen nicht möglich: {e}"), None, cx),
+                Ok(_) => self.renamed(id, old, creating, cx),
             }
         }
         if creating && self.tree.get(id).is_some_and(|e| e.kind == NodeKind::Node) {
@@ -906,9 +1033,10 @@ impl SidebarView {
     }
 
     fn cancel_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(Editing { id, creating, .. }) = self.editing.take() else {
+        let Some(Editing { id, creating, edit }) = self.editing.take() else {
             return;
         };
+        self.refocus = Some(edit.read(cx).focus_handle(cx));
         if creating && self.tree.get(id).is_some_and(|e| e.kind == NodeKind::Node) {
             self.open_note(id, cx);
         }
@@ -916,37 +1044,11 @@ impl SidebarView {
     }
 
     fn on_edit_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        let m = ev.keystroke.modifiers;
-        let command = m.platform || (m.control && !m.alt);
-        let typed = ev
-            .keystroke
-            .key_char
-            .as_ref()
-            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
-        if let (false, Some(text)) = (command, typed) {
-            if let Some(ed) = &mut self.editing {
-                ed.edit.insert(text);
-            }
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
+        // Eingabe, Cursor und Auswahl gehören dem Textfeld; hier nur Ende.
         match ev.keystroke.key.as_str() {
             "enter" => self.commit_edit(cx),
             "escape" => self.cancel_edit(cx),
-            key => {
-                let Some(ed) = &mut self.editing else { return };
-                match key {
-                    "backspace" => ed.edit.backspace(),
-                    "delete" => ed.edit.delete(),
-                    "left" => ed.edit.left(),
-                    "right" => ed.edit.right(),
-                    "home" => ed.edit.home(),
-                    "end" => ed.edit.end(),
-                    _ => {}
-                }
-                cx.notify();
-            }
+            _ => return,
         }
         cx.stop_propagation();
     }
@@ -1055,9 +1157,30 @@ impl SidebarView {
         cx.notify();
     }
 
+    /// „Rückgängig“ an der Meldung: holt den zuletzt gelöschten Eintrag zurück.
+    pub fn undo_last_delete(&mut self, cx: &mut Context<Self>) {
+        match self.last_delete.clone() {
+            Some(d) => self.undo_delete(&d, cx),
+            None => self.say("Nichts zum Rückgängigmachen.", None, cx),
+        }
+    }
+
+    /// „Rückgängig“ an der Meldung: gibt dem zuletzt umbenannten Eintrag seinen Namen zurück.
+    pub fn undo_last_rename(&mut self, cx: &mut Context<Self>) {
+        let Some((id, old)) = self.rename_undo.take() else {
+            return self.say("Nichts zum Rückgängigmachen.", None, cx);
+        };
+        match self.tracking_moves(cx, |t| t.rename(id, &old)) {
+            Ok(_) => self.say(format!("Umbenennen rückgängig: „{old}“."), None, cx),
+            Err(e) => self.fail(format!("Rückgängig nicht möglich: {e}"), None, cx),
+        }
+        cx.notify();
+    }
+
     pub fn undo_delete(&mut self, deleted: &Deleted, cx: &mut Context<Self>) {
         match self.tree.undo_delete(deleted) {
             Ok(id) => {
+                self.last_delete = None;
                 self.outline.reveal(&self.tree, id);
                 self.outline.select(id);
                 self.notice = None;
@@ -1107,10 +1230,7 @@ impl SidebarView {
             if self.move_undos.len() > MOVE_UNDO_DEPTH {
                 self.move_undos.remove(0);
             }
-            self.say(text, None, cx);
-            if let Some(n) = self.notice.as_mut() {
-                n.undo_move = true;
-            }
+            self.say_undoable(text, ToastUndo::Move, cx);
             self.scroll_to_selected();
         }
         if let Some(e) = out.error {
@@ -1842,8 +1962,7 @@ impl SidebarView {
         };
         let title: gpui::AnyElement = match editing {
             Some(ed) => {
-                let (before, after) = ed.edit.split();
-                let sel = ed.edit.all_selected();
+                let field = ed.edit.clone();
                 div()
                     .flex_1()
                     .flex()
@@ -1853,13 +1972,11 @@ impl SidebarView {
                     .border_1()
                     .border_color(theme.accent)
                     .bg(theme.bg_canvas)
-                    .child(
-                        div()
-                            .when(sel, |d| d.bg(theme.selection))
-                            .child(SharedString::from(before.to_string())),
+                    // Ein Klick daneben übernimmt den Namen (wie Eingabe).
+                    .on_mouse_down_out(
+                        cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| this.commit_edit(cx)),
                     )
-                    .child(div().w(px(1.)).h(px(16.)).bg(theme.fg_default))
-                    .child(SharedString::from(after.to_string()))
+                    .child(field)
                     .into_any_element()
             }
             None => div()
@@ -1978,10 +2095,10 @@ impl SidebarView {
             });
         let me = cx.entity().downgrade();
         with_context_menu(base, ("sidebar-row", ix), me, move || Box::new(id))
-            .on_drag(payload, move |p, _, _, cx| {
+            .on_drag(payload, move |p, grab, _, cx| {
                 drag_me.update(cx, |s, cx| s.begin_drag(cx)).ok();
                 let label = p.label.clone();
-                cx.new(|_| DragPreview { label })
+                cx.new(|_| DragPreview { label, grab })
             })
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 this.click_row_with(id, ev.click_count(), ev.modifiers(), window, cx)
@@ -1993,6 +2110,11 @@ impl SidebarView {
 impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        if let Some(gone) = self.refocus.take() {
+            if gone.is_focused(window) {
+                window.focus(&self.focus, cx);
+            }
+        }
         let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
         let rows = self.outline.rows(&self.tree);
         self.track_row_changes(&rows, cx);
@@ -2054,61 +2176,6 @@ impl Render for SidebarView {
         let empty = rows.is_empty();
         let root = self.tree.root_id();
         let me = cx.entity().downgrade();
-        let notice = self
-            .notice
-            .as_ref()
-            .filter(|_| drag_hint.is_none())
-            .map(|n| {
-                let undo = n.undo.clone();
-                let undo_move = n.undo_move;
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .min_h(px(ROW_H))
-                    .px_3()
-                    .border_t_1()
-                    .border_color(theme.border_default)
-                    .child(div().flex_1().child(n.text.clone()))
-                    .children(undo.map(|u| {
-                        let accent = theme.accent;
-                        div()
-                            .id("undo")
-                            .tab_stop(true)
-                            .px_2()
-                            .h(px(24.))
-                            .flex()
-                            .items_center()
-                            .border_1()
-                            .border_color(theme.border_strong)
-                            .cursor_pointer()
-                            .focus_visible(move |s| s.border_2().border_color(accent))
-                            .child("Rückgängig")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                window.focus(&this.focus, cx);
-                                this.undo_delete(&u, cx)
-                            }))
-                    }))
-                    .children(undo_move.then(|| {
-                        let accent = theme.accent;
-                        div()
-                            .id("undo-move")
-                            .tab_stop(true)
-                            .px_2()
-                            .h(px(24.))
-                            .flex()
-                            .items_center()
-                            .border_1()
-                            .border_color(theme.border_strong)
-                            .cursor_pointer()
-                            .focus_visible(move |s| s.border_2().border_color(accent))
-                            .child("Rückgängig")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                window.focus(&this.focus, cx);
-                                this.undo_last_move(cx)
-                            }))
-                    }))
-            });
         let hint = drag_hint.map(|msg| {
             div()
                 .min_h(px(ROW_H))
@@ -2302,7 +2369,6 @@ impl Render for SidebarView {
                     }),
             ))
             .children(hint)
-            .children(notice)
             .children(drag_watch)
     }
 }
@@ -2401,7 +2467,9 @@ mod tests {
     /// Wurzel: Ordner `Alpha` (Notizen `Eins`, `Zwei`), Notiz `Zeta`.
     fn fixture(cx: &mut TestAppContext, options: SidebarOptions) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("notes");
+        // Kanonisch, damit Pfade in Meldungen nicht über `/var` -> `/private/var`
+        // (macOS) von den erwarteten abweichen.
+        let root = dir.path().canonicalize().unwrap().join("notes");
         fs::create_dir_all(root.join("Alpha")).unwrap();
         fs::write(root.join("Alpha/Eins.md"), "eins").unwrap();
         fs::write(root.join("Alpha/Zwei.md"), "zwei").unwrap();
@@ -2601,7 +2669,7 @@ mod tests {
         assert!(!f.root.join("Zeta.md").exists());
         assert_eq!(f.overlay_len(cx), 0, "kein Dialog");
         assert_eq!(f.selected_title(cx).as_deref(), Some("Alpha"));
-        cx.simulate_keystrokes(f.window.into(), "ctrl-z");
+        cx.simulate_keystrokes(f.window.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(f.titles(cx), ["Alpha", "Zeta"]);
         assert_eq!(fs::read_to_string(f.root.join("Zeta.md")).unwrap(), "zeta");
         assert_eq!(f.selected_title(cx).as_deref(), Some("Zeta"));
@@ -2623,19 +2691,22 @@ mod tests {
     #[gpui::test]
     fn ctrl_down_and_up_reorder_siblings(cx: &mut TestAppContext) {
         let f = fixture(cx, opts(true));
-        cx.simulate_keystrokes(f.window.into(), "ctrl-down");
+        cx.simulate_keystrokes(f.window.into(), &crate::test_keys::keys("ctrl-down"));
         assert_eq!(f.titles(cx), ["Zeta", "Alpha"]);
         assert_eq!(f.selected_title(cx).as_deref(), Some("Alpha"));
-        cx.simulate_keystrokes(f.window.into(), "ctrl-up");
+        cx.simulate_keystrokes(f.window.into(), &crate::test_keys::keys("ctrl-up"));
         assert_eq!(f.titles(cx), ["Alpha", "Zeta"]);
-        cx.simulate_keystrokes(f.window.into(), "ctrl-up");
+        cx.simulate_keystrokes(f.window.into(), &crate::test_keys::keys("ctrl-up"));
         assert_eq!(f.titles(cx), ["Alpha", "Zeta"], "oben: nichts verschoben");
     }
 
     #[gpui::test]
     fn ctrl_n_creates_a_note_and_starts_naming_it(cx: &mut TestAppContext) {
         let f = fixture(cx, opts(true));
-        cx.simulate_keystrokes(f.window.into(), "right ctrl-n p l a n enter");
+        cx.simulate_keystrokes(
+            f.window.into(),
+            &crate::test_keys::keys("right ctrl-n p l a n enter"),
+        );
         assert!(f.root.join("Alpha/plan.md").exists());
         assert!(!f.root.join("Alpha/Neue Notiz.md").exists());
         assert!(f.titles(cx).contains(&"  plan".to_string()));
@@ -2875,7 +2946,7 @@ mod tests {
         drag_to(&mut vcx, "Zeta", alpha);
         vcx.simulate_mouse_up(alpha, MouseButton::Left, Default::default());
         assert!(f.root.join("Alpha/Zeta.md").exists());
-        vcx.simulate_keystrokes("ctrl-z");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-z"));
         assert!(f.root.join("Zeta.md").exists());
         assert!(!f.root.join("Alpha/Zeta.md").exists());
         assert_eq!(
@@ -3035,7 +3106,7 @@ mod tests {
         let sb = f.sidebar(cx);
         let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
         // Zeta wählen, ausschneiden, Alpha wählen, einfügen
-        vcx.simulate_keystrokes("down ctrl-x up ctrl-v");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("down ctrl-x up ctrl-v"));
         assert!(
             f.root.join("Alpha/Zeta.md").exists(),
             "{:?}",
@@ -3048,7 +3119,7 @@ mod tests {
         );
         assert!(sb.read_with(&vcx, |s, _| s.cut.is_empty()));
         // Strg+Z macht es rückgängig
-        vcx.simulate_keystrokes("ctrl-z");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-z"));
         assert!(f.root.join("Zeta.md").exists());
     }
 
@@ -3057,7 +3128,7 @@ mod tests {
         let f = fixture(cx, opts(false));
         let sb = f.sidebar(cx);
         let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
-        vcx.simulate_keystrokes("ctrl-v");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-v"));
         let text = sb.read_with(&vcx, |s, _| s.notice.as_ref().map(|n| n.text.to_string()));
         assert!(text.unwrap().contains("Nichts ausgeschnitten"));
         assert!(f.root.join("Zeta.md").exists());

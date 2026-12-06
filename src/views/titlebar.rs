@@ -44,6 +44,11 @@ pub struct MenuSpec {
 const FORMAT: &[Entry] = &[
     A("editor::ToggleBold"),
     A("editor::ToggleItalic"),
+    A("editor::ToggleStrike"),
+    A("editor::ToggleCode"),
+    A("editor::BulletList"),
+    A("editor::NumberedList"),
+    A("editor::QuoteBlock"),
     A("editor::InsertLink"),
     A("editor::ToggleCheckbox"),
     Sep,

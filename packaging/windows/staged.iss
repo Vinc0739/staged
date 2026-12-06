@@ -19,7 +19,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-SetupIconFile=..\..\dist\icons\staged.ico
+SetupIconFile=..\..\assets\icon\staged.ico
 LicenseFile=..\..\LICENSE
 [Files]
 Source: "..\..\target\release\staged.exe"; DestDir: "{app}"; Flags: ignoreversion

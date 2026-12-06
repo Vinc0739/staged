@@ -18,7 +18,14 @@ pub struct ColorToken {
 }
 
 /// Gruppen in der Reihenfolge des Dialogs.
-pub const COLOR_GROUPS: &[&str] = &["Hintergrund", "Text", "Rahmen", "Akzent", "Git-Status"];
+pub const COLOR_GROUPS: &[&str] = &[
+    "Hintergrund",
+    "Text",
+    "Rahmen",
+    "Akzent",
+    "Git-Status",
+    "Status",
+];
 
 macro_rules! tokens {
     ($( ($name:literal, $label:literal, $group:literal) ),* $(,)?) => {
@@ -47,6 +54,8 @@ tokens! {
     ("git_added", "Neu", "Git-Status"),
     ("git_deleted", "Gelöscht", "Git-Status"),
     ("danger", "Fehler und Gefahr", "Git-Status"),
+    ("success", "Erfolg und gesichert", "Status"),
+    ("info", "Hinweis und Information", "Status"),
 }
 
 /// Das Token zu einem Einstellungsschlüssel.

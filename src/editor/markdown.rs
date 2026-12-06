@@ -440,11 +440,28 @@ pub struct IconSlot {
     pub src: Range<usize>,
     /// Anfang des Platzhalters im gesetzten Text.
     pub shaped: usize,
+    /// Icon-Name; leer bei einem ausgeblendeten Bereich (kein Platzhalter).
     pub name: String,
 }
 
+impl IconSlot {
+    /// Ausgeblendete Syntax: im gesetzten Text gibt es nichts dafür.
+    pub fn is_hidden(&self) -> bool {
+        self.name.is_empty()
+    }
+
+    /// Länge im gesetzten Text.
+    fn shaped_len(&self) -> usize {
+        if self.is_hidden() {
+            0
+        } else {
+            ICON_SLOT.len()
+        }
+    }
+}
+
 /// Abbildung zwischen Zeilentext und gesetztem Text, in dem jedes Icon ein
-/// einzelnes Platzhalterzeichen ist.
+/// einzelnes Platzhalterzeichen ist und ausgeblendete Syntax fehlt.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IconSlots {
     pub slots: Vec<IconSlot>,
@@ -452,21 +469,53 @@ pub struct IconSlots {
 
 impl IconSlots {
     pub fn from_line(line: &str, exists: &dyn Fn(&str) -> bool) -> IconSlots {
-        let mut shaped = 0;
-        let mut delta = 0;
         let slots = icons_in_line(line, exists)
             .into_iter()
-            .map(|i| {
-                shaped = i.range.start - delta;
-                delta += i.range.len() - ICON_SLOT.len();
-                IconSlot {
-                    src: i.range,
-                    shaped,
-                    name: i.name,
-                }
+            .map(|i| IconSlot {
+                src: i.range,
+                shaped: 0,
+                name: i.name,
             })
             .collect();
-        IconSlots { slots }
+        let mut s = IconSlots { slots };
+        s.renumber();
+        s
+    }
+
+    /// Blendet zusätzlich `hidden` (Bereiche der Zeile) aus. Bereiche, die ein
+    /// Icon berühren, bleiben sichtbar.
+    pub fn with_hidden(mut self, hidden: &[Range<usize>]) -> IconSlots {
+        for h in hidden {
+            if h.is_empty()
+                || self
+                    .slots
+                    .iter()
+                    .any(|s| s.src.start < h.end && h.start < s.src.end)
+            {
+                continue;
+            }
+            self.slots.push(IconSlot {
+                src: h.clone(),
+                shaped: 0,
+                name: String::new(),
+            });
+        }
+        self.slots.sort_by_key(|s| s.src.start);
+        self.renumber();
+        self
+    }
+
+    fn renumber(&mut self) {
+        let mut delta = 0;
+        for s in &mut self.slots {
+            s.shaped = s.src.start - delta;
+            delta += s.src.len() - s.shaped_len();
+        }
+    }
+
+    /// Nur die Icons (ohne ausgeblendete Bereiche).
+    pub fn icons(&self) -> impl Iterator<Item = &IconSlot> {
+        self.slots.iter().filter(|s| !s.is_hidden())
     }
 
     /// Der Zeilentext mit Platzhaltern anstelle der Icons.
@@ -475,7 +524,9 @@ impl IconSlots {
         let mut at = 0;
         for s in &self.slots {
             out.push_str(&line[at..s.src.start]);
-            out.push_str(ICON_SLOT);
+            if !s.is_hidden() {
+                out.push_str(ICON_SLOT);
+            }
             at = s.src.end;
         }
         out.push_str(&line[at..]);
@@ -488,7 +539,7 @@ impl IconSlots {
         let mut delta = 0;
         for s in &self.slots {
             if local >= s.src.end {
-                delta += s.src.len() - ICON_SLOT.len();
+                delta += s.src.len() - s.shaped_len();
             } else if local > s.src.start {
                 return s.shaped;
             } else {
@@ -498,12 +549,13 @@ impl IconSlots {
         local - delta
     }
 
-    /// Versatz im gesetzten Text → Versatz im Zeilentext.
+    /// Versatz im gesetzten Text → Versatz im Zeilentext (hinter ausgeblendeter
+    /// Syntax, die an dieser Stelle steht).
     pub fn to_source(&self, shaped: usize) -> usize {
         let mut delta = 0;
         for s in &self.slots {
-            if shaped >= s.shaped + ICON_SLOT.len() {
-                delta += s.src.len() - ICON_SLOT.len();
+            if shaped >= s.shaped + s.shaped_len() {
+                delta += s.src.len() - s.shaped_len();
             } else if shaped > s.shaped {
                 return s.src.start;
             } else {
@@ -517,6 +569,26 @@ impl IconSlots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_syntax_maps_offsets_both_ways() {
+        let line = "# Titel **fett**";
+        let slots = IconSlots::default().with_hidden(&[0..2, 8..10, 14..16]);
+        let shaped = slots.shaped_text(line);
+        assert_eq!(shaped, "Titel fett");
+        assert_eq!(slots.to_shaped(2), 0, "hinter dem Marker am Anfang");
+        assert_eq!(slots.to_shaped(10), 6);
+        assert_eq!(
+            slots.to_source(0),
+            2,
+            "Anfang des Textes liegt hinter dem Marker"
+        );
+        assert_eq!(slots.to_source(6), 10);
+        assert_eq!(slots.to_source(10), 16);
+        // Ein Icon schützt seinen Bereich vor dem Ausblenden.
+        let with_icon = IconSlots::from_line("a :ph-star: b", &|_| true).with_hidden(&[2..4, 4..4]);
+        assert_eq!(with_icon.slots.len(), 1);
+    }
 
     fn has(spans: &[StyledSpan], text: &str, kind: SpanKind, needle: &str) -> bool {
         spans

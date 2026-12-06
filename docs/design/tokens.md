@@ -102,6 +102,8 @@ color: #0969da;
 | `--git-added` | #1a7f37 | #3fb950 | Neue Datei (Buchstabe A). Immer mit Buchstabe oder Text. |
 | `--git-deleted` | #cf222e | #f85149 | Gelöschte Datei (Buchstabe D). Immer mit Buchstabe oder Text. |
 | `--danger` | #cf222e | #f85149 | Zerstörerische Aktionen (Löschen). Text und Icon auf bg-canvas, bg-overlay, bg-hover. |
+| `--success` | #1a7f37 | #3fb950 | Erfolg und gesichert (Statuspunkt, Häkchen). Text und Icon auf bg-canvas, bg-overlay, bg-hover. |
+| `--info` | #0b7285 | #2dba9f | Hinweise und Informationen (Toasts, Info-Punkt). Text und Icon auf bg-canvas, bg-overlay, bg-hover. |
 
 ## Type
 

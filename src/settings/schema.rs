@@ -163,6 +163,11 @@ const GIT_CONFLICT: &[(&str, &str)] = &[
     ("repo", "Repo-Version"),
     ("ask", "Nachfragen"),
 ];
+const GIT_PROVIDER: &[(&str, &str)] = &[
+    ("", "Nicht verbunden"),
+    ("github", "GitHub"),
+    ("gitlab", "GitLab (kommt später)"),
+];
 const VISIBILITY: &[(&str, &str)] = &[("private", "Privat"), ("public", "Öffentlich")];
 
 fn s(v: &str) -> Value {
@@ -237,6 +242,7 @@ fn build_registry() -> Vec<SettingDef> {
         def("editor.autosave_ms", EDI, "Automatisch speichern nach", "Pause nach dem Tippen in Millisekunden, bevor gespeichert wird.", Int { min: 200, max: 5000 }, Value::Integer(800), Syncable, &["autosave", "speichern"]),
         def("editor.wrap", EDI, "Zeilenumbruch", "Lange Zeilen am Rand umbrechen.", Bool, Value::Boolean(true), Syncable, &["umbruch", "wrap"]),
         def("editor.cursor_blink", EDI, "Blinkender Cursor", "Der Textcursor blinkt, solange nichts markiert ist.", Bool, Value::Boolean(true), Syncable, &["cursor", "blinken", "caret"]),
+        def("editor.selection_toolbar", EDI, "Formatleiste bei Auswahl", "Markierter Text zeigt eine schwebende Leiste für Fett, Kursiv, Überschrift, Liste und mehr.", Bool, Value::Boolean(true), Syncable, &["leiste", "toolbar", "auswahl", "format", "markieren"]),
         def("editor.cursor_style", EDI, "Cursor-Form", "Strich, Block oder Unterstrich.", Choice(CURSOR_STYLE), s("bar"), Syncable, &["cursor", "block", "strich", "unterstrich", "caret"]),
         def("editor.tab_width", EDI, "Tabulatorbreite", "Anzahl der Leerzeichen pro Einrückung.", Int { min: 2, max: 8 }, Value::Integer(4), Syncable, &["tab", "einrückung", "indent"]),
         def("editor.git_gutter", EDI, "Änderungsmarken am Rand", "Zeigt links neben dem Text, welche Zeilen sich gegenüber dem letzten Commit geändert haben. Dezent ist schmal und blass, Deutlich kräftiger.", Choice(GUTTER), s("subtle"), Syncable, &["git", "gutter", "änderung", "markierung", "rand", "zeilen", "diff"]),
@@ -268,7 +274,7 @@ fn build_registry() -> Vec<SettingDef> {
         def("git.auto_interval_s", GIT, "Intervall", "Sekunden zwischen automatischen Sicherungen (5 bis 3600); gilt beim Auslöser „Intervall“.", Int { min: 5, max: 3600 }, Value::Integer(30), Syncable, &["intervall", "interval", "sekunden", "git"]),
         def("git.auto_trigger", GIT, "Auslöser der automatischen Sicherung", "Wann Staged im Modus „Automatisch“ sichert: im Intervall, nach jedem Speichern oder erst beim Schließen einer Notiz und der App.", Choice(GIT_TRIGGER), s("interval"), Syncable, &["auslöser", "trigger", "schließen", "speichern", "intervall", "commit", "git"]),
         def("git.conflict", GIT, "Bei Konflikten", "Wie Änderungen zusammengeführt werden, die sich widersprechen.", Choice(GIT_CONFLICT), s("keep_both"), Syncable, &["konflikt", "conflict", "merge"]),
-        def("git.provider", GIT, "Anbieter", "Dienst, bei dem das Repository liegt.", Text, s(""), DeviceOnly, &["github", "gitlab", "provider", "git"]),
+        def("git.provider", GIT, "Anbieter", "Dienst, bei dem das Repository liegt.", Choice(GIT_PROVIDER), s(""), DeviceOnly, &["github", "gitlab", "provider", "git"]),
         def("git.repo_name", GIT, "Repository-Name", "Name des Repositorys beim Anbieter.", Text, s(""), DeviceOnly, &["repo", "repository", "git"]),
         def("git.remote_visibility", GIT, "Sichtbarkeit", "Ob das Repository privat oder öffentlich angelegt wird.", Choice(VISIBILITY), s("private"), DeviceOnly, &["privat", "öffentlich", "private", "public"]),
         def("git.branch", GIT, "Branch", "Der Branch, auf dem Staged sichert und abgleicht. Wechseln, anlegen und löschen geht im Menü Git unter Branch; ein hier geänderter Name wechselt den Branch, falls es ihn gibt.", Text, s(""), DeviceOnly, &["branch", "zweig", "version", "git", "wechseln"]),

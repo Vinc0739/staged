@@ -8,9 +8,9 @@ use crate::actions::menu;
 use crate::theme::ThemeExt;
 use crate::ui::motion::{self, Motion, MotionKind};
 use gpui::{
-    anchored, deferred, div, point, px, AnyView, Bounds, Context, FocusHandle, InteractiveElement,
-    IntoElement, MouseDownEvent, ParentElement, Pixels, Point, Render, Size,
-    StatefulInteractiveElement, Styled, WeakFocusHandle, Window,
+    anchored, deferred, div, point, prelude::FluentBuilder as _, px, AnyView, App, Bounds, Context,
+    FocusHandle, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Pixels, Point,
+    Render, Size, StatefulInteractiveElement, Styled, WeakFocusHandle, Window,
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -427,6 +427,22 @@ impl OverlayStack {
     }
 }
 
+/// Die eine Fläche aller schwebenden Bedienelemente (Dialoge, Menüs,
+/// Popover, Toasts, Tooltips, Formatleiste): Overlay-Hintergrund, 1 px Rand
+/// aus dem Theme und der Popover-Schatten. `strong`: kräftigerer Rand für
+/// Auswahlflächen, die sich vom Text dahinter absetzen müssen.
+pub fn panel_surface(theme: &crate::theme::Theme, strong: bool) -> gpui::Div {
+    div()
+        .bg(theme.bg_overlay)
+        .border_1()
+        .border_color(if strong {
+            theme.border_strong
+        } else {
+            theme.border_default
+        })
+        .shadow(theme.popover_shadow())
+}
+
 /// Größe des Schließen-Knopfs.
 pub const CLOSE_SIZE: f32 = 24.;
 /// Platz, den ein Kopfbereich rechts für den Schließen-Knopf freihält.
@@ -462,6 +478,16 @@ fn close_button(
         .child(crate::icons::icon("x").size(px(14.)).color(theme.fg_muted))
 }
 
+/// Grundschrift jedes Overlays: die UI-Schrift in UI-Größe. Ohne sie erbt der
+/// Inhalt die Fenstervorgabe (16 px, Systemschrift), weil die Wurzel keine
+/// Größe setzt; Ansichten dürfen sie wie bisher überschreiben.
+pub fn ui_text_base(cx: &App) -> (Pixels, Option<gpui::SharedString>) {
+    match cx.try_global::<crate::theme::Fonts>() {
+        Some(f) => (f.scale.ui, Some(f.families.ui.clone())),
+        None => (px(13.), None),
+    }
+}
+
 impl Render for OverlayStack {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
@@ -469,14 +495,13 @@ impl Render for OverlayStack {
         let viewport = window.viewport_size();
         let fit = |p: Option<Placement>| p.map(|p| fit_placement(p, viewport, px(FIT_MARGIN)));
         let top = self.entries.len().saturating_sub(1);
+        let (ui_size, ui_family) = ui_text_base(cx);
         let closing = self.closing.iter().map(|c| {
-            let mut panel = div()
+            let mut panel = panel_surface(&theme, false)
                 .id(("overlay-closing", c.serial))
                 .relative()
-                .bg(theme.bg_overlay)
-                .border_1()
-                .border_color(theme.border_default)
-                .shadow(theme.popover_shadow())
+                .text_size(ui_size)
+                .when_some(ui_family.clone(), |d, f| d.font_family(f))
                 .child(c.view.clone())
                 // Fängt jede Mausbewegung ab: das ausblendende Overlay ist inert.
                 .child(div().absolute().top_0().left_0().size_full().occlude());
@@ -493,20 +518,14 @@ impl Render for OverlayStack {
         div()
             .children(closing)
             .children(self.entries.iter().enumerate().map(|(ix, entry)| {
-                let mut panel = div()
+                let mut panel = panel_surface(&theme, entry.strong_border)
                     .id(("overlay", ix))
                     // Mausrad und Klicks gehören dem Overlay, nicht der Seite dahinter.
                     .occlude()
                     .key_context("Menu")
                     .track_focus(&entry.panel_focus)
-                    .bg(theme.bg_overlay)
-                    .border_1()
-                    .border_color(if entry.strong_border {
-                        theme.border_strong
-                    } else {
-                        theme.border_default
-                    })
-                    .shadow(theme.popover_shadow())
+                    .text_size(ui_size)
+                    .when_some(ui_family.clone(), |d, f| d.font_family(f))
                     .child(entry.view.clone());
                 if entry.closable {
                     panel = panel.relative().child(close_button(ix, &theme, cx));
@@ -551,6 +570,64 @@ mod tests {
     };
     use gpui::{size, AppContext as _};
     use std::time::Duration;
+
+    /// Alle schwebenden Flächen laufen über `panel_surface`: Schatten und Rand
+    /// stehen nur dort, und jeder Konstruktor ruft sie auf.
+    #[test]
+    fn every_overlay_constructor_uses_the_shared_panel_surface() {
+        let sources: &[(&str, &str)] = &[
+            ("ui/overlay.rs", include_str!("overlay.rs")),
+            ("ui/menu.rs", include_str!("menu.rs")),
+            ("ui/controls.rs", include_str!("controls.rs")),
+            (
+                "views/slash_menu.rs",
+                include_str!("../views/slash_menu.rs"),
+            ),
+            (
+                "views/selection_toolbar.rs",
+                include_str!("../views/selection_toolbar.rs"),
+            ),
+            ("views/statusbar.rs", include_str!("../views/statusbar.rs")),
+            ("editor/view.rs", include_str!("../editor/view.rs")),
+        ];
+        for (name, src) in sources {
+            let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(src);
+            assert!(
+                prod.contains("panel_surface("),
+                "{name} baut seine Fläche nicht über panel_surface"
+            );
+            if *name != "ui/overlay.rs" {
+                assert!(
+                    !prod.contains(".shadow("),
+                    "{name}: Schatten nur über panel_surface"
+                );
+            }
+        }
+        // Und kein anderes Overlay-Modul stellt eigene Schatten her.
+        for (name, src) in [
+            (
+                "views/git_popover.rs",
+                include_str!("../views/git_popover.rs"),
+            ),
+            ("views/history.rs", include_str!("../views/history.rs")),
+            ("views/prompt.rs", include_str!("../views/prompt.rs")),
+            ("views/settings.rs", include_str!("../views/settings.rs")),
+            (
+                "views/icon_picker.rs",
+                include_str!("../views/icon_picker.rs"),
+            ),
+            (
+                "views/onboarding.rs",
+                include_str!("../views/onboarding.rs"),
+            ),
+        ] {
+            let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(src);
+            assert!(
+                !prod.contains(".shadow(") && !prod.contains("popover_shadow"),
+                "{name} setzt Rand und Schatten nicht selbst: der Overlay-Stapel tut es"
+            );
+        }
+    }
 
     const M: f32 = 8.;
 
@@ -1035,5 +1112,53 @@ mod tests {
             stack.read_with(cx, |s, _| (s.len(), s.closing_len())),
             (0, 0)
         );
+    }
+
+    struct Probe {
+        seen: Rc<RefCell<Option<(Pixels, String)>>>,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let seen = self.seen.clone();
+            div().size_full().child(gpui::canvas(
+                move |_, window, _| {
+                    let st = window.text_style();
+                    *seen.borrow_mut() = Some((
+                        st.font_size.to_pixels(window.rem_size()),
+                        st.font_family.to_string(),
+                    ));
+                },
+                |_, _, _, _| {},
+            ))
+        }
+    }
+
+    #[gpui::test]
+    fn overlay_content_gets_the_ui_font_and_size(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        cx.update(|cx| {
+            cx.set_global(crate::theme::Fonts::new(
+                &crate::theme::FontFamilies::default(),
+                15.,
+                &|_| true,
+            ))
+        });
+        let seen = Rc::new(RefCell::new(None));
+        let s2 = seen.clone();
+        window
+            .update(cx, |_, window, cx| {
+                let view = cx.new(|_| Probe { seen: s2 });
+                stack.update(cx, |s, cx| {
+                    s.push_placed(view, placement_at(100., 100.), base.clone(), window, cx)
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| cx.refresh_windows());
+        cx.run_until_parked();
+        let (size, family) = seen.borrow().clone().expect("gezeichnet");
+        assert_eq!(size, px(13.), "UI-Größe statt der Fenstervorgabe");
+        assert_eq!(family, crate::theme::GEIST_MONO, "UI-Schrift");
     }
 }

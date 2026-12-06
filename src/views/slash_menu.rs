@@ -116,15 +116,11 @@ pub fn slash_menu(
     };
     deferred(
         anchored().position(placement.origin).child(fade_in(
-            div()
+            crate::ui::overlay::panel_surface(&theme, false)
                 .id("slash-menu")
                 .relative()
                 .w(placement.size.width)
                 .h(placement.size.height)
-                .bg(theme.bg_overlay)
-                .border_1()
-                .border_color(theme.border_default)
-                .shadow(theme.popover_shadow())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(move |_, window, cx| on_close(window, cx))
                 .child(

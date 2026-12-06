@@ -23,8 +23,8 @@ use gpui::{
 use std::path::PathBuf;
 use std::rc::Rc;
 
-const WIDTH: f32 = 380.;
-const HEIGHT: f32 = 500.;
+const WIDTH: f32 = 340.;
+const HEIGHT: f32 = 440.;
 
 /// Was das Popover dem Arbeitsbereich meldet.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,9 +36,9 @@ pub enum GitPopoverEvent {
 /// Farbe zum Farbton des Zustands.
 pub fn tint_color(tint: Tint, theme: &Theme) -> Hsla {
     match tint {
-        Tint::Good => theme.git_added,
+        Tint::Good => theme.success,
         Tint::Warn => theme.git_modified,
-        Tint::Info => theme.accent,
+        Tint::Info => theme.info,
         Tint::Muted => theme.fg_muted,
         Tint::Bad => theme.danger,
     }
@@ -100,7 +100,8 @@ impl GitPopover {
             size: size(width, height),
             flipped_x: false,
             flipped_y: false,
-            scrolls: false,
+            // Ist das Fenster niedriger als der Inhalt, scrollt das Popover.
+            scrolls: true,
         };
         let view = cx.new(|cx| {
             let seconds = git_settings(cx).map_or(30, |g| g.interval_s);

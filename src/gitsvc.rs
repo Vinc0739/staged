@@ -85,6 +85,49 @@ impl GitSettings {
     }
 }
 
+/// Was im Notizordner liegt, wenn die App ihn öffnet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RootRepo {
+    /// Kein Git-Repository: Verbinden oder Klonen anbieten.
+    None,
+    /// Der Ordner ist ein Repo; `provider` ist aus dem Host der `origin`-URL abgeleitet.
+    Repo {
+        remote: Option<String>,
+        provider: Option<Provider>,
+        repo_name: Option<String>,
+    },
+    /// Das Repo ließ sich nicht lesen (z. B. Ordner liegt in einem fremden Repo).
+    Broken(String),
+}
+
+/// Anbieter zu einer `origin`-URL (nur die bekannten Hosts).
+pub fn provider_for_remote(remote: &str) -> Option<Provider> {
+    let (host, _) = crate::repo_info::host_and_repo(remote)?;
+    [Provider::GitHub, Provider::GitLab]
+        .into_iter()
+        .find(|p| p.host() == host)
+}
+
+/// Sieht in den Ordner: Repo (mit Remote und Anbieter) oder keins. Nur lokale
+/// Git-Aufrufe; läuft im Hintergrund.
+pub fn probe_root(root: &Path) -> RootRepo {
+    match sync::open_existing(root, None) {
+        Ok(None) => RootRepo::None,
+        Err(e) => RootRepo::Broken(explain(&e)),
+        Ok(Some(git)) => {
+            let remote = git.remote_url();
+            RootRepo::Repo {
+                provider: remote.as_deref().and_then(provider_for_remote),
+                repo_name: remote
+                    .as_deref()
+                    .and_then(crate::repo_info::host_and_repo)
+                    .map(|(_, n)| n),
+                remote,
+            }
+        }
+    }
+}
+
 /// Der Schlüsselbund; in Tests ein Speicher im Arbeitsspeicher, damit kein
 /// Test das echte Schlüsselbund berührt.
 pub fn token_store() -> Arc<dyn TokenStore> {
@@ -716,6 +759,52 @@ pub fn connect_folder(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remote_hosts_map_to_providers() {
+        assert_eq!(
+            provider_for_remote("https://github.com/o/r.git"),
+            Some(Provider::GitHub)
+        );
+        assert_eq!(
+            provider_for_remote("git@gitlab.com:o/r.git"),
+            Some(Provider::GitLab)
+        );
+        assert_eq!(provider_for_remote("https://git.example.org/o/r"), None);
+        assert_eq!(provider_for_remote("/srv/git/r.git"), None);
+    }
+
+    #[test]
+    fn probe_root_tells_no_repo_from_a_repo_with_a_remote() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(probe_root(d.path()), RootRepo::None);
+        git_cli(d.path(), &["init", "-q", "-b", "main"]);
+        assert_eq!(
+            probe_root(d.path()),
+            RootRepo::Repo {
+                remote: None,
+                provider: None,
+                repo_name: None
+            }
+        );
+        git_cli(
+            d.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/o/notizen.git",
+            ],
+        );
+        assert_eq!(
+            probe_root(d.path()),
+            RootRepo::Repo {
+                remote: Some("https://github.com/o/notizen.git".into()),
+                provider: Some(Provider::GitHub),
+                repo_name: Some("notizen".into())
+            }
+        );
+    }
+
     use super::*;
 
     fn out(report: Option<Result<SyncReport, String>>, unsynced: usize) -> SyncOutcome {
