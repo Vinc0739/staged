@@ -182,10 +182,20 @@ const EDIT: &[Entry] = &[
     Sub("Einfügen", INSERT),
 ];
 
+const PAGE_BG: &[Entry] = &[
+    A("PageBackgroundDefault"),
+    A("PageBackgroundNone"),
+    A("PageBackgroundDots"),
+    A("PageBackgroundGrid"),
+    A("PageBackgroundLines"),
+    A("PageBackgroundCrosses"),
+];
+
 const VIEW: &[Entry] = &[
     A("ToggleSidebar"),
     A("ToggleOutline"),
     A("ToggleViewMode"),
+    Sub("Seitenhintergrund", PAGE_BG),
     Sep,
     A("SplitRight"),
     A("SplitDown"),

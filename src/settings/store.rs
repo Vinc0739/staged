@@ -54,6 +54,11 @@ pub enum SetError {
         key: String,
         value: String,
     },
+    /// Keine gültige Hex-Farbe.
+    InvalidColor {
+        key: String,
+        value: String,
+    },
     /// Das Kürzel besteht aus Tasten, die die Keymap nicht versteht.
     InvalidKeys {
         key: String,
@@ -80,6 +85,10 @@ impl std::fmt::Display for SetError {
             SetError::InvalidKeys { value, .. } => write!(
                 f,
                 "\u{201e}{value}\u{201c} ist kein gültiges Tastenkürzel (Beispiel: ctrl-shift-n)"
+            ),
+            SetError::InvalidColor { value, .. } => write!(
+                f,
+                "\u{201e}{value}\u{201c} ist keine Farbe (Beispiel: #1f2328)"
             ),
             SetError::FileInvalid(p) => {
                 write!(

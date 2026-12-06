@@ -23,6 +23,8 @@ pub enum Kind {
         max: f64,
     },
     Font,
+    /// Farbe als `#rrggbb` oder `#rrggbbaa`; leer = Standard des Themes.
+    Color,
     Text,
     Path,
     /// Tastenkürzel für die benannte Action.
@@ -107,6 +109,17 @@ pub fn validate(def: &SettingDef, value: &Value) -> Result<(Value, bool), SetErr
             }),
             _ => Err(wrong_type("Text")),
         },
+        Kind::Color => match value {
+            Value::String(s) if s.trim().is_empty() => Ok((Value::String(String::new()), false)),
+            Value::String(s) => match crate::appearance::normalize_color(s) {
+                Some(c) => Ok((Value::String(c), false)),
+                None => Err(SetError::InvalidColor {
+                    key: def.key.to_string(),
+                    value: s.clone(),
+                }),
+            },
+            _ => Err(wrong_type("Farbe")),
+        },
         Kind::Text | Kind::Path => match value {
             Value::String(_) => Ok((value.clone(), false)),
             _ => Err(wrong_type("Text")),
@@ -122,6 +135,7 @@ const ACCENT: &[(&str, &str)] = &[
     ("orange", "Orange"),
     ("red", "Rot"),
 ];
+const PATTERN: &[(&str, &str)] = crate::appearance::PATTERN_CHOICES;
 const MOTION: &[(&str, &str)] = &[("system", "System"), ("on", "An"), ("off", "Aus")];
 const CURSOR_STYLE: &[(&str, &str)] = &[
     ("bar", "Strich"),
@@ -212,6 +226,13 @@ fn build_registry() -> Vec<SettingDef> {
         def("appearance.ui_zoom", DAR, "Zoom der Oberfläche", "Größe von Menüs, Leisten und Dialogen in Prozent.", Int { min: 70, max: 150 }, Value::Integer(100), Syncable, &["zoom", "größe", "oberfläche", "menü"]),
         def("appearance.reduce_motion", DAR, "Weniger Bewegung", "Animationen verringern oder dem System folgen.", Choice(MOTION), s("system"), Syncable, &["animation", "motion", "barrierefreiheit"]),
         def("appearance.accent", DAR, "Akzentfarbe", "Farbrampe für hervorgehobene Elemente.", Choice(ACCENT), s("blue"), Syncable, &["akzent", "accent", "farbe"]),
+        // Hintergrund
+        def("background.image", DAR, "Hintergrundbild", "Eigenes Bild (PNG, JPG oder WebP, höchstens 8 MB). Staged kopiert es in den App-Ordner; die Datei bleibt auf diesem Gerät.", Path, s(""), DeviceOnly, &["bild", "hintergrund", "image", "background", "foto"]),
+        def("background.opacity", DAR, "Deckkraft des Bildes", "0 zeigt das Bild gar nicht, 100 voll. Der Text bleibt immer lesbar darüber.", Int { min: 0, max: 100 }, Value::Integer(30), Syncable, &["deckkraft", "transparenz", "opacity", "bild", "hintergrund"]),
+        def("background.pattern", DAR, "Muster", "Muster hinter dem Text; einzelne Seiten können im Kopf der Datei mit background: ein eigenes wählen.", Choice(PATTERN), s("none"), Syncable, &["muster", "punkte", "raster", "linien", "kreuze", "hintergrund", "pattern"]),
+        def("background.pattern_spacing", DAR, "Abstand des Musters", "Abstand der Punkte, Linien und Kreuze in Pixeln.", Int { min: 8, max: 64 }, Value::Integer(24), Syncable, &["abstand", "muster", "raster", "spacing"]),
+        def("background.pattern_color", DAR, "Farbe des Musters", "Hex-Farbe, z. B. #8b949e. Leer nimmt die Farbe des gedämpften Textes.", Color, s(""), Syncable, &["farbe", "muster", "hintergrund", "color"]),
+        def("background.pattern_opacity", DAR, "Deckkraft des Musters", "0 bis 100 Prozent.", Int { min: 0, max: 100 }, Value::Integer(18), Syncable, &["deckkraft", "muster", "transparenz", "opacity"]),
         // Editor
         def("editor.autosave_ms", EDI, "Automatisch speichern nach", "Pause nach dem Tippen in Millisekunden, bevor gespeichert wird.", Int { min: 200, max: 5000 }, Value::Integer(800), Syncable, &["autosave", "speichern"]),
         def("editor.wrap", EDI, "Zeilenumbruch", "Lange Zeilen am Rand umbrechen.", Bool, Value::Boolean(true), Syncable, &["umbruch", "wrap"]),
@@ -257,6 +278,10 @@ fn build_registry() -> Vec<SettingDef> {
         def("window.height", FEN, "Fensterhöhe", "Zuletzt gemerkte Höhe des Fensters.", Int { min: 240, max: 16384 }, Value::Integer(800), DeviceOnly, &["fenster", "window", "höhe"]),
         def("window.maximized", FEN, "Fenster maximiert", "Ob das Fenster maximiert startet.", Bool, Value::Boolean(false), DeviceOnly, &["maximiert", "maximized", "vollbild"]),
     ];
+    // Jede Farbe des Themes einzeln; leer lässt den Standard.
+    defs.extend(crate::appearance::COLOR_TOKENS.iter().map(|t| {
+        def(t.key, DAR, t.label, "Hex-Farbe, z. B. #1f2328. Leer nimmt die Farbe des gewählten Farbschemas.", Color, s(""), Syncable, &["farbe", "color", "theme", "hex", "farben", "aussehen"])
+    }));
     // Pro Action ein Tastenkürzel; Schlüssel und Namen sind statisch (action_table).
     defs.extend(ACTIONS.iter().zip(KEYMAP_KEYS).map(|(a, key)| {
         def(key, TAS, a.label, "Tastenkürzel für diese Aktion; leer lässt sie ohne Kürzel.", Keybinding(a.id), s(a.default_keys.first().copied().unwrap_or("")), Syncable, a.keywords)
@@ -302,6 +327,41 @@ mod tests {
             );
         }
         assert!(validate(def, &Value::Integer(3)).is_err());
+    }
+
+    #[test]
+    fn colour_settings_normalize_and_reject_garbage() {
+        let def = find("colors.accent").unwrap();
+        assert_eq!(def.kind, Kind::Color);
+        assert_eq!(def.default, s(""));
+        assert_eq!(validate(def, &s("#ABC")).unwrap().0, s("#aabbcc"));
+        assert_eq!(validate(def, &s("")).unwrap().0, s(""));
+        assert_eq!(validate(def, &s("  ")).unwrap().0, s(""));
+        assert!(matches!(
+            validate(def, &s("rot")),
+            Err(SetError::InvalidColor { .. })
+        ));
+        assert!(validate(def, &Value::Integer(1)).is_err());
+        assert_eq!(
+            crate::appearance::COLOR_TOKENS
+                .iter()
+                .filter(|t| find(t.key).is_some())
+                .count(),
+            crate::appearance::COLOR_TOKENS.len()
+        );
+    }
+
+    #[test]
+    fn background_settings_have_sane_ranges() {
+        for key in ["background.opacity", "background.pattern_opacity"] {
+            assert_eq!(find(key).unwrap().kind, Kind::Int { min: 0, max: 100 });
+        }
+        assert_eq!(
+            find("background.pattern_spacing").unwrap().kind,
+            Kind::Int { min: 8, max: 64 }
+        );
+        assert_eq!(find("background.image").unwrap().scope, Scope::DeviceOnly);
+        assert_eq!(find("background.pattern").unwrap().default, s("none"));
     }
 
     #[test]

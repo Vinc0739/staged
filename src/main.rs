@@ -1,6 +1,7 @@
 mod action_table;
 mod actions;
 mod app;
+mod appearance;
 mod assets;
 mod editor;
 mod git;

@@ -7,6 +7,8 @@
 
 #[path = "../src/action_table.rs"]
 mod action_table;
+#[path = "../src/appearance.rs"]
+mod appearance;
 #[path = "../src/keyspec.rs"]
 mod keyspec;
 #[path = "../src/settings/mod.rs"]

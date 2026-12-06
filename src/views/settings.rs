@@ -9,9 +9,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    div, point, prelude::*, px, size, uniform_list, AnyElement, App, ClickEvent, Context, Entity,
-    EventEmitter, FocusHandle, Focusable, KeyDownEvent, PathPromptOptions, Render, ScrollHandle,
-    ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
+    canvas, div, point, prelude::*, px, size, uniform_list, AnyElement, App, ClickEvent, Context,
+    Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, PathPromptOptions, Render,
+    ScrollHandle, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle,
+    WeakEntity, Window,
 };
 use toml::Value;
 
@@ -131,6 +132,9 @@ pub struct SettingsView {
     import: Option<ImportPlan>,
     /// Zeilen der Kürzel-Tabelle im letzten Bild (für Sprünge und Fokus).
     table_cache: Vec<&'static crate::action_table::ActionInfo>,
+    /// Spur und Ziehen der Schieberegler.
+    slider_bounds: HashMap<&'static str, Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>>,
+    slider_drag: Option<&'static str>,
     overlay: WeakEntity<OverlayStack>,
     _subs: Vec<Subscription>,
 }
@@ -263,6 +267,8 @@ impl SettingsView {
                 key_query: String::new(),
                 import: None,
                 table_cache: Vec::new(),
+                slider_bounds: HashMap::new(),
+                slider_drag: None,
                 overlay: overlay_weak,
                 _subs: subs,
             }
@@ -682,7 +688,12 @@ impl SettingsView {
         match def.kind {
             Kind::Bool | Kind::Choice(_) => self.step(key, 1, window, cx),
             Kind::Keybinding(_) => self.start_recording(key, cx),
-            Kind::Int { .. } | Kind::Float { .. } | Kind::Text | Kind::Path | Kind::Font => {
+            Kind::Int { .. }
+            | Kind::Float { .. }
+            | Kind::Text
+            | Kind::Path
+            | Kind::Color
+            | Kind::Font => {
                 let field = self.ensure_field(def, window, cx);
                 let handle = field.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
@@ -1396,6 +1407,8 @@ impl SettingsView {
                 )
                 .into_any_element()
             }
+            Kind::Color => self.color_control(def, value, window, cx),
+            Kind::Path if key == "background.image" => self.image_control(def, value, cx),
             Kind::Int { .. } | Kind::Float { .. } => {
                 let theme = cx.theme().clone();
                 let field_entity = self.ensure_field(def, window, cx);
@@ -1422,10 +1435,14 @@ impl SettingsView {
                     ))
                 };
                 let _ = focus;
+                let slider = browse::is_slider(key)
+                    .then(|| self.slider(def, value, cx))
+                    .flatten();
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .children(slider)
                     .child(stepper("minus", "−", -1, cx))
                     .child(div().w(px(120.)).flex().child(field_entity))
                     .child(stepper("plus", "+", 1, cx))
@@ -1456,6 +1473,352 @@ impl SettingsView {
             Kind::Font => self.font_control(def, value, window, cx),
             Kind::Keybinding(action) => self.key_control(def, action, value, cx),
         }
+    }
+
+    /// Schieberegler für ganze Zahlen: ein Klick oder Ziehen setzt den Wert.
+    fn slider(
+        &mut self,
+        def: &'static SettingDef,
+        value: &Value,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let Kind::Int { min, max } = def.kind else {
+            return None;
+        };
+        let key = def.key;
+        let theme = cx.theme().clone();
+        let bounds = self.slider_bounds.entry(key).or_default().clone();
+        let current = value.as_integer().unwrap_or(min).clamp(min, max);
+        let share = (current - min) as f32 / (max - min).max(1) as f32;
+        let set = {
+            let bounds = bounds.clone();
+            move |this: &mut Self, x: gpui::Pixels, cx: &mut Context<Self>| {
+                let b = bounds.get();
+                let v = browse::slider_value(
+                    f32::from(x),
+                    f32::from(b.origin.x),
+                    f32::from(b.size.width),
+                    min,
+                    max,
+                );
+                if find(key).is_some() {
+                    this.set_value(key, Value::Integer(v), cx);
+                }
+            }
+        };
+        let set_move = set.clone();
+        Some(
+            div()
+                .id(SharedString::from(format!("slider-{key}")))
+                .debug_selector(move || format!("slider-{key}"))
+                .relative()
+                .w(px(200.))
+                .h(px(CONTROL_H))
+                .flex_none()
+                .border_1()
+                .border_color(theme.border_strong)
+                .bg(theme.bg_overlay)
+                .cursor_pointer()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .bottom_0()
+                        .w(gpui::relative(share))
+                        .bg(theme.accent_subtle),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(gpui::relative(share))
+                        .w(px(2.))
+                        .bg(theme.accent),
+                )
+                .child(
+                    canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                        .absolute()
+                        .size_full(),
+                )
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        this.slider_drag = Some(key);
+                        set(this, ev.position.x, cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
+                    if this.slider_drag == Some(key) && ev.dragging() {
+                        set_move(this, ev.position.x, cx);
+                    }
+                }))
+                .on_mouse_up(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.slider_drag = None),
+                )
+                .on_mouse_up_out(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.slider_drag = None),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Die Farbe, die gerade wirkt: die eigene oder die des Farbschemas.
+    fn effective_color(&self, key: &str, value: &Value, cx: &App) -> gpui::Hsla {
+        let own = value
+            .as_str()
+            .and_then(crate::appearance::parse_color)
+            .map(crate::theme::hsla_of);
+        own.unwrap_or_else(|| match crate::appearance::color_token(key) {
+            Some(t) => cx.theme().color_of(t.name).unwrap_or(cx.theme().fg_default),
+            None => cx.theme().fg_muted,
+        })
+    }
+
+    /// Farbfeld: Farbfläche, Hex-Feld und eine Reihe fester Farben.
+    fn color_control(
+        &mut self,
+        def: &'static SettingDef,
+        value: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = def.key;
+        let theme = cx.theme().clone();
+        let field = self.ensure_field(def, window, cx);
+        let shown = self.effective_color(key, value, cx);
+        let swatches = crate::appearance::SWATCHES
+            .iter()
+            .enumerate()
+            .map(|(ix, hex)| {
+                let color = crate::appearance::parse_color(hex)
+                    .map(crate::theme::hsla_of)
+                    .unwrap_or(theme.fg_default);
+                div()
+                    .id(SharedString::from(format!("swatch-{key}-{ix}")))
+                    .debug_selector(move || format!("swatch-{key}-{ix}"))
+                    .size(px(20.))
+                    .flex_none()
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .bg(color)
+                    .cursor_pointer()
+                    .hover({
+                        let accent = theme.accent;
+                        move |s| s.border_color(accent)
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.set_value(key, Value::String((*hex).to_string()), cx)
+                    }))
+            });
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .debug_selector(move || format!("color-{key}"))
+                    .size(px(CONTROL_H))
+                    .flex_none()
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .bg(shown),
+            )
+            .child(div().w(px(120.)).flex().child(field))
+            .child(div().flex().flex_wrap().gap_1().children(swatches))
+            .into_any_element()
+    }
+
+    /// Hintergrundbild: Datei wählen (wird in den App-Ordner kopiert) oder entfernen.
+    fn image_control(
+        &mut self,
+        def: &'static SettingDef,
+        value: &Value,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let current = value.as_str().unwrap_or_default().to_string();
+        let name = std::path::Path::new(&current)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string());
+        let key = def.key;
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                button(
+                    SharedString::from("pick-background-image"),
+                    "Bild wählen …",
+                    ButtonKind::Secondary,
+                    cx,
+                )
+                .debug_selector(|| "pick-background-image".into())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_image(cx))),
+            )
+            .when(!current.is_empty(), |d| {
+                d.child(
+                    button(
+                        SharedString::from("remove-background-image"),
+                        "Entfernen",
+                        ButtonKind::Ghost,
+                        cx,
+                    )
+                    .debug_selector(|| "remove-background-image".into())
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_image(key, cx)),
+                    ),
+                )
+            })
+            .child(
+                div()
+                    .text_color(theme.fg_muted)
+                    .child(name.unwrap_or_else(|| "Kein Bild gewählt".to_string())),
+            )
+            .into_any_element()
+    }
+
+    /// Der Ordner der App-Daten neben der Einstellungsdatei, in den Bilder kopiert werden.
+    fn data_dir(cx: &App) -> Option<PathBuf> {
+        Some(settings(cx).user_path().parent()?.join("backgrounds"))
+    }
+
+    fn pick_image(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    this.update(cx, |this, cx| this.import_image(path, cx)).ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Prüft das Bild, kopiert es in den App-Ordner und merkt sich den Pfad.
+    pub(crate) fn import_image(&mut self, source: PathBuf, cx: &mut Context<Self>) {
+        let Some(dir) = Self::data_dir(cx) else {
+            self.field_errors.insert(
+                "background.image",
+                "Es gibt keinen Ordner für App-Daten.".into(),
+            );
+            cx.notify();
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { crate::appearance::import_image(&source, &dir) })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(target) => {
+                    // Gleicher Pfad bei neuem Inhalt: erst leeren, damit die Anzeige neu lädt.
+                    this.set_value(
+                        "background.image",
+                        Value::String(target.display().to_string()),
+                        cx,
+                    );
+                    cx.refresh_windows();
+                }
+                Err(e) => {
+                    this.field_errors.insert("background.image", e);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn remove_image(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        let current = settings(cx).get_str(key).to_string();
+        self.reset_key(key, cx);
+        // Die kopierte Datei gehört der App und wird mit entfernt.
+        if let Some(dir) = Self::data_dir(cx) {
+            let p = PathBuf::from(&current);
+            if p.parent() == Some(dir.as_path()) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    /// Setzt alle eigenen Farben zurück.
+    fn reset_colors(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<&'static str> = crate::appearance::COLOR_TOKENS
+            .iter()
+            .map(|t| t.key)
+            .filter(|k| settings(cx).source(k) != Source::Default)
+            .collect();
+        for key in keys {
+            self.reset_key(key, cx);
+        }
+    }
+
+    /// Überschrift eines Abschnitts im Reiter „Aussehen“; vor den Farben mit
+    /// „Alle Farben zurücksetzen“.
+    fn section_header(
+        &self,
+        title: &'static str,
+        first_color: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let changed = crate::appearance::COLOR_TOKENS
+            .iter()
+            .filter(|t| settings(cx).source(t.key) != Source::Default)
+            .count();
+        div()
+            .flex()
+            .flex_col()
+            .when(first_color, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .h(px(44.))
+                        .px_3()
+                        .mt_3()
+                        .child(div().flex_1().child(format!("Farben · {changed} geändert")))
+                        .when(changed > 0, |d| {
+                            d.child(
+                                button(
+                                    SharedString::from("reset-colors"),
+                                    "Alle Farben zurücksetzen",
+                                    ButtonKind::Ghost,
+                                    cx,
+                                )
+                                .debug_selector(|| "reset-colors".into())
+                                .on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.reset_colors(cx)
+                                    }),
+                                ),
+                            )
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .id(SharedString::from(format!("section-{title}")))
+                    .debug_selector(move || format!("section-{title}"))
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(theme.border_default)
+                    .text_color(theme.fg_muted)
+                    .child(title),
+            )
+            .into_any_element()
     }
 
     fn font_control(
@@ -2564,7 +2927,18 @@ impl Render for SettingsView {
             // Modus, Auslöser und Intervall der automatischen Sicherung stehen
             // nebeneinander.
             let mut group: Vec<AnyElement> = Vec::new();
+            let mut last_section: Option<&'static str> = None;
             for def in rows {
+                if !self.searching() {
+                    if let Some(section) = browse::section_of(def.key) {
+                        if last_section != Some(section) {
+                            last_section = Some(section);
+                            let first_color =
+                                crate::appearance::COLOR_GROUPS.first() == Some(&section);
+                            children.push(self.section_header(section, first_color, cx));
+                        }
+                    }
+                }
                 let el = self.render_row(def, window, cx);
                 if browse::SYNC_OPTIONS.contains(&def.key) {
                     group.push(el);
@@ -3365,6 +3739,141 @@ mod tests {
                 .to_string()),
             names[1]
         );
+    }
+
+    #[gpui::test]
+    fn colour_rows_edit_by_swatch_and_hex_and_reset_one_or_all(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        select(&view, &mut vcx, "Aussehen");
+        for group in crate::appearance::COLOR_GROUPS {
+            let id: &'static str = Box::leak(format!("section-{group}").into_boxed_str());
+            assert!(vcx.debug_bounds(id).is_some(), "{group}");
+        }
+        assert!(vcx.debug_bounds("section-Hintergrund und Muster").is_some());
+        for t in crate::appearance::COLOR_TOKENS {
+            let id: &'static str = Box::leak(format!("color-{}", t.key).into_boxed_str());
+            assert!(vcx.debug_bounds(id).is_some(), "{}", t.key);
+        }
+        assert!(
+            vcx.debug_bounds("reset-colors").is_none(),
+            "ohne eigene Farben nichts zurückzusetzen"
+        );
+        view.update(&mut vcx, |v, cx| {
+            v.set_value("colors.accent", Value::String("#ABCDEF".into()), cx)
+        });
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
+            "#abcdef"
+        );
+        // Live: das Theme der App folgt dem Dialog nur über den Arbeitsbereich, hier zählt der Speicher.
+        goto(&view, &mut vcx, "colors.accent");
+        click(&mut vcx, "swatch-colors.accent-0");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
+            "#000000"
+        );
+        view.update(&mut vcx, |v, cx| {
+            v.set_value("colors.accent", Value::String("rot".into()), cx)
+        });
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("error-colors.accent").is_some(),
+            "Fehler sichtbar"
+        );
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
+            "#000000"
+        );
+        // Zurücksetzen je Farbe.
+        click(&mut vcx, "reset-colors.accent");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
+            ""
+        );
+        // Zurücksetzen aller Farben, nicht der anderen Einstellungen.
+        view.update(&mut vcx, |v, cx| {
+            v.set_value("colors.bg_canvas", Value::String("#111111".into()), cx);
+            v.set_value("colors.danger", Value::String("#222222".into()), cx);
+            v.set_value("background.pattern", Value::String("grid".into()), cx);
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("reset-colors").is_some());
+        view.update(&mut vcx, |v, cx| v.reset_colors(cx));
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("colors.bg_canvas").to_string()),
+            ""
+        );
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("colors.danger").to_string()),
+            ""
+        );
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("background.pattern").to_string()),
+            "grid"
+        );
+    }
+
+    #[gpui::test]
+    fn background_controls_slider_and_image_import(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        select(&view, &mut vcx, "Aussehen");
+        for id in [
+            "slider-background.opacity",
+            "slider-background.pattern_opacity",
+            "pick-background-image",
+            "row-background.pattern",
+            "row-background.pattern_spacing",
+            "row-background.pattern_color",
+        ] {
+            assert!(vcx.debug_bounds(id).is_some(), "{id}");
+        }
+        assert!(vcx.debug_bounds("remove-background-image").is_none());
+        // Ein Klick auf die Mitte der Spur setzt etwa 50.
+        goto(&view, &mut vcx, "background.opacity");
+        let b = vcx.debug_bounds("slider-background.opacity").unwrap();
+        vcx.simulate_click(b.center(), gpui::Modifiers::none());
+        let v = store(&mut vcx, |s| s.get_i64("background.opacity"));
+        assert!((45..=55).contains(&v), "{v}");
+        // Bild: ungültig bleibt draußen und zeigt den Grund.
+        let bad = fx.dir.path().join("x.gif");
+        std::fs::write(&bad, b"GIF89a").unwrap();
+        view.update(&mut vcx, |v, cx| v.import_image(bad, cx));
+        vcx.run_until_parked();
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("background.image").to_string()),
+            ""
+        );
+        assert!(vcx.debug_bounds("error-background.image").is_some());
+        // Gültig: kopiert in den App-Ordner, Pfad gemerkt, „Entfernen“ räumt auf.
+        let good = fx.dir.path().join("bild.png");
+        std::fs::write(&good, [0x89, b'P', b'N', b'G', 1, 2, 3]).unwrap();
+        view.update(&mut vcx, |v, cx| v.import_image(good, cx));
+        vcx.executor().run_until_parked();
+        for _ in 0..50 {
+            vcx.run_until_parked();
+            if !store(&mut vcx, |s| s.get_str("background.image").to_string()).is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let path = store(&mut vcx, |s| s.get_str("background.image").to_string());
+        assert!(
+            path.ends_with("backgrounds/background.png")
+                || path.ends_with("backgrounds\\background.png"),
+            "{path}"
+        );
+        assert!(std::path::Path::new(&path).exists());
+        vcx.run_until_parked();
+        click(&mut vcx, "remove-background-image");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("background.image").to_string()),
+            ""
+        );
+        assert!(!std::path::Path::new(&path).exists());
     }
 
     #[gpui::test]

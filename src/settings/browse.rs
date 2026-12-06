@@ -155,6 +155,30 @@ pub fn origin_label(source: Source) -> &'static str {
 /// Git-Menü und in der Statusleiste) nebeneinander stehen.
 pub const SYNC_OPTIONS: &[&str] = &["git.mode", "git.auto_interval_s", "git.auto_trigger"];
 
+/// Zahlen von 0 bis 100, die zusätzlich einen Schieberegler haben.
+pub fn is_slider(key: &str) -> bool {
+    matches!(key, "background.opacity" | "background.pattern_opacity")
+}
+
+/// Wert eines Reglers: Zeigerposition `x` auf einer Spur ab `left` mit `width`
+/// Breite, auf ganze Zahlen von `min` bis `max` gerundet und begrenzt.
+pub fn slider_value(x: f32, left: f32, width: f32, min: i64, max: i64) -> i64 {
+    if width <= 0. {
+        return min;
+    }
+    let t = ((x - left) / width).clamp(0., 1.);
+    min + ((max - min) as f32 * t).round() as i64
+}
+
+/// Überschrift, unter der eine Einstellung im Reiter „Aussehen“ beginnt
+/// (`Some` nur bei der ersten Zeile eines Abschnitts).
+pub fn section_of(key: &str) -> Option<&'static str> {
+    if key.starts_with("background.") {
+        return Some("Hintergrund und Muster");
+    }
+    crate::appearance::color_token(key).map(|t| t.group)
+}
+
 /// Einheit eines Zahlenfelds, wenn der Wert eine hat.
 pub fn unit_label(key: &str) -> Option<&'static str> {
     match key {
@@ -214,6 +238,7 @@ pub fn parse_input(def: &SettingDef, text: &str) -> Result<Value, String> {
                     format_number(max)
                 )
             }),
+        Kind::Color if t.is_empty() => Ok(Value::String(String::new())),
         Kind::Font if t.is_empty() => Err("Bitte einen Schriftnamen eingeben.".to_string()),
         _ => Ok(Value::String(t.to_string())),
     }
@@ -258,6 +283,36 @@ pub fn step_value(def: &SettingDef, current: &Value, dir: i32) -> Option<Value> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slider_maps_pointer_to_value_and_clamps() {
+        assert_eq!(slider_value(100., 100., 200., 0, 100), 0);
+        assert_eq!(slider_value(200., 100., 200., 0, 100), 50);
+        assert_eq!(slider_value(300., 100., 200., 0, 100), 100);
+        assert_eq!(slider_value(-50., 100., 200., 0, 100), 0);
+        assert_eq!(slider_value(900., 100., 200., 0, 100), 100);
+        assert_eq!(slider_value(5., 0., 0., 0, 100), 0);
+        assert!(is_slider("background.opacity") && !is_slider("background.pattern_spacing"));
+    }
+
+    #[test]
+    fn appearance_sections_follow_the_registry_order() {
+        let keys: Vec<_> = defs_in("Aussehen").iter().map(|d| d.key).collect();
+        let sections: Vec<_> = keys.iter().filter_map(|k| section_of(k)).collect();
+        let mut seen: Vec<&str> = Vec::new();
+        for s in sections {
+            if seen.last() != Some(&s) {
+                assert!(!seen.contains(&s), "Abschnitt {s} zerfällt in Teile");
+                seen.push(s);
+            }
+        }
+        assert_eq!(seen[0], "Hintergrund und Muster");
+        assert_eq!(&seen[1..], crate::appearance::COLOR_GROUPS);
+        // Jedes Token steht im Reiter, mit Zurücksetzen je Farbe.
+        for t in crate::appearance::COLOR_TOKENS {
+            assert!(keys.contains(&t.key), "{}", t.key);
+        }
+    }
+
     use super::*;
     use crate::settings::schema::find;
 

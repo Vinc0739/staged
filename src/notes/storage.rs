@@ -99,6 +99,8 @@ pub struct FrontMatter {
     pub icon: Option<String>,
     /// Eigene Icon-Farbe als `#rrggbb`.
     pub icon_color: Option<String>,
+    /// Muster dieser Seite (`none`, `dots`, `grid`, `lines`, `crosses`); überstimmt die Einstellung.
+    pub background: Option<String>,
 }
 
 /// Zerlegt Text in (Zeilen des Front-Matters, Rest). `None`, wenn kein
@@ -174,6 +176,10 @@ pub fn parse_front_matter(text: &str) -> (FrontMatter, &str) {
             Some(("icon_color", v)) => {
                 fm.icon_color = crate::icon_color::normalize(&parse_value(v))
             }
+            Some(("background", v)) => {
+                fm.background =
+                    crate::appearance::Pattern::parse(&parse_value(v)).map(|p| p.id().to_string())
+            }
             _ => {}
         }
     }
@@ -191,6 +197,7 @@ pub fn with_front_matter(text: &str, fm: &FrontMatter) -> String {
         ("title", &fm.title),
         ("icon", &fm.icon),
         ("icon_color", &fm.icon_color),
+        ("background", &fm.background),
     ] {
         let new = value.as_ref().map(|v| format!("{key}: {}", quote_value(v)));
         let pos = lines
@@ -209,6 +216,28 @@ pub fn with_front_matter(text: &str, fm: &FrontMatter) -> String {
         return body.to_string();
     }
     format!("---\n{}\n---\n{body}", lines.join("\n"))
+}
+
+/// Setzt oder entfernt `background:` im Front-Matter der Datei (andere
+/// Schlüssel und der Text bleiben). `None` lässt die globale Einstellung gelten.
+pub fn set_page_background(path: &Path, pattern: Option<crate::appearance::Pattern>) -> Result<()> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("{}", path.display()))?;
+    let (mut fm, _) = parse_front_matter(&text);
+    fm.background = pattern.map(|p| p.id().to_string());
+    write_atomic(path, with_front_matter(&text, &fm).as_bytes())
+}
+
+/// Das Muster einer Seite aus dem Kopf der Datei (liest nur den Anfang).
+pub fn read_page_background(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut head)
+        .ok()?;
+    let text = String::from_utf8_lossy(&head);
+    parse_front_matter(&text).0.background
 }
 
 // ------------------------------------------------------------------ Metadatei
@@ -847,6 +876,34 @@ pub fn watch_root(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn page_background_roundtrips_and_keeps_other_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.md");
+        std::fs::write(&p, "---\ntitle: \"T\"\nicon: \"star\"\n---\nText\n").unwrap();
+        assert_eq!(read_page_background(&p), None);
+        set_page_background(&p, Some(crate::appearance::Pattern::Grid)).unwrap();
+        assert_eq!(read_page_background(&p).as_deref(), Some("grid"));
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            text.contains("title: \"T\"")
+                && text.contains("icon: \"star\"")
+                && text.ends_with("Text\n")
+        );
+        set_page_background(&p, None).unwrap();
+        assert_eq!(read_page_background(&p), None);
+        // Ohne Kopf entsteht einer und verschwindet wieder.
+        let q = d.path().join("b.md");
+        std::fs::write(&q, "Hallo\n").unwrap();
+        set_page_background(&q, Some(crate::appearance::Pattern::None)).unwrap();
+        assert_eq!(read_page_background(&q).as_deref(), Some("none"));
+        set_page_background(&q, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&q).unwrap(), "Hallo\n");
+        // Unbekannte Werte zählen nicht.
+        std::fs::write(&q, "---\nbackground: quatsch\n---\nx").unwrap();
+        assert_eq!(read_page_background(&q), None);
+    }
+
     use super::*;
 
     #[test]
@@ -906,6 +963,7 @@ mod tests {
                 title: Some("Neu".into()),
                 icon: Some("star".into()),
                 icon_color: Some("#ff8800".into()),
+                background: None,
             },
         );
         assert!(out.starts_with(

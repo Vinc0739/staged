@@ -4,6 +4,7 @@
 
 mod git;
 use self::git::BranchPick;
+use crate::appearance::Pattern;
 
 use crate::action_table::ACTIONS;
 use crate::actions::{
@@ -13,11 +14,13 @@ use crate::actions::{
     GitCommit, GitFetch, GitPull, GitPush, GlobalSearch, GoBack, GoForward, GotoHeading, GotoLine,
     GotoTab1, GotoTab2, GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7, GotoTab8, GotoTab9,
     MoveTabLeft, MoveTabRight, NewBranch, NewNote, NewTree, NextTab, OpenFileDiff, OpenPalette,
-    OpenRepoInBrowser, OpenSettings, PinTab, PrevTab, QuickOpen, RecentNotes, RenameBranch,
-    ReopenClosedTab, RestoreFileVersion, RestoreFromTrash, RevealInTree, RevertCommit, SaveAll,
-    ShowAllTabs, ShowBacklinks, ShowHistory, ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash,
-    SwitchBranch, SyncNow, TabLeft, TabRight, ToggleChanges, ToggleFullscreen, ToggleOutline,
-    ToggleSidebar, ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
+    OpenRepoInBrowser, OpenSettings, PageBackgroundCrosses, PageBackgroundDefault,
+    PageBackgroundDots, PageBackgroundGrid, PageBackgroundLines, PageBackgroundNone, PinTab,
+    PrevTab, QuickOpen, RecentNotes, RenameBranch, ReopenClosedTab, RestoreFileVersion,
+    RestoreFromTrash, RevealInTree, RevertCommit, SaveAll, ShowAllTabs, ShowBacklinks, ShowHistory,
+    ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash, SwitchBranch, SyncNow, TabLeft,
+    TabRight, ToggleChanges, ToggleFullscreen, ToggleOutline, ToggleSidebar, ToggleViewMode,
+    ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
 };
 use crate::actions::{
     SetSyncInterval, SyncModeAuto, SyncModeManual, SyncTriggerInterval, SyncTriggerOnClose,
@@ -218,6 +221,13 @@ pub fn settings_notice(notice: &SettingsNotice, user_file: &Path) -> Notice {
     }
 }
 
+/// Das Muster aus dem Kopf der gezeigten Datei, gemerkt nach Pfad und Änderungszeit.
+struct PageBg {
+    path: PathBuf,
+    modified: Option<std::time::SystemTime>,
+    pattern: Option<String>,
+}
+
 /// Alles, was die App aus den Einstellungen liest, auf einmal.
 #[derive(Debug, PartialEq)]
 struct Snapshot {
@@ -230,6 +240,8 @@ struct Snapshot {
     files_root: String,
     reduce_motion: String,
     accent: String,
+    colors: Vec<(String, String)>,
+    background: crate::views::background::BackgroundSettings,
     fonts: crate::theme::FontFamilies,
     font_size: f32,
     ui_zoom: i64,
@@ -254,6 +266,8 @@ impl Snapshot {
             reduce_motion: store.get_str("appearance.reduce_motion").to_string(),
             files_root: store.get_str("files.root").to_string(),
             accent: store.get_str("appearance.accent").to_string(),
+            colors: crate::theme::color_overrides(store),
+            background: crate::views::background::BackgroundSettings::of(store),
             fonts: crate::theme::FontFamilies::from_store(store),
             font_size: store.get_i64("appearance.font_size") as f32,
             ui_zoom: store.get_i64("appearance.ui_zoom"),
@@ -537,6 +551,9 @@ pub struct Workspace {
     navigating: Option<usize>,
     recent: Vec<PathBuf>,
     sync_base: SyncState,
+    /// Hintergrund (Einstellungen) und das zuletzt gelesene Seitenmuster.
+    background: crate::views::background::BackgroundSettings,
+    page_bg: Option<PageBg>,
     last_save_error: Option<String>,
     /// Die Meldung „Tabs nicht gemerkt“ kam schon.
     session_warned: bool,
@@ -723,6 +740,11 @@ impl Workspace {
             navigating: None,
             recent: Vec::new(),
             sync_base: SyncState::Saved,
+            background: snap
+                .as_ref()
+                .map(|s| s.background.clone())
+                .unwrap_or_default(),
+            page_bg: None,
             last_save_error: None,
             session_warned: false,
             files_root_setting: files_root,
@@ -1178,6 +1200,52 @@ impl Workspace {
         });
     }
 
+    /// Das Muster der gezeigten Seite aus ihrem Kopf (`background:`).
+    fn page_pattern(&mut self) -> Option<String> {
+        let path = self.shown.clone()?;
+        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if let Some(c) = self
+            .page_bg
+            .as_ref()
+            .filter(|c| c.path == path && c.modified == modified)
+        {
+            return c.pattern.clone();
+        }
+        let pattern = crate::notes::storage::read_page_background(&path);
+        self.page_bg = Some(PageBg {
+            path,
+            modified,
+            pattern: pattern.clone(),
+        });
+        pattern
+    }
+
+    /// Setzt das Muster der gezeigten Seite (`None`: wie in den Einstellungen).
+    pub(crate) fn set_page_background(
+        &mut self,
+        pattern: Option<crate::appearance::Pattern>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.shown.clone() else {
+            return;
+        };
+        // Offene Änderungen zuerst schreiben; der Kopf wird dabei nie verändert.
+        self.save_all(cx);
+        match crate::notes::storage::set_page_background(&path, pattern) {
+            Ok(()) => {
+                self.page_bg = None;
+                cx.notify();
+            }
+            Err(e) => self.say(
+                Notice::new(
+                    format!("Der Seitenhintergrund konnte nicht gesetzt werden: {e}"),
+                    vec![],
+                ),
+                cx,
+            ),
+        }
+    }
+
     fn on_statusbar_event(
         &mut self,
         ev: &StatusBarEvent,
@@ -1463,7 +1531,11 @@ impl Workspace {
         let conflicts = install_keymap(&snap.overrides, cx);
         self.say_conflicts(conflicts, cx);
         let dark = system_dark(cx);
-        set_theme(Theme::from_settings(snap.theme, dark, &snap.accent), cx);
+        set_theme(
+            Theme::from_settings(snap.theme, dark, &snap.accent).with_overrides(&snap.colors),
+            cx,
+        );
+        self.background = snap.background.clone();
         install_fonts(&snap, cx);
         crate::ui::motion::Motion::install_from_setting(&snap.reduce_motion, cx);
         self.ui_zoom = snap.ui_zoom;
@@ -3155,6 +3227,7 @@ impl Render for Workspace {
                 .child("Staged")
                 .into_any_element(),
         };
+        let page_pattern = self.page_pattern();
         let resize_color = if self.resizing {
             theme.accent
         } else {
@@ -3240,6 +3313,24 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &GitCommit, window, cx| this.commit_dialog(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &PageBackgroundDefault, _, cx| {
+                this.set_page_background(None, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PageBackgroundNone, _, cx| {
+                this.set_page_background(Some(Pattern::None), cx)
+            }))
+            .on_action(cx.listener(|this, _: &PageBackgroundDots, _, cx| {
+                this.set_page_background(Some(Pattern::Dots), cx)
+            }))
+            .on_action(cx.listener(|this, _: &PageBackgroundGrid, _, cx| {
+                this.set_page_background(Some(Pattern::Grid), cx)
+            }))
+            .on_action(cx.listener(|this, _: &PageBackgroundLines, _, cx| {
+                this.set_page_background(Some(Pattern::Lines), cx)
+            }))
+            .on_action(cx.listener(|this, _: &PageBackgroundCrosses, _, cx| {
+                this.set_page_background(Some(Pattern::Crosses), cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &OpenRepoInBrowser, _, cx| this.open_repo_in_browser(cx)),
             )
@@ -3447,8 +3538,20 @@ impl Render for Workspace {
                     div()
                         .flex_1()
                         .min_w_0()
+                        .relative()
                         .flex()
                         .flex_col()
+                        .children(
+                            self.background
+                                .is_visible(page_pattern.as_deref())
+                                .then(|| {
+                                    crate::views::background::layer(
+                                        &self.background,
+                                        page_pattern.as_deref(),
+                                        &theme,
+                                    )
+                                }),
+                        )
                         .children(
                             (!self.tabs.is_empty() && !self.zen).then(|| self.tab_bar.clone()),
                         )
@@ -3531,7 +3634,14 @@ pub fn open_main_window(cx: &mut App) {
     let accent = store
         .as_ref()
         .map_or("blue", |s| s.get_str("appearance.accent"));
-    set_theme(Theme::from_settings(mode, dark, accent), cx);
+    let colors = store
+        .as_ref()
+        .map(crate::theme::color_overrides)
+        .unwrap_or_default();
+    set_theme(
+        Theme::from_settings(mode, dark, accent).with_overrides(&colors),
+        cx,
+    );
     if let Some(store) = &store {
         install_fonts(&Snapshot::of(store), cx);
     }
@@ -3966,6 +4076,30 @@ mod tests {
         (
             "GitCommit",
             "per Menü Git, Befehlspalette und eigene Tastenkürzel; Tests in app::git::tests",
+        ),
+        (
+            "PageBackgroundDefault",
+            "per Menü Ansicht und Befehlspalette; Tests in app::tests",
+        ),
+        (
+            "PageBackgroundNone",
+            "per Menü Ansicht und Befehlspalette; Tests in app::tests",
+        ),
+        (
+            "PageBackgroundDots",
+            "per Menü Ansicht und Befehlspalette; Tests in app::tests",
+        ),
+        (
+            "PageBackgroundGrid",
+            "per Menü Ansicht und Befehlspalette; Tests in app::tests",
+        ),
+        (
+            "PageBackgroundLines",
+            "per Menü Ansicht und Befehlspalette; Tests in app::tests",
+        ),
+        (
+            "PageBackgroundCrosses",
+            "per Menü Ansicht und Befehlspalette; Tests in app::tests",
         ),
         (
             "OpenRepoInBrowser",
@@ -4458,6 +4592,7 @@ mod tests {
                 Value::Float(if f + 0.2 <= max { f + 0.2 } else { f - 0.2 })
             }
             (Kind::Font, _) => Value::String("Fira Code".into()),
+            (Kind::Color, _) => Value::String("#123456".into()),
             (Kind::Keybinding(_), _) => Value::String("ctrl-alt-shift-9".into()),
             _ => Value::String("x".into()),
         }
@@ -4550,6 +4685,83 @@ mod tests {
         w.update(cx, |s, window, cx| s.open_settings_at(None, window, cx))
             .unwrap();
         assert_eq!(overlay_len(cx, w), 1);
+    }
+
+    #[gpui::test]
+    fn page_background_is_written_to_the_note_and_overrides_the_global_pattern(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let d = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        settings_store(cfg.path(), "[background]\npattern = \"dots\"\n");
+        install_settings(cx, cfg.path());
+        std::fs::write(d.path().join("Eins.md"), "---\ntitle: \"Eins\"\n---\nHallo").unwrap();
+        let w = open_window(cx, d.path());
+        open_note(cx, w, "Eins");
+        let shown = |cx: &mut TestAppContext| {
+            w.update(cx, |s, _, _| {
+                let page = s.page_pattern();
+                s.background.pattern_for(page.as_deref())
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            shown(cx),
+            Pattern::Dots,
+            "ohne Eintrag gilt die Einstellung"
+        );
+        cx.dispatch_action(w.into(), PageBackgroundGrid);
+        assert_eq!(shown(cx), Pattern::Grid);
+        let text = std::fs::read_to_string(d.path().join("Eins.md")).unwrap();
+        assert!(
+            text.contains("background: \"grid\"") && text.contains("title: \"Eins\""),
+            "{text}"
+        );
+        cx.dispatch_action(w.into(), PageBackgroundNone);
+        assert_eq!(shown(cx), Pattern::None, "Keins überstimmt Punkte");
+        cx.dispatch_action(w.into(), PageBackgroundDefault);
+        assert_eq!(shown(cx), Pattern::Dots);
+        assert!(!std::fs::read_to_string(d.path().join("Eins.md"))
+            .unwrap()
+            .contains("background"));
+    }
+
+    #[gpui::test]
+    fn color_overrides_and_background_apply_live_and_reset_returns_the_theme(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let d = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        settings_store(cfg.path(), "[appearance]\ntheme = \"dark\"\n");
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        let base = cx.update(|cx| cx.theme().clone());
+        cx.update(|cx| {
+            cx.update_global::<AppSettings, _>(|s, _| {
+                s.0.set("colors.bg_canvas", Value::String("#102030".into()))
+                    .unwrap();
+                s.0.set("background.pattern", Value::String("lines".into()))
+                    .unwrap();
+            })
+        });
+        w.update(cx, |s, window, cx| s.reload_settings(window, cx))
+            .unwrap();
+        let now = cx.update(|cx| cx.theme().clone());
+        assert_eq!(
+            now.bg_canvas,
+            crate::theme::hsla_of([0x10, 0x20, 0x30, 255])
+        );
+        assert_eq!(now.fg_default, base.fg_default, "andere Farben bleiben");
+        assert_eq!(
+            w.read_with(cx, |s, _| s.background.pattern).unwrap(),
+            Pattern::Lines
+        );
+        cx.update(|cx| cx.update_global::<AppSettings, _>(|s, _| s.0.reset("colors.bg_canvas")));
+        w.update(cx, |s, window, cx| s.reload_settings(window, cx))
+            .unwrap();
+        assert_eq!(cx.update(|cx| cx.theme().bg_canvas), base.bg_canvas);
     }
 
     #[gpui::test]

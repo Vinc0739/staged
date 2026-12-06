@@ -39,6 +39,22 @@ fn c(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
+/// Hsla aus RGBA-Bytes.
+pub fn hsla_of(c: [u8; 4]) -> Hsla {
+    rgba_f(c[0], c[1], c[2], c[3] as f32 / 255.)
+}
+
+/// Die gesetzten Farben aus den Einstellungen als (Token-Name, Hex).
+pub fn color_overrides(store: &crate::settings::SettingsStore) -> Vec<(String, String)> {
+    crate::appearance::COLOR_TOKENS
+        .iter()
+        .filter_map(|t| {
+            let v = store.get_str(t.key);
+            (!v.is_empty()).then(|| (t.name.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
 fn rgba_f(r: u8, g: u8, b: u8, a: f32) -> Hsla {
     Rgba {
         r: r as f32 / 255.,
@@ -144,6 +160,48 @@ impl Theme {
         self.accent = accent;
         self.accent_subtle = Theme::mix(self.bg_canvas, accent, if dark { 0.14 } else { 0.12 });
         self.on_accent = if dark { c(0x121212) } else { c(0xffffff) };
+        self
+    }
+
+    fn slot_mut(&mut self, name: &str) -> Option<&mut Hsla> {
+        Some(match name {
+            "bg_canvas" => &mut self.bg_canvas,
+            "bg_sidebar" => &mut self.bg_sidebar,
+            "bg_overlay" => &mut self.bg_overlay,
+            "bg_hover" => &mut self.bg_hover,
+            "bg_active" => &mut self.bg_active,
+            "fg_default" => &mut self.fg_default,
+            "fg_muted" => &mut self.fg_muted,
+            "fg_disabled" => &mut self.fg_disabled,
+            "border_default" => &mut self.border_default,
+            "border_strong" => &mut self.border_strong,
+            "accent" => &mut self.accent,
+            "accent_subtle" => &mut self.accent_subtle,
+            "on_accent" => &mut self.on_accent,
+            "selection" => &mut self.selection,
+            "git_modified" => &mut self.git_modified,
+            "git_added" => &mut self.git_added,
+            "git_deleted" => &mut self.git_deleted,
+            "danger" => &mut self.danger,
+            _ => return None,
+        })
+    }
+
+    /// Die Farbe des Tokens `name` (Feldname mit Unterstrich).
+    pub fn color_of(&self, name: &str) -> Option<Hsla> {
+        self.clone().slot_mut(name).map(|c| *c)
+    }
+
+    /// Setzt die eigenen Farben (Token-Name, Hex) über das Theme. Ungültige
+    /// Werte und unbekannte Namen werden übergangen.
+    pub fn with_overrides(mut self, overrides: &[(String, String)]) -> Theme {
+        for (name, hex) in overrides {
+            if let (Some(rgba), Some(slot)) =
+                (crate::appearance::parse_color(hex), self.slot_mut(name))
+            {
+                *slot = hsla_of(rgba);
+            }
+        }
         self
     }
 
@@ -461,6 +519,46 @@ impl Default for TypeScale {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overrides_replace_only_the_named_tokens_and_skip_bad_values() {
+        let base = Theme::dark();
+        let t = base.clone().with_overrides(&[
+            ("bg_canvas".into(), "#102030".into()),
+            ("accent".into(), "#ff000080".into()),
+            ("fg_muted".into(), "kaputt".into()),
+            ("gibt_es_nicht".into(), "#ffffff".into()),
+        ]);
+        assert_eq!(t.bg_canvas, hsla_of([0x10, 0x20, 0x30, 255]));
+        assert!((t.accent.a - 128. / 255.).abs() < 1e-3);
+        assert_eq!(t.fg_muted, base.fg_muted);
+        assert_eq!(t.bg_sidebar, base.bg_sidebar);
+        assert_eq!(base.clone().with_overrides(&[]), base);
+    }
+
+    #[test]
+    fn every_color_token_maps_to_a_theme_field_and_to_named_colors() {
+        let t = Theme::light();
+        for tok in crate::appearance::COLOR_TOKENS {
+            assert!(t.color_of(tok.name).is_some(), "{}", tok.name);
+            let probe = t
+                .clone()
+                .with_overrides(&[(tok.name.into(), "#010203".into())]);
+            assert_ne!(probe, t, "{} wirkt nicht", tok.name);
+        }
+        assert_eq!(
+            crate::appearance::COLOR_TOKENS.len(),
+            t.named_colors().len(),
+            "jedes Token der Tokens-Liste ist einstellbar"
+        );
+    }
+
+    #[test]
+    fn accent_choice_then_override_keeps_the_override() {
+        let t = Theme::from_settings(ThemeMode::Dark, true, "green")
+            .with_overrides(&[("accent".into(), "#112233".into())]);
+        assert_eq!(t.accent, hsla_of([0x11, 0x22, 0x33, 255]));
+    }
+
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
 
