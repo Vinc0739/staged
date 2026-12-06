@@ -285,6 +285,7 @@ fn build_registry() -> Vec<SettingDef> {
         def("git.settings_in_repo", GIT, "Einstellungen im Repo ablegen", "Einstellungen zusammen mit den Notizen im Repository sichern.", Bool, Value::Boolean(false), DeviceOnly, &["einstellungen", "repo", "sync", "teilen"]),
         // Fenster
         def("general.show_start_view", FEN, "Startansicht zeigen", "Zeigt ohne offene Notiz eine Startansicht mit Schnellzugriff, zuletzt geöffneten Notizen und dem Git-Stand.", Bool, Value::Boolean(true), Syncable, &["start", "willkommen", "welcome", "leer", "übersicht"]),
+        def("general.alt_opens_menu", FEN, "Alt öffnet die Menüleiste", "Alt-Taste öffnet die Menüleiste", Bool, Value::Boolean(false), Syncable, &["alt", "menü", "menüleiste", "menu", "altgr"]),
         def("window.width", FEN, "Fensterbreite", "Zuletzt gemerkte Breite des Fensters.", Int { min: 320, max: 16384 }, Value::Integer(1280), DeviceOnly, &["fenster", "window", "breite"]),
         def("window.height", FEN, "Fensterhöhe", "Zuletzt gemerkte Höhe des Fensters.", Int { min: 240, max: 16384 }, Value::Integer(800), DeviceOnly, &["fenster", "window", "höhe"]),
         def("window.maximized", FEN, "Fenster maximiert", "Ob das Fenster maximiert startet.", Bool, Value::Boolean(false), DeviceOnly, &["maximiert", "maximized", "vollbild"]),

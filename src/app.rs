@@ -252,6 +252,7 @@ struct Snapshot {
     editor_zoom: i64,
     show_outline: bool,
     show_start_view: bool,
+    alt_opens_menu: bool,
     /// Fenstergröße und -zustand beim nächsten Start.
     window: (i64, i64, bool),
     trash_days: i64,
@@ -279,6 +280,7 @@ impl Snapshot {
             editor_zoom: store.get_i64("appearance.editor_zoom"),
             show_outline: store.get_bool("appearance.show_outline"),
             show_start_view: store.get_bool("general.show_start_view"),
+            alt_opens_menu: store.get_bool("general.alt_opens_menu"),
             window: (
                 store.get_i64("window.width"),
                 store.get_i64("window.height"),
@@ -704,6 +706,12 @@ impl Workspace {
         subs.push(
             cx.observe_global_in::<NoticeQueue>(window, |this, _, cx| this.drain_reported(cx)),
         );
+        // Wer im Terminal committet hat, sieht beim Zurückkehren die neuen Marken.
+        subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.gutter_refresh_bases(None, cx);
+            }
+        }));
         let (menu, overrides, editor_options, sidebar_options, width, files_root) = match &snap {
             Some(s) => (
                 s.menu.clone(),
@@ -3738,8 +3746,9 @@ impl Render for Workspace {
             }),
         )
         .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
+            let enabled = snapshot(cx).is_some_and(|s| s.alt_opens_menu);
             this.titlebar.update(cx, |bar, cx| {
-                bar.modifiers_changed(&ev.modifiers, window, cx)
+                bar.modifiers_changed(&ev.modifiers, enabled, window, cx)
             });
             if this.tabs.cycle_list().is_some() && !(ev.modifiers.control || ev.modifiers.platform)
             {
@@ -7060,6 +7069,9 @@ mod tests {
         }
         use gpui::VisualTestContext;
         init(cx);
+        let cfg = crate::test_keys::tempdir();
+        settings_store(cfg.path(), "[general]\nalt_opens_menu = true\n");
+        install_settings(cx, cfg.path());
         let d = notes_fixture(&["Eins"]);
         let w = open_window(cx, d.path());
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
@@ -7082,6 +7094,35 @@ mod tests {
         vcx.simulate_keystrokes("alt-left");
         vcx.simulate_modifiers_change(gpui::Modifiers::default());
         assert_eq!(bar_state(&mut vcx, w), (None, false));
+        // AltGr (Strg+Alt): erst Alt, dann Strg, Strg zuerst los, dann Alt: kein Alleinklick.
+        let ctrl_alt = gpui::Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        vcx.simulate_modifiers_change(gpui::Modifiers::alt());
+        vcx.simulate_modifiers_change(ctrl_alt);
+        vcx.simulate_modifiers_change(gpui::Modifiers::alt());
+        vcx.simulate_modifiers_change(gpui::Modifiers::default());
+        assert_eq!(bar_state(&mut vcx, w), (None, false));
+    }
+
+    #[gpui::test]
+    fn alt_tap_does_nothing_unless_enabled(cx: &mut TestAppContext) {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        use gpui::VisualTestContext;
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+        vcx.simulate_modifiers_change(gpui::Modifiers::alt());
+        vcx.simulate_modifiers_change(gpui::Modifiers::default());
+        assert_eq!(bar_state(&mut vcx, w), (None, false), "Standard: aus");
     }
 
     #[gpui::test]

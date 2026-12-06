@@ -11,7 +11,6 @@ use crate::git::auth::{
     ensure_fresh, git_credentials, now_unix, Api, ApiError, Keychain, MemoryStore, Provider, Token,
     TokenStore,
 };
-use crate::git::base::{self, BaseText};
 use crate::git::branches::{self, Branch, DeleteOutcome, Renamed, SwitchOutcome};
 use crate::git::changes::{self, ChangedFile};
 use crate::git::cli::{Credentials, Git, GitError};
@@ -664,30 +663,6 @@ pub fn load_diff(
     let git = open_for_view(root, settings, tokens)
         .ok_or_else(|| "Der Notizordner ist kein Git-Repository.".to_string())?;
     diff::worktree_diff(&git, path, kind, cap).map_err(|e| explain(&e))
-}
-
-/// Basistexte der offenen Notizen (Stand im letzten Commit) für die
-/// Änderungsmarken; `None`: Ordner ist kein Repo. Läuft im Hintergrund-Thread.
-pub fn load_bases(
-    root: &Path,
-    settings: &GitSettings,
-    tokens: &dyn TokenStore,
-    notes: &[PathBuf],
-) -> Option<Vec<(PathBuf, BaseText)>> {
-    let git = open_for_view(root, settings, tokens)?;
-    Some(
-        notes
-            .iter()
-            .map(|p| {
-                let base = p
-                    .strip_prefix(root)
-                    .ok()
-                    .and_then(|rel| base::head_text(&git, rel).ok())
-                    .unwrap_or(BaseText::Unavailable);
-                (p.clone(), base)
-            })
-            .collect(),
-    )
 }
 
 /// Alle Branches (lokal und nur beim Remote).

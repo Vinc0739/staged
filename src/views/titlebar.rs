@@ -626,6 +626,9 @@ pub struct MenuBarState {
     active: Option<usize>,
     open: Option<usize>,
     alt_armed: bool,
+    /// Alt ist gerade gehalten; bis zum Loslassen wird nicht neu scharf gestellt
+    /// (AltGr kommt als Strg+Alt, Strg-Loslassen darf Alt nicht neu scharf stellen).
+    alt_held: bool,
 }
 
 impl MenuBarState {
@@ -636,6 +639,7 @@ impl MenuBarState {
             active: None,
             open: None,
             alt_armed: false,
+            alt_held: false,
         }
     }
 
@@ -682,6 +686,7 @@ impl MenuBarState {
     /// Ein offenes Dropdown bleibt unberührt, es hat selbst den Fokus.
     pub fn reset_input(&mut self) {
         self.alt_armed = false;
+        self.alt_held = false;
         if self.open.is_none() {
             self.keyboard = false;
             self.active = None;
@@ -689,8 +694,11 @@ impl MenuBarState {
     }
 
     pub fn alt_down(&mut self) {
-        if !self.keyboard {
-            self.alt_armed = true;
+        if !self.alt_held {
+            self.alt_held = true;
+            if !self.keyboard {
+                self.alt_armed = true;
+            }
         }
     }
 
@@ -701,6 +709,7 @@ impl MenuBarState {
 
     /// Alt allein gedrückt und losgelassen fokussiert die Leiste.
     pub fn alt_up(&mut self) -> Vec<BarEffect> {
+        self.alt_held = false;
         if !self.alt_armed {
             return Vec::new();
         }
@@ -1052,10 +1061,15 @@ impl TitleBar {
     pub fn modifiers_changed(
         &mut self,
         m: &gpui::Modifiers,
+        enabled: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.platform == Platform::Mac {
+            return;
+        }
+        if !enabled {
+            self.state.reset_input();
             return;
         }
         if !window.is_window_active() {
@@ -1721,6 +1735,20 @@ mod tests {
         b.other_key();
         assert!(b.alt_up().is_empty());
         assert!(!b.keyboard());
+    }
+
+    #[test]
+    fn ctrl_during_alt_never_counts_as_a_tap() {
+        // AltGr: Alt, Strg dazu (disarmiert), Strg los (Alt weiter gehalten), Alt los.
+        let mut b = bar();
+        b.alt_down();
+        b.other_key();
+        b.alt_down();
+        assert!(b.alt_up().is_empty());
+        assert!(!b.keyboard());
+        // Nach dem Loslassen ist der nächste Alleinklick wieder gültig.
+        b.alt_down();
+        assert_eq!(b.alt_up(), [BarEffect::FocusBar]);
     }
 
     #[test]

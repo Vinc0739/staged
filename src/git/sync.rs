@@ -244,7 +244,7 @@ pub fn marks_with_untracked(git: &Git) -> Result<(HashMap<PathBuf, ChangeKind>, 
 }
 
 /// Rechenteil von [`marks`].
-fn marks_of(
+pub(crate) fn marks_of(
     entries: Vec<StatusEntry>,
     dir: &Path,
 ) -> (HashMap<PathBuf, ChangeKind>, HashSet<PathBuf>) {
