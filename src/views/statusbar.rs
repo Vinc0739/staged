@@ -277,6 +277,9 @@ pub struct StatusBar {
     behind: usize,
     /// Der ausgecheckte Branch (`None`: Git nicht verbunden).
     branch: Option<String>,
+    /// Warum es keine Änderungsmarken gibt (kein Repo, Git fehlt, Fehler);
+    /// `None`: alles in Ordnung.
+    repo_hint: Option<String>,
     /// Ansicht der gezeigten Notiz (`None`: keine Notiz).
     view_mode: Option<ViewMode>,
     words: Option<usize>,
@@ -321,6 +324,7 @@ impl StatusBar {
             sync: SyncState::Saved,
             behind: 0,
             branch: None,
+            repo_hint: None,
             view_mode: None,
             words: None,
             chars: None,
@@ -364,6 +368,18 @@ impl StatusBar {
 
     pub fn branch(&self) -> Option<&str> {
         self.branch.as_deref()
+    }
+
+    #[cfg(test)]
+    pub fn repo_hint(&self) -> Option<&str> {
+        self.repo_hint.as_deref()
+    }
+
+    pub fn set_repo_hint(&mut self, hint: Option<String>, cx: &mut Context<Self>) {
+        if self.repo_hint != hint {
+            self.repo_hint = hint;
+            cx.notify();
+        }
     }
 
     pub fn set_branch(&mut self, branch: Option<String>, cx: &mut Context<Self>) {
@@ -681,6 +697,18 @@ impl Render for StatusBar {
                 .child(SharedString::from(name))
         });
 
+        let hint = self.repo_hint.clone().map(|h| {
+            div()
+                .id("status-repo-hint")
+                .debug_selector(|| "status-repo-hint".into())
+                .flex()
+                .items_center()
+                .h(px(STATUS_H - 8.))
+                .px_2()
+                .text_color(theme.fg_muted)
+                .child(SharedString::from(h))
+        });
+
         let mode_button = self.view_mode.map(|mode| {
             let hover = theme.bg_hover;
             div()
@@ -859,6 +887,7 @@ impl Render for StatusBar {
                     .bg(theme.bg_sidebar)
                     .child(ring(Control::Sync).child(sync_button))
                     .children(branch_button.map(|b| ring(Control::Branch).child(b)))
+                    .children(hint)
                     .child(div().flex_1())
                     .children(mode_button.map(|b| ring(Control::Mode).child(b)))
                     .child(div().px_2().text_color(theme.fg_muted).child(words)),

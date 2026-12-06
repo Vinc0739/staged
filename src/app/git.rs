@@ -106,9 +106,6 @@ impl Workspace {
         let settings = settings_now(cx);
         if !settings.enabled() || self.root.is_none() {
             self.git.settings = None;
-            if let Some(sb) = self.sidebar.clone() {
-                sb.update(cx, |sb, cx| sb.set_git_marks(HashMap::new(), cx));
-            }
             self.set_sync_state(SyncState::Saved, cx);
             self.git.pending = 0;
             self.git.known_branch = None;
@@ -319,8 +316,10 @@ impl Workspace {
             b.set_behind(0, cx);
         });
         let Some(root) = self.root.clone() else {
+            self.git_view_refresh(true, None, cx);
             return;
         };
+        self.git_view_refresh(true, None, cx);
         let epoch = self.git.root_epoch;
         self.git.probe_task = Some(cx.spawn(async move |this, cx| {
             let found = cx
@@ -474,10 +473,6 @@ impl Workspace {
                 );
             }
         } else {
-            if let Some(sb) = self.sidebar.clone() {
-                let marks = gitsvc::marks_for_tree(&out.marks, &out.untracked);
-                sb.update(cx, |sb, cx| sb.set_git_marks(marks, cx));
-            }
             let state = gitsvc::sync_state(&out);
             self.git.pending = out.pending.len();
             self.git.behind = out.behind;
@@ -496,10 +491,9 @@ impl Workspace {
             }
             self.refresh_status(cx);
             self.git_branch_seen(out.branch.clone(), cx);
-            if *op != Op::Status {
-                // Commit, Pull, Branch-Wechsel: die Basis der Marken ist neu.
-                self.gutter_refresh_bases(None, cx);
-            }
+            // Commit, Pull, Branch-Wechsel: die Basis der Marken ist neu; nach
+            // einem reinen Status genügen die Marken im Baum.
+            self.git_view_refresh(*op != Op::Status, None, cx);
             match &out.report {
                 Some(Ok(rep)) => self.git_report(op, rep, cx),
                 Some(Err(e)) => self.git_error(e, cx),
@@ -699,6 +693,12 @@ impl Workspace {
     /// Eine Notiz wurde geschrieben (oder der Baum hat sich geändert): bald abgleichen.
     pub(super) fn git_note_written(&mut self, cx: &mut Context<Self>) {
         let Some(settings) = &self.git.settings else {
+            // Ohne Anbieter gibt es nichts abzugleichen, die Marken aber schon.
+            self.git.debounce = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(STATUS_DEBOUNCE).await;
+                this.update(cx, |this, cx| this.git_view_refresh(false, None, cx))
+                    .ok();
+            }));
             return;
         };
         // Nur „Nach jedem Speichern“ sichert hier; sonst zählt die Notiz nur mit.
@@ -802,47 +802,79 @@ impl Workspace {
     // ------------------------------------------------- Änderungsmarken (Basis)
 
     /// Liest den Stand im letzten Commit für die offenen Notizen (`only`: nur
-    /// diese) im Hintergrund und gibt ihn den Editoren; ohne Repo oder
-    /// Verbindung entfallen die Marken.
+    /// diese) und die Marken im Baum.
     pub(super) fn gutter_refresh_bases(&mut self, only: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.git_view_refresh(true, only, cx);
+    }
+
+    /// Git-Anzeige auffrischen: Marken im Baum, Hinweis in der Statusleiste und
+    /// (`bases`) die Basistexte der offenen Notizen. Braucht nur ein lokales
+    /// Repo, keinen Anbieter und keine Anmeldung.
+    pub(super) fn git_view_refresh(
+        &mut self,
+        bases: bool,
+        only: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         use crate::editor::gutter::GutterBase;
-        let views: Vec<(PathBuf, Entity<EditorView>)> = self
-            .tab_views
-            .iter()
-            .filter(|(p, _)| only.as_ref().is_none_or(|o| o == *p))
-            .map(|(p, t)| (p.clone(), t.view.clone()))
-            .collect();
-        if views.is_empty() {
-            return;
-        }
-        let (Some(root), Some(settings)) = (self.root.clone(), self.git.settings.clone()) else {
+        let views: Vec<(PathBuf, Entity<EditorView>)> = if bases {
+            self.tab_views
+                .iter()
+                .filter(|(p, _)| only.as_ref().is_none_or(|o| o == *p))
+                .map(|(p, t)| (p.clone(), t.view.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let Some(root) = self.root.clone() else {
             for (_, v) in views {
                 v.update(cx, |v, cx| v.set_git_base(GutterBase::Off, cx));
             }
+            if let Some(sb) = self.sidebar.clone() {
+                sb.update(cx, |sb, cx| sb.set_git_marks(HashMap::new(), cx));
+            }
+            self.statusbar.update(cx, |b, cx| b.set_repo_hint(None, cx));
             return;
         };
-        let tokens = self.git.tokens.0.clone();
         let paths: Vec<PathBuf> = views.iter().map(|(p, _)| p.clone()).collect();
         self.git.base_serial += 1;
         let serial = self.git.base_serial;
         for p in &paths {
             self.git.base_seen.insert(p.clone(), serial);
         }
+        let epoch = self.git.root_epoch;
+        let wants_hint = cx.try_global::<AppSettings>().is_none_or(|s| {
+            s.0.get_bool("git.tree_status") || s.0.get_str("editor.git_gutter") != "off"
+        });
         cx.spawn(async move |this, cx| {
-            let loaded = cx
-                .background_spawn(
-                    async move { gitsvc::load_bases(&root, &settings, &*tokens, &paths) },
-                )
+            let snap = cx
+                .background_spawn({
+                    let root = root.clone();
+                    async move { crate::git::view::snapshot(&root, &paths) }
+                })
                 .await;
             this.update(cx, |this, cx| {
+                if this.git.root_epoch != epoch || this.root.as_deref() != Some(root.as_path()) {
+                    return;
+                }
+                // Eine neuere Ladung gilt mehr als diese.
+                if this.git.base_serial == serial {
+                    if let Some(sb) = this.sidebar.clone() {
+                        let marks = gitsvc::marks_for_tree(&snap.marks, &snap.untracked);
+                        sb.update(cx, |sb, cx| sb.set_git_marks(marks, cx));
+                    }
+                    let hint = snap.problem.as_ref().filter(|_| wants_hint);
+                    this.statusbar
+                        .update(cx, |b, cx| b.set_repo_hint(hint.map(|p| p.hint()), cx));
+                }
                 for (path, view) in views {
-                    // Eine neuere Ladung für diese Notiz gilt mehr als diese.
                     if this.git.base_seen.get(&path) != Some(&serial) {
                         continue;
                     }
-                    let base = loaded
-                        .as_ref()
-                        .and_then(|l| l.iter().find(|(p, _)| *p == path))
+                    let base = snap
+                        .bases
+                        .iter()
+                        .find(|(p, _)| *p == path)
                         .map_or(GutterBase::Off, |(_, b)| GutterBase::from_base(b.clone()));
                     view.update(cx, |v, cx| v.set_git_base(base, cx));
                 }
@@ -3407,5 +3439,154 @@ mod tests {
         assert!(notices(cx, &r2)
             .iter()
             .all(|n| !n.text.contains("kein Zugang")));
+    }
+    // ----------------------------------- Änderungsanzeige ohne Anbieter-Verbindung
+
+    /// Notizordner mit einem rein lokalen Repo (kein Remote, kein Anbieter,
+    /// nichts in den Einstellungen). `sub`: der Notizordner liegt in diesem
+    /// Unterordner des Repos. Stand: `Eins.md` und `Zwei.md` committet (Zwei
+    /// danach geändert), `Neu.md` unbekannt; `commit == false`: noch kein Commit.
+    fn rig_local(cx: &mut TestAppContext, sub: Option<&str>, commit: bool) -> Rig {
+        init(cx);
+        let cfg = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap().join("repo");
+        let notes = sub.map_or(repo.clone(), |s| repo.join(s));
+        std::fs::create_dir_all(&notes).unwrap();
+        plain(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(notes.join("Eins.md"), "Hallo\nzwei\n").unwrap();
+        std::fs::write(notes.join("Zwei.md"), "alt\n").unwrap();
+        if commit {
+            plain(&repo, &["add", "."]);
+            plain(&repo, &["commit", "-q", "-m", "start"]);
+            std::fs::write(notes.join("Zwei.md"), "neu\n").unwrap();
+        }
+        std::fs::write(notes.join("Neu.md"), "x\n").unwrap();
+        std::fs::write(cfg.path().join("settings.toml"), "").unwrap();
+        let (store, _) = SettingsStore::load(cfg.path().join("settings.toml"), None);
+        cx.update(|cx| cx.set_global(AppSettings(store)));
+        let r = notes.clone();
+        let w = cx.add_window(move |window, cx| {
+            let mut ws = Workspace::new(window, cx);
+            ws.git.tokens = Tokens(Arc::new(crate::git::auth::MemoryStore::default()));
+            ws.open_root(&r, window, cx);
+            ws
+        });
+        settle(cx, 2);
+        Rig {
+            _cfg: cfg,
+            _tmp: tmp,
+            remote: repo,
+            notes,
+            w,
+        }
+    }
+
+    fn tree_marks(
+        cx: &mut TestAppContext,
+        r: &Rig,
+    ) -> Vec<(String, crate::notes::outline::GitMark)> {
+        let sb =
+            r.w.read_with(cx, |s, _| s.sidebar.clone().unwrap())
+                .unwrap();
+        let mut v: Vec<_> = sb.read_with(cx, |s, _| {
+            s.git_marks()
+                .iter()
+                .map(|(p, m)| {
+                    (
+                        p.strip_prefix(&r.notes)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                        *m,
+                    )
+                })
+                .collect()
+        });
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    #[gpui::test]
+    fn local_repo_without_a_provider_still_shows_tree_marks_and_gutter(cx: &mut TestAppContext) {
+        use crate::notes::outline::GitMark::*;
+        let r = rig_local(cx, None, true);
+        assert_eq!(
+            tree_marks(cx, &r),
+            vec![
+                ("Neu.md".to_string(), Untracked),
+                ("Zwei.md".to_string(), Modified)
+            ],
+            "Baum zeigt U und M auch ohne Anbieter"
+        );
+        open_eins(cx, r.w);
+        assert_eq!(gutter_len(cx, r.w), 0);
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
+        cx.simulate_input(r.w.into(), "neu ");
+        settle(cx, 1);
+        assert_eq!(gutter_len(cx, r.w), 1, "Rand markiert die geänderte Zeile");
+        // Ein Schreiben ändert die Baummarken ohne Anbieter ebenfalls.
+        settle(cx, 6);
+        let marks = tree_marks(cx, &r);
+        assert!(
+            marks.contains(&("Eins.md".to_string(), Modified)),
+            "{marks:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn notes_folder_inside_a_larger_repo_gets_marks_too(cx: &mut TestAppContext) {
+        use crate::notes::outline::GitMark::*;
+        let r = rig_local(cx, Some("Notizen"), true);
+        assert_eq!(
+            tree_marks(cx, &r),
+            vec![
+                ("Neu.md".to_string(), Untracked),
+                ("Zwei.md".to_string(), Modified)
+            ]
+        );
+        open_eins(cx, r.w);
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
+        cx.simulate_input(r.w.into(), "neu ");
+        settle(cx, 1);
+        assert_eq!(gutter_len(cx, r.w), 1);
+    }
+
+    #[gpui::test]
+    fn repo_without_any_commit_marks_everything_untracked_and_all_lines_added(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::notes::outline::GitMark::*;
+        let r = rig_local(cx, None, false);
+        assert_eq!(
+            tree_marks(cx, &r),
+            vec![
+                ("Eins.md".to_string(), Untracked),
+                ("Neu.md".to_string(), Untracked),
+                ("Zwei.md".to_string(), Untracked),
+            ]
+        );
+        open_eins(cx, r.w);
+        settle(cx, 1);
+        assert_eq!(gutter_len(cx, r.w), 1, "alle Zeilen sind neu: ein Streifen");
+    }
+
+    #[gpui::test]
+    fn status_bar_says_when_there_is_no_repo_instead_of_showing_nothing(cx: &mut TestAppContext) {
+        let r = rig(cx, "", None);
+        settle(cx, 2);
+        let bar = r.w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        let hint = bar.read_with(cx, |b, _| b.repo_hint().map(str::to_string));
+        assert!(
+            hint.as_deref().is_some_and(|h| h.contains("kein Git-Repo")),
+            "{hint:?}"
+        );
+        // Mit Repo verschwindet der Hinweis.
+        let r2 = rig_local(cx, None, true);
+        let bar2 = r2.w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        assert_eq!(
+            bar2.read_with(cx, |b, _| b.repo_hint().map(str::to_string)),
+            None
+        );
     }
 }

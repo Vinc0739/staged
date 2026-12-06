@@ -24,7 +24,9 @@ pub enum BaseText {
 /// der Revision, `LC_ALL=C` setzt `Git` selbst.
 pub fn head_text(git: &Git, rel: &Path) -> Result<BaseText, GitError> {
     let path = slash(rel);
-    let spec = format!("HEAD:{path}");
+    // `./` macht den Pfad relativ zum Notizordner, nicht zur Repo-Wurzel
+    // (der Notizordner darf ein Unterordner des Repos sein).
+    let spec = format!("HEAD:./{path}");
     let shown = git.probe(&["show", "--no-textconv", &spec, "--"])?;
     if shown.success() {
         if shown.stdout.len() > MAX_BASE_BYTES || shown.stdout.contains(&0) {

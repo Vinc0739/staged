@@ -703,6 +703,12 @@ impl Workspace {
         subs.push(
             cx.observe_global_in::<NoticeQueue>(window, |this, _, cx| this.drain_reported(cx)),
         );
+        // Wer im Terminal committet hat, sieht beim Zurückkehren die neuen Marken.
+        subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.gutter_refresh_bases(None, cx);
+            }
+        }));
         let (menu, overrides, editor_options, sidebar_options, width, files_root) = match &snap {
             Some(s) => (
                 s.menu.clone(),

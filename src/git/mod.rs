@@ -14,3 +14,4 @@ pub mod message;
 pub mod mock;
 pub mod plan;
 pub mod sync;
+pub mod view;
