@@ -13,10 +13,11 @@ use crate::actions::{
     GitCommit, GitFetch, GitPull, GitPush, GlobalSearch, GoBack, GoForward, GotoHeading, GotoLine,
     GotoTab1, GotoTab2, GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7, GotoTab8, GotoTab9,
     MoveTabLeft, MoveTabRight, NewBranch, NewNote, NewTree, NextTab, OpenPalette, OpenSettings,
-    PinTab, PrevTab, QuickOpen, RecentNotes, RenameBranch, ReopenClosedTab, RestoreFromTrash,
-    RevealInTree, SaveAll, ShowAllTabs, ShowBacklinks, ShowHistory, ShowHotkeys, ShowLicenses,
-    ShowNoteHistory, ShowTrash, SwitchBranch, SyncNow, TabLeft, TabRight, ToggleChanges,
-    ToggleFullscreen, ToggleOutline, ToggleSidebar, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
+    PinTab, PrevTab, QuickOpen, RecentNotes, RenameBranch, ReopenClosedTab, RestoreFileVersion,
+    RestoreFromTrash, RevealInTree, RevertCommit, SaveAll, ShowAllTabs, ShowBacklinks, ShowHistory,
+    ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash, SwitchBranch, SyncNow, TabLeft,
+    TabRight, ToggleChanges, ToggleFullscreen, ToggleOutline, ToggleSidebar, ToggleZen, UiZoomIn,
+    UiZoomOut, UiZoomReset,
 };
 use crate::editor::buffer::Selection;
 use crate::editor::view::{
@@ -3118,6 +3119,12 @@ impl Render for Workspace {
                 let note = this.tabs.active_path();
                 this.show_history(note, false, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &RestoreFileVersion, window, cx| {
+                this.history_action(true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RevertCommit, window, cx| {
+                this.history_action(false, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &ShowNoteHistory, window, cx| {
                 let note = this.tabs.active_path();
                 this.show_history(note.clone(), note.is_some(), window, cx)
@@ -3817,6 +3824,14 @@ mod tests {
         (
             "ShowNoteHistory",
             "per Menü Git, Befehlspalette und eigene Tastenkürzel; Tests in app::git::tests",
+        ),
+        (
+            "RestoreFileVersion",
+            "per Menü Git und Befehlspalette; Tests in app::git::tests",
+        ),
+        (
+            "RevertCommit",
+            "per Menü Git und Befehlspalette; Tests in app::git::tests",
         ),
         (
             "GitPush",

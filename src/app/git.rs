@@ -17,7 +17,7 @@ use crate::gitsvc::{self, ChangesData, GitSettings, Op, OpDone, SyncOutcome};
 use crate::ui::menu::MenuAnchor;
 use crate::ui::picker::{ListPicker, PickItem};
 use crate::views::changes::{ChangesEvent, ChangesPanel};
-use crate::views::history::{HistoryEvent, HistoryView};
+use crate::views::history::{HistoryEvent, HistoryTool, HistoryView};
 use crate::views::onboarding::{OnboardingEvent, OnboardingView, Overrides};
 use crate::views::prompt::{ConfirmDialog, ConfirmEvent, PromptDialog, PromptEvent, PromptKind};
 use std::sync::Arc;
@@ -1269,6 +1269,47 @@ impl Workspace {
         self.load_history(first, cx);
     }
 
+    /// „Datei-Version wiederherstellen“ und „Commit rückgängig machen“ aus
+    /// Menü und Palette: wirken auf die Wahl in der History. Ist sie nicht
+    /// offen, öffnet sie sich zuerst.
+    pub(super) fn history_action(
+        &mut self,
+        restore: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self
+            .git
+            .history
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .filter(|h| self.overlay.read(cx).contains(h.entity_id()));
+        match open {
+            Some(h) => h.update(cx, |h, cx| {
+                if restore {
+                    h.request_restore(cx)
+                } else {
+                    h.request_revert(cx)
+                }
+            }),
+            None => {
+                let note = self.tabs.active_path();
+                self.show_history(note.clone(), restore && note.is_some(), window, cx);
+                self.say(
+                    Notice::info(
+                        if restore {
+                            "Wähle in der History den Commit und die Datei, dann „Datei wiederherstellen“."
+                        } else {
+                            "Wähle in der History den Commit, dann „Commit rückgängig“."
+                        },
+                        vec![],
+                    ),
+                    cx,
+                );
+            }
+        }
+    }
+
     fn reload_history(&mut self, cx: &mut Context<Self>) {
         if let Some(h) = self.git.history.as_ref().and_then(WeakEntity::upgrade) {
             let note = h.read(cx).loaded_for();
@@ -1373,6 +1414,12 @@ impl Workspace {
                 })
                 .detach();
             }
+            HistoryEvent::Tool(tool) => match tool {
+                HistoryTool::Commit => self.commit_dialog(window, cx),
+                HistoryTool::Pull => self.git_request(Op::Pull, true, cx),
+                HistoryTool::Push => self.git_request(Op::Push, true, cx),
+                HistoryTool::Fetch => self.git_request(Op::Fetch, true, cx),
+            },
             HistoryEvent::Close => {}
         }
     }
@@ -2143,5 +2190,110 @@ mod tests {
             .unwrap();
         settle(cx, 5);
         assert!(plain(&r.remote, &["branch", "--list", "Mein-Zweig"]).contains("Mein-Zweig"));
+    }
+
+    fn history_view(
+        cx: &mut TestAppContext,
+        r: &Rig,
+    ) -> Entity<crate::views::history::HistoryView> {
+        r.w.read_with(cx, |s, _| {
+            s.git
+                .history
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .unwrap()
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn revert_and_restore_ask_first_then_create_new_commits(cx: &mut TestAppContext) {
+        let r = rig(cx, "provider = \"github\"\n", None);
+        settle(cx, 5);
+        std::fs::write(r.notes.join("Eins.md"), "Hallo Welt").unwrap();
+        r.w.update(cx, |ws, _, cx| ws.git_request(Op::Sync, true, cx))
+            .unwrap();
+        settle(cx, 5);
+        let count = |r: &Rig| {
+            plain(&r.notes, &["rev-list", "--count", "HEAD"])
+                .trim()
+                .parse::<usize>()
+                .unwrap()
+        };
+        let before = count(&r);
+        r.w.update(cx, |ws, window, cx| {
+            ws.show_history(None, false, window, cx)
+        })
+        .unwrap();
+        settle(cx, 3);
+        assert_eq!(overlays(cx, r.w), 1);
+        // Die Werkzeugleiste und die Aktion fragen zuerst nach; Esc ändert nichts.
+        cx.simulate_keystrokes(r.w.into(), "ctrl-alt-shift-r");
+        settle(cx, 1);
+        assert_eq!(overlays(cx, r.w), 2, "Tastenkürzel fragt nach");
+        cx.simulate_keystrokes(r.w.into(), "escape");
+        cx.run_until_parked();
+        assert_eq!(count(&r), before);
+        // Commit rückgängig: Rückfrage, Abbrechen, dann bestätigen.
+        r.w.update(cx, |ws, window, cx| ws.history_action(false, window, cx))
+            .unwrap();
+        settle(cx, 1);
+        assert_eq!(overlays(cx, r.w), 2, "Rückfrage über der History");
+        cx.simulate_keystrokes(r.w.into(), "escape");
+        cx.run_until_parked();
+        assert_eq!(count(&r), before, "Abbrechen ändert nichts");
+        assert_eq!(overlays(cx, r.w), 1);
+        r.w.update(cx, |ws, window, cx| ws.history_action(false, window, cx))
+            .unwrap();
+        settle(cx, 1);
+        cx.simulate_keystrokes(r.w.into(), "enter");
+        settle(cx, 5);
+        assert_eq!(count(&r), before + 1, "ein NEUER Commit");
+        assert_eq!(
+            std::fs::read_to_string(r.notes.join("Eins.md")).unwrap(),
+            "Hallo"
+        );
+        let msg = plain(&r.notes, &["log", "-n", "1", "--format=%B"]);
+        assert!(msg.contains("Staged-Reverted"), "{msg}");
+        // Version wiederherstellen: ältesten Commit wählen, Diff abwarten.
+        let view = history_view(cx, &r);
+        view.update(cx, |v, cx| {
+            v.set_filter(crate::git::history::HistoryFilter::All, cx)
+        });
+        settle(cx, 3);
+        cx.simulate_keystrokes(r.w.into(), "end");
+        settle(cx, 3);
+        let id = view.read_with(cx, |v, _| v.selected_entry().map(|e| e.id.clone()));
+        let oldest = plain(&r.notes, &["rev-list", "--max-parents=0", "HEAD"])
+            .trim()
+            .to_string();
+        assert_eq!(
+            id.as_deref(),
+            Some(oldest.as_str()),
+            "ältester Commit gewählt"
+        );
+        // Die erste Datei des Commits ist .gitignore; weiter zu Eins.md.
+        cx.simulate_keystrokes(r.w.into(), "]");
+        settle(cx, 3);
+        std::fs::write(r.notes.join("Eins.md"), "heute anders").unwrap();
+        r.w.update(cx, |ws, _, cx| ws.git_request(Op::Sync, true, cx))
+            .unwrap();
+        settle(cx, 5);
+        let n = count(&r);
+        r.w.update(cx, |ws, window, cx| ws.history_action(true, window, cx))
+            .unwrap();
+        settle(cx, 1);
+        assert_eq!(overlays(cx, r.w), 2, "Rückfrage zum Wiederherstellen");
+        cx.simulate_keystrokes(r.w.into(), "enter");
+        settle(cx, 5);
+        let bar = r.w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        let notes: Vec<String> = bar.read_with(cx, |b, _| {
+            b.notices().iter().map(|n| n.text.clone()).collect()
+        });
+        let dbg = plain(&r.notes, &["log", "--format=%h %s", "--name-status"]);
+        let cur = std::fs::read_to_string(r.notes.join("Eins.md")).unwrap();
+        assert_eq!(count(&r), n + 1, "{notes:?}\n{dbg}\n{cur}");
+        let msg = plain(&r.notes, &["log", "-n", "1", "--format=%B"]);
+        assert!(msg.starts_with("Wiederhergestellt"), "{msg}");
     }
 }

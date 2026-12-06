@@ -544,7 +544,7 @@ pub fn revert_commit(git: &Git, id: &str, include_settings: bool) -> Result<usiz
     let touched = touched_paths(git, &id)?;
     let blocked: Vec<String> = sync::status(git)?
         .iter()
-        .filter(|e| touched.iter().any(|t| *t == e.path))
+        .filter(|e| touched.contains(&e.path))
         .map(|e| slash(&e.path))
         .collect();
     if let Some(first) = blocked.first() {

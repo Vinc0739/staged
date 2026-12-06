@@ -103,6 +103,8 @@ action_table! {
     ("DeleteBranch", "Branch löschen…", GIT, &[], None, true, &["git", "branch", "zweig", "löschen", "entfernen"]),
     ("ShowHistory", "History anzeigen (Commits, Diff)", GIT, &["ctrl-shift-h"], None, true, &["git", "history", "verlauf", "commits", "diff", "änderungen", "log"]),
     ("ShowNoteHistory", "History dieser Notiz anzeigen", GIT, &["ctrl-alt-h"], None, true, &["git", "history", "verlauf", "notiz", "version", "wiederherstellen", "diff"]),
+    ("RestoreFileVersion", "Datei-Version wiederherstellen…", GIT, &["ctrl-alt-shift-r"], None, true, &["git", "history", "wiederherstellen", "version", "zurückholen", "restore"]),
+    ("RevertCommit", "Commit rückgängig machen…", GIT, &[], None, true, &["git", "history", "rückgängig", "revert", "commit"]),
     ("ShowTrash", "Papierkorb anzeigen", NOTE, &["ctrl-shift-delete"], None, true, &["gelöscht", "wiederherstellen", "trash", "papierkorb"]),
     ("RestoreFromTrash", "Zuletzt Gelöschtes wiederherstellen", NOTE, &[], None, true, &["rückgängig", "papierkorb", "wiederherstellen", "undo"]),
     ("EmptyTrash", "Papierkorb leeren…", NOTE, &[], None, true, &["papierkorb", "endgültig", "löschen", "leeren"]),
@@ -233,6 +235,20 @@ pub fn find(id: &str) -> Option<&'static ActionInfo> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn there_is_no_merge_action_yet() {
+        // Zusammenführen gehört zu einer späteren Aufgabe: weder Aktion noch
+        // Menü- oder Palettenbegriff darf es vorwegnehmen.
+        for a in ACTIONS {
+            let text = format!("{} {} {:?}", a.id, a.label, a.keywords).to_lowercase();
+            assert!(
+                !text.contains("merge") && !text.contains("zusammenführ"),
+                "{}",
+                a.id
+            );
+        }
+    }
 
     #[test]
     fn ids_are_unique_and_keys_parallel() {

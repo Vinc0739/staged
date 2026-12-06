@@ -850,3 +850,61 @@ fn revert_names_a_dirty_unsaved_file_it_would_touch_and_commits_only_its_own_pat
     );
     assert_eq!(read(&dir, ".staged/settings.toml"), "a = 2\n");
 }
+
+#[test]
+fn branch_operations_and_history_actions_are_blocked_by_a_foreign_merge() {
+    let (_d, dir, g) = local_repo();
+    let main = sync::current_branch(&g).unwrap().unwrap();
+    branches::create_branch(&g, "andere", None, true, false).unwrap();
+    write(&dir, "Eins.md", "von andere\n");
+    sync::sync_once(&g, &auto()).unwrap();
+    let id = plain(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+    branches::switch_branch(&g, &main, false).unwrap();
+    write(&dir, "Eins.md", "von main\n");
+    sync::sync_once(&g, &auto()).unwrap();
+    // Ein Merge von Hand (nicht von Staged) bleibt im Konflikt stehen.
+    let out = Command::new("git")
+        .current_dir(&dir)
+        .args([
+            "-c",
+            "user.name=E",
+            "-c",
+            "user.email=e@e",
+            "merge",
+            "andere",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let head = plain(&dir, &["rev-parse", "HEAD"]);
+    for r in [
+        branches::switch_branch(&g, "andere", false).map(|_| ()),
+        branches::create_branch(&g, "neu", None, true, false).map(|_| ()),
+        branches::rename_branch(&g, "andere", "anders").map(|_| ()),
+        history::restore_file_version(&g, &id, Path::new("Eins.md")).map(|_| ()),
+        history::revert_commit(&g, &id, false).map(|_| ()),
+    ] {
+        assert!(r.is_err(), "während eines fremden Merges blockiert");
+    }
+    assert_eq!(plain(&dir, &["rev-parse", "HEAD"]), head);
+    assert!(plain(&dir, &["branch", "--list", "andere"]).contains("andere"));
+}
+
+#[test]
+fn switching_on_a_detached_head_with_changes_is_refused_and_loses_nothing() {
+    let (_d, dir, g) = local_repo();
+    let main = sync::current_branch(&g).unwrap().unwrap();
+    branches::create_branch(&g, "zweit", None, false, false).unwrap();
+    plain(&dir, &["checkout", "-q", "--detach", "HEAD"]);
+    write(&dir, "Eins.md", "ungesichert\n");
+    let e = branches::switch_branch(&g, "zweit", false).unwrap_err();
+    assert!(!e.to_string().is_empty());
+    assert_eq!(read(&dir, "Eins.md"), "ungesichert\n");
+    assert_eq!(
+        plain(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "HEAD"
+    );
+    // Ohne Änderungen geht der Wechsel.
+    plain(&dir, &["checkout", "-q", "--", "Eins.md"]);
+    branches::switch_branch(&g, &main, false).unwrap();
+}

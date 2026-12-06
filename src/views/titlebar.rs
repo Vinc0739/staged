@@ -210,6 +210,8 @@ const GIT: &[Entry] = &[
     Sub("Branch", BRANCH),
     A("ShowHistory"),
     A("ShowNoteHistory"),
+    A("RestoreFileVersion"),
+    A("RevertCommit"),
     Sep,
     A("ConnectGit"),
     A("DisconnectGit"),

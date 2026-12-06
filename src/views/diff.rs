@@ -567,7 +567,21 @@ impl Render for DiffView {
                 .text_color(theme.fg_muted)
                 .child(icon("git-diff").size(px(14.)).color(theme.fg_muted))
                 .child(SharedString::from(pos))
-                .child(div().flex_1().truncate().child(SharedString::from(hint))),
+                .child(div().flex_1().truncate().child(SharedString::from(hint)))
+                .when(self.restorable, |d| {
+                    d.child(
+                        button(
+                            "diff-restore",
+                            "Version wiederherstellen",
+                            ButtonKind::Secondary,
+                            cx,
+                        )
+                        .h(px(22.))
+                        .on_click(
+                            cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(DiffEvent::Restore)),
+                        ),
+                    )
+                }),
         )
     }
 }

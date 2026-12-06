@@ -46,7 +46,17 @@ pub enum HistoryEvent {
     Revert {
         id: String,
     },
+    /// Ein Knopf der Werkzeugleiste (Commit, Pull, Push, Fetch).
+    Tool(HistoryTool),
     Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryTool {
+    Commit,
+    Pull,
+    Push,
+    Fetch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -529,6 +539,22 @@ impl Render for HistoryView {
             )
             .child(div().flex().gap_1().children(chips))
             .child(div().flex_1())
+            .children(
+                [
+                    ("history-commit", "Commit", HistoryTool::Commit),
+                    ("history-pull", "Pull", HistoryTool::Pull),
+                    ("history-push", "Push", HistoryTool::Push),
+                    ("history-fetch", "Fetch", HistoryTool::Fetch),
+                ]
+                .into_iter()
+                .map(|(id, label, tool)| {
+                    button(id, label, ButtonKind::Secondary, cx)
+                        .h(px(26.))
+                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            cx.emit(HistoryEvent::Tool(tool))
+                        }))
+                }),
+            )
             .child(
                 button("history-close", "", ButtonKind::Ghost, cx)
                     .child(icon("x").size(ICON_SM))
@@ -693,6 +719,18 @@ impl Render for HistoryView {
                                 .flex_1()
                                 .truncate()
                                 .child(SharedString::from(e.summary.clone())),
+                        )
+                        .child(
+                            button(
+                                "history-restore",
+                                "Datei wiederherstellen",
+                                ButtonKind::Secondary,
+                                cx,
+                            )
+                            .h(px(26.))
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.request_restore(cx)),
+                            ),
                         )
                         .child(
                             button(
