@@ -100,30 +100,9 @@ pub fn user_settings_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBu
     Some(base.join("staged").join("settings.toml"))
 }
 
-fn millis(store: &SettingsStore, key: &str) -> Duration {
-    Duration::from_millis(store.get_i64(key).max(0) as u64)
-}
-
 /// `menus.*` als Optionen der Menüs.
 pub fn menu_options(store: &SettingsStore) -> MenuOptions {
-    MenuOptions {
-        close_on_leave: store.get_bool("menus.close_on_leave"),
-        leave_grace: millis(store, "menus.leave_grace_ms"),
-        submenu_delay: millis(store, "menus.submenu_open_delay_ms"),
-        safe_triangle: store.get_bool("menus.safe_triangle"),
-        type_ahead: store.get_bool("menus.type_ahead"),
-    }
-}
-
-/// Standardwerte von `menus.*`, solange keine Einstellungen geladen sind.
-fn default_menu_options() -> MenuOptions {
-    MenuOptions {
-        close_on_leave: false,
-        leave_grace: Duration::from_millis(300),
-        submenu_delay: Duration::from_millis(120),
-        safe_triangle: true,
-        type_ahead: true,
-    }
+    MenuOptions::from_settings(store)
 }
 
 /// Vom Nutzer gesetzte Kürzel (`keymap.<id>`); Standardwerte gehören nicht
@@ -275,7 +254,7 @@ fn install_keymap(overrides: &HashMap<String, String>, cx: &mut App) -> Vec<Noti
             Notice::new(
                 format!(
                     "Das Kürzel {} ist mehrfach belegt: {}.",
-                    crate::keymap::format_keys(&c.keys, mac),
+                    crate::keyspec::format_keys(&c.keys, mac),
                     c.actions.join(", ")
                 ),
                 vec![NoticeAction::new(
@@ -602,7 +581,7 @@ impl Workspace {
                 s.files_root.clone(),
             ),
             None => (
-                default_menu_options(),
+                MenuOptions::default(),
                 HashMap::new(),
                 EditorOptions::default(),
                 SidebarOptions::default(),
@@ -3561,7 +3540,7 @@ mod tests {
             )
         });
         assert_eq!(count, crate::action_table::ACTIONS.len());
-        let expected = crate::keymap::format_keys("ctrl-shift-p", cfg!(target_os = "macos"));
+        let expected = crate::keyspec::format_keys("ctrl-shift-p", cfg!(target_os = "macos"));
         assert_eq!(palette_keys, Some(expected));
         // Eingabe an einer Zeile springt zur Einstellung `keymap.<id>`.
         cx.simulate_input(w.into(), "palette");

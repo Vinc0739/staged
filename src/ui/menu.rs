@@ -71,6 +71,62 @@ pub struct MenuOptions {
     pub submenu_delay: Duration,
     pub safe_triangle: bool,
     pub type_ahead: bool,
+    /// `menus.size`: Zeilenhöhe und Breite der Menüs.
+    pub size: MenuSize,
+    /// `menus.show_shortcuts`: Tastenkürzel neben den Einträgen.
+    pub show_shortcuts: bool,
+}
+
+/// Größe der Menüs (`menus.size`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MenuSize {
+    Small,
+    #[default]
+    Normal,
+    Large,
+}
+
+impl MenuSize {
+    pub fn from_setting(value: &str) -> Self {
+        match value {
+            "small" => MenuSize::Small,
+            "large" => MenuSize::Large,
+            _ => MenuSize::Normal,
+        }
+    }
+
+    /// Zeilenhöhe in Pixeln; `Normal` ist `row-h` (28).
+    pub fn row_h(self) -> f32 {
+        match self {
+            MenuSize::Small => 24.,
+            MenuSize::Normal => ROW_H,
+            MenuSize::Large => 34.,
+        }
+    }
+
+    /// Breite einer Menüebene in Pixeln.
+    pub fn width(self) -> f32 {
+        match self {
+            MenuSize::Small => 208.,
+            MenuSize::Normal => MENU_W,
+            MenuSize::Large => 288.,
+        }
+    }
+}
+
+impl Default for MenuOptions {
+    /// Die Standardwerte der `menus.*`-Einstellungen.
+    fn default() -> Self {
+        MenuOptions {
+            close_on_leave: false,
+            leave_grace: Duration::from_millis(300),
+            submenu_delay: Duration::from_millis(120),
+            safe_triangle: true,
+            type_ahead: true,
+            size: MenuSize::Normal,
+            show_shortcuts: true,
+        }
+    }
 }
 
 /// Zeitfenster, in dem getippte Buchstaben zu einem Suchbegriff werden.
@@ -157,6 +213,10 @@ fn step(level: &[MenuItem], from: Option<usize>, forward: bool) -> Option<usize>
 }
 
 impl MenuModel {
+    pub fn options(&self) -> &MenuOptions {
+        &self.opts
+    }
+
     pub fn new(items: Vec<MenuItem>, opts: MenuOptions) -> Self {
         let first = step(&items, None, true);
         MenuModel {
@@ -512,6 +572,8 @@ impl MenuOptions {
             submenu_delay: ms("menus.submenu_open_delay_ms"),
             safe_triangle: store.get_bool("menus.safe_triangle"),
             type_ahead: store.get_bool("menus.type_ahead"),
+            size: MenuSize::from_setting(store.get_str("menus.size")),
+            show_shortcuts: store.get_bool("menus.show_shortcuts"),
         }
     }
 }
@@ -529,7 +591,7 @@ impl MenuItem {
         let keys = bindings
             .iter()
             .find(|b| b.action.id == id)
-            .map(|b| crate::keymap::format_keys(&b.keys, mac));
+            .map(|b| crate::keyspec::format_keys(&b.keys, mac));
         Some(MenuItem::Action {
             action: info.id,
             label: info.label.into(),
@@ -621,7 +683,9 @@ impl MenuView {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<MenuView> {
-        let desired = size(px(MENU_W), px(level_height(&items, ROW_H)));
+        let (row_h, width) = (opts.size.row_h(), opts.size.width());
+        // Der Rahmen (je 1 px) gehört zur Fläche, sonst schrumpfen die Zeilen.
+        let desired = size(px(width), px(level_height(&items, row_h) + 2.));
         let window_bounds = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
         let placement = match anchor {
             MenuAnchor::Below(b) => place(b, desired, window_bounds, Side::Below, px(MARGIN)),
@@ -749,6 +813,8 @@ impl MenuView {
             None => (px(14.), None),
         };
         let depth = parent.len();
+        let row_h = self.model.options().size.row_h();
+        let show_shortcuts = self.model.options().show_shortcuts;
         let highlight = self.model.highlighted_path().to_vec();
         let open = self.model.open_path().to_vec();
         let items = self.model.level(&parent).to_vec();
@@ -810,7 +876,11 @@ impl MenuView {
                         .items_center()
                         .gap_2()
                         .w_full()
-                        .h(px(ROW_H))
+                        .h(px(row_h))
+                        .debug_selector({
+                            let sel = format!("menu-row-{path:?}");
+                            move || sel.clone()
+                        })
                         .px_3()
                         .when(is_highlight, |d| d.bg(theme.bg_hover))
                         .when(is_open_parent && !is_highlight, |d| d.bg(theme.bg_active))
@@ -841,7 +911,12 @@ impl MenuView {
                             Some(f) => key_text.font_family(f.clone()),
                             None => key_text,
                         };
-                        row = row.children(keys.map(|k| key_text.child(k)));
+                        let keys = keys.filter(|_| show_shortcuts);
+                        let key_sel = format!("menu-keys-{path:?}");
+                        row =
+                            row.children(keys.map(|k| {
+                                key_text.child(k).debug_selector(move || key_sel.clone())
+                            }));
                         let row_path = path.clone();
                         let click_path = path.clone();
                         row = row
@@ -926,10 +1001,11 @@ impl Render for MenuView {
             let Some(anchor) = self.rows.borrow().get(&parent).copied() else {
                 continue;
             };
-            let height = level_height(self.model.level(&parent), ROW_H);
+            let opts = self.model.options();
+            let height = level_height(self.model.level(&parent), opts.size.row_h());
             let placement = place(
                 anchor,
-                size(px(MENU_W + BRIDGE), px(height)),
+                size(px(opts.size.width() + BRIDGE), px(height + 2.)),
                 window_bounds,
                 Side::Right,
                 px(MARGIN),
@@ -1109,13 +1185,7 @@ mod tests {
     }
 
     fn opts() -> MenuOptions {
-        MenuOptions {
-            close_on_leave: false,
-            leave_grace: Duration::from_millis(300),
-            submenu_delay: Duration::from_millis(120),
-            safe_triangle: true,
-            type_ahead: true,
-        }
+        MenuOptions::default()
     }
 
     fn model() -> MenuModel {
@@ -1868,6 +1938,71 @@ mod tests {
                 matches!(remapped, Some(MenuItem::Action { keys: Some(k), .. }) if k == "Strg Umschalt M")
             );
             assert!(MenuItem::from_action("Nope", &|_| None, false).is_none());
+        }
+
+        #[gpui::test]
+        fn menu_size_and_show_shortcuts_settings_change_rows_and_hide_hints(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let open_with = |cx: &mut gpui::TestAppContext, size: MenuSize, shortcuts: bool| {
+                let (window, base, stack, _) = setup(cx);
+                let items = vec![MenuItem::Action {
+                    action: "NewNote",
+                    label: "Neue Notiz".into(),
+                    icon: None,
+                    keys: Some("Strg N".into()),
+                    disabled: None,
+                }];
+                window
+                    .update(cx, |_, window, cx| {
+                        MenuView::open(
+                            &stack,
+                            items,
+                            MenuOptions {
+                                size,
+                                show_shortcuts: shortcuts,
+                                ..opts()
+                            },
+                            MenuAnchor::AtPoint(point(px(100.), px(100.))),
+                            base,
+                            window,
+                            cx,
+                        )
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+                (
+                    vcx.debug_bounds("menu-row-[0]"),
+                    vcx.debug_bounds("menu-keys-[0]"),
+                )
+            };
+            let (row, keys) = open_with(cx, MenuSize::Normal, true);
+            assert_eq!(row.unwrap().size.height, px(ROW_H));
+            assert!(keys.is_some(), "Kürzel sichtbar");
+            let (small, _) = open_with(cx, MenuSize::Small, true);
+            let (large, _) = open_with(cx, MenuSize::Large, true);
+            assert_eq!(small.unwrap().size.height, px(MenuSize::Small.row_h()));
+            assert_eq!(large.unwrap().size.height, px(MenuSize::Large.row_h()));
+            assert!(MenuSize::Small.row_h() < ROW_H && ROW_H < MenuSize::Large.row_h());
+            let (row, keys) = open_with(cx, MenuSize::Normal, false);
+            assert!(row.is_some());
+            assert!(
+                keys.is_none(),
+                "menus.show_shortcuts=false versteckt Kürzel"
+            );
+        }
+
+        #[test]
+        fn menu_options_read_size_and_shortcuts_from_the_store() {
+            let d = tempfile::tempdir().unwrap();
+            let p = d.path().join("s.toml");
+            std::fs::write(&p, "[menus]\nsize = \"large\"\nshow_shortcuts = false\n").unwrap();
+            let (store, _) = SettingsStore::load(p, None);
+            let o = MenuOptions::from_settings(&store);
+            assert_eq!((o.size, o.show_shortcuts), (MenuSize::Large, false));
+            let d = MenuOptions::default();
+            assert_eq!((d.size, d.show_shortcuts), (MenuSize::Normal, true));
         }
 
         #[test]

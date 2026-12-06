@@ -4,7 +4,8 @@
 
 use crate::action_table::ACTIONS;
 use crate::actions::{menu, ShowHotkeys};
-use crate::keymap::{format_keys, resolve_keymap, Overrides};
+use crate::keymap::{resolve_keymap, Overrides};
+use crate::keyspec::format_keys;
 use crate::theme::{Fonts, ThemeExt};
 use crate::ui::overlay::{OverlayStack, Placement};
 use gpui::{

@@ -5423,13 +5423,7 @@ mod tests {
         cx.update(|cx| {
             cx.set_global(ContextMenuEnv {
                 overlay: overlay.clone(),
-                options: crate::ui::menu::MenuOptions {
-                    close_on_leave: false,
-                    leave_grace: Duration::from_millis(300),
-                    submenu_delay: Duration::from_millis(120),
-                    safe_triangle: true,
-                    type_ahead: true,
-                },
+                options: crate::ui::menu::MenuOptions::default(),
                 mac: false,
                 overrides: Rc::new(|_| None),
             })

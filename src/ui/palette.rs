@@ -181,7 +181,7 @@ pub fn registry_items(overrides: &Overrides, mac: bool) -> Vec<PaletteItem> {
             keys: bindings
                 .iter()
                 .find(|b| b.action.id == a.id)
-                .map(|b| crate::keymap::format_keys(&b.keys, mac)),
+                .map(|b| crate::keyspec::format_keys(&b.keys, mac)),
             disabled: None,
         })
         .collect();
@@ -659,7 +659,6 @@ pub mod test_support {
     use std::any::Any;
     use std::cell::Cell;
     use std::rc::Rc;
-    use std::time::Duration;
 
     /// Fenster mit Dialog-Fokusziel, Zeile mit Kontextmenü und Overlay-Stack,
     /// verdrahtet wie die App: `OpenPalette` öffnet die Palette.
@@ -759,13 +758,7 @@ pub mod test_support {
         cx.update(|cx| {
             cx.set_global(ContextMenuEnv {
                 overlay: stack,
-                options: MenuOptions {
-                    close_on_leave: false,
-                    leave_grace: Duration::from_millis(300),
-                    submenu_delay: Duration::from_millis(120),
-                    safe_triangle: true,
-                    type_ahead: true,
-                },
+                options: MenuOptions::default(),
                 mac: false,
                 overrides: Rc::new(|_| None),
             })

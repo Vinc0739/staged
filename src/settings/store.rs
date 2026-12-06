@@ -54,6 +54,11 @@ pub enum SetError {
         key: String,
         value: String,
     },
+    /// Das Kürzel besteht aus Tasten, die die Keymap nicht versteht.
+    InvalidKeys {
+        key: String,
+        value: String,
+    },
     /// Die Zieldatei ist kein gültiges TOML; sie wird nicht überschrieben.
     FileInvalid(PathBuf),
     Io(String),
@@ -72,6 +77,10 @@ impl std::fmt::Display for SetError {
                     "{key}: \u{201e}{value}\u{201c} ist keine gültige Auswahl"
                 )
             }
+            SetError::InvalidKeys { value, .. } => write!(
+                f,
+                "\u{201e}{value}\u{201c} ist kein gültiges Tastenkürzel (Beispiel: ctrl-shift-n)"
+            ),
             SetError::FileInvalid(p) => {
                 write!(
                     f,
@@ -617,6 +626,29 @@ mod tests {
         let r = write(d.path(), "r/.staged/settings.toml", repo);
         let (s, n) = SettingsStore::load(u, Some(r));
         (d, s, n)
+    }
+
+    #[test]
+    fn invalid_keybinding_is_rejected_on_set_and_reported_on_load() {
+        let d = tempfile::tempdir().unwrap();
+        let u = write(
+            d.path(),
+            "u/settings.toml",
+            "[keymap]\nNewNote = \"ctrl-\"\n",
+        );
+        let (mut s, notices) = SettingsStore::load(u.clone(), None);
+        assert_eq!(s.get_str("keymap.NewNote"), "ctrl-n", "Standard bleibt");
+        assert!(
+            notices
+                .iter()
+                .any(|n| matches!(n, SettingsNotice::InvalidFile { message, .. }
+                if message.contains("Tastenkürzel"))),
+            "{notices:?}"
+        );
+        let before = fs::read_to_string(&u).unwrap();
+        let err = s.set("keymap.NewNote", Value::String("strg-n".into()));
+        assert!(matches!(err, Err(SetError::InvalidKeys { .. })));
+        assert_eq!(fs::read_to_string(&u).unwrap(), before);
     }
 
     #[test]

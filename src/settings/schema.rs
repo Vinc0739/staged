@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use toml::Value;
 
 use crate::action_table::{ACTIONS, KEYMAP_KEYS};
+use crate::keyspec::is_valid_keys;
 use crate::settings::store::SetError;
 
 /// Art eines Werts samt Wertebereich.
@@ -95,7 +96,18 @@ pub fn validate(def: &SettingDef, value: &Value) -> Result<(Value, bool), SetErr
             Value::String(s) if !s.trim().is_empty() => Ok((value.clone(), false)),
             _ => Err(wrong_type("Schriftname")),
         },
-        Kind::Text | Kind::Path | Kind::Keybinding(_) => match value {
+        Kind::Keybinding(_) => match value {
+            // Leer löst das Kürzel; alles andere muss GPUI und die Keymap verstehen.
+            Value::String(s) if s.trim().is_empty() || is_valid_keys(s) => {
+                Ok((value.clone(), false))
+            }
+            Value::String(s) => Err(SetError::InvalidKeys {
+                key: def.key.to_string(),
+                value: s.clone(),
+            }),
+            _ => Err(wrong_type("Text")),
+        },
+        Kind::Text | Kind::Path => match value {
             Value::String(_) => Ok((value.clone(), false)),
             _ => Err(wrong_type("Text")),
         },
@@ -257,6 +269,25 @@ mod tests {
             assert_eq!(d.scope, Scope::Syncable);
             assert_eq!(d.default, s(a.default_keys.first().copied().unwrap_or("")));
         }
+    }
+
+    #[test]
+    fn keybinding_values_are_validated_with_the_keymap_parser() {
+        let def = find("keymap.NewNote").unwrap();
+        assert!(validate(def, &s("ctrl-shift-n")).is_ok());
+        assert!(validate(def, &s("ctrl-k ctrl-s")).is_ok(), "Tastenfolge");
+        assert!(validate(def, &s("")).is_ok(), "leer löst das Kürzel");
+        for bad in ["ctrl-", "strg-n", "ctrl-shift-", "ctrl-nope"] {
+            assert_eq!(
+                validate(def, &s(bad)),
+                Err(SetError::InvalidKeys {
+                    key: "keymap.NewNote".into(),
+                    value: bad.into()
+                }),
+                "{bad}"
+            );
+        }
+        assert!(validate(def, &Value::Integer(3)).is_err());
     }
 
     #[test]

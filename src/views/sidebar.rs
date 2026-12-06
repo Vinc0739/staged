@@ -2327,13 +2327,7 @@ mod tests {
             let sidebar = cx.new(|cx| SidebarView::from_tree(tree, options, overlay, cx));
             cx.set_global(ContextMenuEnv {
                 overlay: stack.clone(),
-                options: MenuOptions {
-                    close_on_leave: false,
-                    leave_grace: Duration::from_millis(300),
-                    submenu_delay: Duration::from_millis(120),
-                    safe_triangle: true,
-                    type_ahead: true,
-                },
+                options: MenuOptions::default(),
                 mac: false,
                 overrides: Rc::new(|_| None),
             });

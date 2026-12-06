@@ -18,6 +18,7 @@ mod icons;
     reason = "die App bindet die Keymap erst mit Palette und Hotkey-Übersicht an"
 )]
 mod keymap;
+mod keyspec;
 mod licenses;
 mod notes;
 #[allow(
