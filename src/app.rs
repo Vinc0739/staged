@@ -228,6 +228,7 @@ struct Snapshot {
     theme: ThemeMode,
     sidebar_width: f32,
     files_root: String,
+    reduce_motion: String,
 }
 
 impl Snapshot {
@@ -239,6 +240,7 @@ impl Snapshot {
             overrides: keymap_overrides(store),
             theme: theme_mode(store),
             sidebar_width: store.get_i64("appearance.sidebar_width") as f32,
+            reduce_motion: store.get_str("appearance.reduce_motion").to_string(),
             files_root: store.get_str("files.root").to_string(),
         }
     }
@@ -1273,6 +1275,7 @@ impl Workspace {
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         );
         set_theme(Theme::from_mode(snap.theme, dark), cx);
+        crate::ui::motion::Motion::install_from_setting(&snap.reduce_motion, cx);
         self.ui_zoom = zoom_setting(cx, "appearance.ui_zoom");
         self.editor_zoom = zoom_setting(cx, "appearance.editor_zoom");
         self.apply_zoom(cx);
@@ -3188,6 +3191,12 @@ pub fn open_main_window(cx: &mut App) {
     let mode = store.as_ref().map_or(ThemeMode::System, theme_mode);
     set_theme(Theme::from_mode(mode, system_dark), cx);
     let bounds = window_bounds_for(store.as_ref(), cx);
+    crate::ui::motion::Motion::install_from_setting(
+        store
+            .as_ref()
+            .map_or("system", |s| s.get_str("appearance.reduce_motion")),
+        cx,
+    );
     if let Some(store) = store {
         cx.set_global(AppSettings(store));
     }

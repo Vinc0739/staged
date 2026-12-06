@@ -6,6 +6,7 @@
 
 use crate::actions::menu;
 use crate::theme::ThemeExt;
+use crate::ui::motion::{self, Motion, MotionKind};
 use gpui::{
     anchored, deferred, div, point, px, AnyView, Bounds, Context, FocusHandle, InteractiveElement,
     IntoElement, MouseDownEvent, ParentElement, Pixels, Point, Render, Size,
@@ -156,6 +157,8 @@ pub fn place_at_point(
 
 /// Ein offenes Overlay mit dem Fokusziel, das beim Schließen den Fokus erhält.
 struct Entry {
+    /// Laufende Nummer, damit Animationszustand nie zwischen Overlays wandert.
+    serial: u64,
     view: AnyView,
     placement: Option<Placement>,
     /// Schwach: gibt der Besitzer den Handle frei, greift der Fallback.
@@ -178,6 +181,17 @@ pub struct OverlayStack {
     entries: Vec<Entry>,
     /// Letzter Fallback der Fokus-Rückgabe (Fenster-Wurzel).
     root_focus: Option<FocusHandle>,
+    /// Schon geschlossene Overlays, die noch ausblenden. Sie nehmen weder
+    /// Eingaben noch Fokus an und zählen nicht zu `len()`.
+    closing: Vec<Closing>,
+    next_serial: u64,
+}
+
+/// Ein ausblendendes Overlay.
+struct Closing {
+    serial: u64,
+    view: AnyView,
+    placement: Option<Placement>,
 }
 
 impl OverlayStack {
@@ -253,7 +267,9 @@ impl OverlayStack {
     ) {
         let panel_focus = cx.focus_handle();
         window.focus(&panel_focus, cx);
+        self.next_serial += 1;
         self.entries.push(Entry {
+            serial: self.next_serial,
             view,
             placement,
             restore_focus: restore_focus.downgrade(),
@@ -279,8 +295,38 @@ impl OverlayStack {
             Some(handle) => handle.focus(window, cx),
             None => window.blur(cx),
         }
+        self.start_fade_out(entry, cx);
         cx.notify();
         true
+    }
+
+    /// Lässt das geschlossene Overlay ausblenden und entfernt es danach.
+    /// Der Fokus ist zu diesem Zeitpunkt schon zurückgegeben.
+    fn start_fade_out(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        let wait = Motion::of(cx).duration(MotionKind::FadeOut);
+        if wait.is_zero() {
+            return;
+        }
+        let serial = entry.serial;
+        self.closing.push(Closing {
+            serial,
+            view: entry.view,
+            placement: entry.placement,
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, cx| {
+                this.closing.retain(|c| c.serial != serial);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Anzahl der Overlays, die gerade ausblenden.
+    pub fn closing_len(&self) -> usize {
+        self.closing.len()
     }
 
     pub fn len(&self) -> usize {
@@ -295,44 +341,69 @@ impl OverlayStack {
 impl Render for OverlayStack {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let motion = Motion::of(cx);
         let top = self.entries.len().saturating_sub(1);
-        div().children(self.entries.iter().enumerate().map(|(ix, entry)| {
+        let closing = self.closing.iter().map(|c| {
             let mut panel = div()
-                .id(("overlay", ix))
-                .key_context("Menu")
-                .track_focus(&entry.panel_focus)
+                .id(("overlay-closing", c.serial))
+                .relative()
                 .bg(theme.bg_overlay)
                 .border_1()
                 .border_color(theme.border_default)
                 .shadow(theme.popover_shadow())
-                .child(entry.view.clone());
+                .child(c.view.clone())
+                // Fängt jede Mausbewegung ab: das ausblendende Overlay ist inert.
+                .child(div().absolute().top_0().left_0().size_full().occlude());
             let mut layer = anchored();
-            if let Some(p) = entry.placement {
+            if let Some(p) = c.placement {
                 panel = panel.w(p.size.width).h(p.size.height);
                 if p.scrolls {
                     panel = panel.overflow_y_scroll();
                 }
                 layer = layer.position(p.origin).snap_to_window();
             }
-            let areas = entry.areas.clone();
-            if ix == top {
-                panel = panel
-                    .on_action(cx.listener(|this, _: &menu::Close, window, cx| {
-                        this.pop(window, cx);
-                    }))
-                    .on_mouse_down_out(cx.listener(
-                        move |this, ev: &MouseDownEvent, window, cx| {
-                            let inside = areas.as_ref().is_some_and(|a| {
-                                a.borrow().iter().any(|b| b.contains(&ev.position))
-                            });
-                            if !inside {
-                                this.pop(window, cx);
-                            }
-                        },
-                    ));
-            }
-            deferred(layer.child(panel))
-        }))
+            deferred(layer.child(motion::fade_out(panel, ("overlay-out", c.serial), &motion)))
+        });
+        div()
+            .children(closing)
+            .children(self.entries.iter().enumerate().map(|(ix, entry)| {
+                let mut panel = div()
+                    .id(("overlay", ix))
+                    .key_context("Menu")
+                    .track_focus(&entry.panel_focus)
+                    .bg(theme.bg_overlay)
+                    .border_1()
+                    .border_color(theme.border_default)
+                    .shadow(theme.popover_shadow())
+                    .child(entry.view.clone());
+                let mut layer = anchored();
+                if let Some(p) = entry.placement {
+                    panel = panel.w(p.size.width).h(p.size.height);
+                    if p.scrolls {
+                        panel = panel.overflow_y_scroll();
+                    }
+                    layer = layer.position(p.origin).snap_to_window();
+                }
+                let areas = entry.areas.clone();
+                if ix == top {
+                    panel = panel
+                        .on_action(cx.listener(|this, _: &menu::Close, window, cx| {
+                            this.pop(window, cx);
+                        }))
+                        .on_mouse_down_out(cx.listener(
+                            move |this, ev: &MouseDownEvent, window, cx| {
+                                let inside = areas.as_ref().is_some_and(|a| {
+                                    a.borrow().iter().any(|b| b.contains(&ev.position))
+                                });
+                                if !inside {
+                                    this.pop(window, cx);
+                                }
+                            },
+                        ));
+                }
+                let panel = motion::fade_in(panel, ("overlay-in", entry.serial), &motion);
+                deferred(layer.child(panel))
+            }))
     }
 }
 
@@ -344,6 +415,7 @@ mod tests {
         Window,
     };
     use gpui::{size, AppContext as _};
+    use std::time::Duration;
 
     const M: f32 = 8.;
 
@@ -726,5 +798,52 @@ mod tests {
         gpui::VisualTestContext::from_window(window.into(), cx)
             .simulate_click(point(px(700.), px(700.)), Default::default());
         assert_eq!(stack.read_with(cx, |s, _| s.len()), 0);
+    }
+
+    #[gpui::test]
+    fn overlay_closes_after_fade_out_but_focus_returns_immediately(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        cx.update(|cx| Motion::animated().install(cx));
+        window
+            .update(cx, |_, window, cx| {
+                let (view, _) = content(cx);
+                stack.update(cx, |s, cx| s.push(view, base.clone(), window, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.dispatch_action(window.into(), menu::Close);
+        // Sofort: Fokus zurück, kein offenes Overlay mehr, aber noch sichtbar.
+        assert!(focused_in(window, cx, &base));
+        assert_eq!(
+            stack.read_with(cx, |s, _| (s.len(), s.closing_len())),
+            (0, 1)
+        );
+        // Ein weiteres Esc trifft nichts mehr.
+        assert!(!window
+            .update(cx, |_, w, cx| stack.update(cx, |s, cx| s.pop(w, cx)))
+            .unwrap());
+
+        cx.executor().advance_clock(Duration::from_millis(50));
+        assert_eq!(stack.read_with(cx, |s, _| s.closing_len()), 1);
+        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
+        assert_eq!(stack.read_with(cx, |s, _| s.closing_len()), 0);
+    }
+
+    #[gpui::test]
+    fn without_motion_nothing_lingers(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        window
+            .update(cx, |_, window, cx| {
+                let (view, _) = content(cx);
+                stack.update(cx, |s, cx| s.push(view, base.clone(), window, cx));
+            })
+            .unwrap();
+        cx.dispatch_action(window.into(), menu::Close);
+        assert_eq!(
+            stack.read_with(cx, |s, _| (s.len(), s.closing_len())),
+            (0, 0)
+        );
     }
 }
