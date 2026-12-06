@@ -744,7 +744,7 @@ impl SidebarView {
     }
 
     /// Klick auf eine Zeile: Ordner klappen nur auf/zu, Notizen öffnen eine
-    /// Seite; ab dem zweiten Klick bleibt die Notiz als fester Tab.
+    /// Seite; ein Doppelklick startet das Umbenennen.
     #[cfg(test)]
     pub fn click_row_n(
         &mut self,
@@ -780,13 +780,12 @@ impl SidebarView {
         match self.tree.get(id).map(|e| e.kind) {
             Some(NodeKind::Tree) if clicks < 2 => self.outline.toggle(id),
             Some(NodeKind::Tree) => {}
-            Some(NodeKind::Node) => {
-                self.open_note(id, cx);
-                if clicks >= 2 {
-                    cx.emit(SidebarEvent::Pin(id));
-                }
-            }
+            Some(NodeKind::Node) => self.open_note(id, cx),
             None => {}
+        }
+        // Doppelklick benennt um (wie F2): Eingabe übernimmt, Esc bricht ab.
+        if clicks >= 2 {
+            self.begin_rename(window, cx);
         }
         cx.notify();
     }
@@ -874,6 +873,19 @@ impl SidebarView {
             cx.emit(SidebarEvent::PathsMoved(moves));
         }
         out
+    }
+
+    /// Benennt den Eintrag um (Titel im Seitenkopf); gleiche Prüfung wie beim
+    /// Umbenennen in der Zeile. Leer oder unverändert tut nichts.
+    pub fn rename_entry(&mut self, id: EntryId, text: &str, cx: &mut Context<Self>) {
+        let text = text.trim();
+        if text.is_empty() || self.tree.get(id).is_none_or(|e| e.title == text) {
+            return;
+        }
+        if let Err(e) = self.tracking_moves(cx, |t| t.rename(id, text)) {
+            self.fail(format!("Umbenennen nicht möglich: {e}"), None, cx);
+        }
+        cx.notify();
     }
 
     fn commit_edit(&mut self, cx: &mut Context<Self>) {
@@ -1414,6 +1426,19 @@ impl SidebarView {
 
     fn pick_icon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.selected() else { return };
+        let anchor = self.anchor_for(id);
+        self.pick_icon_for(id, anchor, window, cx);
+    }
+
+    /// Öffnet die Icon-Auswahl für `id`, verankert an `anchor` (Baumzeile
+    /// oder Icon im Seitenkopf).
+    pub fn pick_icon_for(
+        &mut self,
+        id: EntryId,
+        anchor: MenuAnchor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let current = self.tree.get(id).and_then(|e| match &e.icon {
             Some(IconChoice::Phosphor(n)) => Some(n.clone()),
             _ => None,
@@ -1438,7 +1463,7 @@ impl SidebarView {
             &self.overlay,
             current.as_deref(),
             true,
-            self.anchor_for(id),
+            anchor,
             self.focus.clone(),
             window,
             cx,

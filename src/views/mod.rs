@@ -6,6 +6,7 @@ pub mod history;
 pub mod hotkeys;
 pub mod icon_picker;
 pub mod licenses;
+pub mod note_header;
 pub mod onboarding;
 pub mod outline;
 pub mod prompt;

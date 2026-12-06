@@ -48,6 +48,7 @@ use crate::ui::picker::{ListPicker, PickItem};
 use crate::views::changes::{ChangesPanel, PANEL_W};
 use crate::views::goto::{GotoEvent, GotoLine as GotoLineView};
 use crate::views::hotkeys::{HotkeyEvent, HotkeySheet};
+use crate::views::note_header::{NoteHeader, NoteHeaderEvent};
 use crate::views::outline::{OutlineEvent, OutlineView};
 use crate::views::search::{SearchEvent, SearchView};
 use crate::views::settings::{SettingsEvent, SettingsView};
@@ -519,6 +520,8 @@ pub struct Workspace {
     saved_cursors: HashMap<PathBuf, usize>,
     tab_bar: Entity<TabBar>,
     titlebar: Entity<TitleBar>,
+    /// Icon und bearbeitbarer Titel über dem Text.
+    note_header: Entity<NoteHeader>,
     /// Wie die nächste Seitenleisten-Öffnung als Tab erscheint.
     pending_mode: Option<OpenMode>,
     session_path: Option<PathBuf>,
@@ -599,6 +602,7 @@ impl Workspace {
                 .unwrap_or(true)
         });
         let outline = cx.new(OutlineView::new);
+        let note_header = cx.new(|cx| NoteHeader::new(window, cx));
         let outline_visible = cx
             .try_global::<AppSettings>()
             .is_some_and(|s| s.0.get_bool("appearance.show_outline"));
@@ -616,6 +620,11 @@ impl Workspace {
                 this.on_tab_bar_event(ev, window, cx)
             }),
         );
+        subs.push(cx.subscribe_in(
+            &note_header,
+            window,
+            |this, _, ev: &NoteHeaderEvent, window, cx| this.on_note_header_event(ev, window, cx),
+        ));
         subs.push(cx.subscribe_in(
             &titlebar,
             window,
@@ -699,6 +708,7 @@ impl Workspace {
             saved_cursors: HashMap::new(),
             tab_bar,
             titlebar,
+            note_header,
             pending_mode: None,
             session_path: session_path(cx),
             cycle_task: None,
@@ -1270,6 +1280,31 @@ impl Workspace {
 
     /// Öffnet die Einstellungen, bei `key` direkt an dieser Zeile (sie wird
     /// kurz hervorgehoben). Ist der Dialog schon offen, springt er dorthin.
+    fn on_note_header_event(
+        &mut self,
+        ev: &NoteHeaderEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sb) = self.sidebar.clone() else {
+            return;
+        };
+        match ev {
+            NoteHeaderEvent::Rename(id, text) => {
+                sb.update(cx, |s, cx| s.rename_entry(*id, text, cx))
+            }
+            NoteHeaderEvent::PickIcon(id, bounds) => sb.update(cx, |s, cx| {
+                s.pick_icon_for(*id, MenuAnchor::Below(*bounds), window, cx)
+            }),
+            NoteHeaderEvent::Done => {
+                if let Some(editor) = &self.editor {
+                    let focus = editor.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                }
+            }
+        }
+    }
+
     pub fn open_settings_at(
         &mut self,
         key: Option<String>,
@@ -3041,19 +3076,23 @@ impl Render for Workspace {
             Some((sb.clone(), id, title))
         });
         let header = match page {
-            Some((sb, id, title)) => div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(breadcrumb(&sb, id, cx))
-                .child(
-                    div()
-                        .font_family(display_font)
-                        .font_weight(display_weight)
-                        .text_size(h2)
-                        .child(title),
-                )
-                .into_any_element(),
+            Some((sb, id, title)) => {
+                let (icon, color) = sb
+                    .read(cx)
+                    .tree()
+                    .get(id)
+                    .map(|e| (e.icon.clone(), e.icon_color.clone()))
+                    .unwrap_or_default();
+                self.note_header
+                    .update(cx, |h, _| h.set_page(Some(id), &title, icon, color));
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(breadcrumb(&sb, id, cx))
+                    .child(self.note_header.clone())
+                    .into_any_element()
+            }
             None => div()
                 .font_family(display_font)
                 .font_weight(display_weight)
@@ -4970,12 +5009,18 @@ mod tests {
         })
     }
 
-    /// Klickt eine Zeile im Baum (`clicks` = 2: Doppelklick).
+    /// Klickt eine Zeile im Baum; `clicks` = 2 öffnet die Notiz als festen Tab
+    /// (der Doppelklick selbst benennt um, dafür gibt es eigene Tests).
     fn click_note(cx: &mut TestAppContext, w: WindowHandle<Workspace>, title: &str, clicks: usize) {
         let id = entry_of(cx, w, title);
         let sb = sidebar_of(cx, w);
         w.update(cx, |_, window, cx| {
-            sb.update(cx, |s, cx| s.click_row_n(id, clicks, window, cx))
+            sb.update(cx, |s, cx| {
+                s.click_row_n(id, 1, window, cx);
+                if clicks >= 2 {
+                    cx.emit(SidebarEvent::Pin(id));
+                }
+            })
         })
         .unwrap();
         cx.run_until_parked();
@@ -6223,5 +6268,72 @@ mod tests {
         // Strg+Pfeil in der Leiste wirkt nicht wie ein einfacher Pfeil.
         vcx.simulate_keystrokes("ctrl-down");
         assert_eq!(bar_state(&mut vcx, w).0, None);
+    }
+
+    #[gpui::test]
+    fn page_title_renames_the_note_and_the_icon_opens_the_picker(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, VisualTestContext};
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Eins", 2);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        // Klick auf den Titel: Eingabe, Tippen ersetzt den markierten Namen.
+        let title = vcx.debug_bounds("note-header-title").expect("Titel");
+        vcx.simulate_click(title.center(), Modifiers::none());
+        vcx.simulate_input("Neu");
+        // Esc bricht ab.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(d.path().join("Eins.md").exists());
+        // Eingabe benennt Datei und Baum um.
+        vcx.simulate_click(title.center(), Modifiers::none());
+        vcx.simulate_input("Neu");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert!(d.path().join("Neu.md").exists());
+        assert!(!d.path().join("Eins.md").exists());
+        let sb = sidebar_of(&mut vcx, w);
+        let titles: Vec<String> = sb.read_with(&vcx, |s, _| {
+            let t = s.tree();
+            t.children(t.root_id())
+                .iter()
+                .map(|id| t.get(*id).unwrap().title.clone())
+                .collect()
+        });
+        assert_eq!(titles, ["Neu"]);
+        // Das Icon öffnet die Icon-Auswahl.
+        let before = w.read_with(&vcx, |s, cx| s.overlay.read(cx).len()).unwrap();
+        let icon = vcx.debug_bounds("note-header-icon").expect("Icon");
+        vcx.simulate_click(icon.center(), Modifiers::none());
+        vcx.run_until_parked();
+        let after = w.read_with(&vcx, |s, cx| s.overlay.read(cx).len()).unwrap();
+        assert_eq!(after, before + 1);
+    }
+
+    #[gpui::test]
+    fn double_click_on_a_tree_row_starts_the_inline_rename(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        std::fs::create_dir(d.path().join("Ordner")).unwrap();
+        let w = open_window(cx, d.path());
+        let sb = sidebar_of(cx, w);
+        for (title, new) in [("Eins", "Zwei"), ("Ordner", "Mappe")] {
+            let id = entry_of(cx, w, title);
+            w.update(cx, |_, window, cx| {
+                sb.update(cx, |s, cx| {
+                    s.click_row_n(id, 1, window, cx);
+                    s.click_row_n(id, 2, window, cx);
+                })
+            })
+            .unwrap();
+            cx.simulate_keystrokes(w.into(), "ctrl-a");
+            cx.simulate_input(w.into(), new);
+            cx.simulate_keystrokes(w.into(), "enter");
+            cx.run_until_parked();
+        }
+        assert!(d.path().join("Zwei.md").exists());
+        assert!(d.path().join("Mappe").is_dir());
     }
 }
