@@ -11,6 +11,7 @@ use crate::ui::context_menu::{
     with_context_menu, ContextMenuEnv, ContextMenuProvider, KeyOverrides,
 };
 use crate::ui::menu::MenuItem;
+use crate::ui::motion::{self, Motion, MotionKind};
 use gpui::{
     canvas, div, prelude::*, px, AnyView, App, Bounds, ClickEvent, Context, EventEmitter,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollHandle,
@@ -102,6 +103,17 @@ pub struct TabBar {
     scroll: ScrollHandle,
     bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     drag: Option<Drag>,
+    /// Neu geöffnete Tabs, die gerade einblenden (Pfad → Nummer).
+    entering: std::collections::HashMap<PathBuf, u64>,
+    /// Geschlossene Tabs, die noch ausblenden (inert).
+    leaving: Vec<LeavingTab>,
+    anim_serial: u64,
+}
+
+struct LeavingTab {
+    serial: u64,
+    at: usize,
+    title: SharedString,
 }
 
 impl EventEmitter<TabBarEvent> for TabBar {}
@@ -115,6 +127,61 @@ impl TabBar {
             scroll: ScrollHandle::new(),
             bounds: Rc::default(),
             drag: None,
+            entering: Default::default(),
+            leaving: Vec::new(),
+            anim_serial: 0,
+        }
+    }
+
+    /// Lässt neue Tabs einblenden und geschlossene ausblenden. Die Daten
+    /// sind schon aktuell; das hier betrifft nur das Aussehen.
+    fn animate_changes(&mut self, old: &[TabItem], cx: &mut Context<Self>) {
+        let m = Motion::of(cx);
+        if m.reduced || old.is_empty() {
+            return;
+        }
+        for item in &self.items {
+            if !old.iter().any(|o| o.path == item.path) {
+                self.anim_serial += 1;
+                let (serial, path) = (self.anim_serial, item.path.clone());
+                self.entering.insert(path.clone(), serial);
+                let wait = m.duration(MotionKind::FadeIn);
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    this.update(cx, |this, cx| {
+                        if this.entering.get(&path) == Some(&serial) {
+                            this.entering.remove(&path);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
+        let mut kept = 0;
+        for o in old {
+            if self.items.iter().any(|i| i.path == o.path) {
+                kept += 1;
+                continue;
+            }
+            self.anim_serial += 1;
+            let serial = self.anim_serial;
+            self.leaving.push(LeavingTab {
+                serial,
+                at: kept,
+                title: o.title.clone().into(),
+            });
+            let wait = m.duration(MotionKind::FadeOut);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                this.update(cx, |this, cx| {
+                    this.leaving.retain(|l| l.serial != serial);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
         }
     }
 
@@ -130,7 +197,8 @@ impl TabBar {
         cx: &mut Context<Self>,
     ) {
         let scroll = active != self.active || items.len() != self.items.len();
-        self.items = items;
+        let old = std::mem::replace(&mut self.items, items);
+        self.animate_changes(&old, cx);
         self.active = active;
         if scroll {
             if let Some(a) = active {
@@ -317,133 +385,164 @@ impl Render for TabBar {
             .as_ref()
             .filter(|d| d.moving)
             .map(|d| (d.from, d.target));
-        let tabs: Vec<_> = self
-            .items
-            .iter()
-            .enumerate()
-            .map(|(ix, item)| {
-                let active = self.active == Some(ix);
-                let path = item.path.clone();
-                let tip_text = tooltip_text(item, self.root.as_deref());
-                let bounds = self.bounds.clone();
-                let hover = theme.bg_hover;
-                let accent = theme.accent;
-                let drop_edge = target.filter(|(from, to)| *to == ix && from != to);
-                let (left_edge, right_edge) = match drop_edge {
-                    Some((from, to)) => (to < from, to > from),
-                    None => (false, false),
-                };
-                let color = if item.deleted {
-                    theme.danger
-                } else if active {
-                    theme.fg_default
-                } else {
-                    theme.fg_muted
-                };
-                let close_path = path.clone();
-                let mark: gpui::AnyElement = if item.dirty {
-                    div().text_color(theme.accent).child("●").into_any_element()
-                } else {
-                    icon("x")
-                        .size(ICON_SM)
-                        .color(theme.fg_muted)
-                        .into_any_element()
-                };
-                let base = div()
-                    .h_full()
-                    .flex_none()
-                    .max_w(px(TAB_MAX_W))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .pl_3()
-                    .pr_2()
-                    .relative()
-                    .border_r_1()
-                    .border_color(theme.border_default)
-                    .text_size(ui)
-                    .text_color(color)
-                    .cursor_pointer()
-                    .when(active, |d| {
-                        d.bg(theme.bg_canvas).border_t_2().border_color(accent)
-                    })
-                    .when(!active, |d| {
-                        d.bg(theme.bg_sidebar).hover(move |s| s.bg(hover))
-                    })
-                    .when(left_edge, |d| d.border_l_2().border_color(accent))
-                    .when(right_edge, |d| d.border_r_2().border_color(accent))
-                    .children(
-                        item.pinned
-                            .then(|| icon("push-pin").size(ICON_SM).color(color)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .when(item.preview, |d| d.italic())
-                            .when(item.deleted, |d| d.line_through())
-                            .child(item.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .id(("tab-close", ix))
-                            .flex_none()
-                            .w(px(18.))
-                            .h(px(18.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(move |s| s.bg(hover))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                cx.emit(TabBarEvent::Close(close_path.clone()));
-                            }))
-                            .child(mark),
-                    )
-                    .child(
-                        canvas(
-                            move |b, _, _| {
-                                if let Some(slot) = bounds.borrow_mut().get_mut(ix) {
-                                    *slot = b;
-                                }
-                            },
-                            |_, _, _, _| {},
+        let motion = Motion::of(cx);
+        let ghost = |l: &LeavingTab| {
+            let tab = div()
+                .id(("tab-leaving", l.serial))
+                .h_full()
+                .flex_none()
+                .max_w(px(TAB_MAX_W))
+                .flex()
+                .items_center()
+                .px_3()
+                .border_r_1()
+                .border_color(theme.border_default)
+                .bg(theme.bg_sidebar)
+                .text_size(ui)
+                .text_color(theme.fg_muted)
+                .occlude()
+                .child(l.title.clone());
+            motion::fade_out(tab, ("tab-out", l.serial), &motion)
+        };
+        let entering = self.entering.clone();
+        let mut tabs: Vec<gpui::AnyElement> = Vec::new();
+        for (ix, item) in self.items.iter().enumerate() {
+            tabs.extend(self.leaving.iter().filter(|l| l.at == ix).map(ghost));
+            tabs.push({
+                let el: gpui::AnyElement = {
+                    let active = self.active == Some(ix);
+                    let path = item.path.clone();
+                    let tip_text = tooltip_text(item, self.root.as_deref());
+                    let bounds = self.bounds.clone();
+                    let hover = theme.bg_hover;
+                    let accent = theme.accent;
+                    let drop_edge = target.filter(|(from, to)| *to == ix && from != to);
+                    let (left_edge, right_edge) = match drop_edge {
+                        Some((from, to)) => (to < from, to > from),
+                        None => (false, false),
+                    };
+                    let color = if item.deleted {
+                        theme.danger
+                    } else if active {
+                        theme.fg_default
+                    } else {
+                        theme.fg_muted
+                    };
+                    let close_path = path.clone();
+                    let mark: gpui::AnyElement = if item.dirty {
+                        div().text_color(theme.accent).child("●").into_any_element()
+                    } else {
+                        icon("x")
+                            .size(ICON_SM)
+                            .color(theme.fg_muted)
+                            .into_any_element()
+                    };
+                    let base = div()
+                        .h_full()
+                        .flex_none()
+                        .max_w(px(TAB_MAX_W))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pl_3()
+                        .pr_2()
+                        .relative()
+                        .border_r_1()
+                        .border_color(theme.border_default)
+                        .text_size(ui)
+                        .text_color(color)
+                        .cursor_pointer()
+                        .when(active, |d| {
+                            d.bg(theme.bg_canvas).border_t_2().border_color(accent)
+                        })
+                        .when(!active, |d| {
+                            d.bg(theme.bg_sidebar).hover(move |s| s.bg(hover))
+                        })
+                        .when(left_edge, |d| d.border_l_2().border_color(accent))
+                        .when(right_edge, |d| d.border_r_2().border_color(accent))
+                        .children(
+                            item.pinned
+                                .then(|| icon("push-pin").size(ICON_SM).color(color)),
                         )
-                        .absolute()
-                        .size_full(),
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .when(item.preview, |d| d.italic())
+                                .when(item.deleted, |d| d.line_through())
+                                .child(item.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(("tab-close", ix))
+                                .flex_none()
+                                .w(px(18.))
+                                .h(px(18.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(move |s| s.bg(hover))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(TabBarEvent::Close(close_path.clone()));
+                                }))
+                                .child(mark),
+                        )
+                        .child(
+                            canvas(
+                                move |b, _, _| {
+                                    if let Some(slot) = bounds.borrow_mut().get_mut(ix) {
+                                        *slot = b;
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .debug_selector(move || format!("tab-{ix}"));
+                    let activate_path = path.clone();
+                    let middle_path = path.clone();
+                    let menu_path = path.clone();
+                    with_context_menu(base, ("tab", ix), me.clone(), move || {
+                        Box::new(menu_path.clone())
+                    })
+                    .tooltip(move |_, cx| tip(tip_text.clone(), cx))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            this.mouse_down(ix, ev, cx)
+                        }),
                     )
-                    .debug_selector(move || format!("tab-{ix}"));
-                let activate_path = path.clone();
-                let middle_path = path.clone();
-                let menu_path = path.clone();
-                with_context_menu(base, ("tab", ix), me.clone(), move || {
-                    Box::new(menu_path.clone())
-                })
-                .tooltip(move |_, cx| tip(tip_text.clone(), cx))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                        this.mouse_down(ix, ev, cx)
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |_, _: &MouseDownEvent, _, cx| {
-                        cx.emit(TabBarEvent::Activate(activate_path.clone()))
-                    }),
-                )
-                .on_mouse_up(
-                    MouseButton::Middle,
-                    cx.listener(move |_, _: &MouseUpEvent, _, cx| {
-                        cx.emit(TabBarEvent::Close(middle_path.clone()))
-                    }),
-                )
-                .into_any_element()
-            })
-            .collect();
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                            cx.emit(TabBarEvent::Activate(activate_path.clone()))
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Middle,
+                        cx.listener(move |_, _: &MouseUpEvent, _, cx| {
+                            cx.emit(TabBarEvent::Close(middle_path.clone()))
+                        }),
+                    )
+                    .into_any_element()
+                };
+                match entering.get(&item.path) {
+                    Some(serial) => motion::fade_in(
+                        div().h_full().flex_none().child(el),
+                        ("tab-in", *serial),
+                        &motion,
+                    ),
+                    None => el,
+                }
+            });
+        }
+        let n = self.items.len();
+        tabs.extend(self.leaving.iter().filter(|l| l.at >= n).map(ghost));
         let hover = theme.bg_hover;
         div()
             .id("tab-bar")
@@ -498,6 +597,7 @@ impl Render for TabBar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn item(name: &str) -> TabItem {
         TabItem {
@@ -508,6 +608,34 @@ mod tests {
             pinned: false,
             deleted: false,
         }
+    }
+
+    #[gpui::test]
+    fn tabs_fade_in_and_out_only_with_motion(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark())));
+        let window = cx.add_window(|_, _| TabBar::new());
+        let bar = window.root(cx).unwrap();
+        let state = |cx: &mut gpui::TestAppContext| {
+            bar.read_with(cx, |b, _| (b.entering.len(), b.leaving.len()))
+        };
+        bar.update(cx, |b, cx| b.set_items(vec![item("A")], Some(0), cx));
+        // Ohne Bewegung (Testmodus): sofort.
+        bar.update(cx, |b, cx| {
+            b.set_items(vec![item("A"), item("B")], Some(1), cx)
+        });
+        assert_eq!(state(cx), (0, 0));
+        cx.update(|cx| Motion::animated().install(cx));
+        bar.update(cx, |b, cx| {
+            b.set_items(vec![item("A"), item("B"), item("C")], Some(2), cx)
+        });
+        assert_eq!(state(cx), (1, 0));
+        bar.update(cx, |b, cx| {
+            b.set_items(vec![item("A"), item("C")], Some(1), cx)
+        });
+        assert_eq!(state(cx), (1, 1));
+        cx.executor().advance_clock(Duration::from_millis(150));
+        cx.run_until_parked();
+        assert_eq!(state(cx), (0, 0));
     }
 
     #[test]

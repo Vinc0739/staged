@@ -832,6 +832,30 @@ mod tests {
     }
 
     #[gpui::test]
+    fn menu_open_uses_fade_in_unless_reduced(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        cx.update(|cx| Motion::animated().install(cx));
+        window
+            .update(cx, |_, window, cx| {
+                let (view, _) = content(cx);
+                stack.update(cx, |s, cx| {
+                    s.push_placed(view, placement_at(300., 300.), base.clone(), window, cx)
+                });
+            })
+            .unwrap();
+        // Das Overlay ist sofort offen und nimmt Eingaben an; das Einblenden
+        // läuft über Frames, ohne die Daten zu verzögern.
+        assert_eq!(stack.read_with(cx, |s, _| s.len()), 1);
+        cx.executor().advance_clock(Duration::from_millis(150));
+        cx.run_until_parked();
+        assert_eq!(stack.read_with(cx, |s, _| s.len()), 1);
+        // Reduziert: gar kein Animationselement, nur die Dauer 0.
+        let reduced = Motion::instant();
+        assert_eq!(reduced.duration(MotionKind::FadeIn), Duration::ZERO);
+        assert!(Motion::animated().duration(MotionKind::FadeIn) > Duration::ZERO);
+    }
+
+    #[gpui::test]
     fn without_motion_nothing_lingers(cx: &mut gpui::TestAppContext) {
         let (window, base, stack) = setup(cx);
         window

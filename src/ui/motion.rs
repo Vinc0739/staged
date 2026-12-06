@@ -12,10 +12,7 @@
 //! sofern `main` nichts anderes übergibt. Die Einstellung ist der verlässliche
 //! Weg (auch unter Windows).
 
-use gpui::{
-    px, Animation, AnimationExt as _, AnyElement, App, Global, IntoElement,
-    StatefulInteractiveElement, Styled,
-};
+use gpui::{px, Animation, AnimationExt as _, AnyElement, App, Global, IntoElement, Styled};
 use std::time::Duration;
 
 /// Größte erlaubte Dauer einer Bewegung.
@@ -201,7 +198,7 @@ pub fn expand<E>(
     m: &Motion,
 ) -> AnyElement
 where
-    E: Styled + StatefulInteractiveElement + IntoElement + 'static,
+    E: Styled + IntoElement + 'static,
 {
     if m.reduced {
         return if open {

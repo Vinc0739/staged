@@ -1203,6 +1203,11 @@ pub struct EditorView {
     /// Griff der Scrollleiste: Mausposition und Scrollstand beim Anfassen.
     thumb_drag: Option<(Pixels, Pixels)>,
     find: Option<Entity<FindBar>>,
+    /// Gerade ausblendende Suchleiste (Nummer, Leiste); wird nach der
+    /// Ausblend-Dauer verworfen, ohne den Fokus-Rückgang zu verzögern.
+    find_closing: Option<(u64, Entity<FindBar>)>,
+    find_serial: u64,
+    find_fade_task: Option<Task<()>>,
     find_subs: Vec<Subscription>,
     /// Offenes Slash-Menü.
     slash: Option<SlashState>,
@@ -1259,6 +1264,9 @@ impl EditorView {
             autoscroll: None,
             thumb_drag: None,
             find: None,
+            find_closing: None,
+            find_serial: 0,
+            find_fade_task: None,
             find_subs: Vec::new(),
             slash: None,
             slash_scroll: ScrollHandle::new(),
@@ -2285,9 +2293,25 @@ impl EditorView {
             let origin = self.find_origin;
             self.set_selection(origin, window, cx);
         }
-        self.find = None;
+        let closed = self.find.take();
         self.find_subs.clear();
         self.focus.focus(window, cx);
+        self.find_closing = None;
+        self.find_fade_task = None;
+        let wait =
+            crate::ui::motion::Motion::of(cx).duration(crate::ui::motion::MotionKind::FadeOut);
+        if let (Some(bar), false) = (closed, wait.is_zero()) {
+            self.find_serial += 1;
+            self.find_closing = Some((self.find_serial, bar));
+            self.find_fade_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                this.update(cx, |this, cx| {
+                    this.find_closing = None;
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
         cx.notify();
     }
 
@@ -2622,6 +2646,7 @@ impl EditorView {
                     on_pick: pick,
                     on_hover: hover,
                     on_close: close,
+                    motion: crate::ui::motion::Motion::of(cx),
                 },
             )
             .into_any_element(),
@@ -2959,7 +2984,20 @@ impl Render for EditorView {
         };
         let slash = self.slash_element(&theme, window, cx);
         let banner = self.banner(cx);
-        let find_bar = self.find.clone();
+        let motion = crate::ui::motion::Motion::of(cx);
+        let find_bar = match (&self.find, &self.find_closing) {
+            (Some(bar), _) => Some(crate::ui::motion::fade_in(
+                div().child(bar.clone()),
+                "find-bar-in",
+                &motion,
+            )),
+            (None, Some((serial, bar))) => Some(crate::ui::motion::fade_out(
+                div().child(bar.clone()).occlude(),
+                ("find-bar-out", *serial),
+                &motion,
+            )),
+            (None, None) => None,
+        };
         // Scrollleiste: nur beim Scrollen sichtbar.
         if self.scrollbar_visible && self.scrollbar_task.is_none() {
             self.show_scrollbar(cx);

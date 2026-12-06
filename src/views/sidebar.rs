@@ -20,6 +20,7 @@ use crate::ui::context_menu::{
     open_menu, with_context_menu, ContextMenuEnv, ContextMenuProvider, KeyOverrides,
 };
 use crate::ui::menu::{MenuAnchor, MenuItem, ROW_H};
+use crate::ui::motion::{self, Motion, MotionKind};
 use crate::ui::overlay::OverlayStack;
 use crate::ui::picker::{ListPicker, PickItem};
 use crate::views::icon_picker::{IconPick, IconPicker};
@@ -180,6 +181,67 @@ pub struct SidebarView {
     _watcher: Option<Watcher>,
     /// Beobachten ist gewünscht (nicht in Tests); der Watcher startet, sobald der Ordner existiert.
     watch_wanted: bool,
+    /// Zeilen des letzten Zeichnens, um Auf-/Zuklappen und Entfernen zu erkennen.
+    prev_rows: Vec<RowSnap>,
+    /// Zeilen, die gerade aus der Liste herausanimiert werden (inert).
+    ghosts: Vec<Ghost>,
+    /// Neu sichtbare Zeilen, die gerade aufklappen.
+    entering: HashMap<EntryId, u64>,
+    anim_serial: u64,
+}
+
+/// Was von einer Zeile bleibt, nachdem sie aus der Liste verschwunden ist.
+#[derive(Clone)]
+struct RowSnap {
+    id: EntryId,
+    parent: Option<EntryId>,
+    depth: usize,
+    kind: NodeKind,
+    expanded: bool,
+    title: SharedString,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaveKind {
+    /// Eltern zugeklappt: die Höhe läuft auf 0.
+    Collapse,
+    /// Gelöscht oder verschoben: die Zeile blendet aus.
+    Fade,
+}
+
+struct Ghost {
+    serial: u64,
+    /// Einfügeposition unter den aktuellen Zeilen.
+    at: usize,
+    snap: RowSnap,
+    kind: LeaveKind,
+}
+
+/// Unterschied zwischen zwei Zeilenlisten: (Einfügeposition, Index in
+/// `prev`) der verschwundenen Zeilen und die neu aufgetauchten Ids.
+/// Rein, ohne gpui.
+fn row_diff<T: Copy + Eq + std::hash::Hash>(
+    prev: &[T],
+    cur: &[T],
+) -> (Vec<(usize, usize)>, Vec<T>) {
+    use std::collections::HashSet;
+    let cur_set: HashSet<T> = cur.iter().copied().collect();
+    let prev_set: HashSet<T> = prev.iter().copied().collect();
+    let mut leaving = Vec::new();
+    let mut seen_kept = 0usize;
+    for (ix, id) in prev.iter().enumerate() {
+        if cur_set.contains(id) {
+            seen_kept += 1;
+        } else {
+            leaving.push((seen_kept, ix));
+        }
+    }
+    let entering = cur
+        .iter()
+        .filter(|id| !prev_set.contains(id))
+        .copied()
+        .collect();
+    (leaving, entering)
 }
 
 impl EventEmitter<SidebarEvent> for SidebarView {}
@@ -346,6 +408,120 @@ impl SidebarView {
             move_undos: Vec::new(),
             _watcher: None,
             watch_wanted: false,
+            prev_rows: Vec::new(),
+            ghosts: Vec::new(),
+            entering: HashMap::new(),
+            anim_serial: 0,
+        }
+    }
+
+    /// Vergleicht die Zeilen mit denen des letzten Zeichnens: neu sichtbare
+    /// Zeilen klappen auf, verschwundene blenden aus bzw. klappen zu. Die
+    /// Daten sind längst aktuell; hier geht es nur um das Aussehen.
+    fn track_row_changes(&mut self, rows: &[Row], cx: &mut Context<Self>) {
+        let m = Motion::of(cx);
+        if m.reduced {
+            self.prev_rows.clear();
+            self.ghosts.clear();
+            self.entering.clear();
+            return;
+        }
+        if !self.prev_rows.is_empty() {
+            let prev_ids: Vec<EntryId> = self.prev_rows.iter().map(|r| r.id).collect();
+            let cur_ids: Vec<EntryId> = rows.iter().map(|r| r.id).collect();
+            let (leaving, entering) = row_diff(&prev_ids, &cur_ids);
+            for (at, ix) in leaving {
+                let snap = self.prev_rows[ix].clone();
+                let kind = if self.tree.get(snap.id).is_some()
+                    && self.tree.parent(snap.id) == snap.parent
+                {
+                    LeaveKind::Collapse
+                } else {
+                    LeaveKind::Fade
+                };
+                self.anim_serial += 1;
+                let serial = self.anim_serial;
+                self.ghosts.push(Ghost {
+                    serial,
+                    at,
+                    snap,
+                    kind,
+                });
+                let wait = m.duration(match kind {
+                    LeaveKind::Collapse => MotionKind::Expand,
+                    LeaveKind::Fade => MotionKind::FadeOut,
+                });
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    this.update(cx, |this, cx| {
+                        this.ghosts.retain(|g| g.serial != serial);
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            for id in entering {
+                self.anim_serial += 1;
+                let serial = self.anim_serial;
+                self.entering.insert(id, serial);
+                let wait = m.duration(MotionKind::Expand);
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    this.update(cx, |this, cx| {
+                        if this.entering.get(&id) == Some(&serial) {
+                            this.entering.remove(&id);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
+        self.prev_rows = rows
+            .iter()
+            .filter_map(|r| {
+                let e = self.tree.get(r.id)?;
+                Some(RowSnap {
+                    id: r.id,
+                    parent: self.tree.parent(r.id),
+                    depth: r.depth,
+                    kind: r.kind,
+                    expanded: r.expanded,
+                    title: e.title.clone().into(),
+                })
+            })
+            .collect();
+    }
+
+    /// Eine ausgleitende Zeile: gleiche Maße, aber ohne Eingaben.
+    fn render_ghost(&self, g: &Ghost, m: &Motion, theme: &Theme) -> gpui::AnyElement {
+        let s = &g.snap;
+        let glyph = div().size(ICON_MD).flex_none();
+        let glyph = match s.kind {
+            NodeKind::Tree => glyph.child(icon(folder_icon_name(s.expanded)).color(theme.fg_muted)),
+            NodeKind::Node => glyph.child(node_circle(false, theme)),
+        };
+        let row = div()
+            .id(("ghost-row", g.serial))
+            .occlude()
+            .flex()
+            .items_center()
+            .gap_1()
+            .w_full()
+            .h(px(ROW_H))
+            .flex_none()
+            .pl(px(INDENT * s.depth as f32))
+            .child(div().size(ICON_SM).flex_none())
+            .child(glyph)
+            .child(div().flex_1().truncate().child(s.title.clone()));
+        match g.kind {
+            LeaveKind::Collapse => {
+                let wrapper = div().id(("ghost-wrap", g.serial)).w_full().flex_none();
+                motion::expand(wrapper.child(row), ("ghost-h", g.serial), ROW_H, false, m)
+            }
+            LeaveKind::Fade => motion::fade_out(row, ("ghost-fade", g.serial), m),
         }
     }
 
@@ -1754,12 +1930,35 @@ impl Render for SidebarView {
         let theme = cx.theme().clone();
         let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
         let rows = self.outline.rows(&self.tree);
+        self.track_row_changes(&rows, cx);
+        let motion = Motion::of(cx);
         let selection = self.selection_ids();
-        let row_elements: Vec<_> = rows
-            .iter()
-            .enumerate()
-            .map(|(ix, r)| self.render_row(ix, r, &selection, window, cx))
-            .collect();
+        let mut row_elements: Vec<gpui::AnyElement> = Vec::with_capacity(rows.len());
+        for (ix, r) in rows.iter().enumerate() {
+            for g in self.ghosts.iter().filter(|g| g.at == ix) {
+                row_elements.push(self.render_ghost(g, &motion, &theme));
+            }
+            let el = self
+                .render_row(ix, r, &selection, window, cx)
+                .into_any_element();
+            row_elements.push(match self.entering.get(&r.id) {
+                Some(serial) => motion::expand(
+                    div()
+                        .id(("row-in-wrap", *serial))
+                        .w_full()
+                        .flex_none()
+                        .child(el),
+                    ("row-in", *serial),
+                    ROW_H,
+                    true,
+                    &motion,
+                ),
+                None => el,
+            });
+        }
+        for g in self.ghosts.iter().filter(|g| g.at >= rows.len()) {
+            row_elements.push(self.render_ghost(g, &motion, &theme));
+        }
         let dragging = self.drag.is_some() && cx.has_active_drag();
         let drop_root = dragging
             && matches!(
@@ -2235,6 +2434,63 @@ mod tests {
         cx.simulate_keystrokes(f.window.into(), "z f2 x delete escape");
         assert_eq!(f.titles(cx), ["Alpha", "Zeta"]);
         assert!(f.root.join("Zeta.md").exists());
+    }
+
+    fn motion_state(f: &Fixture, cx: &mut TestAppContext) -> (Vec<LeaveKind>, usize) {
+        let sb = f.sidebar(cx);
+        sb.read_with(cx, |s, _| {
+            (s.ghosts.iter().map(|g| g.kind).collect(), s.entering.len())
+        })
+    }
+
+    #[test]
+    fn row_diff_reports_leaving_positions_and_new_rows() {
+        let id = |n: u64| n;
+        let (leaving, entering) = row_diff(&[id(1), id(2), id(3), id(4)], &[id(1), id(4), id(5)]);
+        assert_eq!(leaving, vec![(1, 1), (1, 2)]);
+        assert_eq!(entering, vec![id(5)]);
+        let (leaving, entering) = row_diff(&[id(1)], &[id(1)]);
+        assert!(leaving.is_empty() && entering.is_empty());
+    }
+
+    #[gpui::test]
+    fn tree_row_removal_fades_before_it_disappears(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(false));
+        cx.update(|cx| Motion::animated().install(cx));
+        cx.simulate_keystrokes(f.window.into(), "z");
+        cx.simulate_keystrokes(f.window.into(), "delete");
+        // Daten sofort aktuell: Datei weg, Zeile aus der Liste, aber noch sichtbar.
+        assert_eq!(f.titles(cx), ["Alpha"]);
+        assert!(!f.root.join("Zeta.md").exists());
+        assert_eq!(motion_state(&f, cx).0, vec![LeaveKind::Fade]);
+        cx.executor().advance_clock(Duration::from_millis(110));
+        cx.run_until_parked();
+        assert!(motion_state(&f, cx).0.is_empty());
+    }
+
+    #[gpui::test]
+    fn collapse_and_expand_animate_height_of_the_children(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(true));
+        cx.update(|cx| Motion::animated().install(cx));
+        cx.simulate_keystrokes(f.window.into(), "right");
+        assert_eq!(f.titles(cx), ["Alpha", "  Eins", "  Zwei", "Zeta"]);
+        assert_eq!(motion_state(&f, cx), (vec![], 2));
+        cx.executor().advance_clock(Duration::from_millis(170));
+        cx.run_until_parked();
+        assert_eq!(motion_state(&f, cx), (vec![], 0));
+        cx.simulate_keystrokes(f.window.into(), "left");
+        assert_eq!(f.titles(cx), ["Alpha", "Zeta"]);
+        assert_eq!(motion_state(&f, cx).0, vec![LeaveKind::Collapse; 2]);
+        cx.executor().advance_clock(Duration::from_millis(170));
+        cx.run_until_parked();
+        assert_eq!(motion_state(&f, cx), (vec![], 0));
+    }
+
+    #[gpui::test]
+    fn without_motion_rows_change_instantly(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(true));
+        cx.simulate_keystrokes(f.window.into(), "right left");
+        assert_eq!(motion_state(&f, cx), (vec![], 0));
     }
 
     #[gpui::test]

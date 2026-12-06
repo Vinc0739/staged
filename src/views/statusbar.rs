@@ -7,9 +7,10 @@
 //! kehrt zum Editor zurück.
 
 use crate::theme::{Fonts, ThemeExt};
+use crate::ui::motion::{slide_in, slide_out, Motion, MotionKind};
 use gpui::{
-    div, prelude::*, px, transparent_black, App, Context, EventEmitter, FocusHandle, Focusable,
-    Global, KeyDownEvent, Render, SharedString, Window,
+    div, prelude::*, px, transparent_black, AnyElement, App, Context, EventEmitter, FocusHandle,
+    Focusable, Global, KeyDownEvent, Render, SharedString, Window,
 };
 use std::path::PathBuf;
 
@@ -211,8 +212,20 @@ pub struct StatusBar {
     words: Option<usize>,
     chars: Option<usize>,
     notices: Vec<Notice>,
+    /// Laufende Nummern der Meldungen (parallel zu `notices`), damit der
+    /// Animationszustand an der Meldung hängt und nicht am Index.
+    serials: Vec<u64>,
+    next_serial: u64,
+    /// Geschlossene Meldungen, die noch ausgleiten; inert und ohne Fokus.
+    leaving: Vec<Leaving>,
     selected: usize,
     focus: FocusHandle,
+}
+
+struct Leaving {
+    serial: u64,
+    at: usize,
+    notice: Notice,
 }
 
 impl EventEmitter<StatusBarEvent> for StatusBar {}
@@ -233,6 +246,9 @@ impl StatusBar {
             words: None,
             chars: None,
             notices: Vec::new(),
+            serials: Vec::new(),
+            next_serial: 0,
+            leaving: Vec::new(),
             selected: 0,
             focus: cx.focus_handle(),
         }
@@ -274,6 +290,11 @@ impl StatusBar {
         }
     }
 
+    #[cfg(test)]
+    fn leaving_len(&self) -> usize {
+        self.leaving.len()
+    }
+
     pub fn notices(&self) -> &[Notice] {
         &self.notices
     }
@@ -285,6 +306,8 @@ impl StatusBar {
             return;
         }
         self.notices.push(notice);
+        self.next_serial += 1;
+        self.serials.push(self.next_serial);
         while self.notices.len() > MAX_NOTICES {
             // Zuerst fällt der älteste Hinweis heraus, erst dann der älteste
             // Fehler: ein Fehler verschwindet nie wegen eines Hinweises.
@@ -294,6 +317,7 @@ impl StatusBar {
                 .position(|n| n.level == NoticeLevel::Info)
                 .unwrap_or(0);
             self.notices.remove(victim);
+            self.serials.remove(victim);
         }
         self.clamp_selection();
         cx.notify();
@@ -301,8 +325,26 @@ impl StatusBar {
 
     pub fn dismiss(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.notices.len() {
-            self.notices.remove(ix);
+            let notice = self.notices.remove(ix);
+            let serial = self.serials.remove(ix);
             self.clamp_selection();
+            let wait = Motion::of(cx).duration(MotionKind::Slide);
+            if !wait.is_zero() {
+                self.leaving.push(Leaving {
+                    serial,
+                    at: ix,
+                    notice,
+                });
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    this.update(cx, |this, cx| {
+                        this.leaving.retain(|l| l.serial != serial);
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
             cx.notify();
         }
     }
@@ -425,6 +467,8 @@ impl Render for StatusBar {
             })
             .child(sync_label);
 
+        let motion = Motion::of(cx);
+        let serials = self.serials.clone();
         let notice_rows = self.notices.iter().enumerate().map(|(n, notice)| {
             let actions = notice.actions.iter().enumerate().map(|(a, action)| {
                 ring(Control::Action(n, a)).child(
@@ -448,7 +492,7 @@ impl Render for StatusBar {
                         .child(action.label.clone()),
                 )
             });
-            div()
+            let row = div()
                 .id(("notice", n))
                 .flex()
                 .items_center()
@@ -475,8 +519,29 @@ impl Render for StatusBar {
                             }))
                             .child("Schließen"),
                     ),
-                )
+                );
+            slide_in(row, ("notice-in", serials[n]), &motion)
         });
+        // Ausgleitende Meldungen: gleiche Optik, aber ohne Knöpfe und Fokus.
+        let mut rows: Vec<AnyElement> = notice_rows.collect();
+        for l in &self.leaving {
+            let row = div()
+                .id(("notice-leaving", l.serial))
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_h(px(STATUS_H + 4.))
+                .px_3()
+                .border_t_1()
+                .border_color(theme.border_default)
+                .bg(theme.bg_overlay)
+                .occlude()
+                .child(div().flex_1().child(l.notice.text.clone()));
+            rows.insert(
+                l.at.min(rows.len()),
+                slide_out(row, ("notice-out", l.serial), &motion),
+            );
+        }
 
         let words: SharedString = match (self.words, self.chars) {
             (Some(w), Some(c)) => format!("{} · {}", word_count_label(w), char_count_label(c)),
@@ -493,7 +558,7 @@ impl Render for StatusBar {
             .flex_col()
             .when_some(small, |d, s| d.text_size(s))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
-            .children(notice_rows)
+            .children(rows)
             .child(
                 div()
                     .flex()
@@ -586,6 +651,35 @@ mod tests {
             }
             assert_eq!(b.notices().len(), MAX_NOTICES);
             assert_eq!(b.notices()[2].text, "Fehler 4");
+        });
+    }
+
+    #[gpui::test]
+    fn dismissed_notice_slides_out_before_it_is_dropped(cx: &mut gpui::TestAppContext) {
+        let window = setup(cx);
+        let bar = window.root(cx).unwrap();
+        cx.update(|cx| Motion::animated().install(cx));
+        bar.update(cx, |b, cx| {
+            b.push_notice(Notice::new("Fehler", vec![]), cx);
+            b.dismiss(0, cx);
+            // Daten sofort aktuell, die Zeile gleitet noch aus.
+            assert!(b.notices().is_empty());
+            assert_eq!(b.leaving_len(), 1);
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(bar.read_with(cx, |b, _| b.leaving_len()), 0);
+    }
+
+    #[gpui::test]
+    fn dismissed_notice_disappears_at_once_without_motion(cx: &mut gpui::TestAppContext) {
+        let window = setup(cx);
+        let bar = window.root(cx).unwrap();
+        bar.update(cx, |b, cx| {
+            b.push_notice(Notice::new("Fehler", vec![]), cx);
+            b.dismiss(0, cx);
+            assert_eq!(b.leaving_len(), 0);
         });
     }
 

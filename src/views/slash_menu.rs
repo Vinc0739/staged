@@ -4,6 +4,7 @@
 
 use crate::icons::{icon, ICON_MD};
 use crate::theme::Theme;
+use crate::ui::motion::{fade_in, Motion};
 use crate::ui::overlay::{place, Placement, Side};
 use gpui::{
     anchored, deferred, div, prelude::*, px, size, App, Bounds, MouseButton, Pixels, ScrollHandle,
@@ -26,6 +27,7 @@ pub struct SlashHandlers {
     pub on_pick: OnPick,
     pub on_hover: OnPick,
     pub on_close: OnClose,
+    pub motion: Motion,
 }
 
 /// Abstand zum Fensterrand.
@@ -71,6 +73,7 @@ pub fn slash_menu(
         on_pick,
         on_hover,
         on_close,
+        motion,
     } = handlers;
     let theme = theme.clone();
     let body = if rows.is_empty() {
@@ -112,7 +115,7 @@ pub fn slash_menu(
             .collect()
     };
     deferred(
-        anchored().position(placement.origin).child(
+        anchored().position(placement.origin).child(fade_in(
             div()
                 .id("slash-menu")
                 .w(placement.size.width)
@@ -131,7 +134,9 @@ pub fn slash_menu(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(move |_, window, cx| on_close(window, cx))
                 .children(body),
-        ),
+            "slash-menu-in",
+            &motion,
+        )),
     )
 }
 

@@ -913,6 +913,7 @@ impl Render for MenuView {
             areas.resize(open.len(), Bounds::default());
         }
         let window_bounds = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+        let motion = crate::ui::motion::Motion::of(cx);
 
         let root = self
             .render_level(Vec::new(), window, cx)
@@ -954,7 +955,7 @@ impl Render for MenuView {
                                 this.dispatch(MenuEvent::PointerMove(ev.position), window, cx)
                             }))
                             .child(div().w(px(BRIDGE)).h_full().flex_none())
-                            .child(
+                            .child(crate::ui::motion::fade_in(
                                 div()
                                     .flex_1()
                                     .h_full()
@@ -963,7 +964,9 @@ impl Render for MenuView {
                                     .border_color(theme.border_default)
                                     .shadow(theme.popover_shadow())
                                     .child(level),
-                            )
+                                SharedString::from(format!("menu-sub-in-{:?}", &open[..depth])),
+                                &motion,
+                            ))
                             .child(
                                 canvas(
                                     move |bounds, _, _| {
