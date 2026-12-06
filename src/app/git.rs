@@ -1894,7 +1894,7 @@ mod tests {
             None,
         );
         open_eins(cx, r.w);
-        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(r.w.into(), "neu ");
         // Autosave, Entprellung, Abgleich im Hintergrund.
         settle(cx, 5);
@@ -1922,7 +1922,7 @@ mod tests {
     fn an_unsaved_buffer_is_written_before_git_looks_at_the_folder(cx: &mut TestAppContext) {
         let r = rig(cx, "provider = \"github\"\n", None);
         open_eins(cx, r.w);
-        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(r.w.into(), "ungesichert ");
         // Kein Warten auf Autosave: der Abgleich selbst schreibt zuerst.
         r.w.update(cx, |ws, _, cx| ws.git_request(Op::Sync, true, cx))
@@ -1937,7 +1937,7 @@ mod tests {
         let r = rig(cx, "provider = \"github\"\nmode = \"manual\"\n", None);
         let head = plain(&r.notes, &["rev-parse", "HEAD"]);
         open_eins(cx, r.w);
-        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(r.w.into(), "x ");
         settle(cx, 5);
         assert_eq!(
@@ -2098,7 +2098,7 @@ mod tests {
         );
         // Nach dem Schreiben wird lokal committet, der Status bleibt Offline.
         open_eins(cx, r.w);
-        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(r.w.into(), "offline ");
         settle(cx, 5);
         assert_eq!(plain(&r.notes, &["show", "HEAD:Eins.md"]), "offline Hallo");
@@ -2454,7 +2454,7 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(r.w.into(), "frisch ");
         let typed =
             r.w.read_with(cx, |s, cx| {
@@ -2529,7 +2529,7 @@ mod tests {
         let r = rig(cx, "provider = \"github\"\n", None);
         settle(cx, 5);
         for keys in ["ctrl-alt-b", "ctrl-alt-shift-b"] {
-            cx.simulate_keystrokes(r.w.into(), keys);
+            cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys(keys));
             settle(cx, 1);
             assert_eq!(overlays(cx, r.w), 1, "{keys}");
             cx.simulate_keystrokes(r.w.into(), "escape");
@@ -2582,7 +2582,7 @@ mod tests {
         let r = rig(cx, "provider = \"github\"\n", None);
         settle(cx, 5);
         open_eins(cx, r.w);
-        cx.simulate_keystrokes(r.w.into(), "ctrl-shift-h");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-shift-h"));
         settle(cx, 2);
         assert_eq!(overlays(cx, r.w), 1);
         let n =
@@ -2599,7 +2599,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(overlays(cx, r.w), 0);
         // Die History einer Notiz ist über die Aktion erreichbar.
-        cx.simulate_keystrokes(r.w.into(), "ctrl-alt-h");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-alt-h"));
         settle(cx, 2);
         assert_eq!(overlays(cx, r.w), 1);
     }
@@ -2608,7 +2608,7 @@ mod tests {
     fn new_branch_dialog_slugs_the_name_and_enter_creates_it(cx: &mut TestAppContext) {
         let r = rig(cx, "provider = \"github\"\n", None);
         settle(cx, 5);
-        cx.simulate_keystrokes(r.w.into(), "ctrl-alt-shift-b");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-alt-shift-b"));
         settle(cx, 1);
         cx.simulate_input(r.w.into(), "Mein Zweig");
         cx.simulate_keystrokes(r.w.into(), "enter");
@@ -2660,7 +2660,7 @@ mod tests {
         settle(cx, 3);
         assert_eq!(overlays(cx, r.w), 1);
         // Die Werkzeugleiste und die Aktion fragen zuerst nach; Esc ändert nichts.
-        cx.simulate_keystrokes(r.w.into(), "ctrl-alt-shift-r");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-alt-shift-r"));
         settle(cx, 1);
         assert_eq!(overlays(cx, r.w), 2, "Tastenkürzel fragt nach");
         cx.simulate_keystrokes(r.w.into(), "escape");
@@ -2693,7 +2693,7 @@ mod tests {
             v.set_filter(crate::git::history::HistoryFilter::All, cx)
         });
         settle(cx, 3);
-        cx.simulate_keystrokes(r.w.into(), "end");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("end"));
         settle(cx, 3);
         let id = view.read_with(cx, |v, _| v.selected_entry().map(|e| e.id.clone()));
         let oldest = plain(&r.notes, &["rev-list", "--max-parents=0", "HEAD"])
@@ -2741,7 +2741,7 @@ mod tests {
 
     fn type_into_eins(cx: &mut TestAppContext, r: &Rig, text: &str) {
         open_eins(cx, r.w);
-        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(r.w.into(), text);
     }
 
@@ -2819,7 +2819,7 @@ mod tests {
             "zu Hallo",
             "gespeichert ist es trotzdem"
         );
-        cx.simulate_keystrokes(r.w.into(), "ctrl-w");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-w"));
         settle(cx, 5);
         assert_ne!(head_of(&r), head, "das Schließen sichert");
         assert_eq!(plain(&r.notes, &["show", "HEAD:Eins.md"]), "zu Hallo");
@@ -3127,7 +3127,7 @@ mod tests {
         );
         open_eins(cx, r.w);
         assert_eq!(gutter_len(cx, r.w), 0, "sauber: keine Marken");
-        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(r.w.into(), "neu ");
         settle(cx, 1);
         assert_eq!(gutter_len(cx, r.w), 1, "die geänderte Zeile ist markiert");
@@ -3158,7 +3158,7 @@ mod tests {
     fn no_repo_means_no_gutter_marks_in_the_workspace(cx: &mut TestAppContext) {
         let r = rig(cx, "", None);
         open_eins(cx, r.w);
-        cx.simulate_keystrokes(r.w.into(), "ctrl-1");
+        cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(r.w.into(), "neu ");
         settle(cx, 2);
         assert_eq!(gutter_len(cx, r.w), 0);

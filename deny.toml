@@ -9,7 +9,14 @@ targets = [
 
 [advisories]
 version = 2
-ignore = []
+# Only direct dependencies are checked for "unmaintained" advisories.
+unmaintained = "workspace"
+ignore = [
+  # chrono is unmaintained upstream but has no known vulnerability; replace later (jiff/time).
+  "RUSTSEC-2026-0543",
+  # ttf-parser is only a dev-dependency (font checks in tests).
+  "RUSTSEC-2026-0192",
+]
 
 [licenses]
 version = 2
@@ -33,6 +40,7 @@ allow = [
   "CDLA-Permissive-2.0",
   "OFL-1.1",
   "Ubuntu-font-1.0",
+  "bzip2-1.0.6",
 ]
 confidence-threshold = 0.8
 # The Zed workspace crates carry GPL/AGPL/Apache licenses; first-party crates
@@ -48,4 +56,8 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # GPUI is pinned to a Zed commit (see Cargo.toml).
-allow-git = ["https://github.com/zed-industries/zed"]
+# oo7 is Zed's fork, pulled in by gpui_linux.
+allow-git = [
+  "https://github.com/zed-industries/zed",
+  "https://github.com/zed-industries/oo7",
+]

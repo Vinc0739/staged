@@ -3484,14 +3484,14 @@ mod tests {
         view.update_in(&mut vcx, |v, window, cx| {
             v.activate("git.auto_interval_s", window, cx)
         });
-        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a"));
         vcx.simulate_input("99999");
         vcx.simulate_keystrokes("enter");
         assert_eq!(store(&mut vcx, |s| s.get_i64("git.auto_interval_s")), 3600);
         view.update_in(&mut vcx, |v, window, cx| {
             v.activate("git.auto_interval_s", window, cx)
         });
-        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a"));
         vcx.simulate_input("1");
         vcx.simulate_keystrokes("enter");
         assert_eq!(store(&mut vcx, |s| s.get_i64("git.auto_interval_s")), 5);
@@ -3505,7 +3505,7 @@ mod tests {
         view.update_in(&mut vcx, |v, window, cx| {
             v.activate("appearance.page_width", window, cx)
         });
-        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a"));
         vcx.simulate_input("900");
         assert_eq!(
             store(&mut vcx, |s| s.get_i64("appearance.page_width")),
@@ -3517,7 +3517,7 @@ mod tests {
         view.update_in(&mut vcx, |v, window, cx| {
             v.activate("appearance.page_width", window, cx)
         });
-        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a"));
         vcx.simulate_input("breit");
         vcx.simulate_keystrokes("enter");
         assert_eq!(store(&mut vcx, |s| s.get_i64("appearance.page_width")), 900);
@@ -3545,7 +3545,7 @@ mod tests {
             v.visible().iter().map(|d| d.category).collect()
         });
         assert!(!cats.is_empty());
-        vcx.simulate_keystrokes("ctrl-a backspace");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a backspace"));
         vcx.simulate_input("keine ahnung wonach");
         vcx.run_until_parked();
         assert!(view.read_with(&vcx, |v, _| v.visible().is_empty()));
@@ -3585,7 +3585,7 @@ mod tests {
         let _view = open(&fx, cx, Some("keymap.NewNote"));
         let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
         click(&mut vcx, "keys-keymap.NewNote");
-        vcx.simulate_keystrokes("ctrl-k");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-k"));
         vcx.run_until_parked();
         assert_eq!(
             fx.palettes.get(),
@@ -3610,7 +3610,7 @@ mod tests {
         );
         // Tauschen: NewNote bekommt Strg K, die Palette Strg N.
         click(&mut vcx, "keys-keymap.NewNote");
-        vcx.simulate_keystrokes("ctrl-k");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-k"));
         click(&mut vcx, "swap-yes-keymap.NewNote");
         assert_eq!(
             store(&mut vcx, |s| s.get_str("keymap.NewNote").to_string()),
@@ -3629,7 +3629,7 @@ mod tests {
             Source::Default
         );
         click(&mut vcx, "keys-keymap.NewTree");
-        vcx.simulate_keystrokes("ctrl-alt-shift-9");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-alt-shift-9"));
         assert_eq!(
             store(&mut vcx, |s| s.get_str("keymap.NewTree").to_string()),
             "ctrl-alt-shift-9"
@@ -3644,7 +3644,7 @@ mod tests {
         let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
         // Zweites Kürzel aufnehmen: gilt sofort, das erste bleibt.
         click(&mut vcx, "keys-keymap2.NewNote");
-        vcx.simulate_keystrokes("ctrl-alt-shift-8");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-alt-shift-8"));
         assert_eq!(
             store(&mut vcx, |s| s.get_str("keymap2.NewNote").to_string()),
             "ctrl-alt-shift-8"
@@ -3661,7 +3661,7 @@ mod tests {
         // Zeilen-Zurücksetzen holt beide Plätze zurück.
         goto(&view, &mut vcx, "keymap.NewNote");
         click(&mut vcx, "keys-keymap.NewNote");
-        vcx.simulate_keystrokes("ctrl-alt-shift-7");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-alt-shift-7"));
         click(&mut vcx, "reset-keymap.NewNote");
         for key in ["keymap.NewNote", "keymap2.NewNote"] {
             assert_eq!(store(&mut vcx, |s| s.source(key)), Source::Default, "{key}");
@@ -3677,7 +3677,7 @@ mod tests {
         // „Alle Tastenkürzel zurücksetzen“ fragt erst nach.
         goto(&view, &mut vcx, "keymap.NewTree");
         click(&mut vcx, "keys-keymap.NewTree");
-        vcx.simulate_keystrokes("ctrl-alt-shift-6");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-alt-shift-6"));
         click(&mut vcx, "reset-keys");
         assert_ne!(
             store(&mut vcx, |s| s.source("keymap.NewTree")),
@@ -3711,7 +3711,7 @@ mod tests {
         });
         vcx.run_until_parked();
         click(&mut vcx, "keys-keymap2.NewNote");
-        vcx.simulate_keystrokes("ctrl-k");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-k"));
         assert!(vcx.debug_bounds("swap-keymap2.NewNote").is_some());
         click(&mut vcx, "swap-yes-keymap2.NewNote");
         assert_eq!(
@@ -4291,7 +4291,7 @@ mod tests {
             view.read_with(&vcx, |v, cx| v.search.read(cx).text().to_string()),
             "@€ wrap"
         );
-        vcx.simulate_keystrokes("ctrl-a backspace");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a backspace"));
         // Pfeil runter geht zur ersten Zeile, Eingabe löst sie aus, Pfeil rauf zurück.
         let first = view.read_with(&vcx, |v, _| v.visible()[0].key);
         vcx.simulate_keystrokes("down");
@@ -4308,7 +4308,7 @@ mod tests {
         });
         assert!(in_search);
         // Strg K erreicht die Palette, auch mit offenem Dialog.
-        vcx.simulate_keystrokes("ctrl-k");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-k"));
         assert_eq!(fx.palettes.get(), 1);
         // Pfeile ändern eine Zeile mit Schalter ohne Maus.
         goto(&view, &mut vcx, "editor.cursor_blink");

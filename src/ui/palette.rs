@@ -947,7 +947,7 @@ mod tests {
             window
                 .update(cx, |h, w, cx| w.focus(&h.dialog, cx))
                 .unwrap();
-            cx.simulate_keystrokes(window.into(), "ctrl-k");
+            cx.simulate_keystrokes(window.into(), &crate::test_keys::keys("ctrl-k"));
             assert_eq!(stack_len(cx, &host), 1);
             let palette = host.read_with(cx, |h, _| h.palette.clone()).unwrap();
             let pf = palette.read_with(cx, |p, _| p.focus.clone());
@@ -1052,7 +1052,7 @@ mod tests {
             assert_eq!(p.read_with(cx, |p, _| p.query().to_string()), "@");
             cx.dispatch_keystroke(window.into(), altgr("3", "#"));
             assert_eq!(p.read_with(cx, |p, _| p.query().to_string()), "@#");
-            cx.simulate_keystrokes(window.into(), "ctrl-a");
+            cx.simulate_keystrokes(window.into(), &crate::test_keys::keys("ctrl-a"));
             assert_eq!(p.read_with(cx, |p, _| p.query().to_string()), "@#");
         }
 
@@ -1084,9 +1084,9 @@ mod tests {
             );
             cx.simulate_keystrokes(window.into(), "up");
             assert_eq!(sel(cx).as_deref(), Some("NewTree"));
-            cx.simulate_keystrokes(window.into(), "home");
+            cx.simulate_keystrokes(window.into(), &crate::test_keys::keys("home"));
             assert_eq!(sel(cx).as_deref(), Some("NewNote"));
-            cx.simulate_keystrokes(window.into(), "end");
+            cx.simulate_keystrokes(window.into(), &crate::test_keys::keys("end"));
             assert_eq!(sel(cx).as_deref(), Some("NewTree"));
             cx.simulate_keystrokes(window.into(), "pageup");
             assert_eq!(
@@ -1145,7 +1145,7 @@ mod tests {
         ) {
             let (window, host) = setup(cx);
             cx.dispatch_action(window.into(), OpenPalette);
-            cx.simulate_keystrokes(window.into(), "ctrl-k");
+            cx.simulate_keystrokes(window.into(), &crate::test_keys::keys("ctrl-k"));
             assert_eq!(stack_len(cx, &host), 0);
             cx.dispatch_action(window.into(), OpenPalette);
             cx.dispatch_action(window.into(), menu::Close);

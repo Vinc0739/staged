@@ -503,7 +503,7 @@ mod tests {
     #[gpui::test]
     fn keyboard_restores_the_selected_entry(cx: &mut TestAppContext) {
         let (_d, root, w) = setup(cx, &["a.md", "b.md"]);
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-delete");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-delete"));
         let view = w.read_with(cx, |h, _| h.view.clone().unwrap()).unwrap();
         assert_eq!(view.read_with(cx, |v, _| v.items().len()), 2);
         cx.simulate_keystrokes(w.into(), "down enter");
@@ -516,7 +516,7 @@ mod tests {
     #[gpui::test]
     fn permanent_delete_needs_a_confirmation(cx: &mut TestAppContext) {
         let (_d, root, w) = setup(cx, &["a.md", "b.md"]);
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-delete");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-delete"));
         let view = w.read_with(cx, |h, _| h.view.clone().unwrap()).unwrap();
         cx.simulate_keystrokes(w.into(), "delete");
         assert!(matches!(
@@ -537,7 +537,7 @@ mod tests {
         assert_eq!(view.read_with(cx, |v, _| v.items().len()), 1);
         assert!(!root.join("a.md").exists() && !root.join("b.md").exists());
         // Leeren: ebenfalls mit Rückfrage.
-        cx.simulate_keystrokes(w.into(), "ctrl-delete");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-delete"));
         assert_eq!(
             view.read_with(cx, |v, _| v.confirm().cloned()),
             Some(Confirm::All)

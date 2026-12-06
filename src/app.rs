@@ -3929,7 +3929,7 @@ mod tests {
         std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
         let w = open_window(cx, d.path());
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-0");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0"));
         assert_eq!(focused_region(cx, w), Some(Region::Sidebar));
         cx.simulate_keystrokes(w.into(), "f6");
         assert_eq!(focused_region(cx, w), Some(Region::Editor));
@@ -3940,7 +3940,7 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "shift-f6");
         assert_eq!(focused_region(cx, w), Some(Region::StatusBar));
         // Ohne Seitenleiste fällt sie aus dem Ring.
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-b");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-b"));
         assert!(!w.read_with(cx, |s, _| s.sidebar_visible()).unwrap());
         cx.simulate_keystrokes(w.into(), "f6");
         assert_eq!(focused_region(cx, w), Some(Region::Editor));
@@ -3954,18 +3954,18 @@ mod tests {
         std::fs::write(d.path().join("Zwei.md"), "Zwei").unwrap();
         let w = open_window(cx, d.path());
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-1 end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1 end"));
         let ed = w.read_with(cx, |s, _| s.editor.clone().unwrap()).unwrap();
         let cursor = ed.read_with(cx, |e, cx| e.note().read(cx).buffer().selection());
         assert_eq!(cursor, Selection::caret(10));
         open_note(cx, w, "Zwei");
         assert!(note_path(cx, w).ends_with("Zwei.md"));
-        cx.simulate_keystrokes(w.into(), "alt-left");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("alt-left"));
         assert!(note_path(cx, w).ends_with("Eins.md"));
         let ed = w.read_with(cx, |s, _| s.editor.clone().unwrap()).unwrap();
         let cursor = ed.read_with(cx, |e, cx| e.note().read(cx).buffer().selection());
         assert_eq!(cursor, Selection::caret(10), "Cursor wie vorher");
-        cx.simulate_keystrokes(w.into(), "alt-right");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("alt-right"));
         assert!(note_path(cx, w).ends_with("Zwei.md"));
         // Zurück, obwohl die Notiz inzwischen fehlt: sie wird übersprungen.
         std::fs::remove_file(d.path().join("Eins.md")).unwrap();
@@ -3980,7 +3980,7 @@ mod tests {
                 cx,
             )
         });
-        cx.simulate_keystrokes(w.into(), "alt-left");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("alt-left"));
         assert!(
             note_path(cx, w).ends_with("Zwei.md"),
             "nichts zum Zurückgehen"
@@ -3999,7 +3999,7 @@ mod tests {
         open_note(cx, w, "Alpha");
         let recent = w.read_with(cx, |s, _| s.recent().to_vec()).unwrap();
         assert!(recent[0].ends_with("Alpha.md") && recent[1].ends_with("Gamma.md"));
-        cx.simulate_keystrokes(w.into(), "ctrl-k");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-k"));
         cx.simulate_keystrokes(w.into(), "/");
         let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
@@ -4010,7 +4010,7 @@ mod tests {
             note_path(cx, w)
         );
         // Strg P ist die Schnellsuche: Palette mit Notizfilter.
-        cx.simulate_keystrokes(w.into(), "ctrl-p");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-p"));
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
         cx.simulate_keystrokes(w.into(), "escape");
     }
@@ -4026,14 +4026,14 @@ mod tests {
         install_settings(cx, cfg.path());
         let w = cx.add_window(Workspace::new);
         // Der Override gilt auch für die Tasten selbst.
-        cx.simulate_keystrokes(w.into(), "ctrl-k");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-k"));
         let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
         assert_eq!(
             overlay.read_with(cx, |o, _| o.len()),
             0,
             "altes Kürzel frei"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-/");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-/"));
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
         let sheet = w
             .read_with(cx, |s, _| s.hotkey_sheet().cloned().unwrap())
@@ -4075,7 +4075,7 @@ mod tests {
         );
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 0);
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-p");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-p"));
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1, "neues Kürzel");
     }
 
@@ -4287,7 +4287,7 @@ mod tests {
         let press = |cx: &mut TestAppContext, id: &str| {
             let keys = crate::action_table::find(id).unwrap().default_keys;
             assert!(!keys.is_empty(), "{id} ohne Kürzel");
-            cx.simulate_keystrokes(w.into(), keys[0]);
+            cx.simulate_keystrokes(w.into(), &crate::test_keys::default_keys(keys[0]));
         };
         let overlays = |cx: &mut TestAppContext| overlay.read_with(cx, |o, _| o.len());
         open_note(cx, w, "Eins");
@@ -4341,7 +4341,7 @@ mod tests {
                 "SyncNow" => {
                     let file = note_path(cx, w);
                     let before = std::fs::read_to_string(&file).unwrap();
-                    cx.simulate_keystrokes(w.into(), "ctrl-1");
+                    cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
                     cx.simulate_input(w.into(), "z");
                     press(cx, id);
                     assert_eq!(
@@ -4417,7 +4417,7 @@ mod tests {
         let w = open_window(cx, &root);
         open_note(cx, w, "Eins");
         // Umbenennen per F2 im Baum.
-        cx.simulate_keystrokes(w.into(), "ctrl-0 f2");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0 f2"));
         cx.simulate_input(w.into(), "Neu");
         cx.simulate_keystrokes(w.into(), "enter");
         assert!(root.join("Neu.md").exists() && !root.join("Eins.md").exists());
@@ -4428,7 +4428,7 @@ mod tests {
             .iter()
             .any(|a| a.kind == NoticeActionKind::UndoRename))));
         // Statusleiste: Enter löst „Jetzt sichern“ aus, Esc kehrt zurück.
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "q");
         assert_eq!(
             std::fs::read_to_string(root.join("Neu.md")).unwrap(),
@@ -4464,7 +4464,7 @@ mod tests {
         std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
         let w = open_window(cx, d.path());
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "x");
         let path = d.path().join("Eins.md");
         std::fs::remove_file(&path).unwrap();
@@ -4591,7 +4591,7 @@ mod tests {
         install_settings(cx, cfg.path());
         let w = cx.add_window(Workspace::start);
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "neu ");
         settings_store(
             cfg.path(),
@@ -4681,14 +4681,14 @@ mod tests {
         let cfg = tempfile::tempdir().unwrap();
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
-        cx.simulate_keystrokes(w.into(), "ctrl-,");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-,"));
         assert_eq!(overlay_len(cx, w), 1, "Strg Komma öffnet den Dialog");
         // Noch einmal: springt nicht in einen zweiten Dialog, sondern schließt.
-        cx.simulate_keystrokes(w.into(), "ctrl-,");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-,"));
         cx.run_until_parked();
         assert_eq!(overlay_len(cx, w), 0);
-        cx.simulate_keystrokes(w.into(), "ctrl-,");
-        cx.simulate_keystrokes(w.into(), "ctrl-k");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-,"));
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-k"));
         assert_eq!(overlay_len(cx, w), 2, "die Palette liegt über dem Dialog");
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(overlay_len(cx, w), 1, "Esc schließt nur die Palette");
@@ -4707,7 +4707,7 @@ mod tests {
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         let blue = cx.update(|cx| cx.theme().accent);
-        cx.simulate_keystrokes(w.into(), "ctrl-k");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-k"));
         cx.simulate_input(w.into(), "Akzentfarbe");
         cx.simulate_keystrokes(w.into(), "enter");
         cx.run_until_parked();
@@ -4860,9 +4860,12 @@ mod tests {
         std::fs::write(d.path().join("Zwei.md"), "Zwei").unwrap();
         let w = open_window(cx, d.path());
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-1 end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1 end"));
         open_note(cx, w, "Zwei");
-        cx.simulate_keystrokes(w.into(), "alt-left alt-right alt-left");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("alt-left alt-right alt-left"),
+        );
         let cursor = w
             .read_with(cx, |s, _| s.history().current().unwrap().cursor)
             .unwrap();
@@ -4894,7 +4897,7 @@ mod tests {
         let (_d, root, _cfg) = trash_fixture(cx, None);
         let w = open_window(cx, &root);
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-0 delete");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0 delete"));
         assert!(!root.join("Eins.md").exists());
         assert_eq!(
             InternalTrash::new(root.clone()).list().len(),
@@ -4903,7 +4906,7 @@ mod tests {
         );
         let sb = sidebar_of(cx, w);
         assert!(sb.read_with(cx, |s, _| s.tree().children(s.tree().root_id()).is_empty()));
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(
             std::fs::read_to_string(root.join("Eins.md")).unwrap(),
             "Hallo"
@@ -4916,10 +4919,13 @@ mod tests {
         let (_d, root, _cfg) = trash_fixture(cx, None);
         let w = open_window(cx, &root);
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-0 delete");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0 delete"));
         let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
         // Zuletzt Gelöschtes wiederherstellen.
-        cx.simulate_keystrokes(w.into(), "ctrl-k z u l e t z t enter");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-k z u l e t z t enter"),
+        );
         assert!(root.join("Eins.md").exists(), "wiederhergestellt");
         let sb = sidebar_of(cx, w);
         assert_eq!(
@@ -4927,8 +4933,11 @@ mod tests {
             1
         );
         // Papierkorb leeren: Rückfrage, erst Eingabe löscht endgültig.
-        cx.simulate_keystrokes(w.into(), "ctrl-0 delete");
-        cx.simulate_keystrokes(w.into(), "ctrl-k l e e r e n enter");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0 delete"));
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-k l e e r e n enter"),
+        );
         let view = w
             .read_with(cx, |s, _| s.trash_view.clone().unwrap())
             .unwrap();
@@ -4996,7 +5005,10 @@ mod tests {
         let w = open_window(cx, d.path());
         w.update(cx, |s, _, cx| s.set_sidebar_width(360., true, cx))
             .unwrap();
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-b ctrl-shift-b");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-shift-b ctrl-shift-b"),
+        );
         assert_eq!(w.read_with(cx, |s, _| s.sidebar_width()).unwrap(), 360.);
         let text = std::fs::read_to_string(cfg.path().join("settings.toml")).unwrap();
         assert!(text.contains("sidebar_width = 360"), "{text}");
@@ -5128,7 +5140,7 @@ mod tests {
         std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
         let w = open_window(cx, d.path());
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "x");
         // Die Datei wird zum Ordner: Speichern schlägt fehl.
         let path = d.path().join("Eins.md");
@@ -5204,7 +5216,7 @@ mod tests {
         assert_eq!(bar.read_with(cx, |b, _| b.words()), None);
         open_note(cx, w, "Eins");
         assert_eq!(bar.read_with(cx, |b, _| b.words()), Some(3));
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "vier ");
         assert_eq!(bar.read_with(cx, |b, _| b.words()), Some(4));
         assert!(
@@ -5243,7 +5255,7 @@ mod tests {
         assert!(!root.exists(), "Start legt nichts an");
         let sidebar = sidebar_of(cx, w);
         assert!(sidebar.read_with(cx, |s, _| s.tree().children(s.tree().root_id()).is_empty()));
-        cx.simulate_keystrokes(w.into(), "ctrl-0 ctrl-n p enter");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0 ctrl-n p enter"));
         assert!(root.join("p.md").exists());
     }
 
@@ -5270,7 +5282,7 @@ mod tests {
         assert!(w.read_with(cx, |s, _| s.editor.is_none()).unwrap());
         open_note(cx, w, "Eins");
         assert!(w.read_with(cx, |s, _| s.editor.is_some()).unwrap());
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "x");
         cx.executor().advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
@@ -5302,9 +5314,9 @@ mod tests {
         std::fs::write(root.join("Eins.md"), "Hallo").unwrap();
         let w = open_window(cx, &root);
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-0 f2");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0 f2"));
         cx.simulate_input(w.into(), "Neu");
-        cx.simulate_keystrokes(w.into(), "enter ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("enter ctrl-1"));
         cx.simulate_input(w.into(), "x");
         cx.executor().advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
@@ -5327,7 +5339,7 @@ mod tests {
     fn ctrl_k_opens_the_palette_in_the_real_root_view(cx: &mut TestAppContext) {
         init(cx);
         let window = cx.add_window(Workspace::new);
-        cx.simulate_keystrokes(window.into(), "ctrl-k");
+        cx.simulate_keystrokes(window.into(), &crate::test_keys::keys("ctrl-k"));
         let overlay = window.read_with(cx, |s, _| s.overlay.clone()).unwrap();
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
         cx.simulate_keystrokes(window.into(), "escape");
@@ -5440,11 +5452,11 @@ mod tests {
         click_note(cx, w, "Drei", 1);
         assert_eq!(tab_state(cx, w), ["Zwei", "~Drei"]);
         // Bearbeiten macht die Vorschau fest.
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "x");
         assert_eq!(tab_state(cx, w), ["Zwei", "Drei"]);
         // Enter im Baum öffnet fest.
-        cx.simulate_keystrokes(w.into(), "ctrl-0 home down enter");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0 home down enter"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["Zwei", "Drei", "Eins"]);
     }
@@ -5458,7 +5470,7 @@ mod tests {
             click_note(cx, w, n, 2);
         }
         assert_eq!(active_tab(cx, w).as_deref(), Some("C"));
-        cx.simulate_keystrokes(w.into(), "ctrl-tab");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-tab"));
         let list = w
             .read_with(cx, |s, _| s.tabs.cycle_list())
             .unwrap()
@@ -5471,18 +5483,18 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(shown_note(cx, w).as_deref(), Some("B"));
         // Zwei Drücke gehen zwei Schritte in der MRU-Liste weiter: B, C, A.
-        cx.simulate_keystrokes(w.into(), "ctrl-tab ctrl-tab");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-tab ctrl-tab"));
         cx.executor()
             .advance_clock(CYCLE_COMMIT + Duration::from_millis(10));
         cx.run_until_parked();
         assert_eq!(shown_note(cx, w).as_deref(), Some("A"));
         // Rückwärts beginnt beim am längsten nicht benutzten (MRU: A, B, C).
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-tab");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-tab"));
         w.update(cx, |s, _, cx| s.commit_cycle(cx)).unwrap();
         cx.run_until_parked();
         assert_eq!(shown_note(cx, w).as_deref(), Some("C"));
         // Das Loslassen von Strg beendet den Wechsel sofort (MRU: C, A, B).
-        cx.simulate_keystrokes(w.into(), "ctrl-tab");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-tab"));
         let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
         vcx.simulate_modifiers_change(gpui::Modifiers::default());
         vcx.run_until_parked();
@@ -5506,19 +5518,25 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "alt-9");
         cx.run_until_parked();
         assert_eq!(shown_note(cx, w).as_deref(), Some("C"), "9 = letzter Tab");
-        cx.simulate_keystrokes(w.into(), "ctrl-pageup");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-pageup"));
         cx.run_until_parked();
         assert_eq!(shown_note(cx, w).as_deref(), Some("B"));
-        cx.simulate_keystrokes(w.into(), "ctrl-pagedown ctrl-pagedown");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-pagedown ctrl-pagedown"),
+        );
         cx.run_until_parked();
         assert_eq!(shown_note(cx, w).as_deref(), Some("A"), "umlaufend");
         // Umsortieren per Tastatur.
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-pagedown");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-pagedown"));
         assert_eq!(tab_state(cx, w), ["B", "A", "C"]);
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-pageup ctrl-shift-pageup");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-shift-pageup ctrl-shift-pageup"),
+        );
         assert_eq!(tab_state(cx, w), ["A", "B", "C"]);
         // Anheften: der Tab wandert nach vorn und bleibt dort.
-        cx.simulate_keystrokes(w.into(), "alt-3 ctrl-alt-p");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("alt-3 ctrl-alt-p"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["*C", "A", "B"]);
     }
@@ -5530,16 +5548,16 @@ mod tests {
         let w = open_window(cx, d.path());
         click_note(cx, w, "Eins", 2);
         click_note(cx, w, "Zwei", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-1 end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1 end"));
         let at = w
             .read_with(cx, |s, cx| s.cursor_of(&s.tabs.active_path().unwrap(), cx))
             .unwrap();
         assert!(at > 0);
-        cx.simulate_keystrokes(w.into(), "ctrl-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["Eins"]);
         assert_eq!(shown_note(cx, w).as_deref(), Some("Eins"));
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-t");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-t"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["Eins", "Zwei"]);
         assert_eq!(shown_note(cx, w).as_deref(), Some("Zwei"));
@@ -5548,7 +5566,7 @@ mod tests {
             .unwrap();
         assert_eq!(back, at, "Cursor wie beim Schließen");
         // Nichts mehr zum Wiederöffnen: eine Meldung statt eines Fehlers.
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-t");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-t"));
         let bar = w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
         assert!(bar.read_with(cx, |b, _| b
             .notices()
@@ -5562,13 +5580,13 @@ mod tests {
         let d = notes_fixture(&["Eins"]);
         let w = open_window(cx, d.path());
         click_note(cx, w, "Eins", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
         cx.run_until_parked();
         assert!(tab_state(cx, w).is_empty());
         assert!(w
             .read_with(cx, |s, _| s.editor.is_none() && s.page.is_none())
             .unwrap());
-        cx.simulate_keystrokes(w.into(), "ctrl-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
     }
 
     #[gpui::test]
@@ -5579,17 +5597,17 @@ mod tests {
         for n in ["A", "B", "C", "D"] {
             click_note(cx, w, n, 2);
         }
-        cx.simulate_keystrokes(w.into(), "alt-1 ctrl-alt-p alt-3");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("alt-1 ctrl-alt-p alt-3"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["*A", "B", "C", "D"]);
-        cx.simulate_keystrokes(w.into(), "ctrl-alt-r");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-alt-r"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["*A", "B", "C"]);
-        cx.simulate_keystrokes(w.into(), "ctrl-alt-t");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-alt-t"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["*A", "C"]);
         assert_eq!(shown_note(cx, w).as_deref(), Some("C"));
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-w"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["*A"]);
         assert_eq!(shown_note(cx, w).as_deref(), Some("A"));
@@ -5601,10 +5619,10 @@ mod tests {
         let d = notes_fixture(&["Eins", "Zwei"]);
         let w = open_window(cx, d.path());
         click_note(cx, w, "Eins", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "z");
         // Schließen vor dem Autospeichern schreibt zuerst.
-        cx.simulate_keystrokes(w.into(), "ctrl-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
         cx.run_until_parked();
         assert_eq!(
             std::fs::read_to_string(d.path().join("Eins.md")).unwrap(),
@@ -5612,10 +5630,10 @@ mod tests {
         );
         // Ein Tab im Hintergrund mit ungespeichertem Text: „Andere schließen“.
         click_note(cx, w, "Eins", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "y");
         click_note(cx, w, "Zwei", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-alt-t");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-alt-t"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["Zwei"]);
         assert_eq!(
@@ -5624,12 +5642,12 @@ mod tests {
         );
         // Datei verschwunden, Text wartet: Kopie daneben, nichts geht verloren.
         click_note(cx, w, "Zwei", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "q");
         std::fs::remove_file(d.path().join("Zwei.md")).unwrap();
         let dirty = w.read_with(cx, |s, cx| s.any_dirty(cx)).unwrap();
         assert!(dirty, "der Text steht im Puffer");
-        cx.simulate_keystrokes(w.into(), "ctrl-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
         cx.run_until_parked();
         let st = w
             .read_with(cx, |s, _| (s.tab_views.len(), s.editor.is_some()))
@@ -5657,7 +5675,7 @@ mod tests {
         let d = notes_fixture(&["A", "B"]);
         let w = open_window(cx, d.path());
         click_note(cx, w, "A", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "z");
         click_note(cx, w, "B", 2);
         // Das Ziel lässt sich nicht beschreiben: statt der Datei steht ein Ordner.
@@ -5673,7 +5691,7 @@ mod tests {
         };
         assert!(a_dirty(cx));
         // Andere schließen hört beim Tab mit ungesichertem Text auf.
-        cx.simulate_keystrokes(w.into(), "ctrl-alt-t");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-alt-t"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["A", "B"]);
         assert!(a_dirty(cx), "der Text bleibt im Puffer");
@@ -5692,7 +5710,7 @@ mod tests {
             "{notices:?}"
         );
         // Alle schließen und Ordnerwechsel ebenso.
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-w"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["A", "B"]);
         w.update(cx, |s, window, cx| s.open_root(d.path(), window, cx))
@@ -5713,7 +5731,7 @@ mod tests {
             .find(|p| p.to_string_lossy().contains("A.konflikt-"))
             .expect("Kopie");
         assert_eq!(std::fs::read_to_string(copy).unwrap(), "zText A");
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-w"));
         cx.run_until_parked();
         assert!(tab_state(cx, w).is_empty());
     }
@@ -5725,9 +5743,9 @@ mod tests {
         std::fs::write(d.path().join("A.md"), "eins\nzwei\n").unwrap();
         let w = open_window(cx, d.path());
         click_note(cx, w, "A", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "nur im Puffer ");
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-f"));
         cx.simulate_input(w.into(), "im Puffer");
         cx.executor()
             .advance_clock(crate::views::search::DEBOUNCE * 2);
@@ -5784,7 +5802,7 @@ mod tests {
         init(cx);
         let d = many_notes(300);
         let w = open_window(cx, d.path());
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-f"));
         let search = search_of(cx, w);
         search.update(cx, |s, _| s.cancel_after_batches(1));
         cx.simulate_input(w.into(), "needle");
@@ -5812,7 +5830,10 @@ mod tests {
         for n in ["A", "B", "C"] {
             click_note(cx, w, n, 2);
         }
-        cx.simulate_keystrokes(w.into(), "alt-2 ctrl-1 end ctrl-alt-p");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("alt-2 ctrl-1 end ctrl-alt-p"),
+        );
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["*B", "A", "C"]);
         assert!(cfg.path().join("session.toml").exists());
@@ -5850,7 +5871,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["B"]);
         // B hat ungespeicherten Text: der Tab bleibt, die Notiz fragt.
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "x");
         std::fs::remove_file(d.path().join("B.md")).unwrap();
         sb.update(cx, |s, cx| s.apply_fs_changes(&[removed("B.md")], cx));
@@ -5878,15 +5899,15 @@ mod tests {
         let w = open_window(cx, d.path());
         click_note(cx, w, "Eins", 2);
         click_note(cx, w, "Zwei", 2);
-        cx.simulate_keystrokes(w.into(), "alt-1 ctrl-0 f2");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("alt-1 ctrl-0 f2"));
         cx.simulate_input(w.into(), "Neu");
         cx.simulate_keystrokes(w.into(), "enter");
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["Neu", "Zwei"]);
         assert_eq!(shown_note(cx, w).as_deref(), Some("Neu"));
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "x");
-        cx.simulate_keystrokes(w.into(), "ctrl-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
         cx.run_until_parked();
         assert_eq!(
             std::fs::read_to_string(d.path().join("Neu.md")).unwrap(),
@@ -5923,9 +5944,9 @@ mod tests {
         assert!(!d.path().join("Eins.md").exists());
         assert_eq!(tab_state(&mut vcx, w), ["Eins"], "der Tab bleibt offen");
         // Der Puffer folgt der Datei: Speichern landet am neuen Ort.
-        vcx.simulate_keystrokes("ctrl-1");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-1"));
         vcx.simulate_input("x");
-        vcx.simulate_keystrokes("ctrl-w");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-w"));
         vcx.run_until_parked();
         assert_eq!(
             std::fs::read_to_string(d.path().join("Ordner/Eins.md")).unwrap(),
@@ -5997,7 +6018,7 @@ mod tests {
             }
             let keys = crate::action_table::find(id).unwrap().default_keys[0];
             let press = |cx: &mut TestAppContext| {
-                cx.simulate_keystrokes(w.into(), keys);
+                cx.simulate_keystrokes(w.into(), &crate::test_keys::default_keys(keys));
                 cx.run_until_parked();
             };
             let state = |cx: &mut TestAppContext| tab_state(cx, w);
@@ -6007,7 +6028,7 @@ mod tests {
                     assert_eq!(state(cx), ["A", "B", "C"]);
                 }
                 "ReopenClosedTab" => {
-                    cx.simulate_keystrokes(w.into(), "ctrl-w");
+                    cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
                     assert_eq!(state(cx).len(), 3);
                     press(cx);
                     assert_eq!(state(cx), ["A", "B", "C", "D"]);
@@ -6082,7 +6103,7 @@ mod tests {
                     assert!(text.ends_with("D.md"), "{text}");
                 }
                 "RevealInTree" => {
-                    cx.simulate_keystrokes(w.into(), "ctrl-1");
+                    cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
                     press(cx);
                     assert_eq!(focused_region(cx, w), Some(Region::Sidebar));
                 }
@@ -6185,7 +6206,7 @@ mod tests {
                     assert!(!w.read_with(cx, |s, _| s.zen).unwrap());
                 }
                 "EditorZoomIn" | "EditorZoomOut" | "EditorZoomReset" => {
-                    cx.simulate_keystrokes(w.into(), "ctrl-1");
+                    cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
                     let body =
                         |cx: &mut TestAppContext| cx.update(|cx| cx.global::<Fonts>().scale.body);
                     let base = body(cx);
@@ -6196,7 +6217,7 @@ mod tests {
                         "EditorZoomOut" => assert!(zoom == 90 && now < base),
                         _ => {
                             assert_eq!(zoom, 100);
-                            cx.simulate_keystrokes(w.into(), "ctrl-=");
+                            cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-="));
                             assert_eq!(w.read_with(cx, |s, _| s.editor_zoom).unwrap(), 110);
                             press(cx);
                             assert_eq!(body(cx), base);
@@ -6205,9 +6226,12 @@ mod tests {
                 }
                 "UiZoomIn" | "UiZoomOut" | "UiZoomReset" => {
                     // US-Layout: Strg und + ist Strg Umschalt =; im Editor zoomt es den Text.
-                    cx.simulate_keystrokes(w.into(), "ctrl-1 ctrl-shift-=");
+                    cx.simulate_keystrokes(
+                        w.into(),
+                        &crate::test_keys::keys("ctrl-1 ctrl-shift-="),
+                    );
                     assert_eq!(w.read_with(cx, |s, _| s.editor_zoom).unwrap(), 110);
-                    cx.simulate_keystrokes(w.into(), "ctrl-alt-z");
+                    cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-alt-z"));
                     assert_eq!(w.read_with(cx, |s, _| s.editor_zoom).unwrap(), 100);
                     let ui =
                         |cx: &mut TestAppContext| cx.update(|cx| cx.global::<Fonts>().scale.ui);
@@ -6219,7 +6243,10 @@ mod tests {
                         "UiZoomOut" => assert!(zoom == 90 && now < base),
                         _ => {
                             assert_eq!(zoom, 100);
-                            cx.simulate_keystrokes(w.into(), "ctrl-alt-pageup");
+                            cx.simulate_keystrokes(
+                                w.into(),
+                                &crate::test_keys::keys("ctrl-alt-pageup"),
+                            );
                             assert_eq!(w.read_with(cx, |s, _| s.ui_zoom).unwrap(), 110);
                             press(cx);
                             assert_eq!(ui(cx), base);
@@ -6234,7 +6261,7 @@ mod tests {
         let w = open_window(cx, d.path());
         click_note(cx, w, "A", 2);
         click_note(cx, w, "B", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-k");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-k"));
         cx.simulate_input(w.into(), "> Andere Tabs schließen");
         cx.simulate_keystrokes(w.into(), "enter");
         cx.run_until_parked();
@@ -6262,7 +6289,7 @@ mod tests {
         init(cx);
         let d = many_notes(700);
         let w = open_window(cx, d.path());
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-f"));
         let search = search_of(cx, w);
         cx.simulate_input(w.into(), "needle");
         // `run` kehrt sofort zurück: die Arbeit läuft im Hintergrund.
@@ -6288,7 +6315,7 @@ mod tests {
         init(cx);
         let d = many_notes(300);
         let w = open_window(cx, d.path());
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-f"));
         let search = search_of(cx, w);
         cx.simulate_input(w.into(), "needle");
         w.update(cx, |_, _, cx| {
@@ -6312,7 +6339,7 @@ mod tests {
         init(cx);
         let d = notes_fixture(&["A"]);
         let w = open_window(cx, d.path());
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-f"));
         let search = search_of(cx, w);
         cx.simulate_input(w.into(), "(unclosed");
         cx.simulate_keystrokes(w.into(), "alt-r");
@@ -6339,7 +6366,7 @@ mod tests {
         .unwrap();
         let w = open_window(cx, d.path());
         click_note(cx, w, "N", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-alt-o");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-alt-o"));
         let outline = w.read_with(cx, |s, _| s.outline.clone()).unwrap();
         let titles = outline.read_with(cx, |o, _| {
             o.items()
@@ -6355,7 +6382,7 @@ mod tests {
         assert_eq!(caret_line(cx, w), 5);
         assert_eq!(outline.read_with(cx, |o, _| o.current()), Some(2));
         // Der Cursor wandert: die aktuelle Überschrift folgt.
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         w.update(cx, |s, window, cx| s.goto_line(3, 0, window, cx))
             .unwrap();
         cx.run_until_parked();
@@ -6368,7 +6395,7 @@ mod tests {
         let d = notes_fixture(&["A"]);
         let w = open_window(cx, d.path());
         click_note(cx, w, "A", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-g backspace");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-g backspace"));
         cx.simulate_input(w.into(), "abc");
         cx.simulate_keystrokes(w.into(), "enter");
         cx.run_until_parked();
@@ -6454,6 +6481,10 @@ mod tests {
 
     #[gpui::test]
     fn alt_letter_and_alt_tap_drive_the_menubar(cx: &mut TestAppContext) {
+        // macOS hat die Menüleiste im System: keine Alt-gesteuerte Leiste im Fenster.
+        if cfg!(target_os = "macos") {
+            return;
+        }
         use gpui::VisualTestContext;
         init(cx);
         let d = notes_fixture(&["Eins"]);
@@ -6484,6 +6515,10 @@ mod tests {
     fn menu_entry_runs_its_registered_action_and_page_title_follows_the_note(
         cx: &mut TestAppContext,
     ) {
+        // macOS hat die Menüleiste im System: keine Alt-gesteuerte Leiste im Fenster.
+        if cfg!(target_os = "macos") {
+            return;
+        }
         use gpui::VisualTestContext;
         init(cx);
         let d = notes_fixture(&["Eins"]);
@@ -6526,7 +6561,7 @@ mod tests {
         let d = notes_fixture(&["A"]);
         let w = open_window(cx, d.path());
         click_note(cx, w, "A", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "z");
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
         // Das Ziel lässt sich nicht beschreiben: statt der Datei steht ein Ordner.
@@ -6572,6 +6607,10 @@ mod tests {
 
     #[gpui::test]
     fn window_activation_and_focus_loss_end_the_keyboard_mode(cx: &mut TestAppContext) {
+        // macOS hat die Menüleiste im System: keine Alt-gesteuerte Leiste im Fenster.
+        if cfg!(target_os = "macos") {
+            return;
+        }
         use gpui::VisualTestContext;
         init(cx);
         let d = notes_fixture(&["Eins"]);
@@ -6590,7 +6629,7 @@ mod tests {
         // F10, dann Fokus woandershin: Tastaturmodus endet, ein späteres F10 aktiviert normal.
         vcx.simulate_keystrokes("f10");
         assert_eq!(bar_state(&mut vcx, w), (None, true));
-        vcx.simulate_keystrokes("ctrl-1");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-1"));
         assert_eq!(
             bar_state(&mut vcx, w),
             (None, false),
@@ -6603,7 +6642,7 @@ mod tests {
         vcx.simulate_keystrokes("f10");
         assert_eq!(bar_state(&mut vcx, w), (None, true));
         // Strg+Pfeil in der Leiste wirkt nicht wie ein einfacher Pfeil.
-        vcx.simulate_keystrokes("ctrl-down");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-down"));
         assert_eq!(bar_state(&mut vcx, w).0, None);
     }
 
@@ -6684,7 +6723,7 @@ mod tests {
                 })
             })
             .unwrap();
-            cx.simulate_keystrokes(w.into(), "ctrl-a");
+            cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a"));
             cx.simulate_input(w.into(), new);
             cx.simulate_keystrokes(w.into(), "enter");
             cx.run_until_parked();

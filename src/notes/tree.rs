@@ -1220,10 +1220,12 @@ mod tests {
         let root = d.path();
         fs::write(root.join("a.md"), "klein").unwrap();
         fs::write(root.join("A.md"), "gross").unwrap();
-        let mut t = NoteTree::load(root).unwrap();
-        if !root.join("a.md").exists() || !root.join("A.md").exists() {
+        // Ohne Groß-/Kleinschreibung im Dateisystem (macOS, Windows) gibt es
+        // nur eine Datei: dann entfällt die Prüfung.
+        if fs::read_dir(root).unwrap().count() < 2 {
             return;
         }
+        let mut t = NoteTree::load(root).unwrap();
         let a = t.find(&t.root().join("a.md")).unwrap();
         t.rename(a, "A").unwrap();
         assert_eq!(fs::read_to_string(root.join("A.md")).unwrap(), "gross");

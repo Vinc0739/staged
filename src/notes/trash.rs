@@ -586,6 +586,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg(unix)]
     fn works_when_the_notes_root_is_a_symlink() {
         use crate::notes::tree::NoteTree;
         let d = tempfile::tempdir().unwrap();
