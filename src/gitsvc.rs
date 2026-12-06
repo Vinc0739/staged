@@ -707,7 +707,11 @@ pub fn connect_folder(
     let _gate = gate();
     let git =
         sync::with_credentials(root, git_credentials(provider, token)).map_err(|e| explain(&e))?;
-    sync::connect(&git, clone_url, &settings.options()).map_err(|e| explain(&e))
+    let report = sync::connect(&git, clone_url, &settings.options()).map_err(|e| explain(&e))?;
+    // Nach dem ersten Abgleich: ein Repo mit eigener README bleibt unberührt.
+    // Die neue Datei geht beim nächsten Sichern mit.
+    let _ = crate::repo_info::ensure_readme(root);
+    Ok(report)
 }
 
 #[cfg(test)]

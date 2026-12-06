@@ -243,6 +243,7 @@ const GIT: &[Entry] = &[
     A("GitPull"),
     A("GitPush"),
     A("GitFetch"),
+    A("OpenRepoInBrowser"),
     Sep,
     Sub("Branch", BRANCH),
     A("ShowHistory"),

@@ -13,9 +13,9 @@ use crate::actions::{
     GitCommit, GitFetch, GitPull, GitPush, GlobalSearch, GoBack, GoForward, GotoHeading, GotoLine,
     GotoTab1, GotoTab2, GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7, GotoTab8, GotoTab9,
     MoveTabLeft, MoveTabRight, NewBranch, NewNote, NewTree, NextTab, OpenFileDiff, OpenPalette,
-    OpenSettings, PinTab, PrevTab, QuickOpen, RecentNotes, RenameBranch, ReopenClosedTab,
-    RestoreFileVersion, RestoreFromTrash, RevealInTree, RevertCommit, SaveAll, ShowAllTabs,
-    ShowBacklinks, ShowHistory, ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash,
+    OpenRepoInBrowser, OpenSettings, PinTab, PrevTab, QuickOpen, RecentNotes, RenameBranch,
+    ReopenClosedTab, RestoreFileVersion, RestoreFromTrash, RevealInTree, RevertCommit, SaveAll,
+    ShowAllTabs, ShowBacklinks, ShowHistory, ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash,
     SwitchBranch, SyncNow, TabLeft, TabRight, ToggleChanges, ToggleFullscreen, ToggleOutline,
     ToggleSidebar, ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
 };
@@ -3240,6 +3240,9 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &GitCommit, window, cx| this.commit_dialog(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &OpenRepoInBrowser, _, cx| this.open_repo_in_browser(cx)),
+            )
             .on_action(cx.listener(|this, _: &SwitchBranch, window, cx| {
                 this.branch_pick(BranchPick::Switch, window, cx)
             }))
@@ -3963,6 +3966,10 @@ mod tests {
         (
             "GitCommit",
             "per Menü Git, Befehlspalette und eigene Tastenkürzel; Tests in app::git::tests",
+        ),
+        (
+            "OpenRepoInBrowser",
+            "per Menü Git, Statusleisten-Popover und Befehlspalette; Tests in app::git::tests",
         ),
         (
             "SwitchBranch",

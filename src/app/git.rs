@@ -199,6 +199,35 @@ impl Workspace {
         );
     }
 
+    /// Die https-Adresse des Repos im Browser (aus der `origin`-URL). Ohne
+    /// Repo oder bei einer Adresse ohne https gibt es eine Meldung.
+    pub(super) fn open_repo_in_browser(&mut self, cx: &mut Context<Self>) {
+        let url = self
+            .root
+            .as_ref()
+            .filter(|_| self.git.settings.is_some())
+            .and_then(|root| crate::git::cli::Git::new(root, None).ok())
+            .and_then(|git| git.remote_url())
+            .and_then(|remote| crate::repo_info::browser_url(&remote));
+        match url {
+            Some(url) => self.open_url_checked(&url, cx),
+            None => self.say(
+                Notice::new(
+                    "Für dieses Repo gibt es keine Adresse im Browser (nur https wird geöffnet).",
+                    vec![],
+                ),
+                cx,
+            ),
+        }
+    }
+
+    /// Öffnet nur https-Adressen.
+    pub(super) fn open_url_checked(&mut self, url: &str, cx: &mut Context<Self>) {
+        if url.starts_with("https://") {
+            cx.open_url(url);
+        }
+    }
+
     /// Eine Notiz oder ein Tab wurde geschlossen: im Auslöser „Beim Schließen“
     /// jetzt committen und hochladen.
     pub(super) fn git_note_closed(&mut self, cx: &mut Context<Self>) {

@@ -12,6 +12,7 @@ mod keymap;
 mod keyspec;
 mod licenses;
 mod notes;
+mod repo_info;
 mod reveal;
 mod roadmap;
 mod settings;

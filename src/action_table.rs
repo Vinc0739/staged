@@ -107,6 +107,7 @@ action_table! {
     ("ToggleChanges", "Änderungen (Diff, Commit) ein- oder ausblenden", GIT, &[], None, true, &["git", "diff", "änderungen", "commit", "verlauf", "history"]),
     ("GitFetch", "Fetch: Stand des Repos abrufen", GIT, &[], None, true, &["git", "fetch", "abrufen", "aktualisieren", "branches"]),
     ("GitCommit", "Commit: Änderungen mit Nachricht sichern…", GIT, &[], None, true, &["git", "commit", "sichern", "nachricht", "speichern"]),
+    ("OpenRepoInBrowser", "Repo im Browser öffnen", GIT, &[], None, true, &["git", "repo", "browser", "github", "gitlab", "web", "öffnen"]),
     ("SwitchBranch", "Branch wechseln…", GIT, &["ctrl-alt-b"], None, true, &["git", "branch", "zweig", "version", "wechseln", "checkout", "switch"]),
     ("NewBranch", "Neuer Branch…", GIT, &["ctrl-alt-shift-b"], None, true, &["git", "branch", "zweig", "version", "anlegen", "neu", "erstellen"]),
     ("RenameBranch", "Branch umbenennen…", GIT, &[], None, true, &["git", "branch", "zweig", "umbenennen", "name"]),
