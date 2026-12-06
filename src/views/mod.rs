@@ -1,5 +1,8 @@
 pub mod find_bar;
+pub mod goto;
 pub mod hotkeys;
+pub mod outline;
+pub mod search;
 pub mod sidebar;
 pub mod slash_menu;
 pub mod statusbar;

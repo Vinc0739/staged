@@ -189,6 +189,7 @@ fn build_registry() -> Vec<SettingDef> {
         def("appearance.line_spacing", DAR, "Zeilenabstand", "Abstand zwischen den Zeilen als Vielfaches der Schriftgröße.", Float { min: 1.0, max: 2.4 }, Value::Float(1.6), Syncable, &["zeilenhöhe", "line height", "abstand"]),
         def("appearance.page_width", DAR, "Seitenbreite", "Maximale Breite des Textes in Pixeln.", Int { min: 480, max: 1200 }, Value::Integer(720), Syncable, &["breite", "width", "spalte"]),
         def("appearance.sidebar_width", DAR, "Breite der Seitenleiste", "Breite des Notizbaums in Pixeln.", Int { min: 200, max: 480 }, Value::Integer(272), Syncable, &["sidebar", "seitenleiste", "baum"]),
+        def("appearance.show_outline", DAR, "Gliederung zeigen", "Die Überschriften der Notiz als Abschnitt unter dem Notizbaum.", Bool, Value::Boolean(false), Syncable, &["gliederung", "outline", "überschriften"]),
         def("appearance.reduce_motion", DAR, "Weniger Bewegung", "Animationen verringern oder dem System folgen.", Choice(MOTION), s("system"), Syncable, &["animation", "motion", "barrierefreiheit"]),
         def("appearance.accent", DAR, "Akzentfarbe", "Farbrampe für hervorgehobene Elemente.", Choice(ACCENT), s("blue"), Syncable, &["akzent", "accent", "farbe"]),
         // Editor

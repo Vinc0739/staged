@@ -1,8 +1,14 @@
 //! Dateibasierte Szenarien für Notizbaum und Watcher ohne GPUI.
 #![allow(dead_code, reason = "die Module werden hier nur teilweise genutzt")]
 
+/// `notes::headings` kennt die Code-Zäune des Editors.
+#[path = "../src/editor/markdown.rs"]
+pub mod markdown;
 #[path = "../src/notes/mod.rs"]
 mod notes;
+mod editor {
+    pub use super::markdown;
+}
 
 use notes::storage::{watch_root, FolderTrash, FsChange};
 use notes::tree::{NodeKind, NoteTree};

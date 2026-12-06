@@ -92,11 +92,6 @@ impl TabModel {
         self.tabs.iter().find(|t| t.path == path)
     }
 
-    /// Zuletzt benutzt zuerst.
-    pub fn mru(&self) -> &[PathBuf] {
-        &self.mru
-    }
-
     fn pinned_count(&self) -> usize {
         self.tabs.iter().take_while(|t| t.pinned).count()
     }
@@ -149,6 +144,7 @@ impl TabModel {
         }
     }
 
+    #[cfg(test)]
     pub fn activate(&mut self, path: &Path) {
         if self.index_of(path).is_some() {
             self.cycle = None;
@@ -347,6 +343,7 @@ impl TabModel {
         Some(path)
     }
 
+    #[cfg(test)]
     pub fn cycle_cancel(&mut self) {
         self.cycle = None;
     }
@@ -392,6 +389,7 @@ impl TabModel {
         self.cycle = None;
     }
 
+    #[cfg(test)]
     /// Die Notiz oder der Ordner `path` gibt es nicht mehr: seine Tabs
     /// schließen (und für „Wiederöffnen“ merken).
     pub fn removed(&mut self, path: &Path) -> Vec<PathBuf> {
@@ -532,6 +530,7 @@ pub struct SessionFile {
 }
 
 impl SessionFile {
+    #[cfg(test)]
     pub fn with_window(name: &str, state: WindowSession) -> Self {
         let mut windows = BTreeMap::new();
         windows.insert(name.to_string(), state);

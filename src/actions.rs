@@ -69,6 +69,10 @@ actions!(
         MoveTabRight,
         CopyPath,
         RevealInTree,
+        GlobalSearch,
+        GotoLine,
+        GotoHeading,
+        ToggleOutline,
     ]
 );
 
@@ -224,6 +228,10 @@ constructors! {
     ("MoveTabRight", MoveTabRight),
     ("CopyPath", CopyPath),
     ("RevealInTree", RevealInTree),
+    ("GlobalSearch", GlobalSearch),
+    ("GotoLine", GotoLine),
+    ("GotoHeading", GotoHeading),
+    ("ToggleOutline", ToggleOutline),
     ("editor::Undo", editor::Undo),
     ("editor::Redo", editor::Redo),
     ("editor::Cut", editor::Cut),

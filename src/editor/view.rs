@@ -1287,6 +1287,33 @@ impl EditorView {
         self.note.read(cx).buffer().selection()
     }
 
+    /// Wählt `range` aus (Suchtreffer, „Gehe zu“) und scrollt dorthin.
+    pub fn select_range(&mut self, range: Range<usize>, window: &Window, cx: &mut Context<Self>) {
+        let (a, b) = {
+            let buf = self.note.read(cx).buffer();
+            (buf.floor(range.start), buf.floor(range.end))
+        };
+        self.set_selection(
+            Selection {
+                anchor: a.min(b),
+                head: a.max(b),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Der markierte Text, wenn er in eine Zeile passt (Vorbelegung der Suche).
+    pub fn selected_line(&self, cx: &App) -> Option<String> {
+        let note = self.note.read(cx);
+        let range = note.buffer().selection().range();
+        if range.is_empty() || range.len() > 200 {
+            return None;
+        }
+        let text = note.buffer().slice(range);
+        (!text.contains('\n')).then_some(text)
+    }
+
     fn edit<R>(
         &mut self,
         cx: &mut Context<Self>,

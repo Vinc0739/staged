@@ -5,16 +5,17 @@
 use crate::action_table::ACTIONS;
 use crate::actions::{
     CloseAllTabs, CloseOtherTabs, CloseTab, CloseTabsToRight, CopyPath, EmptyTrash, FocusEditor,
-    FocusNextRegion, FocusPrevRegion, FocusSidebar, GoBack, GoForward, GotoTab1, GotoTab2,
-    GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7, GotoTab8, GotoTab9, MoveTabLeft,
-    MoveTabRight, NewNote, NewTree, NextTab, OpenPalette, OpenSettings, PinTab, PrevTab, QuickOpen,
-    ReopenClosedTab, RestoreFromTrash, RevealInTree, ShowAllTabs, ShowHotkeys, ShowTrash, SyncNow,
-    TabLeft, TabRight, ToggleSidebar,
+    FocusNextRegion, FocusPrevRegion, FocusSidebar, GlobalSearch, GoBack, GoForward, GotoHeading,
+    GotoLine, GotoTab1, GotoTab2, GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7, GotoTab8,
+    GotoTab9, MoveTabLeft, MoveTabRight, NewNote, NewTree, NextTab, OpenPalette, OpenSettings,
+    PinTab, PrevTab, QuickOpen, ReopenClosedTab, RestoreFromTrash, RevealInTree, ShowAllTabs,
+    ShowHotkeys, ShowTrash, SyncNow, TabLeft, TabRight, ToggleOutline, ToggleSidebar,
 };
 use crate::editor::buffer::Selection;
 use crate::editor::view::{
     editor_bindings, notes_moved, notify_disk_changed, EditorOptions, EditorView, NoteBuffer,
 };
+use crate::notes::headings::{current_heading, outline};
 use crate::notes::storage::write_atomic;
 use crate::notes::tabs::{OpenMode, SessionFile, TabModel};
 use crate::notes::trash::InternalTrash;
@@ -29,7 +30,10 @@ use crate::ui::palette::{
     registry_items, take_prefill_for, Palette, PaletteEvent, PaletteItem, PaletteKind,
 };
 use crate::ui::picker::{ListPicker, PickItem};
+use crate::views::goto::{GotoEvent, GotoLine as GotoLineView};
 use crate::views::hotkeys::{HotkeyEvent, HotkeySheet};
+use crate::views::outline::{OutlineEvent, OutlineView};
+use crate::views::search::{SearchEvent, SearchView};
 use crate::views::sidebar::{breadcrumb, SidebarEvent, SidebarOptions, SidebarView};
 use crate::views::statusbar::{
     char_count, take_reported, word_count, Notice, NoticeAction, NoticeActionKind, NoticeQueue,
@@ -376,6 +380,7 @@ impl NavHistory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Region {
     Sidebar,
+    Outline,
     Editor,
     StatusBar,
 }
@@ -400,6 +405,8 @@ pub fn next_region(current: Option<Region>, available: &[Region], back: bool) ->
 /// Zuletzt geöffnete Notizen, die die Palette vorn zeigt.
 const MAX_RECENT: usize = 10;
 /// Entprellzeit, bevor die Fenstergröße gespeichert wird.
+/// Höhe des Gliederungs-Abschnitts in der Seitenleiste.
+const OUTLINE_H: f32 = 220.;
 const WINDOW_SAVE_DELAY: Duration = Duration::from_millis(500);
 /// So lange bleibt die Tab-Liste nach dem letzten Strg Tab, falls das Loslassen
 /// der Taste nicht gemeldet wird.
@@ -408,6 +415,14 @@ const CYCLE_COMMIT: Duration = Duration::from_millis(3000);
 const WINDOW_NAME: &str = "main";
 /// Wie oft der Einstellungs-Watcher abgefragt wird.
 const SETTINGS_POLL: Duration = Duration::from_millis(250);
+
+/// Treffer einer globalen Suche, der nach dem Öffnen der Notiz markiert wird.
+struct PendingJump {
+    path: PathBuf,
+    line: usize,
+    start: usize,
+    end: usize,
+}
 
 /// Welche Tabs „Schließen“ trifft.
 #[derive(Clone, Copy)]
@@ -458,6 +473,12 @@ pub struct Workspace {
     settings_request: Option<Option<String>>,
     hotkeys: Option<Entity<HotkeySheet>>,
     palette: Option<Entity<Palette>>,
+    search: Option<Entity<SearchView>>,
+    goto: Option<Entity<GotoLineView>>,
+    outline: Entity<OutlineView>,
+    outline_visible: bool,
+    /// Trefferstelle, die die nächste Öffnung der Notiz markiert.
+    pending_jump: Option<PendingJump>,
     trash_view: Option<Entity<TrashView>>,
     shown_conflicts: std::collections::HashSet<String>,
     watching_settings: bool,
@@ -494,7 +515,19 @@ impl Workspace {
         let snap = snapshot(cx);
         let statusbar = cx.new(StatusBar::new);
         let tab_bar = cx.new(|_| TabBar::new());
+        let outline = cx.new(OutlineView::new);
+        let outline_visible = cx
+            .try_global::<AppSettings>()
+            .is_some_and(|s| s.0.get_bool("appearance.show_outline"));
         let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(
+            &outline,
+            window,
+            |this, _, ev: &OutlineEvent, window, cx| {
+                let OutlineEvent::Jump { line, .. } = *ev;
+                this.goto_line(line, 0, window, cx);
+            },
+        ));
         subs.push(
             cx.subscribe_in(&tab_bar, window, |this, _, ev: &TabBarEvent, window, cx| {
                 this.on_tab_bar_event(ev, window, cx)
@@ -572,6 +605,11 @@ impl Workspace {
             settings_request: None,
             hotkeys: None,
             palette: None,
+            search: None,
+            goto: None,
+            outline,
+            outline_visible,
+            pending_jump: None,
             trash_view: None,
             shown_conflicts: Default::default(),
             watching_settings: false,
@@ -796,6 +834,12 @@ impl Workspace {
         }
         self.tabs_changed(cx);
         self.refresh_status(cx);
+        self.refresh_outline(cx);
+        if self.pending_jump.as_ref().is_some_and(|j| j.path == path) {
+            if let Some(j) = self.pending_jump.take() {
+                self.apply_jump(&j, window, cx);
+            }
+        }
     }
 
     fn remember_cursor(&mut self, cx: &App) {
@@ -902,6 +946,7 @@ impl Workspace {
         if !is_active {
             return;
         }
+        self.refresh_outline(cx);
         let error = note.read(cx).error().map(str::to_string);
         if error != self.last_save_error {
             self.last_save_error = error.clone();
@@ -1283,16 +1328,26 @@ impl Workspace {
                 .as_ref()
                 .filter(|_| self.sidebar_visible)
                 .map(|sb| sb.read(cx).focus_handle().clone()),
+            Region::Outline => self
+                .outline_visible
+                .then_some(())
+                .filter(|_| self.sidebar_visible)
+                .map(|_| self.outline.read(cx).focus_handle(cx)),
             Region::Editor => self.editor.as_ref().map(|e| e.focus_handle(cx)),
             Region::StatusBar => Some(self.statusbar.focus_handle(cx)),
         }
     }
 
     fn ring(&self, cx: &App) -> Vec<Region> {
-        [Region::Sidebar, Region::Editor, Region::StatusBar]
-            .into_iter()
-            .filter(|r| self.region_handle(*r, cx).is_some())
-            .collect()
+        [
+            Region::Sidebar,
+            Region::Outline,
+            Region::Editor,
+            Region::StatusBar,
+        ]
+        .into_iter()
+        .filter(|r| self.region_handle(*r, cx).is_some())
+        .collect()
     }
 
     /// Bereich, der gerade den Fokus hat.
@@ -1380,16 +1435,21 @@ impl Workspace {
             .unwrap_or(items.len());
         items.splice(at..at, recent.into_iter().take(5));
         items.extend(rest);
+        items.extend(self.heading_items(cx));
         let palette = Palette::open(&self.overlay, items, &prefill, restore, window, cx);
         cx.subscribe_in(
             &palette,
             window,
-            |this, _, ev: &PaletteEvent, _, cx| match ev {
+            |this, _, ev: &PaletteEvent, window, cx| match ev {
                 PaletteEvent::OpenSetting(key) => this.open_settings_at(Some(key.clone()), cx),
                 PaletteEvent::OpenNote(path) => {
                     this.open_path_as(Path::new(path), None, OpenMode::Permanent, cx);
                 }
-                PaletteEvent::GotoHeading(_) => {}
+                PaletteEvent::GotoHeading(line) => {
+                    if let Ok(line) = line.parse::<usize>() {
+                        this.goto_line(line, 0, window, cx);
+                    }
+                }
             },
         )
         .detach();
@@ -2017,6 +2077,188 @@ impl Workspace {
         );
     }
 
+    // ------------------------------------------------- Suche, Zeile, Gliederung
+
+    /// Öffnet die globale Suche; eine Zeile Markierung im Editor wird zur
+    /// Vorbelegung, und ein Ordner im Baum schränkt die Suche ein.
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            self.say(
+                Notice::info("Es ist kein Notizordner geöffnet.", vec![]),
+                cx,
+            );
+            return;
+        };
+        if !self.overlay.read(cx).is_empty() {
+            // Bei offener Suche springt der Fokus ins Suchfeld; andere
+            // Overlays bleiben unberührt.
+            if let Some(open) = self
+                .search
+                .clone()
+                .filter(|s| s.read(cx).has_focus(window, cx))
+            {
+                open.update(cx, |s, cx| s.focus_query(window, cx));
+            }
+            return;
+        }
+        let prefill = self
+            .editor
+            .as_ref()
+            .and_then(|e| e.read(cx).selected_line(cx))
+            .unwrap_or_default();
+        let restore = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        let view = SearchView::open(&self.overlay, root, &prefill, "", restore, window, cx);
+        cx.subscribe_in(&view, window, |this, _, ev: &SearchEvent, window, cx| {
+            let SearchEvent::Open {
+                path,
+                line,
+                start,
+                end,
+            } = ev;
+            let jump = PendingJump {
+                path: path.clone(),
+                line: *line,
+                start: *start,
+                end: *end,
+            };
+            if this.shown.as_deref() == Some(path.as_path()) {
+                this.apply_jump(&jump, window, cx);
+            } else {
+                this.pending_jump = Some(jump);
+                if !this.open_path_as(path, None, OpenMode::Preview, cx) {
+                    this.pending_jump = None;
+                }
+            }
+        })
+        .detach();
+        self.search = Some(view);
+    }
+
+    /// Markiert den Suchtreffer und gibt dem Editor den Fokus.
+    fn apply_jump(&mut self, jump: &PendingJump, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.clone() else {
+            return;
+        };
+        let range = {
+            let buf = editor.read(cx).note().read(cx).buffer();
+            let line = jump.line.min(buf.line_count().saturating_sub(1));
+            let at = buf.line_start(line);
+            (at + jump.start)..(at + jump.end)
+        };
+        editor.update(cx, |e, cx| e.select_range(range, window, cx));
+        let focus = editor.focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
+    /// Setzt den Cursor auf Zeile `line` (ab 0), Spalte `col` (Zeichen, ab 0).
+    fn goto_line(&mut self, line: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.clone() else {
+            return;
+        };
+        let at = {
+            let buf = editor.read(cx).note().read(cx).buffer();
+            let line = line.min(buf.line_count().saturating_sub(1));
+            let text = buf.line_text(line);
+            let bytes = text
+                .char_indices()
+                .nth(col)
+                .map_or(text.len(), |(ix, _)| ix);
+            buf.line_start(line) + bytes
+        };
+        editor.update(cx, |e, cx| e.select_range(at..at, window, cx));
+        let focus = editor.focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
+    fn open_goto_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.clone() else {
+            self.say(Notice::info("Es ist keine Notiz geöffnet.", vec![]), cx);
+            return;
+        };
+        if !self.overlay.read(cx).is_empty() {
+            return;
+        }
+        let (count, current) = {
+            let buf = editor.read(cx).note().read(cx).buffer();
+            (buf.line_count(), buf.line_of(buf.selection().head))
+        };
+        let restore = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        let view = GotoLineView::open(&self.overlay, count, current, restore, window, cx);
+        cx.subscribe_in(&view, window, |this, _, ev: &GotoEvent, window, cx| {
+            let GotoEvent::Line { line, col } = *ev;
+            this.goto_line(line, col, window, cx);
+        })
+        .detach();
+        self.goto = Some(view);
+    }
+
+    /// Überschriften der angezeigten Notiz für die Palette (`#`).
+    fn heading_items(&self, cx: &App) -> Vec<PaletteItem> {
+        let Some(editor) = &self.editor else {
+            return Vec::new();
+        };
+        let text = editor.read(cx).note().read(cx).buffer().text();
+        outline(&text)
+            .into_iter()
+            .map(|h| PaletteItem {
+                id: h.line.to_string(),
+                kind: PaletteKind::Heading,
+                label: if h.title.is_empty() {
+                    "(ohne Titel)".to_string()
+                } else {
+                    h.title
+                },
+                detail: format!("Überschrift {} · Zeile {}", h.level, h.line + 1),
+                keys: None,
+                disabled: None,
+            })
+            .collect()
+    }
+
+    /// Hält die Gliederung auf dem Stand der angezeigten Notiz.
+    fn refresh_outline(&mut self, cx: &mut Context<Self>) {
+        if !self.outline_visible {
+            return;
+        }
+        let (items, current) = match &self.editor {
+            Some(editor) => {
+                let buf = editor.read(cx).note().read(cx).buffer();
+                let items = outline(&buf.text());
+                let line = buf.line_of(buf.selection().head);
+                let current = current_heading(&items, line);
+                (items, current)
+            }
+            None => (Vec::new(), None),
+        };
+        self.outline
+            .update(cx, |o, cx| o.set_items(items, current, cx));
+    }
+
+    fn toggle_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.outline_visible = !self.outline_visible;
+        if self.outline_visible {
+            self.sidebar_visible = true;
+            self.refresh_outline(cx);
+            let focus = self.outline.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        } else if self
+            .outline
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx)
+        {
+            let target = self
+                .editor
+                .as_ref()
+                .map(|e| e.focus_handle(cx))
+                .unwrap_or_else(|| self.focus.clone());
+            window.focus(&target, cx);
+        }
+        let on = self.outline_visible;
+        self.persist("appearance.show_outline", Value::Boolean(on), cx);
+        cx.notify();
+    }
+
     /// Zeigt die aktive Notiz im Baum und gibt ihm den Fokus.
     fn reveal_in_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(sidebar), Some(path)) = (self.sidebar.clone(), self.tabs.active_path()) else {
@@ -2262,6 +2504,21 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewTree, window, cx| {
                 this.new_entry(NodeKind::Tree, window, cx)
             }));
+        let root = root
+            .on_action(
+                cx.listener(|this, _: &GlobalSearch, window, cx| this.open_search(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &GotoLine, window, cx| this.open_goto_line(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &GotoHeading, window, cx| {
+                if this.overlay.read(cx).is_empty() {
+                    this.open_palette(Some("#"), window, cx)
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &ToggleOutline, window, cx| this.toggle_outline(window, cx)),
+            );
         let root = self.bind_tab_actions(root, cx);
         let cycle = self.cycle_overlay(cx);
         root.on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
@@ -2303,7 +2560,17 @@ impl Render for Workspace {
                             .h_full()
                             .flex_none()
                             .bg(theme.bg_sidebar)
-                            .children(self.sidebar.clone()),
+                            .flex()
+                            .flex_col()
+                            .child(div().flex_1().min_h_0().children(self.sidebar.clone()))
+                            .when(self.outline_visible, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .h(px(OUTLINE_H))
+                                        .child(self.outline.clone()),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -2831,6 +3098,10 @@ mod tests {
         "MoveTabRight",
         "CopyPath",
         "RevealInTree",
+        "GlobalSearch",
+        "GotoLine",
+        "GotoHeading",
+        "ToggleOutline",
     ];
 
     fn workspace_actions() -> Vec<&'static crate::action_table::ActionInfo> {
@@ -3693,6 +3964,22 @@ mod tests {
         .unwrap()
     }
 
+    fn caret_line(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> usize {
+        w.read_with(cx, |s, cx| {
+            let buf = s.editor.as_ref().unwrap().read(cx).note().read(cx).buffer();
+            buf.line_of(buf.selection().head)
+        })
+        .unwrap()
+    }
+
+    fn selected_text(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> String {
+        w.read_with(cx, |s, cx| {
+            let buf = s.editor.as_ref().unwrap().read(cx).note().read(cx).buffer();
+            buf.slice(buf.selection().range())
+        })
+        .unwrap()
+    }
+
     fn notes_fixture(names: &[&str]) -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         for n in names {
@@ -4069,6 +4356,13 @@ mod tests {
         }
         for id in NAV_FEATURES.iter().copied() {
             let d = notes_fixture(&["A", "B", "C", "D"]);
+            for n in ["A", "B", "C", "D"] {
+                std::fs::write(
+                    d.path().join(format!("{n}.md")),
+                    format!("# Kopf {n}\n\nerste Zeile {n}\nZiel {n} hier\n\n## Teil {n}\n\nEnde"),
+                )
+                .unwrap();
+            }
             let w = open_window(cx, d.path());
             for n in ["A", "B", "C", "D"] {
                 click_note(cx, w, n, 2);
@@ -4164,6 +4458,49 @@ mod tests {
                     press(cx);
                     assert_eq!(focused_region(cx, w), Some(Region::Sidebar));
                 }
+                "GlobalSearch" => {
+                    let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
+                    press(cx);
+                    assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
+                    cx.simulate_input(w.into(), "Ziel B");
+                    cx.executor()
+                        .advance_clock(crate::views::search::DEBOUNCE * 2);
+                    cx.run_until_parked();
+                    cx.simulate_keystrokes(w.into(), "down enter");
+                    cx.run_until_parked();
+                    assert_eq!(overlay.read_with(cx, |o, _| o.len()), 0);
+                    assert_eq!(shown_note(cx, w).as_deref(), Some("B"));
+                    assert_eq!(selected_text(cx, w), "Ziel B");
+                }
+                "GotoLine" => {
+                    let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
+                    press(cx);
+                    assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
+                    cx.simulate_keystrokes(w.into(), "backspace");
+                    cx.simulate_input(w.into(), "6");
+                    cx.simulate_keystrokes(w.into(), "enter");
+                    cx.run_until_parked();
+                    assert_eq!(overlay.read_with(cx, |o, _| o.len()), 0);
+                    assert_eq!(caret_line(cx, w), 5);
+                }
+                "GotoHeading" => {
+                    press(cx);
+                    cx.simulate_input(w.into(), "Teil");
+                    cx.simulate_keystrokes(w.into(), "enter");
+                    cx.run_until_parked();
+                    assert_eq!(caret_line(cx, w), 5);
+                }
+                "ToggleOutline" => {
+                    press(cx);
+                    assert!(w.read_with(cx, |s, _| s.outline_visible).unwrap());
+                    assert_eq!(focused_region(cx, w), Some(Region::Outline));
+                    let items = w
+                        .read_with(cx, |s, cx| s.outline.read(cx).items().len())
+                        .unwrap();
+                    assert_eq!(items, 2);
+                    press(cx);
+                    assert!(!w.read_with(cx, |s, _| s.outline_visible).unwrap());
+                }
                 other => panic!("{other}: Tastaturweg ohne Test"),
             }
         }
@@ -4177,6 +4514,144 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "enter");
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["B"]);
+    }
+
+    fn search_of(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> Entity<SearchView> {
+        w.read_with(cx, |s, _| s.search.clone().unwrap()).unwrap()
+    }
+
+    fn many_notes(count: usize) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..count {
+            std::fs::write(
+                d.path().join(format!("n{i:04}.md")),
+                format!("eins\nein needle {i}\nzwei\n"),
+            )
+            .unwrap();
+        }
+        d
+    }
+
+    #[gpui::test]
+    fn global_search_is_bounded_and_does_not_block_typing(cx: &mut TestAppContext) {
+        init(cx);
+        let d = many_notes(700);
+        let w = open_window(cx, d.path());
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-f");
+        let search = search_of(cx, w);
+        cx.simulate_input(w.into(), "needle");
+        // `run` kehrt sofort zurück: die Arbeit läuft im Hintergrund.
+        w.update(cx, |_, _, cx| search.update(cx, |s, cx| s.run(cx)))
+            .unwrap();
+        assert!(search.read_with(cx, |s, _| s.is_running()));
+        assert!(search.read_with(cx, |s, _| s.results().is_empty()));
+        cx.run_until_parked();
+        let (hits, running, status) = search.read_with(cx, |s, _| {
+            (
+                s.results().iter().map(|f| f.hits.len()).sum::<usize>(),
+                s.is_running(),
+                s.status(),
+            )
+        });
+        assert!(!running);
+        assert_eq!(hits, crate::views::search::MAX_HITS, "{status}");
+        assert!(status.contains("gekürzt"), "{status}");
+    }
+
+    #[gpui::test]
+    fn global_search_can_be_cancelled(cx: &mut TestAppContext) {
+        init(cx);
+        let d = many_notes(300);
+        let w = open_window(cx, d.path());
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-f");
+        let search = search_of(cx, w);
+        cx.simulate_input(w.into(), "needle");
+        w.update(cx, |_, _, cx| {
+            search.update(cx, |s, cx| {
+                s.run(cx);
+                s.cancel_search(cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(search.read_with(cx, |s, _| s.was_cancelled() && !s.is_running()));
+        assert!(search.read_with(cx, |s, _| s.results().is_empty()));
+        assert_eq!(
+            search.read_with(cx, |s, _| s.status()),
+            "Suche abgebrochen."
+        );
+    }
+
+    #[gpui::test]
+    fn a_broken_regex_shows_a_message_and_never_panics(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["A"]);
+        let w = open_window(cx, d.path());
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-f");
+        let search = search_of(cx, w);
+        cx.simulate_input(w.into(), "(unclosed");
+        cx.simulate_keystrokes(w.into(), "alt-r");
+        cx.executor()
+            .advance_clock(crate::views::search::DEBOUNCE * 2);
+        cx.run_until_parked();
+        let err = search.read_with(cx, |s, _| s.error().map(str::to_string));
+        let err = err.expect("Fehlermeldung");
+        assert!(err.contains("Ausdruck"), "{err}");
+        // Zurück zum Text: die Meldung verschwindet, die Suche läuft.
+        cx.simulate_keystrokes(w.into(), "alt-r");
+        cx.run_until_parked();
+        assert!(search.read_with(cx, |s, _| s.error().is_none()));
+    }
+
+    #[gpui::test]
+    fn the_outline_follows_headings_and_jumps(cx: &mut TestAppContext) {
+        init(cx);
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("N.md"),
+            "# Eins\ntext\n## Zwei\ntext\ntext\n# Drei\nende",
+        )
+        .unwrap();
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "N", 2);
+        cx.simulate_keystrokes(w.into(), "ctrl-alt-o");
+        let outline = w.read_with(cx, |s, _| s.outline.clone()).unwrap();
+        let titles = outline.read_with(cx, |o, _| {
+            o.items()
+                .iter()
+                .map(|i| i.title.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(titles, ["Eins", "Zwei", "Drei"]);
+        assert_eq!(outline.read_with(cx, |o, _| o.current()), Some(0));
+        // Mit der Tastatur in der Gliederung: runter, runter, Eingabe.
+        cx.simulate_keystrokes(w.into(), "down down enter");
+        cx.run_until_parked();
+        assert_eq!(caret_line(cx, w), 5);
+        assert_eq!(outline.read_with(cx, |o, _| o.current()), Some(2));
+        // Der Cursor wandert: die aktuelle Überschrift folgt.
+        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        w.update(cx, |s, window, cx| s.goto_line(3, 0, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(outline.read_with(cx, |o, _| o.current()), Some(1));
+    }
+
+    #[gpui::test]
+    fn goto_line_reports_wrong_input_and_stays_open(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["A"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "A", 2);
+        cx.simulate_keystrokes(w.into(), "ctrl-g backspace");
+        cx.simulate_input(w.into(), "abc");
+        cx.simulate_keystrokes(w.into(), "enter");
+        cx.run_until_parked();
+        let goto = w.read_with(cx, |s, _| s.goto.clone().unwrap()).unwrap();
+        let err = goto.read_with(cx, |g, _| g.error().map(str::to_string));
+        assert!(err.unwrap().contains("Zeilennummer"));
+        let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
+        assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
     }
 
     #[gpui::test]
