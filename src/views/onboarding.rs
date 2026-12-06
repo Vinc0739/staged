@@ -1287,6 +1287,7 @@ impl Render for OnboardingView {
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .pr(px(12.))
                     .child(body)
                     .children(busy)
                     .children(error),

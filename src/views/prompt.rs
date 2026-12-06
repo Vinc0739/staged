@@ -195,7 +195,11 @@ impl Render for PromptDialog {
             .gap_2()
             .p_3()
             .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| this.submit(window, cx)))
-            .child(div().child(SharedString::from(self.title())))
+            .child(
+                div()
+                    .pr(px(crate::ui::overlay::CLOSE_RESERVE - 12.))
+                    .child(SharedString::from(self.title())),
+            )
             .child(self.field.clone())
             .child(div().text_size(small).text_color(color).child(text))
     }
@@ -330,7 +334,11 @@ impl Render for ConfirmDialog {
             .flex_col()
             .gap_2()
             .p_3()
-            .child(div().child(SharedString::from(self.title.clone())))
+            .child(
+                div()
+                    .pr(px(crate::ui::overlay::CLOSE_RESERVE - 12.))
+                    .child(SharedString::from(self.title.clone())),
+            )
             .child(
                 div()
                     .flex_1()

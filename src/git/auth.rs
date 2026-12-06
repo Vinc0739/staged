@@ -14,11 +14,11 @@ use serde_json::Value;
 
 // ----------------------------------------------------------------- Konstanten
 
-/// OAuth-App-IDs. Staged hat noch keine registrierten OAuth-Apps; die IDs
-/// kommen aus der Umgebung (`STAGED_GITHUB_CLIENT_ID`, `STAGED_GITLAB_CLIENT_ID`)
-/// oder werden hier eingetragen, sobald die Apps registriert sind (siehe README,
-/// Abschnitt „Git-Anmeldung einrichten“). Leer heißt: kein Browser-Login,
-/// nur „Personal Access Token einfügen“.
+/// OAuth-App-IDs. GitHub: die öffentliche Staged-App (Device Flow, Recht `repo`);
+/// die Umgebung (`STAGED_GITHUB_CLIENT_ID`) überschreibt sie. GitLab ist in der
+/// Oberfläche vorerst gesperrt; seine ID bleibt leer (siehe README, Abschnitt
+/// „Git-Anmeldung einrichten“). Leer heißt: kein Browser-Login, nur „Personal
+/// Access Token einfügen“.
 pub const GITHUB_CLIENT_ID: &str = "Ov23liXrbSembQANoOv9";
 pub const GITLAB_CLIENT_ID: &str = "";
 
