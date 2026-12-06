@@ -3850,7 +3850,7 @@ fn style_for(
         reveal,
         emphasis: theme.git_modified,
         code: theme.git_added,
-        adapt_tints: options.adapt_text_colors.then(|| theme.bg_canvas.l < 0.5),
+        adapt_tints: (options.adapt_text_colors).then_some(theme.bg_canvas.l < 0.5),
         ghosts: Vec::new(),
         tinted: Vec::new(),
         ghost_bg: theme.git_deleted.opacity(0.12),

@@ -480,7 +480,6 @@ impl GitPopover {
     /// Eine Menüzeile: Icon, Beschriftung, rechts Wert oder Grund. Gesperrte
     /// Zeilen sind gedimmt und nennen den Grund.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn row_el(
         &self,
         row: Option<PopRow>,

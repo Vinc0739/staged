@@ -397,6 +397,49 @@ impl IconPicker {
         cx.notify();
     }
 
+    /// Öffnet den gemeinsamen Farbwähler für eine eigene Icon-Farbe.
+    fn open_color_popover(
+        &mut self,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::color_picker::{ColorPopover, PopoverConfig, PopoverResult};
+        let Some(overlay) = self.overlay.upgrade() else {
+            return;
+        };
+        let initial = self
+            .color
+            .as_deref()
+            .and_then(icon_color::parse_hex)
+            .map(|[r, g, b]| crate::ui::colour::Rgba::rgb(r, g, b));
+        let this = cx.entity().downgrade();
+        ColorPopover::open(
+            &overlay,
+            PopoverConfig {
+                id: "icon-color-picker",
+                title: "Icon-Farbe".into(),
+                initial,
+                with_alpha: false,
+                allow_none: true,
+            },
+            MenuAnchor::AtPoint(at),
+            self.focus.clone(),
+            window,
+            cx,
+            move |result, window, cx| {
+                this.update(cx, |this, cx| {
+                    let color = match result {
+                        PopoverResult::Color(c) => Some(crate::ui::colour::to_hex(c, false)),
+                        PopoverResult::None => None,
+                    };
+                    this.set_color(color.and_then(|c| icon_color::normalize(&c)), window, cx);
+                })
+                .ok();
+            },
+        );
+    }
+
     fn pick_value(&mut self, pick: IconPick, window: &mut Window, cx: &mut Context<Self>) {
         let Some(on_pick) = self.on_pick.take() else {
             return;
@@ -780,6 +823,28 @@ impl Render for IconPicker {
                         .map(|(i, (name, hex))| {
                             swatch(("icon-color", i + 1), Some(*hex), name, cx)
                         }),
+                )
+                .child(
+                    div()
+                        .id("icon-color-custom")
+                        .debug_selector(|| "icon-color-custom".to_string())
+                        .size(px(20.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .hover({
+                            let h = theme.fg_muted;
+                            move |s| s.border_color(h)
+                        })
+                        .tooltip(crate::ui::controls::text_tooltip("Eigene Farbe…"))
+                        .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                            this.open_color_popover(ev.position(), window, cx)
+                        }))
+                        .child(icon("palette").size(px(12.)).color(theme.accent)),
                 )
                 .child(
                     div()
@@ -1199,6 +1264,27 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(p.read_with(cx, |p, _| p.typing), Typing::Search);
         assert_eq!(open_count(&w, cx), 1);
+    }
+
+    #[gpui::test]
+    fn the_custom_color_button_opens_the_shared_color_picker(cx: &mut TestAppContext) {
+        let (w, colors) = setup_with_color(cx);
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let b = vcx.debug_bounds("icon-color-custom").expect("Knopf da");
+        vcx.simulate_click(b.center(), Default::default());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("color-popover").is_some());
+        // Voreinstellung „Rot“ wählen: gilt sofort und schließt den Farbwähler.
+        let red = vcx
+            .debug_bounds("icon-color-picker-Voreinstellungen-1")
+            .expect("Voreinstellung da");
+        vcx.simulate_click(red.center(), Default::default());
+        vcx.run_until_parked();
+        assert_eq!(*colors.borrow(), [Some("#f85149".to_string())]);
+        assert!(vcx.debug_bounds("color-popover").is_none());
+        // Die Icon-Auswahl bleibt offen.
+        assert_eq!(open_count(&w, &mut vcx), 1);
     }
 
     #[gpui::test]

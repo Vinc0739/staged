@@ -65,6 +65,7 @@ impl TintEdit {
         }
     }
 
+    #[cfg(test)]
     pub fn clear_all() -> Self {
         TintEdit {
             fg: Set::Clear,
@@ -230,8 +231,8 @@ pub fn apply(text: &str, sel: Range<usize>, edit: TintEdit) -> Option<(Edit, Ran
             None => (String::new(), ""),
         };
         out.push_str(&open);
-        for k in i..j {
-            new_pos[k] = out.len() + (k - i);
+        for (off, slot) in new_pos[i..j].iter_mut().enumerate() {
+            *slot = out.len() + off;
         }
         out.push_str(&plain[i..j]);
         out.push_str(close);

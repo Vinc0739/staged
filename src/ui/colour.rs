@@ -20,10 +20,6 @@ impl Rgba {
     pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
         Rgba { r, g, b, a }
     }
-
-    pub fn is_opaque(self) -> bool {
-        self.a == 255
-    }
 }
 
 /// Farbton 0..360, Sättigung und Wert 0..1.
@@ -114,6 +110,7 @@ pub fn hsl_to_rgb(c: Hsl) -> (u8, u8, u8) {
     hsv_to_rgb(Hsv { h: c.h, s: sv, v })
 }
 
+#[cfg(test)]
 pub fn hsv_to_hsl(c: Hsv) -> Hsl {
     let l = c.v * (1. - c.s / 2.);
     let s = if l == 0. || l == 1. {
@@ -124,6 +121,7 @@ pub fn hsv_to_hsl(c: Hsv) -> Hsl {
     Hsl { h: c.h, s, l }
 }
 
+#[cfg(test)]
 pub fn hsl_to_hsv(c: Hsl) -> Hsv {
     let v = c.l + c.s * c.l.min(1. - c.l);
     let s = if v == 0. { 0. } else { 2. * (1. - c.l / v) };

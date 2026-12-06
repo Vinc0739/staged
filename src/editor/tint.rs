@@ -25,6 +25,7 @@ pub struct Tint {
 }
 
 impl Tint {
+    #[cfg(test)]
     pub fn is_none(&self) -> bool {
         self.fg.is_none() && self.bg.is_none()
     }

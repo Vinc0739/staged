@@ -229,6 +229,7 @@ impl MenuModel {
     }
 
     /// Per Tastatur geöffnet: der erste wählbare Eintrag ist hervorgehoben.
+    #[cfg(test)]
     pub fn new(items: Vec<MenuItem>, opts: MenuOptions) -> Self {
         Self::opened(items, opts, true)
     }

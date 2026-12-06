@@ -9,8 +9,8 @@
 
 use crate::theme::{Fonts, Theme, ThemeExt};
 use crate::ui::colour::{
-    hsl_fields, hsl_to_rgb, hsv_to_rgba, parse_hex, parse_hsl_fields, parse_rgb_fields, rgb_to_hsl,
-    rgb_to_hsv, to_hex, Hsl, Hsv, Rgba,
+    hsl_fields, hsl_to_rgb, hsv_to_rgba, parse_hex, parse_hsl_fields, parse_rgb_fields, rgb_to_hsv,
+    to_hex, Hsv, Rgba,
 };
 use crate::ui::text_field::{TextField, TextFieldEvent};
 use gpui::{
@@ -327,25 +327,18 @@ impl ColorPicker {
         hsv_to_rgba(self.hsv, a)
     }
 
+    #[cfg(test)]
     pub fn mode(&self) -> Mode {
         self.mode
     }
 
+    #[cfg(test)]
     pub fn has_alpha(&self) -> bool {
         self.with_alpha
     }
 
     pub fn is_invalid(&self) -> bool {
         self.invalid
-    }
-
-    pub fn recent(&self) -> &[Rgba] {
-        &self.recent.colors
-    }
-
-    /// Setzt die Farbe von außen (meldet `Changed`).
-    pub fn set_color(&mut self, c: Rgba, cx: &mut Context<Self>) {
-        self.set_rgba(c, None, cx);
     }
 
     pub fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
@@ -362,16 +355,6 @@ impl ColorPicker {
             .find(|(k, _)| *k == f)
             .expect("alle Felder sind angelegt")
             .1
-    }
-
-    /// Erstes Feld des aktuellen Modus (Fokus beim Öffnen per Tab).
-    pub fn first_field_focus(&self, cx: &App) -> FocusHandle {
-        let f = match self.mode {
-            Mode::Hex => Fld::Hex,
-            Mode::Rgb => Fld::R,
-            Mode::Hsl => Fld::H,
-        };
-        self.field(f).read(cx).focus_handle(cx)
     }
 
     /// Alle Felder aus der aktuellen Farbe füllen, außer `except` (das gerade
@@ -1087,10 +1070,6 @@ impl ColorPopover {
         view
     }
 
-    pub fn picker(&self) -> &Entity<ColorPicker> {
-        &self.picker
-    }
-
     /// Schließt erst nach der Zustellung, ruft dann den Besitzer.
     fn finish(&mut self, result: PopoverResult, cx: &mut Context<Self>) {
         let done = self.on_done.clone();
@@ -1148,16 +1127,17 @@ impl Render for ColorPopover {
                     .gap_2()
                     .when(self.allow_none, |d| {
                         d.child(
-                            button("color-none", "Keine", ButtonKind::Ghost, cx).on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                            button("color-none", "Keine", ButtonKind::Ghost, cx)
+                                .debug_selector(|| "color-none".to_string())
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.finish(PopoverResult::None, cx)
-                                }),
-                            ),
+                                })),
                         )
                     })
                     .child(div().flex_1())
                     .child(
                         button("color-apply", "Übernehmen", ButtonKind::Primary, cx)
+                            .debug_selector(|| "color-apply".to_string())
                             .when(invalid, |b| b.opacity(0.5))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 if !this.picker.read(cx).is_invalid() {
@@ -1168,11 +1148,6 @@ impl Render for ColorPopover {
             )
             .debug_selector(|| "color-popover".to_string())
     }
-}
-
-/// Parse-Hilfe für Aufrufer: `Hsl` der Farbe (z. B. für Anzeigen).
-pub fn hsl_of(c: Rgba) -> Hsl {
-    rgb_to_hsl(c)
 }
 
 #[cfg(test)]

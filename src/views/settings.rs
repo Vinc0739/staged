@@ -1688,47 +1688,97 @@ impl SettingsView {
         let theme = cx.theme().clone();
         let field = self.ensure_field(def, window, cx);
         let shown = self.effective_color(key, value, cx);
-        let swatches = crate::appearance::SWATCHES
-            .iter()
-            .enumerate()
-            .map(|(ix, hex)| {
-                let color = crate::appearance::parse_color(hex)
-                    .map(crate::theme::hsla_of)
-                    .unwrap_or(theme.fg_default);
-                div()
-                    .id(SharedString::from(format!("swatch-{key}-{ix}")))
-                    .debug_selector(move || format!("swatch-{key}-{ix}"))
-                    .size(px(20.))
-                    .flex_none()
-                    .border_1()
-                    .border_color(theme.border_strong)
-                    .bg(color)
-                    .cursor_pointer()
-                    .hover({
-                        let hover_border = theme.fg_muted;
-                        move |s| s.border_color(hover_border)
-                    })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_value(key, Value::String((*hex).to_string()), cx)
-                    }))
-            });
+        let title = SharedString::from(
+            crate::appearance::color_token(key)
+                .map_or("Farbe", |t| t.label)
+                .to_string(),
+        );
+        let own = value.as_str().and_then(crate::appearance::parse_color);
+        let initial = own.or_else(|| {
+            let c = shown.to_rgb();
+            Some([
+                (c.r * 255.).round() as u8,
+                (c.g * 255.).round() as u8,
+                (c.b * 255.).round() as u8,
+                (c.a * 255.).round() as u8,
+            ])
+        });
         div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_2()
             .child(
+                // Farbfläche öffnet den gemeinsamen Farbwähler.
                 div()
+                    .id(SharedString::from(format!("color-button-{key}")))
                     .debug_selector(move || format!("color-{key}"))
                     .size(px(CONTROL_H))
                     .flex_none()
                     .border_1()
                     .border_color(theme.border_strong)
-                    .bg(shown),
+                    .bg(shown)
+                    .cursor_pointer()
+                    .hover({
+                        let hover_border = theme.fg_muted;
+                        move |s| s.border_color(hover_border)
+                    })
+                    .tooltip(crate::ui::controls::text_tooltip("Farbe wählen…"))
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        this.open_color_popover(
+                            key,
+                            title.clone(),
+                            initial,
+                            ev.position(),
+                            window,
+                            cx,
+                        )
+                    })),
             )
             .child(div().w(px(120.)).flex().child(field))
-            .child(div().flex().flex_wrap().gap_1().children(swatches))
             .into_any_element()
+    }
+
+    /// Öffnet den Farbwähler für eine Farbeinstellung; „Keine“ setzt auf den
+    /// Wert des Farbschemas zurück.
+    fn open_color_popover(
+        &mut self,
+        key: &'static str,
+        title: SharedString,
+        initial: Option<[u8; 4]>,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::color_picker::{ColorPopover, PopoverConfig, PopoverResult};
+        let Some(overlay) = self.overlay.upgrade() else {
+            return;
+        };
+        let this = cx.entity().downgrade();
+        ColorPopover::open(
+            &overlay,
+            PopoverConfig {
+                id: "settings-color",
+                title,
+                initial: initial.map(|c| crate::ui::colour::Rgba::new(c[0], c[1], c[2], c[3])),
+                with_alpha: true,
+                allow_none: true,
+            },
+            crate::ui::menu::MenuAnchor::AtPoint(at),
+            self.focus.clone(),
+            window,
+            cx,
+            move |result, _, cx| {
+                this.update(cx, |this, cx| match result {
+                    PopoverResult::Color(c) => {
+                        let hex = crate::appearance::format_color([c.r, c.g, c.b, c.a]);
+                        this.set_value(key, Value::String(hex), cx)
+                    }
+                    PopoverResult::None => this.reset_key(key, cx),
+                })
+                .ok();
+            },
+        );
     }
 
     /// Hintergrundbild: Datei wählen (wird in den App-Ordner kopiert) oder entfernen.
@@ -4073,11 +4123,27 @@ mod tests {
         );
         // Live: das Theme der App folgt dem Dialog nur über den Arbeitsbereich, hier zählt der Speicher.
         goto(&view, &mut vcx, "colors.accent");
-        click(&mut vcx, "swatch-colors.accent-0");
+        // Die Farbfläche öffnet den gemeinsamen Farbwähler; eine Voreinstellung
+        // und „Übernehmen“ setzen den Wert.
+        click(&mut vcx, "color-colors.accent");
+        assert!(vcx.debug_bounds("color-popover").is_some());
+        click(&mut vcx, "settings-color-Voreinstellungen-0");
+        assert!(vcx.debug_bounds("color-popover").is_none(), "schließt");
         assert_eq!(
             store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
-            "#000000"
+            crate::ui::color_picker::PRESETS[0].1.to_lowercase()
         );
+        let before = store(&mut vcx, |s| s.get_str("colors.accent").to_string());
+        // „Keine“ stellt die Farbe des Farbschemas wieder her.
+        click(&mut vcx, "color-colors.accent");
+        click(&mut vcx, "color-none");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
+            ""
+        );
+        view.update(&mut vcx, |v, cx| {
+            v.set_value("colors.accent", Value::String(before.clone()), cx)
+        });
         view.update(&mut vcx, |v, cx| {
             v.set_value("colors.accent", Value::String("rot".into()), cx)
         });
@@ -4088,7 +4154,7 @@ mod tests {
         );
         assert_eq!(
             store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
-            "#000000"
+            before
         );
         // Zurücksetzen je Farbe.
         click(&mut vcx, "reset-colors.accent");
