@@ -56,7 +56,7 @@ use crate::views::note_header::{NoteHeader, NoteHeaderEvent};
 use crate::views::outline::{OutlineEvent, OutlineView};
 use crate::views::search::{SearchEvent, SearchView};
 use crate::views::settings::{SettingsEvent, SettingsView};
-use crate::views::sidebar::{breadcrumb, SidebarEvent, SidebarOptions, SidebarView};
+use crate::views::sidebar::{breadcrumb, SidebarEvent, SidebarOptions, SidebarView, ToastUndo};
 use crate::views::statusbar::{
     char_count, take_reported, word_count, Notice, NoticeAction, NoticeActionKind, NoticeQueue,
     StatusBar, StatusBarEvent, SyncState,
@@ -914,6 +914,19 @@ impl Workspace {
                         this.tabs_changed(cx);
                         this.git_note_written(cx);
                     }
+                    SidebarEvent::Toast { text, undo } => {
+                        let actions = undo
+                            .map(|u| {
+                                let kind = match u {
+                                    ToastUndo::Delete => NoticeActionKind::UndoDelete,
+                                    ToastUndo::Move => NoticeActionKind::UndoMove,
+                                    ToastUndo::Rename => NoticeActionKind::UndoRename,
+                                };
+                                vec![NoticeAction::new("Rückgängig", kind)]
+                            })
+                            .unwrap_or_default();
+                        this.say(Notice::info(text.clone(), actions), cx);
+                    }
                     SidebarEvent::Failed(text) => {
                         let root = this.root.clone().unwrap_or_default();
                         this.say(
@@ -1289,6 +1302,18 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match kind {
+            NoticeActionKind::UndoDelete
+            | NoticeActionKind::UndoMove
+            | NoticeActionKind::UndoRename => {
+                if let Some(sb) = self.sidebar.clone() {
+                    let kind = kind.clone();
+                    sb.update(cx, |sb, cx| match kind {
+                        NoticeActionKind::UndoDelete => sb.undo_last_delete(cx),
+                        NoticeActionKind::UndoMove => sb.undo_last_move(cx),
+                        _ => sb.undo_last_rename(cx),
+                    });
+                }
+            }
             NoticeActionKind::RetrySave(path) => {
                 // Scheitert der neue Versuch mit demselben Fehler, soll die
                 // Meldung wieder erscheinen.
@@ -4394,6 +4419,12 @@ mod tests {
         cx.simulate_input(w.into(), "Neu");
         cx.simulate_keystrokes(w.into(), "enter");
         assert!(root.join("Neu.md").exists() && !root.join("Eins.md").exists());
+        // Das Umbenennen meldet sich mit „Rückgängig“.
+        let bar0 = w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        assert!(bar0.read_with(cx, |b, _| b.notices().iter().any(|n| n
+            .actions
+            .iter()
+            .any(|a| a.kind == NoticeActionKind::UndoRename))));
         // Statusleiste: Enter löst „Jetzt sichern“ aus, Esc kehrt zurück.
         cx.simulate_keystrokes(w.into(), "ctrl-1");
         cx.simulate_input(w.into(), "q");
@@ -4411,8 +4442,13 @@ mod tests {
         let bar = w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
         bar.update(cx, |b, cx| b.push_notice(Notice::new("Test", vec![]), cx));
         cx.simulate_keystrokes(w.into(), "escape");
-        assert!(bar.read_with(cx, |b, _| b.notices().is_empty()));
+        assert!(bar.read_with(cx, |b, _| b.notices().iter().all(|n| n.text != "Test")));
         assert_eq!(focused_region(cx, w), Some(Region::StatusBar));
+        bar.update(cx, |b, cx| {
+            while !b.notices().is_empty() {
+                b.dismiss(0, cx);
+            }
+        });
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(focused_region(cx, w), Some(Region::Editor));
         cx.simulate_keystrokes(w.into(), "shift-f6");

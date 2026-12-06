@@ -341,6 +341,10 @@ impl Workspace {
         match found {
             RootRepo::None => {
                 self.set_sync_state(SyncState::Saved, cx);
+                // Wer Git nie verbunden hat, wird nicht bei jedem Start angesprochen.
+                if current.is_none() {
+                    return;
+                }
                 self.git_notice(
                     "Dieser Notizordner ist noch kein Git-Repository. Verbinde ihn mit einem Repo oder klone ein vorhandenes.",
                     vec![NoticeAction::new(

@@ -100,6 +100,20 @@ pub enum SidebarEvent {
     Failed(String),
     /// Die History dieser Notiz soll geöffnet werden.
     ShowHistory(PathBuf),
+    /// Eine Rückmeldung zu einer Aktion im Baum, die der Arbeitsbereich als
+    /// Meldung zeigt (mit „Rückgängig“, wo es das gibt).
+    Toast {
+        text: String,
+        undo: Option<ToastUndo>,
+    },
+}
+
+/// Was „Rückgängig“ an einer Meldung des Baums tut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastUndo {
+    Delete,
+    Move,
+    Rename,
 }
 
 struct Editing {
@@ -178,6 +192,10 @@ pub struct SidebarView {
     cut: Vec<EntryId>,
     /// Verschiebungen zum Zurücknehmen, die letzte zuletzt.
     move_undos: Vec<MoveUndo>,
+    /// Der zuletzt gelöschte Eintrag (für „Rückgängig“ an der Meldung).
+    last_delete: Option<Deleted>,
+    /// Zuletzt umbenannt: Eintrag und sein früherer Name.
+    rename_undo: Option<(EntryId, String)>,
     _watcher: Option<Watcher>,
     /// Beobachten ist gewünscht (nicht in Tests); der Watcher startet, sobald der Ordner existiert.
     watch_wanted: bool,
@@ -422,6 +440,8 @@ impl SidebarView {
             drag_keys: None,
             cut: Vec::new(),
             move_undos: Vec::new(),
+            last_delete: None,
+            rename_undo: None,
             _watcher: None,
             watch_wanted: false,
             prev_rows: Vec::new(),
@@ -651,7 +671,7 @@ impl SidebarView {
     // ------------------------------------------------------------- Hinweise
 
     /// Wie `say`, meldet den Fehler aber zusätzlich dem Arbeitsbereich, der
-    /// ihn am unteren Rand mit einer Handlung zeigt.
+    /// ihn mit einer Handlung zeigt (statt als gewöhnliche Rückmeldung).
     fn fail(
         &mut self,
         text: impl Into<SharedString>,
@@ -660,10 +680,49 @@ impl SidebarView {
     ) {
         let text: SharedString = text.into();
         cx.emit(SidebarEvent::Failed(text.to_string()));
-        self.say(text, undo, cx);
+        self.remember(text, undo, cx);
     }
 
+    /// Rückmeldung zu einer Aktion: der Arbeitsbereich zeigt sie als Meldung
+    /// am rechten Rand.
     fn say(
+        &mut self,
+        text: impl Into<SharedString>,
+        undo: Option<Deleted>,
+        cx: &mut Context<Self>,
+    ) {
+        let text: SharedString = text.into();
+        let kind = undo.is_some().then_some(ToastUndo::Delete);
+        if let Some(d) = &undo {
+            self.last_delete = Some(d.clone());
+        }
+        self.remember(text.clone(), undo, cx);
+        cx.emit(SidebarEvent::Toast {
+            text: text.to_string(),
+            undo: kind,
+        });
+    }
+
+    /// Wie `say` mit „Rückgängig“ für das letzte Verschieben oder Umbenennen.
+    fn say_undoable(
+        &mut self,
+        text: impl Into<SharedString>,
+        kind: ToastUndo,
+        cx: &mut Context<Self>,
+    ) {
+        let text: SharedString = text.into();
+        self.remember(text.clone(), None, cx);
+        if let Some(n) = self.notice.as_mut() {
+            n.undo_move = kind == ToastUndo::Move;
+        }
+        cx.emit(SidebarEvent::Toast {
+            text: text.to_string(),
+            undo: Some(kind),
+        });
+    }
+
+    /// Hält die letzte Rückmeldung eine Weile vor (für `Strg+Z` im Baum).
+    fn remember(
         &mut self,
         text: impl Into<SharedString>,
         undo: Option<Deleted>,
@@ -882,10 +941,37 @@ impl SidebarView {
         if text.is_empty() || self.tree.get(id).is_none_or(|e| e.title == text) {
             return;
         }
-        if let Err(e) = self.tracking_moves(cx, |t| t.rename(id, text)) {
-            self.fail(format!("Umbenennen nicht möglich: {e}"), None, cx);
+        let old = self.tree.get(id).map(|e| e.title.to_string());
+        match self.tracking_moves(cx, |t| t.rename(id, text)) {
+            Err(e) => self.fail(format!("Umbenennen nicht möglich: {e}"), None, cx),
+            Ok(_) => self.renamed(id, old, false, cx),
         }
         cx.notify();
+    }
+
+    /// Merkt das Umbenennen für „Rückgängig“ und meldet es (nicht beim ersten
+    /// Benennen eines neuen Eintrags).
+    fn renamed(
+        &mut self,
+        id: EntryId,
+        old: Option<String>,
+        creating: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(old) = old.filter(|_| !creating) else {
+            return;
+        };
+        let new = self
+            .tree
+            .get(id)
+            .map(|e| e.title.to_string())
+            .unwrap_or_default();
+        self.rename_undo = Some((id, old.clone()));
+        self.say_undoable(
+            format!("„{old}“ umbenannt in „{new}“."),
+            ToastUndo::Rename,
+            cx,
+        );
     }
 
     fn commit_edit(&mut self, cx: &mut Context<Self>) {
@@ -895,8 +981,10 @@ impl SidebarView {
         let text = edit.text().trim().to_string();
         let unchanged = self.tree.get(id).is_none_or(|e| e.title == text);
         if !text.is_empty() && !unchanged {
-            if let Err(e) = self.tracking_moves(cx, |t| t.rename(id, &text)) {
-                self.fail(format!("Umbenennen nicht möglich: {e}"), None, cx);
+            let old = self.tree.get(id).map(|e| e.title.to_string());
+            match self.tracking_moves(cx, |t| t.rename(id, &text)) {
+                Err(e) => self.fail(format!("Umbenennen nicht möglich: {e}"), None, cx),
+                Ok(_) => self.renamed(id, old, creating, cx),
             }
         }
         if creating && self.tree.get(id).is_some_and(|e| e.kind == NodeKind::Node) {
@@ -1055,9 +1143,30 @@ impl SidebarView {
         cx.notify();
     }
 
+    /// „Rückgängig“ an der Meldung: holt den zuletzt gelöschten Eintrag zurück.
+    pub fn undo_last_delete(&mut self, cx: &mut Context<Self>) {
+        match self.last_delete.clone() {
+            Some(d) => self.undo_delete(&d, cx),
+            None => self.say("Nichts zum Rückgängigmachen.", None, cx),
+        }
+    }
+
+    /// „Rückgängig“ an der Meldung: gibt dem zuletzt umbenannten Eintrag seinen Namen zurück.
+    pub fn undo_last_rename(&mut self, cx: &mut Context<Self>) {
+        let Some((id, old)) = self.rename_undo.take() else {
+            return self.say("Nichts zum Rückgängigmachen.", None, cx);
+        };
+        match self.tracking_moves(cx, |t| t.rename(id, &old)) {
+            Ok(_) => self.say(format!("Umbenennen rückgängig: „{old}“."), None, cx),
+            Err(e) => self.fail(format!("Rückgängig nicht möglich: {e}"), None, cx),
+        }
+        cx.notify();
+    }
+
     pub fn undo_delete(&mut self, deleted: &Deleted, cx: &mut Context<Self>) {
         match self.tree.undo_delete(deleted) {
             Ok(id) => {
+                self.last_delete = None;
                 self.outline.reveal(&self.tree, id);
                 self.outline.select(id);
                 self.notice = None;
@@ -1107,10 +1216,7 @@ impl SidebarView {
             if self.move_undos.len() > MOVE_UNDO_DEPTH {
                 self.move_undos.remove(0);
             }
-            self.say(text, None, cx);
-            if let Some(n) = self.notice.as_mut() {
-                n.undo_move = true;
-            }
+            self.say_undoable(text, ToastUndo::Move, cx);
             self.scroll_to_selected();
         }
         if let Some(e) = out.error {
@@ -2054,61 +2160,6 @@ impl Render for SidebarView {
         let empty = rows.is_empty();
         let root = self.tree.root_id();
         let me = cx.entity().downgrade();
-        let notice = self
-            .notice
-            .as_ref()
-            .filter(|_| drag_hint.is_none())
-            .map(|n| {
-                let undo = n.undo.clone();
-                let undo_move = n.undo_move;
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .min_h(px(ROW_H))
-                    .px_3()
-                    .border_t_1()
-                    .border_color(theme.border_default)
-                    .child(div().flex_1().child(n.text.clone()))
-                    .children(undo.map(|u| {
-                        let accent = theme.accent;
-                        div()
-                            .id("undo")
-                            .tab_stop(true)
-                            .px_2()
-                            .h(px(24.))
-                            .flex()
-                            .items_center()
-                            .border_1()
-                            .border_color(theme.border_strong)
-                            .cursor_pointer()
-                            .focus_visible(move |s| s.border_2().border_color(accent))
-                            .child("Rückgängig")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                window.focus(&this.focus, cx);
-                                this.undo_delete(&u, cx)
-                            }))
-                    }))
-                    .children(undo_move.then(|| {
-                        let accent = theme.accent;
-                        div()
-                            .id("undo-move")
-                            .tab_stop(true)
-                            .px_2()
-                            .h(px(24.))
-                            .flex()
-                            .items_center()
-                            .border_1()
-                            .border_color(theme.border_strong)
-                            .cursor_pointer()
-                            .focus_visible(move |s| s.border_2().border_color(accent))
-                            .child("Rückgängig")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                window.focus(&this.focus, cx);
-                                this.undo_last_move(cx)
-                            }))
-                    }))
-            });
         let hint = drag_hint.map(|msg| {
             div()
                 .min_h(px(ROW_H))
@@ -2302,7 +2353,6 @@ impl Render for SidebarView {
                     }),
             ))
             .children(hint)
-            .children(notice)
             .children(drag_watch)
     }
 }

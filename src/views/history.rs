@@ -555,11 +555,6 @@ impl Render for HistoryView {
                             cx.emit(HistoryEvent::Tool(tool))
                         }))
                 }),
-            )
-            .child(
-                button("history-close", "", ButtonKind::Ghost, cx)
-                    .child(icon("x").size(ICON_SM))
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(HistoryEvent::Close))),
             );
 
         // ---- Liste links
