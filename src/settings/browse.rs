@@ -5,7 +5,6 @@
 use toml::Value;
 
 use super::schema::{Kind, SettingDef, REGISTRY};
-use super::store::Source;
 use crate::action_table::{ActionInfo, ACTIONS};
 
 /// Reiter ohne Einstellungen aus der Registry: Version, Links, Lizenzen.
@@ -142,13 +141,9 @@ pub fn deferred(key: &str) -> Option<&'static str> {
     }
 }
 
-/// Marke der Herkunft eines Werts.
-pub fn origin_label(source: Source) -> &'static str {
-    match source {
-        Source::Default => "Standard",
-        Source::User => "Meine",
-        Source::Repo => "Aus Repo",
-    }
+/// Ob der Wert vom Standard abweicht; nur dann gibt es „Zurücksetzen“.
+pub fn differs_from_default(value: &Value, def: &SettingDef) -> bool {
+    value != &def.default
 }
 
 /// Die Einstellungen der automatischen Sicherung, die im Dialog (wie im
@@ -410,10 +405,13 @@ mod tests {
     }
 
     #[test]
-    fn origin_marks_use_the_german_names() {
-        assert_eq!(origin_label(Source::Default), "Standard");
-        assert_eq!(origin_label(Source::User), "Meine");
-        assert_eq!(origin_label(Source::Repo), "Aus Repo");
+    fn reset_is_only_offered_when_the_value_differs_from_the_default() {
+        let def = crate::settings::schema::find("editor.wrap").unwrap();
+        assert!(!differs_from_default(&def.default, def));
+        assert!(differs_from_default(&Value::Boolean(false), def));
+        // Ein ausdrücklich geschriebener Standardwert ist kein Grund zum Zurücksetzen.
+        let text = crate::settings::schema::find("appearance.theme").unwrap();
+        assert!(!differs_from_default(&text.default.clone(), text));
     }
 
     #[test]

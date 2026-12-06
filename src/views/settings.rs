@@ -22,7 +22,7 @@ use crate::keymap::{conflict_with_slot, effective_keys_at};
 use crate::keyspec::{format_keys, keys_from_press};
 use crate::settings::browse::{self, ABOUT, GENERAL, KEYS_TAB};
 use crate::settings::repo_sync::{self, EnableChoice, RepoSyncPlan};
-use crate::settings::schema::{find, Kind, Scope, SettingDef, REGISTRY};
+use crate::settings::schema::{find, Kind, SettingDef, REGISTRY};
 use crate::settings::transfer::{self, ImportPlan};
 use crate::settings::{SettingsNotice, SettingsStore, Source};
 use crate::theme::{FontFamilies, FontRole, ThemeExt};
@@ -455,8 +455,8 @@ impl SettingsView {
     fn reset_category(&mut self, category: &'static str, cx: &mut Context<Self>) {
         let keys: Vec<&'static str> = browse::defs_in(category)
             .iter()
+            .filter(|d| browse::differs_from_default(settings(cx).get(d.key), d))
             .map(|d| d.key)
-            .filter(|k| settings(cx).source(k) != Source::Default)
             .collect();
         for key in keys {
             self.reset_key(key, cx);
@@ -1213,7 +1213,7 @@ impl SettingsView {
         let category = self.category;
         let changed = browse::defs_in(category)
             .iter()
-            .filter(|d| settings(cx).source(d.key) != Source::Default)
+            .filter(|d| browse::differs_from_default(settings(cx).get(d.key), d))
             .count();
         div()
             .flex()
@@ -1252,23 +1252,24 @@ impl SettingsView {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let key = def.key;
-        let (value, source, repo_on) = {
+        let (value, source) = {
             let s = settings(cx);
-            (
-                s.get(key).clone(),
-                s.source(key),
-                s.get_bool("git.settings_in_repo") && s.repo_path().is_some(),
-            )
+            (s.get(key).clone(), s.source(key))
         };
         let handle = self.focus_of(key, cx);
         let highlighted = self.highlight == Some(key);
         let accent = theme.accent;
+        // Nur ein kleiner Punkt, wenn das Repo den Wert vorgibt; sonst keine Marken.
         let mut tags = div().flex().items_center().gap_2().flex_none();
-        tags = tags.child(
-            tag(browse::origin_label(source), cx).debug_selector(move || format!("origin-{key}")),
-        );
-        if repo_on && def.scope == Scope::Syncable {
-            tags = tags.child(tag("Im Repo", cx).debug_selector(move || format!("in-repo-{key}")));
+        if source == Source::Repo {
+            tags = tags.child(
+                div()
+                    .id(SharedString::from(format!("origin-{key}")))
+                    .size(px(6.))
+                    .bg(accent)
+                    .tooltip(crate::ui::controls::text_tooltip("Wert aus dem Repo"))
+                    .debug_selector(move || format!("origin-{key}")),
+            );
         }
         let deferred = browse::deferred(key);
         if deferred.is_some() {
@@ -1277,7 +1278,7 @@ impl SettingsView {
             );
         }
         let control = self.control(def, &value, window, cx);
-        let reset = (source != Source::Default).then(|| {
+        let reset = browse::differs_from_default(&value, def).then(|| {
             button(
                 SharedString::from(format!("reset-{key}")),
                 "Zurücksetzen",
@@ -3222,7 +3223,10 @@ mod tests {
         let view = open(&fx, cx, Some("editor.wrap"));
         let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
         vcx.run_until_parked();
-        assert!(vcx.debug_bounds("origin-editor.wrap").is_some());
+        assert!(
+            vcx.debug_bounds("origin-editor.wrap").is_none(),
+            "keine Herkunftsmarke bei Standard"
+        );
         assert!(
             vcx.debug_bounds("reset-editor.wrap").is_none(),
             "Zurücksetzen nur bei Abweichung vom Standard"
@@ -3660,10 +3664,13 @@ mod tests {
             .contains("dark"));
         goto(&view, &mut vcx, "appearance.theme");
         assert!(
-            vcx.debug_bounds("in-repo-appearance.theme").is_some(),
-            "Marke „Im Repo“"
+            vcx.debug_bounds("in-repo-appearance.theme").is_none(),
+            "keine Textmarke „Im Repo“ mehr"
         );
-        assert!(vcx.debug_bounds("origin-appearance.theme").is_some());
+        assert!(
+            vcx.debug_bounds("origin-appearance.theme").is_some(),
+            "kleiner Punkt, wenn das Repo den Wert vorgibt"
+        );
         // Wieder aus: erst fragen.
         goto(&view, &mut vcx, "git.settings_in_repo");
         click(&mut vcx, "switch-git.settings_in_repo");
