@@ -93,6 +93,15 @@ pub(crate) fn nul_list(paths: &[PathBuf]) -> Vec<u8> {
     b
 }
 
+/// Gegenstück zu [`nul_list`]: NUL-getrennte Pfade lesen.
+pub(crate) fn nul_list_parse(bytes: &[u8]) -> Vec<PathBuf> {
+    bytes
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| rel_path(&String::from_utf8_lossy(p)))
+        .collect()
+}
+
 // ----------------------------------------------------------------- .gitignore
 
 fn covers(existing: &[String], line: &str) -> bool {

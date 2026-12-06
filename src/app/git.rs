@@ -849,6 +849,18 @@ impl Workspace {
                     let mut text =
                         "Version wiederhergestellt. Sie steht als neuer Commit im Verlauf."
                             .to_string();
+                    if let Some(from) = &r.moved_from {
+                        text = format!(
+                            "„{}“ liegt inzwischen unter „{}“. Dort wurde die Version wiederhergestellt, ein zweites Exemplar entsteht nicht. {text}",
+                            from.display(),
+                            r.path.display()
+                        );
+                    }
+                    if r.from_parent {
+                        text.push_str(
+                            " Der gewählte Commit hat die Datei gelöscht; wiederhergestellt ist die Fassung davor.",
+                        );
+                    }
                     if r.saved_first {
                         text.push_str(" Deine ungesicherten Änderungen daran wurden vorher als eigener Commit gesichert.");
                     }

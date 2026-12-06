@@ -649,6 +649,11 @@ impl Git {
         self.exec(args, Net::Local, &[], None, LOCAL_TIMEOUT)
     }
 
+    /// Wie `probe`, mit Eingabe auf stdin.
+    pub fn probe_stdin(&self, args: &[&str], stdin: &[u8]) -> Result<Output, GitError> {
+        self.exec(args, Net::Local, &[], Some(stdin), LOCAL_TIMEOUT)
+    }
+
     /// Befehl mit Netzwerk (langes Zeitlimit). Zugangsdaten bekommt nur ein
     /// Remote beim Host des Anbieters, nie ein fremder Server.
     pub fn run_network(&self, args: &[&str]) -> Result<Output, GitError> {

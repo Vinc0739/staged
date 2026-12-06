@@ -330,7 +330,68 @@ pub struct Restored {
     pub unchanged: bool,
     /// Ungesicherte Änderungen an der Datei wurden vorher als eigener Commit gesichert.
     pub saved_first: bool,
+    /// Die Datei hieß im Commit anders und liegt heute unter `path`: dort
+    /// wurde wiederhergestellt (kein zweites Exemplar unter dem alten Namen).
+    pub moved_from: Option<PathBuf>,
+    /// Der Commit hat die Datei gelöscht: wiederhergestellt ist die Fassung davor.
+    pub from_parent: bool,
     pub path: PathBuf,
+}
+
+const LFS_MAGIC: &[u8] = b"version https://git-lfs.github.com/spec/";
+
+/// Wohin ist `path` seit `id` umbenannt worden? Folgt der Kette der
+/// Umbenennungen bis HEAD; `None`, wenn die Datei am Platz geblieben ist.
+fn current_name(git: &Git, id: &str, path: &Path) -> Result<Option<PathBuf>> {
+    let o = git.run(&[
+        "log",
+        "--reverse",
+        "-z",
+        "--no-color",
+        "--format=",
+        "--name-status",
+        "-M",
+        "--diff-filter=R",
+        &format!("{id}..HEAD"),
+    ])?;
+    let toks: Vec<String> = o
+        .stdout
+        .split(|b| *b == 0)
+        .map(|t| {
+            String::from_utf8_lossy(t)
+                .trim_start_matches('\n')
+                .to_string()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut cur = path.to_path_buf();
+    let mut i = 0;
+    while i + 3 <= toks.len() {
+        if toks[i].starts_with('R') {
+            if rel_path(&toks[i + 1]) == cur {
+                cur = rel_path(&toks[i + 2]);
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    Ok((cur != path).then_some(cur))
+}
+
+/// Dateien, die der Commit `id` ändert.
+fn touched_paths(git: &Git, id: &str) -> Result<Vec<PathBuf>> {
+    let o = git.run(&[
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "-z",
+        "--no-renames",
+        "--root",
+        id,
+    ])?;
+    Ok(sync::nul_list_parse(&o.stdout))
 }
 
 fn blob_at(git: &Git, id: &str, rel: &str) -> Result<Option<Vec<u8>>> {
@@ -368,13 +429,35 @@ pub fn restore_file_version(git: &Git, id: &str, path: &Path) -> Result<Restored
     if sync::current_branch(git)?.is_none() {
         return Err(GitError::Msg(sync::DETACHED_MSG.into()));
     }
-    let id = full_id(git, id)?;
-    let rel = slash(path);
-    let Some(bytes) = blob_at(git, &id, &rel)? else {
+    let mut id = full_id(git, id)?;
+    let mut rel = slash(path);
+    let mut from_parent = false;
+    let mut bytes = blob_at(git, &id, &rel)?;
+    if bytes.is_none() {
+        // Hat dieser Commit die Datei gelöscht, ist die Fassung davor gemeint.
+        let parent = format!("{id}^");
+        if let Some(b) = blob_at(git, &parent, &rel)? {
+            id = full_id(git, &parent)?;
+            bytes = Some(b);
+            from_parent = true;
+        }
+    }
+    let Some(bytes) = bytes else {
         return Err(GitError::Msg(format!(
             "In diesem Commit gibt es „{rel}“ nicht, daher gibt es nichts wiederherzustellen."
         )));
     };
+    if bytes.starts_with(LFS_MAGIC) {
+        return Err(GitError::Msg(format!(
+            "„{rel}“ liegt in Git LFS: im Commit steht nur ein Verweis, nicht der Inhalt. Staged stellt solche Dateien nicht wieder her."
+        )));
+    }
+    // Wurde die Datei später verschoben, gilt der heutige Ort.
+    let moved_to = current_name(git, &id, path)?;
+    let moved_from = moved_to.as_ref().map(|_| path.to_path_buf());
+    let path: &Path = moved_to.as_deref().unwrap_or(path);
+    let target_rel = slash(path);
+    rel = target_rel;
     // Ungesicherte lokale Änderungen an genau dieser Datei zuerst sichern,
     // damit das Wiederherstellen nie etwas still überschreibt.
     let dirty = sync::status(git)?
@@ -386,6 +469,8 @@ pub fn restore_file_version(git: &Git, id: &str, path: &Path) -> Result<Restored
         return Ok(Restored {
             unchanged: true,
             saved_first,
+            moved_from,
+            from_parent,
             path: path.to_path_buf(),
         });
     }
@@ -409,6 +494,8 @@ pub fn restore_file_version(git: &Git, id: &str, path: &Path) -> Result<Restored
         return Ok(Restored {
             unchanged: true,
             saved_first,
+            moved_from,
+            from_parent,
             path: path.to_path_buf(),
         });
     }
@@ -426,6 +513,8 @@ pub fn restore_file_version(git: &Git, id: &str, path: &Path) -> Result<Restored
     Ok(Restored {
         unchanged: false,
         saved_first,
+        moved_from,
+        from_parent,
         path: path.to_path_buf(),
     })
 }
@@ -450,6 +539,24 @@ pub fn revert_commit(git: &Git, id: &str, include_settings: bool) -> Result<usiz
         ));
     }
     let saved = sync::save_all_changes(git, include_settings)?;
+    // Was Staged nicht selbst sichert (z. B. die Einstellungsdatei) und was der
+    // Commit berührt, würde sich vermischen: dann lieber klar abbrechen.
+    let touched = touched_paths(git, &id)?;
+    let blocked: Vec<String> = sync::status(git)?
+        .iter()
+        .filter(|e| touched.iter().any(|t| *t == e.path))
+        .map(|e| slash(&e.path))
+        .collect();
+    if let Some(first) = blocked.first() {
+        return Err(GitError::Msg(format!(
+            "„{first}“ hat ungesicherte Änderungen, die Staged nicht automatisch sichert (zum Beispiel die Einstellungsdatei). Sichere oder prüfe sie zuerst; es wurde nichts verändert."
+        )));
+    }
+    if !git.probe(&["diff", "--cached", "--quiet"])?.success() {
+        return Err(GitError::Msg(
+            "Es liegen vorgemerkte Änderungen vor, die nicht zu diesem Commit gehören. Es wurde nichts verändert.".into(),
+        ));
+    }
     let short = short_of(git, &id);
     let summary = git
         .run(&["show", "-s", "--format=%s", &id])?
@@ -465,7 +572,18 @@ pub fn revert_commit(git: &Git, id: &str, include_settings: bool) -> Result<usiz
         ));
     }
     let message = revert_commit_message(&short, &id, &summary);
-    let c = git.probe(&["commit", "-q", "-m", &message])?;
+    // Nur die Dateien des Rückgängig-Commits, nie ein anderer Index-Inhalt.
+    let c = git.probe_stdin(
+        &[
+            "commit",
+            "-q",
+            "-m",
+            &message,
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ],
+        &sync::nul_list(&touched),
+    )?;
     if !c.success() {
         let _ = git.probe(&["revert", "--abort"]);
         let _ = git.probe(&["reset", "-q"]); // nur den Index, nie Dateien

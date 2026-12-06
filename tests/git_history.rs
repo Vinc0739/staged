@@ -778,3 +778,75 @@ fn real_commit_messages_with_separator_bytes_and_fake_trailers_read_correctly() 
     assert_eq!(h[0].files.len(), 1);
     assert!(h.len() >= 2);
 }
+
+#[test]
+fn restore_from_the_commit_that_deleted_a_file_offers_the_version_before() {
+    let (_d, dir, g) = local_repo();
+    write(&dir, "Eins.md", "Eins v2\n");
+    sync::sync_once(&g, &auto()).unwrap();
+    fs::remove_file(dir.join("Eins.md")).unwrap();
+    sync::sync_once(&g, &auto()).unwrap();
+    let del = plain(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+    let r = history::restore_file_version(&g, &del, Path::new("Eins.md")).unwrap();
+    assert!(r.from_parent && !r.unchanged);
+    assert_eq!(read(&dir, "Eins.md"), "Eins v2\n");
+}
+
+#[test]
+fn restoring_a_moved_file_goes_to_its_new_place_without_a_duplicate() {
+    let (_d, dir, g) = local_repo();
+    let long = "Zeile eins\nZeile zwei\nZeile drei\nZeile vier\nZeile fünf\n";
+    write(&dir, "Eins.md", long);
+    sync::sync_once(&g, &auto()).unwrap();
+    let v1 = plain(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+    plain(&dir, &["mv", "Eins.md", "Neu.md"]);
+    write(&dir, "Neu.md", &format!("{long}Zeile sechs\n"));
+    sync::sync_once(&g, &auto()).unwrap();
+    let r = history::restore_file_version(&g, &v1, Path::new("Eins.md")).unwrap();
+    assert_eq!(r.path, Path::new("Neu.md"));
+    assert_eq!(r.moved_from.as_deref(), Some(Path::new("Eins.md")));
+    assert_eq!(
+        read(&dir, "Neu.md"),
+        "Zeile eins\nZeile zwei\nZeile drei\nZeile vier\nZeile fünf\n"
+    );
+    assert!(!dir.join("Eins.md").exists(), "kein zweites Exemplar");
+}
+
+#[test]
+fn lfs_pointer_files_are_not_restored() {
+    let (_d, dir, g) = local_repo();
+    write(
+        &dir,
+        "Gross.md",
+        "version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 12\n",
+    );
+    sync::sync_once(&g, &auto()).unwrap();
+    let id = plain(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+    write(&dir, "Gross.md", "echt\n");
+    sync::sync_once(&g, &auto()).unwrap();
+    let e = history::restore_file_version(&g, &id, Path::new("Gross.md")).unwrap_err();
+    assert!(e.to_string().contains("LFS"), "{e}");
+    assert_eq!(read(&dir, "Gross.md"), "echt\n");
+}
+
+#[test]
+fn revert_names_a_dirty_unsaved_file_it_would_touch_and_commits_only_its_own_paths() {
+    let (_d, dir, g) = local_repo();
+    // Ein Commit, der Einstellungsdatei und Notiz berührt.
+    write(&dir, ".staged/settings.toml", "a = 1\n");
+    write(&dir, "Eins.md", "Eins v2\n");
+    plain(&dir, &["add", "-f", "."]);
+    plain(&dir, &["commit", "-q", "-m", "beides"]);
+    let id = plain(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+    // Danach ändert jemand die Einstellungsdatei: Staged sichert sie nicht selbst.
+    write(&dir, ".staged/settings.toml", "a = 2\n");
+    let before = plain(&dir, &["rev-parse", "HEAD"]);
+    let e = history::revert_commit(&g, &id, false).unwrap_err();
+    assert!(e.to_string().contains("settings.toml"), "{e}");
+    assert_eq!(
+        plain(&dir, &["rev-parse", "HEAD"]),
+        before,
+        "nichts verändert"
+    );
+    assert_eq!(read(&dir, ".staged/settings.toml"), "a = 2\n");
+}
