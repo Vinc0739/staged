@@ -543,7 +543,13 @@ impl Workspace {
         let snap = snapshot(cx);
         let statusbar = cx.new(StatusBar::new);
         let tab_bar = cx.new(|_| TabBar::new());
-        let titlebar = cx.new(|cx| TitleBar::new(overlay.clone(), focus.clone(), cx));
+        let titlebar = cx.new(|cx| TitleBar::new(overlay.clone(), focus.clone(), window, cx));
+        // Knopf, Alt+F4, Systemmenü und Dock laufen alle hier durch.
+        let me = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            me.update(cx, |this, cx| this.secure_for_close(cx))
+                .unwrap_or(true)
+        });
         let outline = cx.new(OutlineView::new);
         let outline_visible = cx
             .try_global::<AppSettings>()
@@ -1365,20 +1371,22 @@ impl Workspace {
         (title, dirty)
     }
 
-    /// Schließen-Knopf: erst alles sichern. Bleibt Text ungesichert, bleibt das Fenster offen.
-    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_all(cx);
-        if self.any_dirty(cx) {
-            self.say(
-                Notice::new(
-                    "Das Fenster bleibt offen, weil nicht alle Notizen gespeichert werden konnten.",
-                    vec![],
-                ),
-                cx,
-            );
-            return;
+    /// Sichert vor jedem Schließen alle offenen Notizen (Konflikt: Kopie daneben).
+    /// Geht das nicht, bleibt das Fenster offen; `flush_ok` nennt den Grund.
+    fn secure_for_close(&mut self, cx: &mut Context<Self>) -> bool {
+        let paths: Vec<PathBuf> = self.tab_views.keys().cloned().collect();
+        let mut ok = true;
+        for path in &paths {
+            ok &= self.flush_ok(path, cx);
         }
-        window.remove_window();
+        ok
+    }
+
+    /// Eigener Schließen-Knopf (Linux): `remove_window` umgeht den Close-Hook, also hier prüfen.
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.secure_for_close(cx) {
+            window.remove_window();
+        }
     }
 
     fn schedule_window_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5621,15 +5629,90 @@ mod tests {
     }
 
     #[gpui::test]
-    fn close_saves_and_removes_the_window(cx: &mut TestAppContext) {
+    fn every_close_path_secures_text_first(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        init(cx);
+        let d = notes_fixture(&["A"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "A", 2);
+        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_input(w.into(), "z");
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        // Das Ziel lässt sich nicht beschreiben: statt der Datei steht ein Ordner.
+        std::fs::remove_file(d.path().join("A.md")).unwrap();
+        std::fs::create_dir(d.path().join("A.md")).unwrap();
+        assert!(
+            !vcx.simulate_close(),
+            "Knopf, Alt+F4 und Systemmenü: Fenster bleibt offen"
+        );
+        w.update(&mut vcx, |s, _, cx| {
+            s.titlebar.update(cx, |_, cx| cx.emit(TitleBarEvent::Close))
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        assert!(
+            w.update(&mut vcx, |_, _, _| ()).is_ok(),
+            "eigener Knopf lässt es ebenfalls offen"
+        );
+        let notices = w
+            .read_with(&vcx, |s, cx| {
+                s.statusbar
+                    .read(cx)
+                    .notices()
+                    .iter()
+                    .map(|n| n.text.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert!(
+            notices.iter().any(|n| n.contains("bleibt offen")),
+            "{notices:?}"
+        );
+        // Wieder beschreibbar: schließen erlaubt, eigener Knopf entfernt das Fenster.
+        std::fs::remove_dir(d.path().join("A.md")).unwrap();
+        assert!(vcx.simulate_close());
+        w.update(&mut vcx, |s, _, cx| {
+            s.titlebar.update(cx, |_, cx| cx.emit(TitleBarEvent::Close))
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        assert!(w.update(&mut vcx, |_, _, _| ()).is_err(), "Fenster ist weg");
+    }
+
+    #[gpui::test]
+    fn window_activation_and_focus_loss_end_the_keyboard_mode(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
         init(cx);
         let d = notes_fixture(&["Eins"]);
         let w = open_window(cx, d.path());
-        open_note(cx, w, "Eins");
-        // Gespeichert: schließen entfernt das Fenster.
-        w.update(cx, |s, window, cx| s.close_window(window, cx))
+        click_note(cx, w, "Eins", 2);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        // Alt gedrückt, Fenster verliert den Fokus (Alt+Tab), Alt wird draußen losgelassen,
+        // beim Zurückkehren darf nichts fokussiert werden.
+        vcx.simulate_modifiers_change(gpui::Modifiers::alt());
+        vcx.deactivate_window();
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+        vcx.simulate_modifiers_change(gpui::Modifiers::default());
+        assert_eq!(bar_state(&mut vcx, w), (None, false));
+        // F10, dann Fokus woandershin: Tastaturmodus endet, ein späteres F10 aktiviert normal.
+        vcx.simulate_keystrokes("f10");
+        assert_eq!(bar_state(&mut vcx, w), (None, true));
+        vcx.simulate_keystrokes("ctrl-1");
+        assert_eq!(
+            bar_state(&mut vcx, w),
+            (None, false),
+            "Fokus weg: kein Tastaturmodus"
+        );
+        let shown = w
+            .read_with(&vcx, |s, cx| s.titlebar.read(cx).state().show_mnemonics())
             .unwrap();
-        cx.run_until_parked();
-        assert!(w.update(cx, |_, _, _| ()).is_err(), "Fenster ist weg");
+        assert!(!shown, "Unterstriche verschwinden");
+        vcx.simulate_keystrokes("f10");
+        assert_eq!(bar_state(&mut vcx, w), (None, true));
+        // Strg+Pfeil in der Leiste wirkt nicht wie ein einfacher Pfeil.
+        vcx.simulate_keystrokes("ctrl-down");
+        assert_eq!(bar_state(&mut vcx, w).0, None);
     }
 }

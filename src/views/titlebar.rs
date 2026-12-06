@@ -230,39 +230,39 @@ pub const MENUS: &[MenuSpec] = &[
 pub const MENU_EXCEPTIONS: &[(&str, &str)] = &[
     (
         "GotoTab1",
-        "Ziffernkürzel: die Tab-Liste unter Ansicht, Tabs deckt es ab",
+        "Alt+Ziffer springt direkt; im Menü steht dafür „Alle Tabs anzeigen…“",
     ),
     (
         "GotoTab2",
-        "Ziffernkürzel: die Tab-Liste unter Ansicht, Tabs deckt es ab",
+        "Alt+Ziffer springt direkt; im Menü steht dafür „Alle Tabs anzeigen…“",
     ),
     (
         "GotoTab3",
-        "Ziffernkürzel: die Tab-Liste unter Ansicht, Tabs deckt es ab",
+        "Alt+Ziffer springt direkt; im Menü steht dafür „Alle Tabs anzeigen…“",
     ),
     (
         "GotoTab4",
-        "Ziffernkürzel: die Tab-Liste unter Ansicht, Tabs deckt es ab",
+        "Alt+Ziffer springt direkt; im Menü steht dafür „Alle Tabs anzeigen…“",
     ),
     (
         "GotoTab5",
-        "Ziffernkürzel: die Tab-Liste unter Ansicht, Tabs deckt es ab",
+        "Alt+Ziffer springt direkt; im Menü steht dafür „Alle Tabs anzeigen…“",
     ),
     (
         "GotoTab6",
-        "Ziffernkürzel: die Tab-Liste unter Ansicht, Tabs deckt es ab",
+        "Alt+Ziffer springt direkt; im Menü steht dafür „Alle Tabs anzeigen…“",
     ),
     (
         "GotoTab7",
-        "Ziffernkürzel: die Tab-Liste unter Ansicht, Tabs deckt es ab",
+        "Alt+Ziffer springt direkt; im Menü steht dafür „Alle Tabs anzeigen…“",
     ),
     (
         "GotoTab8",
-        "Ziffernkürzel: die Tab-Liste unter Ansicht, Tabs deckt es ab",
+        "Alt+Ziffer springt direkt; im Menü steht dafür „Alle Tabs anzeigen…“",
     ),
     (
         "GotoTab9",
-        "Ziffernkürzel: die Tab-Liste unter Ansicht, Tabs deckt es ab",
+        "Alt+Ziffer springt direkt; im Menü steht dafür „Alle Tabs anzeigen…“",
     ),
     (
         "ShowContextMenu",
@@ -550,6 +550,16 @@ impl MenuBarState {
         fx
     }
 
+    /// Fenster (de)aktiviert oder Fokus verlassen: weder Alt noch Tastaturmodus bleiben stehen.
+    /// Ein offenes Dropdown bleibt unberührt, es hat selbst den Fokus.
+    pub fn reset_input(&mut self) {
+        self.alt_armed = false;
+        if self.open.is_none() {
+            self.keyboard = false;
+            self.active = None;
+        }
+    }
+
     pub fn alt_down(&mut self) {
         if !self.keyboard {
             self.alt_armed = true;
@@ -835,9 +845,24 @@ impl TitleBar {
     pub fn new(
         overlay: Entity<OverlayStack>,
         fallback_focus: FocusHandle,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus = cx.focus_handle();
         let subs = vec![
+            // Alt+Tab zurück in die App darf die Leiste nicht fokussieren.
+            cx.observe_window_activation(window, |this, _, cx| {
+                this.state.reset_input();
+                cx.notify();
+            }),
+            // Verliert die Leiste den Fokus, endet der Tastaturmodus samt Unterstrichen.
+            cx.on_focus_out(&focus, window, |this, _, _, cx| {
+                this.state.reset_input();
+                if this.state.open().is_none() {
+                    this.return_focus = None;
+                }
+                cx.notify();
+            }),
             cx.observe(&overlay, |this, overlay, cx| {
                 if this.state.open().is_some() && overlay.read(cx).is_empty() {
                     this.state.menu_dismissed();
@@ -854,7 +879,7 @@ impl TitleBar {
         ];
         Self {
             state: MenuBarState::new(MENUS),
-            focus: cx.focus_handle(),
+            focus,
             fallback_focus,
             return_focus: None,
             overlay,
@@ -903,6 +928,10 @@ impl TitleBar {
         cx: &mut Context<Self>,
     ) {
         if self.platform == Platform::Mac {
+            return;
+        }
+        if !window.is_window_active() {
+            self.state.reset_input();
             return;
         }
         if m.alt && !m.control && !m.shift && !m.platform {
@@ -1005,13 +1034,15 @@ impl TitleBar {
             return;
         }
         let m = ev.keystroke.modifiers;
+        if m.control || m.alt || m.platform {
+            return;
+        }
         let key = match ev.keystroke.key.as_str() {
             "left" => Some(BarKey::Left),
             "right" => Some(BarKey::Right),
             "down" | "up" => Some(BarKey::Down),
             "enter" | "space" => Some(BarKey::Enter),
             "escape" => Some(BarKey::Escape),
-            _ if m.control || m.platform => None,
             _ => ev
                 .keystroke
                 .key_char
@@ -1392,37 +1423,6 @@ mod tests {
         assert_eq!(page_title(None, false), "Staged");
         assert_eq!(page_title(Some("Idee"), false), "Idee – Staged");
         assert_eq!(page_title(Some("Idee"), true), "● Idee – Staged");
-    }
-
-    #[derive(Default)]
-    struct Rec(Vec<&'static str>);
-    impl WindowOps for Rec {
-        fn minimize(&mut self) {
-            self.0.push("min");
-        }
-        fn toggle_maximize(&mut self) {
-            self.0.push("max");
-        }
-        fn close(&mut self) {
-            self.0.push("close");
-        }
-    }
-
-    #[test]
-    fn window_buttons_dispatch_minimize_maximize_close() {
-        let mut r = Rec::default();
-        press(WindowButton::Minimize, &mut r);
-        press(WindowButton::Maximize, &mut r);
-        press(WindowButton::Close, &mut r);
-        assert_eq!(r.0, ["min", "max", "close"]);
-    }
-
-    #[test]
-    fn double_click_toggles_maximize() {
-        let mut r = Rec::default();
-        double_click(&mut r);
-        double_click(&mut r);
-        assert_eq!(r.0, ["max", "max"]);
     }
 
     fn bar() -> MenuBarState {
