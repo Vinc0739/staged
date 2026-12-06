@@ -10,8 +10,9 @@ use crate::actions::{
     GotoLine, GotoTab1, GotoTab2, GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7, GotoTab8,
     GotoTab9, MoveTabLeft, MoveTabRight, NewNote, NewTree, NextTab, OpenPalette, OpenSettings,
     PinTab, PrevTab, QuickOpen, RecentNotes, ReopenClosedTab, RestoreFromTrash, RevealInTree,
-    SaveAll, ShowAllTabs, ShowBacklinks, ShowHotkeys, ShowTrash, SyncNow, TabLeft, TabRight,
-    ToggleFullscreen, ToggleOutline, ToggleSidebar, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
+    SaveAll, ShowAllTabs, ShowBacklinks, ShowHotkeys, ShowLicenses, ShowTrash, SyncNow, TabLeft,
+    TabRight, ToggleFullscreen, ToggleOutline, ToggleSidebar, ToggleZen, UiZoomIn, UiZoomOut,
+    UiZoomReset,
 };
 use crate::editor::buffer::Selection;
 use crate::editor::view::{
@@ -1540,6 +1541,11 @@ impl Workspace {
         self.palette = Some(palette);
     }
 
+    fn open_licenses(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let restore = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        crate::views::licenses::LicenseSheet::open(&self.overlay, restore, window, cx);
+    }
+
     fn open_hotkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lookup = Self::key_lookup(cx);
         let restore = window.focused(cx).unwrap_or_else(|| self.focus.clone());
@@ -2859,6 +2865,9 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &ShowHotkeys, window, cx| this.open_hotkeys(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &ShowLicenses, window, cx| this.open_licenses(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings_at(None, cx)))
             .on_action(
                 cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
@@ -3612,7 +3621,7 @@ mod tests {
                         "sofort geschrieben, ohne Wartezeit"
                     );
                 }
-                "OpenPalette" | "ShowHotkeys" | "QuickOpen" | "ShowTrash" => {
+                "OpenPalette" | "ShowHotkeys" | "ShowLicenses" | "QuickOpen" | "ShowTrash" => {
                     press(cx, id);
                     assert_eq!(overlays(cx), 1, "{id}");
                     cx.simulate_keystrokes(w.into(), "escape");

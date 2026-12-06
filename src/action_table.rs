@@ -64,6 +64,7 @@ macro_rules! per_os {
 
 action_table! {
     ("OpenPalette", "Befehlspalette öffnen", NAV, &["ctrl-k"], None, true, &["befehle", "palette", "suche"]),
+    ("ShowLicenses", "Über Staged: Lizenzen", NAV, &["f1"], None, true, &["über", "lizenz", "lizenzen", "phosphor", "schrift", "licenses"]),
     ("ShowHotkeys", "Tastenkürzel anzeigen", NAV, &["ctrl-/"], None, true, &["hotkeys", "kürzel", "hilfe"]),
     ("OpenSettings", "Einstellungen öffnen", NAV, &["ctrl-,"], None, true, &["optionen", "konfiguration", "settings"]),
     ("QuickOpen", "Notiz schnell öffnen", NAV, &["ctrl-p"], None, true, &["suchen", "springen", "datei"]),

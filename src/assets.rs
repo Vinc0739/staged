@@ -27,6 +27,11 @@ fn pack() -> &'static HashMap<&'static str, &'static str> {
     })
 }
 
+/// Liest das Icon-Pack vorab ein (aus einem Hintergrund-Thread aufrufbar).
+pub fn warm_up() {
+    pack();
+}
+
 /// Vollständiges SVG des Phosphor-Icons `name`.
 pub fn icon_svg(name: &str) -> Option<String> {
     pack()

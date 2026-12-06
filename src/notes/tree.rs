@@ -561,8 +561,38 @@ impl NoteTree {
         Ok(())
     }
 
+    /// Gibt `id` den Dateinamen `name` zurück, wenn der im Ordner frei ist
+    /// (nach dem Rückgängigmachen einer Verschiebung mit Nummer). `true`, wenn
+    /// umbenannt wurde; nichts wird überschrieben.
+    pub fn restore_file_name(&mut self, id: EntryId, name: &str) -> Result<bool> {
+        let e = self.movable(id)?.clone();
+        let old_name = file_name_of(&e.path);
+        if old_name == name {
+            return Ok(false);
+        }
+        let dir = e
+            .path
+            .parent()
+            .ok_or_else(|| anyhow!("kein Ordner"))?
+            .to_path_buf();
+        let target = join_safe(&dir, name)?;
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return Ok(false);
+        }
+        rename_no_clobber(&e.path, &target)?;
+        self.fix_order_name(&dir, &old_name, Some(name.to_string()))?;
+        self.rescan(&[(&e.path, &target)])?;
+        Ok(true)
+    }
+
+    /// Pfad des Ordners `id` auf der Platte.
+    pub fn folder_path(&self, id: EntryId) -> Result<PathBuf> {
+        self.dir_of(id)
+    }
+
     /// Kopiert Dateien von außen in den Ordner `parent` (nur `.md`, `.pdf`,
     /// `.pptx`; siehe `import`) und liest den Baum neu ein.
+    #[cfg(test)]
     pub fn import_into(
         &mut self,
         parent: EntryId,

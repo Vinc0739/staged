@@ -18,6 +18,7 @@ mod icons;
     reason = "die App bindet die Keymap erst mit Palette und Hotkey-Übersicht an"
 )]
 mod keymap;
+mod licenses;
 mod notes;
 #[allow(
     dead_code,
@@ -33,6 +34,11 @@ mod ui;
 mod views;
 
 fn main() {
+    // Icon-Index und Pack einlesen, ohne den ersten Start der Oberfläche zu bremsen.
+    std::thread::spawn(|| {
+        icon_index::index();
+        assets::warm_up();
+    });
     gpui_platform::application()
         .with_assets(assets::Assets)
         .run(app::open_main_window);

@@ -9,6 +9,7 @@ actions!(
     [
         OpenPalette,
         ShowHotkeys,
+        ShowLicenses,
         OpenSettings,
         QuickOpen,
         NewNote,
@@ -183,6 +184,7 @@ macro_rules! constructors {
 constructors! {
     ("OpenPalette", OpenPalette),
     ("ShowHotkeys", ShowHotkeys),
+    ("ShowLicenses", ShowLicenses),
     ("OpenSettings", OpenSettings),
     ("QuickOpen", QuickOpen),
     ("NewNote", NewNote),

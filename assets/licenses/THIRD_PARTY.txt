@@ -1,0 +1,14 @@
+Staged enthält folgende Fremdbestandteile. Die Lizenztexte stehen darunter.
+
+Phosphor Icons (Gewicht "Regular"), Version 2.1.1, Paket @phosphor-icons/core
+  Copyright (c) 2023 Phosphor Icons, Lizenz: MIT
+  https://phosphoricons.com
+
+Geist und Geist Mono
+  Copyright (c) The Geist Project Authors, Lizenz: SIL Open Font License 1.1
+
+JetBrains Mono
+  Copyright (c) JetBrains s.r.o., Lizenz: SIL Open Font License 1.1
+
+Rust-Bibliotheken (unter anderem GPUI) sind mit ihren Lizenzen in Cargo.lock
+und den jeweiligen Paketen aufgeführt.

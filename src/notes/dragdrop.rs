@@ -177,6 +177,8 @@ pub struct MoveRecord {
     pub path_after: PathBuf,
     pub old_parent_dir: PathBuf,
     pub old_index: usize,
+    /// Dateiname vor dem Verschieben (bei Kollision heißt die Datei danach anders).
+    pub original_name: String,
 }
 
 /// Ein Undo-Schritt für eine ganze Verschiebung.
@@ -200,6 +202,9 @@ impl MoveUndo {
 #[derive(Debug, Default)]
 pub struct MoveOutcome {
     pub undo: MoveUndo,
+    /// Einträge, die wegen einer Kollision umbenannt abgelegt wurden:
+    /// (ursprünglicher Name, neuer Name), jeweils ohne `.md`.
+    pub renamed: Vec<(String, String)>,
     pub error: Option<String>,
 }
 
@@ -258,6 +263,11 @@ pub fn apply_move(
                 path_after: PathBuf::new(),
                 old_parent_dir,
                 old_index,
+                original_name: tree
+                    .get(*id)
+                    .and_then(|e| e.path.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
             })
         };
         let mut record = match step() {
@@ -275,6 +285,15 @@ pub fn apply_move(
         match tree.move_to(*id, parent, at) {
             Ok(()) => {
                 record.path_after = tree.get(*id).map(|e| e.path.clone()).unwrap_or_default();
+                let now = record
+                    .path_after
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if now != record.original_name {
+                    let stem = |n: &str| n.strip_suffix(".md").unwrap_or(n).to_string();
+                    out.renamed.push((stem(&record.original_name), stem(&now)));
+                }
                 out.undo.records.push(record);
             }
             Err(e) => {
@@ -286,18 +305,39 @@ pub fn apply_move(
     out
 }
 
-/// Legt eine Verschiebung zurück (in umgekehrter Reihenfolge).
-pub fn undo_move(tree: &mut NoteTree, undo: &MoveUndo) -> Result<()> {
+/// Ergebnis von `undo_move`: was sich nicht zurücklegen ließ, bleibt in
+/// `remaining` (in der ursprünglichen Reihenfolge) und wird in `failed` erklärt.
+#[derive(Debug, Default)]
+pub struct UndoResult {
+    pub remaining: MoveUndo,
+    pub failed: Vec<String>,
+}
+
+/// Legt eine Verschiebung zurück (in umgekehrter Reihenfolge). Ein
+/// fehlgeschlagener Schritt hält die übrigen nicht auf. Ist der ursprüngliche
+/// Dateiname wieder frei, bekommt der Eintrag ihn zurück.
+pub fn undo_move(tree: &mut NoteTree, undo: &MoveUndo) -> UndoResult {
+    let mut res = UndoResult::default();
     for r in undo.records.iter().rev() {
-        let id = tree
-            .find(&r.path_after)
-            .ok_or_else(|| anyhow!("{} gibt es nicht mehr", r.path_after.display()))?;
-        let parent = tree
-            .find(&r.old_parent_dir)
-            .ok_or_else(|| anyhow!("{} gibt es nicht mehr", r.old_parent_dir.display()))?;
-        tree.move_to(id, parent, r.old_index)?;
+        let mut step = || -> Result<()> {
+            let id = tree
+                .find(&r.path_after)
+                .ok_or_else(|| anyhow!("{} gibt es nicht mehr", r.path_after.display()))?;
+            let parent = tree
+                .find(&r.old_parent_dir)
+                .ok_or_else(|| anyhow!("{} gibt es nicht mehr", r.old_parent_dir.display()))?;
+            tree.move_to(id, parent, r.old_index)?;
+            // Namen zurückgeben, falls frei; sonst bleibt die Nummer.
+            let _ = tree.restore_file_name(id, &r.original_name);
+            Ok(())
+        };
+        if let Err(e) = step() {
+            res.failed.push(e.to_string());
+            res.remaining.records.push(r.clone());
+        }
     }
-    Ok(())
+    res.remaining.records.reverse();
+    res
 }
 
 /// Verweil-Zeitgeber über einem zugeklappten Ordner. `update` meldet, wann ein
@@ -602,7 +642,7 @@ mod tests {
         let out = apply_move(&mut f.tree, &[f.zeta, f.alpha], f.leer, usize::MAX);
         assert!(out.error.is_none());
         assert_ne!(titles(&f.tree, root), before_root);
-        undo_move(&mut f.tree, &out.undo).unwrap();
+        assert!(undo_move(&mut f.tree, &out.undo).failed.is_empty());
         assert_eq!(titles(&f.tree, root), before_root);
         assert!(titles(&f.tree, f.leer).is_empty());
         let alpha = f.tree.find(&f.tree.root().join("Alpha")).unwrap();
@@ -616,8 +656,59 @@ mod tests {
         let out = apply_move(&mut f.tree, &[f.leer], f.alpha, usize::MAX);
         assert!(out.error.is_none());
         assert_eq!(titles(&f.tree, root), ["Alpha", "Eins", "Zeta"]);
-        undo_move(&mut f.tree, &out.undo).unwrap();
+        assert!(undo_move(&mut f.tree, &out.undo).failed.is_empty());
         assert_eq!(titles(&f.tree, root), ["Alpha", "Leer", "Eins", "Zeta"]);
+    }
+
+    #[test]
+    fn undo_after_a_collision_restores_the_original_name_when_free() {
+        let mut f = fx();
+        let alpha_dir = f.tree.get(f.alpha).unwrap().path.clone();
+        let out = apply_move(&mut f.tree, &[f.eins_root], f.alpha, usize::MAX);
+        assert_eq!(out.renamed, [("Eins".to_string(), "Eins 2".to_string())]);
+        assert!(alpha_dir.join("Eins 2.md").exists());
+        let res = undo_move(&mut f.tree, &out.undo);
+        assert!(res.failed.is_empty());
+        assert!(f.tree.root().join("Eins.md").exists(), "Name zurück");
+        assert!(!alpha_dir.join("Eins 2.md").exists());
+        assert!(
+            alpha_dir.join("Eins.md").exists(),
+            "das Original in Alpha bleibt"
+        );
+        // Ist der alte Name inzwischen belegt, bleibt die Nummer.
+        let out = apply_move(&mut f.tree, &[f.zeta], f.alpha, usize::MAX);
+        assert!(out.renamed.is_empty());
+        let out2 = apply_move(&mut f.tree, &[f.eins_root], f.alpha, usize::MAX);
+        assert_eq!(out2.renamed.len(), 1);
+        fs::write(f.tree.root().join("Eins.md"), "NEU BELEGT").unwrap();
+        f.tree.refresh().unwrap();
+        let res = undo_move(&mut f.tree, &out2.undo);
+        assert!(res.failed.is_empty(), "{:?}", res.failed);
+        assert_eq!(
+            fs::read_to_string(f.tree.root().join("Eins.md")).unwrap(),
+            "NEU BELEGT",
+            "nichts überschrieben"
+        );
+        assert!(f.tree.root().join("Eins 2.md").exists());
+    }
+
+    #[test]
+    fn a_partial_undo_failure_keeps_the_remaining_records() {
+        let mut f = fx();
+        let out = apply_move(&mut f.tree, &[f.zeta, f.eins_root], f.leer, usize::MAX);
+        assert_eq!(out.undo.len(), 2);
+        // Ein Eintrag verschwindet von außen.
+        let gone = f.tree.get(f.zeta).unwrap().path.clone();
+        fs::remove_file(&gone).unwrap();
+        f.tree.refresh().unwrap();
+        let res = undo_move(&mut f.tree, &out.undo);
+        assert_eq!(res.failed.len(), 1);
+        assert_eq!(res.remaining.len(), 1);
+        assert_eq!(res.remaining.records[0].path_after, gone);
+        assert!(
+            f.tree.root().join("Eins.md").exists(),
+            "der andere wurde zurückgelegt"
+        );
     }
 
     #[test]

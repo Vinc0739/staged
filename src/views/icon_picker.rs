@@ -5,8 +5,8 @@
 
 use crate::actions::menu;
 use crate::icon_index::{
-    grid_move, index, max_first_row, push_recent, scroll_to, search_emoji, visible_cells, Dir,
-    EMOJIS,
+    self, grid_move, index, max_first_row, push_recent, scroll_to, search_emoji, visible_cells,
+    Dir, EMOJIS,
 };
 use crate::icons::{icon, ICON_MD};
 use crate::theme::{Fonts, ThemeExt};
@@ -29,6 +29,12 @@ const PANEL_H: f32 = HEAD_H + FOOT_H + VISIBLE_ROWS as f32 * CELL + 2.;
 const CAT_ROW_H: f32 = 26.;
 const MARGIN: f32 = 8.;
 const MAX_RECENT: usize = 27;
+
+/// Datei neben den Einstellungen, in der „Zuletzt verwendet“ gespeichert wird.
+fn recent_path(cx: &App) -> Option<std::path::PathBuf> {
+    let settings = cx.try_global::<crate::app::AppSettings>()?;
+    Some(settings.0.user_path().parent()?.join("recent-icons.txt"))
+}
 
 /// Zuletzt gewählte Icons, neueste zuerst; gilt für die ganze Sitzung.
 #[derive(Default)]
@@ -102,10 +108,13 @@ impl IconPicker {
             MenuAnchor::Below(b) => place(b, desired, bounds, Side::Below, px(MARGIN)),
             MenuAnchor::AtPoint(p) => place_at_point(p, desired, bounds, px(MARGIN)),
         };
-        let recent = cx
-            .try_global::<RecentIcons>()
-            .map(|r| r.0.clone())
-            .unwrap_or_default();
+        if cx.try_global::<RecentIcons>().is_none() {
+            let loaded = recent_path(cx)
+                .map(|p| icon_index::load_recent(&p, MAX_RECENT))
+                .unwrap_or_default();
+            cx.set_global(RecentIcons(loaded));
+        }
+        let recent = cx.global::<RecentIcons>().0.clone();
         let current = current.map(str::to_string);
         let view = cx.new(|cx| {
             let mut p = IconPicker {
@@ -239,6 +248,9 @@ impl IconPicker {
                 .map(|r| r.0.clone())
                 .unwrap_or_default();
             push_recent(&mut recent, name, MAX_RECENT);
+            if let Some(p) = recent_path(cx) {
+                let _ = icon_index::save_recent(&p, &recent);
+            }
             cx.set_global(RecentIcons(recent));
         }
         self.overlay
@@ -389,6 +401,7 @@ impl Render for IconPicker {
             row.push(
                 div()
                     .id(("icon-cell", pos))
+                    .debug_selector(move || format!("icon-cell-{pos}"))
                     .relative()
                     .size(px(CELL))
                     .flex_none()
@@ -758,6 +771,40 @@ mod tests {
             .unwrap();
         assert_eq!(cells, index().len(), "kein Zuletzt: Ansicht „Alle“");
         assert!(rendered <= COLS * VISIBLE_ROWS && rendered < cells / 10);
+    }
+
+    #[gpui::test]
+    fn picker_virtualized_renders_only_the_visible_cells(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        let (w, _) = setup(cx, None, &[]);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let total = index().len();
+        assert!(total >= 1500);
+        let drawn = |vcx: &mut VisualTestContext, range: std::ops::Range<usize>| {
+            range
+                .filter(|pos| {
+                    let sel: &'static str = Box::leak(format!("icon-cell-{pos}").into_boxed_str());
+                    vcx.debug_bounds(sel).is_some()
+                })
+                .count()
+        };
+        assert_eq!(drawn(&mut vcx, 0..total), COLS * VISIBLE_ROWS);
+        // Nach dem Scrollen wieder genau eine Seite, ab der neuen ersten Zeile.
+        w.update(&mut vcx, |h, _, cx| {
+            h.picker
+                .as_ref()
+                .unwrap()
+                .update(cx, |p, cx| p.scroll_rows(40, cx))
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        assert_eq!(drawn(&mut vcx, 0..total), COLS * VISIBLE_ROWS);
+        assert_eq!(
+            drawn(&mut vcx, 40 * COLS..(40 + VISIBLE_ROWS) * COLS),
+            COLS * VISIBLE_ROWS
+        );
+        assert!(vcx.debug_bounds("icon-cell-0").is_none());
     }
 
     #[gpui::test]

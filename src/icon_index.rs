@@ -291,6 +291,29 @@ pub fn push_recent(recent: &mut Vec<String>, name: &str, max: usize) {
     recent.truncate(max);
 }
 
+/// Liest die gespeicherte Liste „Zuletzt verwendet“ (ein Name je Zeile);
+/// unbekannte Namen entfallen. Fehlt die Datei, ist die Liste leer.
+pub fn load_recent(path: &std::path::Path, max: usize) -> Vec<String> {
+    let idx = index();
+    let mut out: Vec<String> = Vec::new();
+    for l in std::fs::read_to_string(path).unwrap_or_default().lines() {
+        let l = l.trim();
+        if idx.get(l).is_some() && !out.iter().any(|o| o == l) {
+            out.push(l.to_string());
+        }
+    }
+    out.truncate(max);
+    out
+}
+
+/// Speichert die Liste „Zuletzt verwendet“.
+pub fn save_recent(path: &std::path::Path, recent: &[String]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, recent.join("\n") + "\n")
+}
+
 /// Richtung einer Pfeiltaste im Raster.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dir {
@@ -588,6 +611,16 @@ mod tests {
         assert_eq!(r, ["c", "a", "b"]);
         push_recent(&mut r, "d", 3);
         assert_eq!(r, ["d", "c", "a"]);
+    }
+
+    #[test]
+    fn recent_icons_persist_and_drop_unknown_names() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("cfg/recent-icons.txt");
+        assert!(load_recent(&f, 10).is_empty());
+        save_recent(&f, &["star".into(), "heart".into(), "no-such".into()]).unwrap();
+        assert_eq!(load_recent(&f, 10), ["star", "heart"]);
+        assert_eq!(load_recent(&f, 1), ["star"]);
     }
 
     #[test]

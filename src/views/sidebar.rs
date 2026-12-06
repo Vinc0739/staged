@@ -895,10 +895,13 @@ impl SidebarView {
             if parent != self.tree.root_id() {
                 self.outline.set_expanded(parent, true);
             }
-            let text = match (moved, ids.first().and_then(|id| self.tree.get(*id))) {
+            let mut text = match (moved, ids.first().and_then(|id| self.tree.get(*id))) {
                 (1, Some(e)) => format!("„{}“ verschoben.", e.title),
                 _ => format!("{moved} Einträge verschoben."),
             };
+            for (from, to) in &out.renamed {
+                text.push_str(&format!(" „{from}“ als „{to}“ abgelegt."));
+            }
             self.move_undos.push(out.undo);
             if self.move_undos.len() > MOVE_UNDO_DEPTH {
                 self.move_undos.remove(0);
@@ -921,9 +924,21 @@ impl SidebarView {
         let Some(undo) = self.move_undos.pop() else {
             return self.say("Nichts zum Rückgängigmachen.", None, cx);
         };
-        match self.tracking_moves(cx, |t| undo_move(t, &undo)) {
-            Ok(()) => self.say("Verschiebung rückgängig gemacht.", None, cx),
-            Err(e) => self.fail(format!("Rückgängig nicht möglich: {e}"), None, cx),
+        let res = self.tracking_moves(cx, |t| undo_move(t, &undo));
+        if res.failed.is_empty() {
+            self.say("Verschiebung rückgängig gemacht.", None, cx);
+        } else {
+            // Was sich nicht zurücklegen ließ, bleibt zum nächsten Versuch.
+            self.move_undos.push(res.remaining);
+            self.fail(
+                format!(
+                    "Rückgängig nicht vollständig: {} Eintrag/Einträge blieben ({}).",
+                    res.failed.len(),
+                    res.failed.join("; ")
+                ),
+                None,
+                cx,
+            );
         }
         self.outline.prune(&self.tree);
         cx.notify();
@@ -1077,17 +1092,48 @@ impl SidebarView {
         let DropOutcome::Allowed(plan) = outcome else {
             return;
         };
-        match self.tree.import_into(plan.parent, paths) {
-            Ok(report) => {
-                if !report.copied.is_empty() && plan.parent != self.tree.root_id() {
-                    self.outline.set_expanded(plan.parent, true);
+        let dir = match self.tree.folder_path(plan.parent) {
+            Ok(d) => d,
+            Err(e) => return self.fail(format!("Importieren nicht möglich: {e}"), None, cx),
+        };
+        let paths = paths.to_vec();
+        let target = plan.parent;
+        let n = paths.len();
+        self.say(
+            if n == 1 {
+                "1 Datei wird kopiert …".to_string()
+            } else {
+                format!("{n} Dateien werden kopiert …")
+            },
+            None,
+            cx,
+        );
+        // Das Kopieren (auch großer PDFs) läuft im Hintergrund.
+        cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move { crate::notes::import::import_files(&dir, &paths) })
+                .await;
+            this.update(cx, |this, cx| {
+                if !report.copied.is_empty() {
+                    if let Err(e) = this.tree.refresh() {
+                        return this.fail(format!("Importieren nicht möglich: {e}"), None, cx);
+                    }
+                    if target != this.tree.root_id() && this.tree.get(target).is_some() {
+                        this.outline.set_expanded(target, true);
+                    }
+                    this.after_tree_change(cx);
                 }
-                self.after_tree_change(cx);
-                self.say(report.summary(), None, cx);
-            }
-            Err(e) => self.fail(format!("Importieren nicht möglich: {e}"), None, cx),
-        }
-        cx.notify();
+                if report.failed.is_empty() {
+                    this.say(report.summary(), None, cx);
+                } else {
+                    this.fail(report.summary(), None, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     // ----------------------------------------------------- Weitere Aktionen
@@ -2680,6 +2726,12 @@ mod tests {
             s.drag_over(alpha, &[], cx);
             s.drop_external(&paths, alpha, cx)
         });
+        let busy = sb.read_with(&vcx, |s, _| s.notice.as_ref().map(|n| n.text.to_string()));
+        assert!(
+            busy.unwrap().contains("werden kopiert"),
+            "sofort ein Hinweis"
+        );
+        vcx.run_until_parked();
         assert_eq!(
             fs::read_to_string(f.root.join("Alpha/a.md")).unwrap(),
             "VORHANDEN"
@@ -2696,6 +2748,32 @@ mod tests {
         assert!(
             text.contains("3 Dateien importiert") && text.contains("1 Datei ignoriert"),
             "{text}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_collision_move_says_where_it_was_put_and_undo_restores_the_name(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(false));
+        let sb = f.sidebar(cx);
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        fs::write(f.root.join("Alpha/Zeta.md"), "schon da").unwrap();
+        let (zeta, alpha) = sb.update(&mut vcx, |s, cx| {
+            s.refresh(cx);
+            let r = s.tree().root_id();
+            let kids = s.tree().children(r).to_vec();
+            (kids[1], kids[0])
+        });
+        sb.update(&mut vcx, |s, cx| {
+            s.move_entries(&[zeta], alpha, usize::MAX, cx);
+        });
+        let text = sb.read_with(&vcx, |s, _| s.notice.as_ref().map(|n| n.text.to_string()));
+        assert!(text.unwrap().contains("„Zeta“ als „Zeta 2“ abgelegt"));
+        assert!(f.root.join("Alpha/Zeta 2.md").exists());
+        sb.update(&mut vcx, |s, cx| s.undo_last_move(cx));
+        assert!(f.root.join("Zeta.md").exists());
+        assert_eq!(
+            fs::read_to_string(f.root.join("Alpha/Zeta.md")).unwrap(),
+            "schon da"
         );
     }
 }

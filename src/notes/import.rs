@@ -65,11 +65,23 @@ fn supported(path: &Path) -> bool {
             .is_some_and(|e| IMPORT_EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
-/// Kopiert, ohne etwas zu überschreiben: das Ziel wird exklusiv angelegt.
+/// Kopiert, ohne etwas zu überschreiben. Die Quelle wird zuerst geöffnet,
+/// damit bei einem Fehler nie eine leere Zieldatei entsteht.
 fn copy_new(src: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
     let name = src
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "kein Dateiname"))?;
+    let input = fs::File::open(src)?;
+    copy_reader(input, name, dest_dir)
+}
+
+/// Schreibt `input` exklusiv unter `name` (bei Kollision nummeriert) in
+/// `dest_dir`. Scheitert das Schreiben, wird das Ziel wieder entfernt.
+fn copy_reader(
+    mut input: impl io::Read,
+    name: &std::ffi::OsStr,
+    dest_dir: &Path,
+) -> io::Result<PathBuf> {
     let mut target = dest_dir.join(name);
     loop {
         let created = fs::OpenOptions::new()
@@ -78,7 +90,6 @@ fn copy_new(src: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
             .open(&target);
         match created {
             Ok(mut out) => {
-                let mut input = fs::File::open(src)?;
                 if let Err(e) = io::copy(&mut input, &mut out) {
                     drop(out);
                     let _ = fs::remove_file(&target);
@@ -165,6 +176,40 @@ mod tests {
         assert_eq!(fs::read_to_string(dest.join("Notiz 3.md")).unwrap(), "NEU");
         assert_eq!(fs::read_to_string(dest.join("Notiz 4.md")).unwrap(), "NEU");
         assert_eq!(r.copied.len(), 2);
+    }
+
+    #[test]
+    fn failed_copies_never_leave_an_empty_target() {
+        let d = tempfile::tempdir().unwrap();
+        // Quelle fehlt
+        assert!(copy_new(&d.path().join("weg.md"), d.path()).is_err());
+        assert!(!d.path().join("weg.md").exists());
+        // Quelle nicht lesbar (Lesefehler mitten im Kopieren)
+        struct Broken(bool);
+        impl io::Read for Broken {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0 {
+                    Err(io::Error::other("kaputt"))
+                } else {
+                    self.0 = true;
+                    buf[..3].copy_from_slice(b"abc");
+                    Ok(3)
+                }
+            }
+        }
+        let dest = d.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let r = copy_reader(Broken(false), std::ffi::OsStr::new("x.pdf"), &dest);
+        assert!(r.is_err());
+        assert_eq!(
+            fs::read_dir(&dest).unwrap().count(),
+            0,
+            "Teilkopie entfernt"
+        );
+        // über import_files gemeldet, Ordner bleibt leer
+        let rep = import_files(&dest, &[d.path().join("weg.md")]);
+        assert!(rep.copied.is_empty());
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
     }
 
     #[test]
