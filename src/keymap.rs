@@ -228,6 +228,28 @@ mod tests {
         None
     }
 
+    /// Tasten, die auf deutschem Layout per AltGr (= Strg+Alt) Zeichen erzeugen.
+    const ALTGR_KEYS: &[&str] = &[
+        "q", "e", "m", "2", "3", "7", "8", "9", "0", "ß", "+", "<", "|", "~", "{", "}", "[", "]",
+        "\\", "@", "€", "µ", "²", "³",
+    ];
+
+    #[test]
+    fn default_keymap_leaves_altgr_characters_alone() {
+        for b in resolve_keymap(&none).0 {
+            for stroke in b.keys.split_whitespace() {
+                let parts: Vec<&str> = stroke.split('-').collect();
+                let key = parts.last().copied().unwrap_or("");
+                let mods = &parts[..parts.len().saturating_sub(1)];
+                assert!(
+                    !(mods.contains(&"ctrl") && mods.contains(&"alt") && ALTGR_KEYS.contains(&key)),
+                    "{} bindet {stroke}: kollidiert mit AltGr-Zeichen",
+                    b.action.id
+                );
+            }
+        }
+    }
+
     #[test]
     fn default_keymap_has_no_conflicts() {
         assert!(resolve_keymap(&none).1.is_empty());

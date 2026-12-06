@@ -171,7 +171,7 @@ action_table! {
     ("PageBackgroundGrid", "Seitenhintergrund: Raster", VIEW, &[], None, true, &["hintergrund", "muster", "seite", "background", "raster"]),
     ("PageBackgroundLines", "Seitenhintergrund: Linien", VIEW, &[], None, true, &["hintergrund", "muster", "seite", "background", "linien"]),
     ("PageBackgroundCrosses", "Seitenhintergrund: Kreuze", VIEW, &[], None, true, &["hintergrund", "muster", "seite", "background", "kreuze"]),
-    ("ToggleViewMode", "Ansicht wechseln: Vorschau, Markdown, Render", VIEW, &["ctrl-alt-m"], None, true, &["markdown","vorschau","quelltext","ansicht","modus","preview","source"]),
+    ("ToggleViewMode", "Ansicht wechseln: Vorschau, Markdown, Render", VIEW, &["ctrl-alt-v"], None, true, &["markdown","vorschau","quelltext","ansicht","modus","preview","source"]),
     ("ToggleZen", "Zen-Modus ein- oder ausschalten", VIEW, &["shift-f11"], None, true, &["zen","fokus","ablenkungsfrei","ruhe"]),
     ("EditorZoomIn", "Editor vergrößern", VIEW, &["ctrl-=", "ctrl-shift-=", "ctrl-+"], Some("Editor"), true, &["zoom","schrift","größer","editor"]),
     ("EditorZoomOut", "Editor verkleinern", VIEW, &["ctrl--"], Some("Editor"), true, &["zoom","schrift","kleiner","editor"]),
