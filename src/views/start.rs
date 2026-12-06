@@ -404,14 +404,8 @@ impl StartView {
             });
         }
         if focused {
-            // Fokusring: 2 px Akzent, 1 px Abstand zum Zeilenrand.
-            row = row.child(
-                div()
-                    .absolute()
-                    .inset(px(1.))
-                    .border_2()
-                    .border_color(theme.accent),
-            );
+            // Tastaturauswahl: kräftigerer Ton statt Rahmen.
+            row = row.bg(theme.bg_active);
         }
         row.into_any_element()
     }

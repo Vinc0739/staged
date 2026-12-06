@@ -1,5 +1,5 @@
-//! Bedienelemente nach Design System: Höhe 30 (`control-h`), 2-px-Fokusring in
-//! `accent` bei Tastaturfokus, Rahmen in `border-strong`. Reine Bausteine ohne
+//! Bedienelemente nach Design System: Höhe 30 (`control-h`), dezente Fokus-
+//! Hervorhebung (Hintergrundton, neutraler Rand) bei Tastaturfokus, Rahmen in `border-strong`. Reine Bausteine ohne
 //! eigenen Zustand; der Aufrufer hängt Handler und Werte an.
 
 use crate::theme::{Theme, ThemeExt};
@@ -17,10 +17,15 @@ pub enum ButtonKind {
     Ghost,
 }
 
-/// Fokusring: 2 px `accent`, nur bei Tastaturbedienung sichtbar.
+/// Fokus-Hervorhebung: anderer Hintergrundton plus neutraler Rand (kein
+/// Akzentblau), nur bei Tastaturbedienung sichtbar.
+pub fn focus_colors(theme: &Theme) -> (gpui::Hsla, gpui::Hsla) {
+    (theme.bg_active, theme.border_strong)
+}
+
 fn ring<E: StatefulInteractiveElement>(el: E, theme: &Theme) -> E {
-    let accent = theme.accent;
-    el.focus_visible(move |s| s.border_2().border_color(accent))
+    let (bg, border) = focus_colors(theme);
+    el.focus_visible(move |s| s.bg(bg).border_color(border))
 }
 
 pub fn button(
@@ -67,7 +72,7 @@ pub fn button(
 /// Fokus, der Ring erscheint auch bei Mausfokus, damit man die Eingabe sieht.
 pub fn field(id: impl Into<ElementId>, focus: &FocusHandle, cx: &App) -> Stateful<Div> {
     let theme = cx.theme();
-    let accent = theme.accent;
+    let (focus_bg, focus_border) = focus_colors(theme);
     div()
         .id(id)
         .track_focus(focus)
@@ -79,7 +84,7 @@ pub fn field(id: impl Into<ElementId>, focus: &FocusHandle, cx: &App) -> Statefu
         .border_color(theme.border_strong)
         .bg(theme.bg_overlay)
         .text_color(theme.fg_default)
-        .focus(move |s| s.border_2().border_color(accent))
+        .focus(move |s| s.bg(focus_bg).border_color(focus_border))
 }
 
 /// Schalter an/aus (36 x 20 px Schiene, Knopf 14 px).

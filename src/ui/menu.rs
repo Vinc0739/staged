@@ -228,14 +228,26 @@ impl MenuModel {
         &self.opts
     }
 
+    /// Per Tastatur geöffnet: der erste wählbare Eintrag ist hervorgehoben.
     pub fn new(items: Vec<MenuItem>, opts: MenuOptions) -> Self {
-        let first = step(&items, None, true);
+        Self::opened(items, opts, true)
+    }
+
+    /// `via_keyboard`: nur dann beginnt das Menü mit dem ersten Eintrag
+    /// hervorgehoben; per Zeiger geöffnet ist zunächst nichts hervorgehoben,
+    /// bis der Zeiger über eine Zeile fährt (kein „hängender“ Zustand).
+    pub fn opened(items: Vec<MenuItem>, opts: MenuOptions, via_keyboard: bool) -> Self {
+        let first = step(&items, None, true).filter(|_| via_keyboard);
         MenuModel {
             highlight: first.map(|i| vec![i]).unwrap_or_default(),
             items,
             opts,
             open: Vec::new(),
-            device: Device::Keyboard,
+            device: if via_keyboard {
+                Device::Keyboard
+            } else {
+                Device::Pointer
+            },
             pointer: None,
             pointer_prev: None,
             hover: Vec::new(),
@@ -258,7 +270,7 @@ impl MenuModel {
         &self.open
     }
 
-    /// Ob die Tastatur zuletzt benutzt wurde (zeigt den Fokusring).
+    /// Ob die Tastatur zuletzt benutzt wurde (kräftigere Hervorhebung).
     pub fn keyboard_active(&self) -> bool {
         self.device == Device::Keyboard
     }
@@ -525,6 +537,14 @@ impl MenuModel {
                 }
             }
             MenuEvent::PointerLeaveMenu => {
+                // Der Zeiger hat Menü und Untermenüs verlassen: die Zeiger-
+                // Hervorhebung verschwindet (Tastaturauswahl bleibt).
+                if self.device == Device::Pointer {
+                    self.hover.clear();
+                    self.pending_open = None;
+                    self.deferred_enter = None;
+                    self.set_highlight(Vec::new(), &mut fx);
+                }
                 if self.opts.close_on_leave {
                     self.leave_deadline = Some(now + self.opts.leave_grace);
                     fx.push(MenuEffect::ScheduleTick(self.opts.leave_grace));
@@ -814,6 +834,32 @@ impl MenuView {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<MenuView> {
+        let via_keyboard = window.last_input_was_keyboard();
+        Self::open_with_input(
+            overlay,
+            items,
+            opts,
+            anchor,
+            restore_focus,
+            via_keyboard,
+            window,
+            cx,
+        )
+    }
+
+    /// Wie `open`; `via_keyboard` sagt, ob der erste Eintrag hervorgehoben
+    /// beginnt (Tastatur) oder nichts (Zeiger).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_input(
+        overlay: &Entity<OverlayStack>,
+        items: Vec<MenuItem>,
+        opts: MenuOptions,
+        anchor: MenuAnchor,
+        restore_focus: FocusHandle,
+        via_keyboard: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<MenuView> {
         let row_h = opts.size.row_h();
         let window_bounds = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
         let width = measure_level(window, &items, &opts, cx)
@@ -826,7 +872,7 @@ impl MenuView {
         };
         let areas: HitAreas = Rc::default();
         let view = cx.new(|cx| MenuView {
-            model: MenuModel::new(items, opts),
+            model: MenuModel::opened(items, opts, via_keyboard),
             focus: cx.focus_handle(),
             overlay: overlay.downgrade(),
             rows: Rc::default(),
@@ -909,8 +955,10 @@ impl MenuView {
         for e in fx {
             match e {
                 MenuEffect::Highlight(path) => {
-                    if let (Some(ix), Some(handle)) = (path.last(), self.scroll.get(path.len() - 1))
-                    {
+                    if let (Some(ix), Some(handle)) = (
+                        path.last(),
+                        path.len().checked_sub(1).and_then(|d| self.scroll.get(d)),
+                    ) {
                         handle.scroll_to_item(*ix);
                     }
                 }
@@ -1105,14 +1153,8 @@ impl MenuView {
                             }));
                     }
                     if is_highlight && self.model.keyboard_active() {
-                        // Fokusring: 2 px Akzent, 1 px Abstand zum Zeilenrand.
-                        row = row.child(
-                            div()
-                                .absolute()
-                                .inset(px(1.))
-                                .border_2()
-                                .border_color(theme.accent),
-                        );
+                        // Tastaturauswahl: kräftigerer Ton statt Rahmen.
+                        row = row.bg(theme.bg_active);
                     }
                     if is_sub {
                         row = row.child(icon("caret-right").color(theme.fg_muted));
@@ -1842,6 +1884,72 @@ mod tests {
         assert!(m.keyboard_active());
     }
 
+    // ------------------------------------------------ Task 39: Hervorhebung
+
+    fn hover_row(m: &mut MenuModel, row: usize, t: Instant) {
+        m.handle(MenuEvent::PointerMove(point(px(5.), px(5. + row as f32))), t);
+        m.handle(MenuEvent::PointerEnter(vec![row]), t);
+    }
+
+    #[test]
+    fn opened_by_pointer_starts_without_highlight_and_by_keyboard_with_first() {
+        let m = MenuModel::opened(sample(), opts(), false);
+        assert!(m.highlighted_path().is_empty());
+        assert!(!m.keyboard_active());
+        let m = MenuModel::opened(sample(), opts(), true);
+        assert_eq!(m.highlighted_path(), &[1]);
+        assert!(m.keyboard_active());
+    }
+
+    #[test]
+    fn pointer_leaving_clears_the_pointer_highlight_even_on_the_last_row() {
+        let t = Instant::now();
+        let mut m = MenuModel::opened(sample(), opts(), false);
+        let last = m.level(&[]).len() - 1;
+        hover_row(&mut m, last, t);
+        assert_eq!(m.highlighted_path(), &[last]);
+        let fx = m.handle(MenuEvent::PointerLeaveMenu, t + ms(10));
+        assert!(m.highlighted_path().is_empty());
+        assert!(fx.contains(&MenuEffect::Highlight(Vec::new())));
+    }
+
+    #[test]
+    fn pointer_leaving_keeps_the_keyboard_selection() {
+        let t = Instant::now();
+        let mut m = model();
+        m.handle(MenuEvent::Next, t);
+        let before = m.highlighted_path().to_vec();
+        m.handle(MenuEvent::PointerLeaveMenu, t + ms(10));
+        assert_eq!(m.highlighted_path(), &before[..]);
+    }
+
+    #[test]
+    fn a_key_after_leaving_starts_from_the_edge_and_pointer_move_returns_to_hover() {
+        let t = Instant::now();
+        let mut m = MenuModel::opened(sample(), opts(), false);
+        hover_row(&mut m, 1, t);
+        m.handle(MenuEvent::PointerLeaveMenu, t + ms(10));
+        assert!(m.highlighted_path().is_empty());
+        m.handle(MenuEvent::Next, t + ms(20));
+        assert_eq!(m.highlighted_path(), &[1]);
+        assert!(m.keyboard_active());
+        // Zeigerbewegung gibt die Kontrolle an das Hovern zurück.
+        m.handle(MenuEvent::PointerMove(point(px(9.), px(60.))), t + ms(30));
+        m.handle(MenuEvent::PointerEnter(vec![5]), t + ms(30));
+        assert!(!m.keyboard_active());
+        assert_eq!(m.highlighted_path(), &[5]);
+    }
+
+    #[test]
+    fn leaving_then_reentering_highlights_only_the_row_under_the_pointer() {
+        let t = Instant::now();
+        let mut m = MenuModel::opened(sample(), opts(), false);
+        hover_row(&mut m, 1, t);
+        m.handle(MenuEvent::PointerLeaveMenu, t + ms(5));
+        hover_row(&mut m, 5, t + ms(10));
+        assert_eq!(m.highlighted_path(), &[5]);
+    }
+
     #[test]
     fn pointer_leaving_does_not_close_by_default() {
         let t = Instant::now();
@@ -1984,12 +2092,13 @@ mod tests {
         ) -> Entity<MenuView> {
             let menu = window
                 .update(cx, |_, window, cx| {
-                    MenuView::open(
+                    MenuView::open_with_input(
                         stack,
                         items,
                         opts(),
                         MenuAnchor::AtPoint(point(px(100.), px(100.))),
                         base.clone(),
+                        true,
                         window,
                         cx,
                     )
@@ -2214,7 +2323,7 @@ mod tests {
                 }];
                 window
                     .update(cx, |_, window, cx| {
-                        MenuView::open(
+                        MenuView::open_with_input(
                             &stack,
                             items,
                             MenuOptions {
@@ -2224,6 +2333,7 @@ mod tests {
                             },
                             MenuAnchor::AtPoint(point(px(100.), px(100.))),
                             base,
+                            true,
                             window,
                             cx,
                         )
@@ -2341,12 +2451,13 @@ mod tests {
             ];
             let w = window
                 .update(cx, |_, window, cx| {
-                    MenuView::open(
+                    MenuView::open_with_input(
                         &stack,
                         items.clone(),
                         opts(),
                         MenuAnchor::AtPoint(point(px(10.), px(10.))),
                         base,
+                        true,
                         window,
                         cx,
                     );

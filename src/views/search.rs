@@ -568,7 +568,8 @@ impl Render for SearchView {
                       on: bool,
                       which: Toggle,
                       cx: &mut Context<Self>| {
-            let (accent, hover) = (theme.accent, theme.bg_hover);
+            let hover = theme.bg_hover;
+            let (focus_bg, focus_border) = crate::ui::controls::focus_colors(&theme);
             div()
                 .id(id)
                 .tab_stop(true)
@@ -586,7 +587,7 @@ impl Render for SearchView {
                 })
                 .when(on, |d| d.bg(theme.accent_subtle))
                 .when(!on, |d| d.hover(move |s| s.bg(hover)))
-                .focus_visible(move |s| s.border_2().border_color(accent))
+                .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
                 .child(label)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle(which, cx)))
         };

@@ -161,7 +161,7 @@ impl Render for NoteHeader {
         let display_font = fonts.families.display.clone();
         let display_weight = fonts.display_weight(gpui::FontWeight::NORMAL);
         let title_size = fonts.scale.doc_title;
-        let accent = theme.accent;
+        let (focus_bg, focus_border) = crate::ui::controls::focus_colors(&theme);
         let focused = self.focus.is_focused(window);
         let color = self
             .icon_color
@@ -195,7 +195,7 @@ impl Render for NoteHeader {
             .p(px(4.))
             .border_2()
             .border_color(gpui::transparent_black())
-            .focus_visible(move |s| s.border_color(accent))
+            .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
             .tab_stop(true)
             .cursor_pointer()
             .hover(|s| s.bg(theme.bg_hover))
@@ -229,12 +229,12 @@ impl Render for NoteHeader {
                     .min_w_0()
                     .border_2()
                     .border_color(if editing {
-                        theme.accent
+                        theme.border_strong
                     } else {
                         gpui::transparent_black()
                     })
-                    .focus_visible(move |s| s.border_color(accent))
-                    .when(focused && !editing, |d| d.border_color(accent))
+                    .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
+                    .when(focused && !editing, |d| d.bg(focus_bg).border_color(focus_border))
                     .cursor_text()
                     .font_family(display_font)
                     .font_weight(display_weight)

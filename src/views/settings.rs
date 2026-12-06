@@ -1270,7 +1270,7 @@ impl SettingsView {
             .enumerate()
             .map(|(ix, name)| {
                 let active = name == selected && !searching;
-                let accent = theme.accent;
+                let (focus_bg, focus_border) = crate::ui::controls::focus_colors(&theme);
                 div()
                     .id(SharedString::from(format!("cat-{ix}")))
                     .debug_selector(move || format!("cat-{ix}"))
@@ -1282,7 +1282,7 @@ impl SettingsView {
                     .px_3()
                     .border_2()
                     .border_color(gpui::transparent_black())
-                    .focus_visible(move |s| s.border_color(accent))
+                    .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
                     .cursor_pointer()
                     .when(active, |d| {
                         d.bg(theme.accent_subtle).text_color(theme.accent)
@@ -1355,7 +1355,7 @@ impl SettingsView {
         let value = settings(cx).get(key).clone();
         let handle = self.focus_of(key, cx);
         let highlighted = self.highlight == Some(key);
-        let accent = theme.accent;
+        let (focus_bg, focus_border) = crate::ui::controls::focus_colors(&theme);
         let deferred = browse::deferred(key);
         let control = self.control(def, &value, window, cx);
         let reset = browse::differs_from_default(&value, def).then(|| {
@@ -1366,7 +1366,7 @@ impl SettingsView {
                 .p_1()
                 .cursor_pointer()
                 .tab_stop(true)
-                .focus_visible(move |s| s.border_1().border_color(accent))
+                .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
                 .hover(|s| s.bg(theme.bg_hover))
                 .tooltip(crate::ui::controls::text_tooltip(
                     "Auf Standard zurücksetzen",
@@ -1390,7 +1390,7 @@ impl SettingsView {
             .py_2()
             .border_2()
             .border_color(gpui::transparent_black())
-            .focus_visible(move |s| s.border_color(accent))
+            .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
             .when(highlighted, |d| d.bg(theme.accent_subtle))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 let m = ev.keystroke.modifiers;
@@ -1705,8 +1705,8 @@ impl SettingsView {
                     .bg(color)
                     .cursor_pointer()
                     .hover({
-                        let accent = theme.accent;
-                        move |s| s.border_color(accent)
+                        let hover_border = theme.fg_muted;
+                        move |s| s.border_color(hover_border)
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.set_value(key, Value::String((*hex).to_string()), cx)
@@ -2499,7 +2499,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
-        let accent = theme.accent;
+        let (focus_bg, focus_border) = crate::ui::controls::focus_colors(&theme);
         let recording = self.recording.as_ref().is_some_and(|r| r.key == key);
         let handle = self.focus_of(key, cx);
         let shown = match (&keys, recording) {
@@ -2527,7 +2527,7 @@ impl SettingsView {
             } else {
                 theme.border_strong
             })
-            .focus_visible(move |s| s.border_color(accent))
+            .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
             .bg(theme.bg_overlay)
             .when(keys.is_none() && !recording, |d| {
                 d.text_color(theme.fg_muted)

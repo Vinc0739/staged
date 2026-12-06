@@ -3678,7 +3678,6 @@ impl Render for EditorView {
         }
         let style = Rc::new(style);
         let page = px(self.options.page_width);
-        let accent = theme.accent;
         let (highlights, current_highlight) = match &self.find {
             Some(f) => {
                 let f = f.read(cx);
@@ -3752,7 +3751,6 @@ impl Render for EditorView {
             .flex_col()
             .border_2()
             .border_color(gpui::transparent_black())
-            .focus_visible(move |s| s.border_color(accent))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(|this, _: &Backspace, w, cx| {
                 if let Some(r) = this.with_buffer(cx, ops::backspace_pair) {

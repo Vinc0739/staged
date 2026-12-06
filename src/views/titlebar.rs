@@ -1223,15 +1223,7 @@ impl TitleBar {
             .child(before)
             .child(div().when(marked, |d| d.underline()).child(mark))
             .child(after)
-            .when(focused, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .inset(px(2.))
-                        .border_2()
-                        .border_color(theme.accent),
-                )
-            })
+            .when(focused, |d| d.bg(theme.bg_active))
             .child(
                 canvas(
                     move |bounds, _, _| {

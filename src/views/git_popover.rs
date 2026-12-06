@@ -555,14 +555,8 @@ impl GitPopover {
             el = el.child(icon(c).color(theme.fg_muted));
         }
         if focused {
-            // Fokusring: 2 px Akzent, 1 px Abstand zum Zeilenrand.
-            el = el.child(
-                div()
-                    .absolute()
-                    .inset(px(1.))
-                    .border_2()
-                    .border_color(theme.accent),
-            );
+            // Tastaturauswahl: kräftigerer Ton statt Rahmen.
+            el = el.bg(theme.bg_active);
         }
         el.into_any_element()
     }
