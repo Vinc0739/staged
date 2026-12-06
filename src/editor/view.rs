@@ -28,9 +28,8 @@ use crate::theme::{Fonts, Theme, ThemeExt};
 use crate::ui::context_menu::{with_context_menu, ContextMenuEnv, ContextMenuProvider};
 use crate::ui::controls::{button, ButtonKind};
 use crate::ui::menu::{MenuAnchor, MenuItem};
-use crate::ui::picker::{ListPicker, PickItem};
 use crate::views::find_bar::{FindBar, FindEvent};
-use crate::views::sidebar::ICON_CHOICES;
+use crate::views::icon_picker::{IconPick, IconPicker};
 use crate::views::slash_menu::{
     slash_menu, slash_placement, OnClose, OnPick, SlashHandlers, SlashRow,
 };
@@ -2507,8 +2506,7 @@ impl EditorView {
         }
     }
 
-    /// Öffnet die Icon-Auswahl (bis Task 26 die kleine Auswahl der Seitenleiste)
-    /// und ersetzt danach `range` durch `:ph-<name>:`.
+    /// Öffnet die Icon-Auswahl und ersetzt danach `range` durch `:ph-<name>:`.
     fn open_icon_picker(
         &mut self,
         range: Range<usize>,
@@ -2518,28 +2516,24 @@ impl EditorView {
         let Some(overlay) = cx.try_global::<ContextMenuEnv>().map(|e| e.overlay.clone()) else {
             return;
         };
-        let items = ICON_CHOICES
-            .iter()
-            .map(|(name, label)| PickItem::new(*label).icon(name))
-            .collect();
         let anchor = match self.caret_bounds(cx) {
             Some(b) => MenuAnchor::AtPoint(point(b.origin.x, b.origin.y + b.size.height)),
             None => MenuAnchor::AtPoint(Point::default()),
         };
         let this = cx.entity().downgrade();
-        ListPicker::open(
+        IconPicker::open(
             &overlay,
-            items,
-            0,
+            None,
+            false,
             anchor,
             self.focus.clone(),
             window,
             cx,
-            move |ix, window, cx| {
-                this.update(cx, |this, cx| {
-                    this.insert_icon(range, ICON_CHOICES[ix].0, window, cx)
-                })
-                .ok();
+            move |pick, window, cx| {
+                if let IconPick::Icon(name) = pick {
+                    this.update(cx, |this, cx| this.insert_icon(range, &name, window, cx))
+                        .ok();
+                }
             },
         );
     }

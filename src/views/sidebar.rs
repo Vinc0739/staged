@@ -18,6 +18,7 @@ use crate::ui::context_menu::{
 use crate::ui::menu::{MenuAnchor, MenuItem, ROW_H};
 use crate::ui::overlay::OverlayStack;
 use crate::ui::picker::{ListPicker, PickItem};
+use crate::views::icon_picker::{IconPick, IconPicker};
 use gpui::{
     canvas, div, point, prelude::*, px, App, Bounds, ClickEvent, Context, Entity, EventEmitter,
     FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, Render, ScrollHandle, SharedString,
@@ -42,27 +43,6 @@ const WATCH_POLL: Duration = Duration::from_millis(50);
 const WATCH_QUIET: Duration = Duration::from_millis(150);
 /// Spätestens nach dieser Zeit wird auch bei Dauerfeuer verarbeitet.
 const WATCH_MAX_WAIT: Duration = Duration::from_secs(1);
-
-/// Icons zur Auswahl: Phosphor-Name und deutscher Name.
-pub const ICON_CHOICES: &[(&str, &str)] = &[
-    ("star", "Stern"),
-    ("flag", "Flagge"),
-    ("house", "Haus"),
-    ("book-open", "Buch"),
-    ("calendar-blank", "Kalender"),
-    ("chart-bar", "Diagramm"),
-    ("check-square", "Aufgaben"),
-    ("code", "Code"),
-    ("database", "Daten"),
-    ("function", "Formel"),
-    ("graduation-cap", "Lernen"),
-    ("list-bullets", "Liste"),
-    ("palette", "Farben"),
-    ("push-pin", "Angepinnt"),
-    ("quotes", "Zitat"),
-    ("smiley", "Smiley"),
-    ("terminal", "Terminal"),
-];
 
 /// Einstellungen, die der Baum liest (`tree.*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,7 +217,7 @@ fn menu_items(
 
 fn static_icon(choice: &IconChoice) -> Option<&'static str> {
     match choice {
-        IconChoice::Phosphor(n) => ICON_CHOICES.iter().find(|(k, _)| k == n).map(|(k, _)| *k),
+        IconChoice::Phosphor(n) => crate::icon_index::index().get(n).map(|e| e.name),
         IconChoice::Emoji(_) => None,
     }
 }
@@ -884,32 +864,25 @@ impl SidebarView {
 
     fn pick_icon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.selected() else { return };
-        let current = self
-            .tree
-            .get(id)
-            .and_then(|e| e.icon.as_ref().and_then(static_icon));
-        let mut items = vec![PickItem::new("Standard")];
-        items.extend(
-            ICON_CHOICES
-                .iter()
-                .map(|(n, label)| PickItem::new(*label).icon(n)),
-        );
-        let selected = current
-            .and_then(|c| ICON_CHOICES.iter().position(|(n, _)| *n == c))
-            .map_or(0, |p| p + 1);
+        let current = self.tree.get(id).and_then(|e| match &e.icon {
+            Some(IconChoice::Phosphor(n)) => Some(n.clone()),
+            _ => None,
+        });
         let this = cx.entity().downgrade();
-        ListPicker::open(
+        IconPicker::open(
             &self.overlay,
-            items,
-            selected,
+            current.as_deref(),
+            true,
             self.anchor_for(id),
             self.focus.clone(),
             window,
             cx,
-            move |ix, _, cx| {
-                let icon = ix
-                    .checked_sub(1)
-                    .map(|i| IconChoice::Phosphor(ICON_CHOICES[i].0.to_string()));
+            move |pick, _, cx| {
+                let icon = match pick {
+                    IconPick::None => None,
+                    IconPick::Icon(n) => Some(IconChoice::Phosphor(n)),
+                    IconPick::Emoji(e) => Some(IconChoice::Emoji(e)),
+                };
                 this.update(cx, |this, cx| {
                     if let Err(e) = this.tree.set_icon(id, icon) {
                         this.fail(format!("Icon nicht änderbar: {e}"), None, cx);

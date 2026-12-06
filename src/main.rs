@@ -11,6 +11,7 @@ mod actions;
 mod app;
 mod assets;
 mod editor;
+mod icon_index;
 mod icons;
 #[allow(
     dead_code,

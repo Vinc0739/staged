@@ -5,7 +5,7 @@ pub const ICON_MD: Pixels = px(16.);
 /// Größe in Baumzeilen (`icon-sm`).
 pub const ICON_SM: Pixels = px(14.);
 
-/// Phosphor-Icon (Regular) aus `assets/icons/<name>.svg`. Die Farbe wird vom
+/// Phosphor-Icon (Regular) aus dem eingebetteten Pack (`icons/<name>.svg`). Die Farbe wird vom
 /// umgebenden Text geerbt (`currentColor`), solange keine gesetzt ist.
 #[derive(IntoElement)]
 pub struct Icon {
@@ -68,7 +68,7 @@ mod tests {
     #[test]
     fn every_embedded_icon_is_currentcolor_svg_with_a_path() {
         let names = Assets.list("icons/").unwrap();
-        assert!(names.len() >= 40, "got {}", names.len());
+        assert!(names.len() >= 1500, "got {}", names.len());
         for n in names {
             let data = Assets.load(&n).unwrap().unwrap();
             let s = std::str::from_utf8(&data).unwrap();
