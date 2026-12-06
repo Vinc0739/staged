@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::git::auth::{git_credentials, Keychain, MemoryStore, Provider, Token, TokenStore};
+use crate::git::auth::{
+    ensure_fresh, git_credentials, now_unix, Api, ApiError, Keychain, MemoryStore, Provider, Token,
+    TokenStore,
+};
 use crate::git::changes::{self, ChangedFile, DiffLine, LogEntry};
 use crate::git::cli::{Credentials, Git, GitError};
 use crate::git::message::ChangeKind;
@@ -104,6 +107,8 @@ pub struct SyncOutcome {
     pub ahead: usize,
     pub behind: usize,
     pub branch: Option<String>,
+    /// Konflikte, die auf eine Entscheidung warten (Richtlinie „Nachfragen“).
+    pub pending: Vec<sync::PendingConflict>,
 }
 
 fn explain(e: &GitError) -> String {
@@ -127,6 +132,45 @@ pub enum Op {
         message: String,
         push: bool,
     },
+    /// Entscheidungen für wartende Konflikte anwenden, danach abgleichen.
+    Resolve {
+        choices: Vec<(PathBuf, sync::Resolution)>,
+    },
+}
+
+fn run_op(git: &Git, op: &Op, opts: &SyncOptions) -> Option<Result<SyncReport, String>> {
+    match op {
+        Op::Status => None,
+        Op::Sync => Some(sync::sync_once(git, opts)),
+        Op::Pull => Some(sync::pull_now(git, opts)),
+        Op::Push => Some(sync::push_now(git, opts)),
+        Op::Resolve { choices } => Some(sync::resolve_pending(git, choices).and_then(|mut rep| {
+            if !rep.pending {
+                let more = sync::sync_once(git, opts)?;
+                rep.pushed = more.pushed;
+                rep.offline = more.offline;
+                rep.needs_login = more.needs_login;
+                rep.blocked = more.blocked;
+                rep.unpushed = more.unpushed;
+                rep.pulled = more.pulled;
+            }
+            Ok(rep)
+        })),
+        Op::Commit {
+            paths,
+            message,
+            push,
+        } => Some(sync::commit_selected(git, paths, message).and_then(|n| {
+            let mut rep = if *push {
+                sync::push_now(git, opts)?
+            } else {
+                SyncReport::default()
+            };
+            rep.synced = n;
+            Ok(rep)
+        })),
+    }
+    .map(|r| r.map_err(|e| explain(&e)))
 }
 
 /// Ein Durchlauf im Hintergrund-Thread.
@@ -136,39 +180,87 @@ pub fn execute(
     tokens: &dyn TokenStore,
     op: &Op,
 ) -> SyncOutcome {
-    let creds = settings.provider().and_then(|p| credentials_for(p, tokens));
-    let git = match sync::open_existing(root, creds) {
-        Ok(Some(g)) => g,
-        Ok(None) => return SyncOutcome::default(),
-        Err(e) => {
-            return SyncOutcome {
-                connected: true,
-                report: Some(Err(explain(&e))),
-                ..Default::default()
+    let api = settings.provider().map(Api::new);
+    let client_id = settings.provider().and_then(|p| p.client_id());
+    execute_with(
+        root,
+        settings,
+        tokens,
+        op,
+        api.as_ref(),
+        client_id.as_deref(),
+    )
+}
+
+/// Zugangsdaten für den Durchlauf; ein ablaufender Token wird vorher erneuert
+/// (`force`: nach einer Ablehnung durch den Anbieter). Gibt zusätzlich an, ob
+/// die Erneuerung abgelehnt wurde (dann ist eine neue Anmeldung nötig).
+fn fresh_credentials(
+    settings: &GitSettings,
+    tokens: &dyn TokenStore,
+    api: Option<&Api>,
+    client_id: Option<&str>,
+    force: bool,
+) -> (Option<Credentials>, bool) {
+    let Some(p) = settings.provider() else {
+        return (None, false);
+    };
+    let mut rejected = false;
+    if let Some(api) = api {
+        match ensure_fresh(tokens, api, client_id, now_unix(), force) {
+            Ok(_) => {}
+            Err(ApiError::Unauthorized) => rejected = true,
+            Err(_) => {} // Netz weg oder Anbieter hustet: mit dem alten Token weiter
+        }
+    }
+    (credentials_for(p, tokens), rejected)
+}
+
+/// Wie `execute`, mit frei wählbaren Endpunkten (Tests mit lokalem Server).
+pub fn execute_with(
+    root: &Path,
+    settings: &GitSettings,
+    tokens: &dyn TokenStore,
+    op: &Op,
+    api: Option<&Api>,
+    client_id: Option<&str>,
+) -> SyncOutcome {
+    let _busy = crate::git::cli::busy();
+    let _gate = gate();
+    let opts = settings.options();
+    let network_op = matches!(op, Op::Sync | Op::Pull | Op::Push);
+    let mut forced = false;
+    let (mut creds, mut rejected) = fresh_credentials(settings, tokens, api, client_id, false);
+    let (git, report) = loop {
+        let git = match sync::open_existing(root, creds.clone()) {
+            Ok(Some(g)) => g,
+            Ok(None) => return SyncOutcome::default(),
+            Err(e) => {
+                return SyncOutcome {
+                    connected: true,
+                    report: Some(Err(explain(&e))),
+                    ..Default::default()
+                }
+            }
+        };
+        let mut report = run_op(&git, op, &opts);
+        if rejected {
+            if let Some(Ok(r)) = &mut report {
+                r.needs_login = true;
             }
         }
+        let denied = matches!(&report, Some(Ok(r)) if r.needs_login);
+        if denied && network_op && !forced {
+            // Der Anbieter lehnt den Token ab: einmal erneuern und wiederholen.
+            forced = true;
+            let before = creds.as_ref().map(|c| c.token.clone());
+            (creds, rejected) = fresh_credentials(settings, tokens, api, client_id, true);
+            if creds.as_ref().map(|c| c.token.clone()) != before {
+                continue;
+            }
+        }
+        break (git, report);
     };
-    let opts = settings.options();
-    let report = match op {
-        Op::Status => None,
-        Op::Sync => Some(sync::sync_once(&git, &opts)),
-        Op::Pull => Some(sync::pull_now(&git, &opts)),
-        Op::Push => Some(sync::push_now(&git, &opts)),
-        Op::Commit {
-            paths,
-            message,
-            push,
-        } => Some(sync::commit_selected(&git, paths, message).and_then(|n| {
-            let mut rep = if *push {
-                sync::push_now(&git, &opts)?
-            } else {
-                SyncReport::default()
-            };
-            rep.synced = n;
-            Ok(rep)
-        })),
-    }
-    .map(|r| r.map_err(|e| explain(&e)));
     let mut out = SyncOutcome {
         connected: true,
         report,
@@ -177,10 +269,13 @@ pub fn execute(
     if let Ok(state) = sync::gather_state(&git, settings.settings_in_repo) {
         out.unsynced =
             sync_paths(&state.changed, settings.settings_in_repo).len() + state.conflicted.len();
-        out.ahead = state.ahead;
-        out.behind = state.behind;
+        if git.remote_url().is_some() {
+            out.ahead = state.ahead;
+            out.behind = state.behind;
+        }
     }
     out.branch = sync::current_branch(&git).ok().flatten();
+    out.pending = sync::pending_conflicts(&git).unwrap_or_default();
     out.marks = sync::marks(&git).unwrap_or_default();
     out
 }
@@ -189,10 +284,17 @@ pub fn execute(
 pub fn sync_state(out: &SyncOutcome) -> SyncState {
     match &out.report {
         Some(Err(_)) => SyncState::Unsynced(out.unsynced.max(1)),
-        Some(Ok(r)) if !r.conflicts.is_empty() && r.blocked.is_some() => SyncState::Conflict,
+        Some(Ok(r)) if r.pending || (!r.conflicts.is_empty() && r.blocked.is_some()) => {
+            SyncState::Conflict
+        }
+        Some(Ok(r)) if r.blocked.as_deref() == Some(sync::FOREIGN_MERGE_MSG) => {
+            SyncState::Unsynced(out.unsynced.max(1))
+        }
         Some(Ok(r)) if r.needs_login => SyncState::Unsynced(out.unsynced.max(1)),
         Some(Ok(r)) if r.offline => SyncState::Offline,
         _ if out.unsynced > 0 => SyncState::Unsynced(out.unsynced),
+        // „Gesichert“ gilt erst, wenn auch alles beim Remote liegt.
+        _ if out.ahead > 0 => SyncState::Unpushed(out.ahead),
         _ => SyncState::Saved,
     }
 }
@@ -220,6 +322,7 @@ pub struct ChangesData {
     pub branch: Option<String>,
     pub ahead: usize,
     pub behind: usize,
+    pub pending: Vec<sync::PendingConflict>,
 }
 
 fn open_for_view(root: &Path, settings: &GitSettings, tokens: &dyn TokenStore) -> Option<Git> {
@@ -247,6 +350,7 @@ pub fn load_changes(
         branch,
         ahead,
         behind,
+        pending: sync::pending_conflicts(&git).unwrap_or_default(),
     })
 }
 
@@ -262,6 +366,13 @@ pub fn load_diff(
         .unwrap_or_default()
 }
 
+/// Ein einziger Git-Durchlauf zur Zeit, auch wenn die Einrichtung (erneutes
+/// Verbinden) und der Abgleich gleichzeitig starten würden.
+fn gate() -> std::sync::MutexGuard<'static, ()> {
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GATE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// Verbindet den Notizordner mit dem Repo und gleicht zum ersten Mal ab
 /// (im Hintergrund-Thread aufrufen).
 pub fn connect_folder(
@@ -271,6 +382,8 @@ pub fn connect_folder(
     clone_url: &str,
     settings: &GitSettings,
 ) -> Result<SyncReport, String> {
+    let _busy = crate::git::cli::busy();
+    let _gate = gate();
     let git =
         sync::with_credentials(root, git_credentials(provider, token)).map_err(|e| explain(&e))?;
     sync::connect(&git, clone_url, &settings.options()).map_err(|e| explain(&e))
@@ -369,5 +482,197 @@ mod tests {
         assert_eq!(s.mode(), GitMode::Auto);
         assert_eq!(s.options().conflict, ConflictPolicy::KeepBoth);
         assert_eq!(s.interval(), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn unpushed_commits_are_never_called_saved() {
+        let mut o = out(Some(Ok(SyncReport::default())), 0);
+        o.ahead = 3;
+        assert_eq!(sync_state(&o), SyncState::Unpushed(3));
+        assert_eq!(SyncState::Unpushed(3).label(), "3 Commits nicht gepusht");
+        assert_eq!(SyncState::Unpushed(1).label(), "1 Commit nicht gepusht");
+        // Ungesicherte Dateien gehen vor, offline bleibt offline.
+        o.unsynced = 2;
+        assert_eq!(sync_state(&o), SyncState::Unsynced(2));
+        let off = SyncReport {
+            offline: true,
+            ..Default::default()
+        };
+        let mut o = out(Some(Ok(off)), 0);
+        o.ahead = 3;
+        assert_eq!(sync_state(&o), SyncState::Offline);
+    }
+
+    #[test]
+    fn pending_decision_and_foreign_merge_are_not_saved() {
+        let pending = SyncReport {
+            pending: true,
+            conflicts: vec!["a.md".into()],
+            blocked: Some("x".into()),
+            ..Default::default()
+        };
+        assert_eq!(sync_state(&out(Some(Ok(pending)), 0)), SyncState::Conflict);
+        let foreign = SyncReport {
+            blocked: Some(sync::FOREIGN_MERGE_MSG.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            sync_state(&out(Some(Ok(foreign)), 0)),
+            SyncState::Unsynced(1)
+        );
+    }
+
+    fn git_cli(dir: &Path, args: &[&str]) {
+        let o = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    fn gitlab_settings(conflict: &str) -> GitSettings {
+        GitSettings {
+            mode: "auto".into(),
+            interval_s: 30,
+            conflict: conflict.into(),
+            provider: "gitlab".into(),
+            repo_name: "notizen".into(),
+            visibility: "private".into(),
+            settings_in_repo: false,
+        }
+    }
+
+    fn mock_api(base: &str) -> Api {
+        use crate::git::auth::Endpoints;
+        Api::with_endpoints(
+            Provider::GitLab,
+            Endpoints {
+                api: base.into(),
+                device_code_url: format!("{base}/device"),
+                token_url: format!("{base}/token"),
+            },
+        )
+    }
+
+    #[test]
+    fn an_expiring_token_is_refreshed_before_the_run_and_stored() {
+        let d = tempfile::tempdir().unwrap();
+        let remote = d.path().join("r.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git_cli(&remote, &["init", "-q", "--bare"]);
+        let dir = d.path().join("n");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.md"), "x\n").unwrap();
+        let g = sync::open_or_init(&dir).unwrap();
+        sync::connect(&g, &remote.to_string_lossy(), &SyncOptions::default()).unwrap();
+
+        let tokens = MemoryStore::default();
+        tokens
+            .save(
+                Provider::GitLab,
+                &Token::with_refresh("ALT", Some("R1".into()), Some(1)),
+            )
+            .unwrap();
+        let (base, seen) = crate::git::mock::mock(vec![(
+            200,
+            r#"{"access_token":"NEU","refresh_token":"R2","expires_in":7200}"#,
+        )]);
+        let o = execute_with(
+            &dir,
+            &gitlab_settings("keep_both"),
+            &tokens,
+            &Op::Sync,
+            Some(&mock_api(&base)),
+            Some("CID"),
+        );
+        assert!(o.connected && matches!(o.report, Some(Ok(_))), "{o:?}");
+        let t = tokens.load(Provider::GitLab).unwrap().unwrap();
+        assert_eq!((t.expose(), t.refresh_token()), ("NEU", Some("R2")));
+        assert_eq!(seen.lock().unwrap().len(), 1, "genau eine Erneuerung");
+    }
+
+    #[test]
+    fn a_rejected_refresh_asks_for_a_new_login_without_touching_notes() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("n");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.md"), "x\n").unwrap();
+        let g = sync::open_or_init(&dir).unwrap();
+        let _ = g;
+        let tokens = MemoryStore::default();
+        tokens
+            .save(
+                Provider::GitLab,
+                &Token::with_refresh("ALT", Some("R1".into()), Some(1)),
+            )
+            .unwrap();
+        let (base, _) = crate::git::mock::mock(vec![(400, r#"{"error":"invalid_grant"}"#)]);
+        let o = execute_with(
+            &dir,
+            &gitlab_settings("keep_both"),
+            &tokens,
+            &Op::Sync,
+            Some(&mock_api(&base)),
+            Some("CID"),
+        );
+        let Some(Ok(r)) = &o.report else {
+            panic!("{o:?}")
+        };
+        assert!(r.needs_login, "{r:?}");
+        assert_eq!(std::fs::read_to_string(dir.join("a.md")).unwrap(), "x\n");
+    }
+
+    #[test]
+    fn resolve_op_applies_the_decision_and_syncs() {
+        let d = tempfile::tempdir().unwrap();
+        let remote = d.path().join("r.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git_cli(&remote, &["init", "-q", "--bare"]);
+        git_cli(&remote, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let url = remote.to_string_lossy().into_owned();
+        let opts = SyncOptions::default();
+        let a_dir = d.path().join("a");
+        std::fs::create_dir_all(&a_dir).unwrap();
+        std::fs::write(a_dir.join("n.md"), "x\n").unwrap();
+        let a = sync::open_or_init(&a_dir).unwrap();
+        sync::connect(&a, &url, &opts).unwrap();
+        let b_dir = d.path().join("b");
+        std::fs::create_dir_all(&b_dir).unwrap();
+        let b = sync::open_or_init(&b_dir).unwrap();
+        sync::connect(&b, &url, &opts).unwrap();
+        std::fs::write(a_dir.join("n.md"), "Von A\n").unwrap();
+        std::fs::write(b_dir.join("n.md"), "Von B\n").unwrap();
+        sync::sync_once(&b, &opts).unwrap();
+
+        let tokens = MemoryStore::default();
+        let ask = gitlab_settings("ask");
+        let o = execute_with(&a_dir, &ask, &tokens, &Op::Sync, None, None);
+        assert_eq!(sync_state(&o), SyncState::Conflict, "{o:?}");
+        assert_eq!(o.pending.len(), 1);
+        assert_eq!(o.pending[0].theirs.as_deref(), Some("Von B\n"));
+        assert_eq!(o.ahead, 1);
+
+        let o = execute_with(
+            &a_dir,
+            &ask,
+            &tokens,
+            &Op::Resolve {
+                choices: vec![("n.md".into(), sync::Resolution::Theirs)],
+            },
+            None,
+            None,
+        );
+        assert!(o.pending.is_empty(), "{o:?}");
+        assert_eq!(
+            std::fs::read_to_string(a_dir.join("n.md")).unwrap(),
+            "Von B\n"
+        );
+        assert_eq!(sync_state(&o), SyncState::Saved, "{o:?}");
     }
 }

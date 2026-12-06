@@ -44,6 +44,8 @@ pub(super) struct GitState {
     pub diff_task: Option<Task<()>>,
     pub load_task: Option<Task<()>>,
     pub last_notice: Option<String>,
+    /// So viele Konfliktdateien warten auf eine Entscheidung.
+    pub pending: usize,
     pub onboarding: Option<WeakEntity<OnboardingView>>,
     /// Andere Endpunkte für die Anmeldung (Tests mit lokalem Server).
     pub overrides: Overrides,
@@ -76,13 +78,14 @@ impl Workspace {
                 sb.update(cx, |sb, cx| sb.set_git_marks(HashMap::new(), cx));
             }
             self.set_sync_state(SyncState::Saved, cx);
+            self.git.pending = 0;
             self.hide_changes(cx);
             return;
         }
         let manual = settings.mode() == GitMode::Manual;
         let interval = settings.interval();
         self.git.settings = Some(settings);
-        if !manual {
+        if !manual && self.git.pending == 0 {
             self.hide_changes(cx);
         }
         // Beim Start und bei jeder Änderung der Einstellungen einmal abgleichen.
@@ -181,9 +184,13 @@ impl Workspace {
                 sb.update(cx, |sb, cx| sb.set_git_marks(marks, cx));
             }
             let state = gitsvc::sync_state(&out);
+            self.git.pending = out.pending.len();
             if *op == Op::Status {
                 // Nur die Zählung auffrischen; Offline und Konflikt bleiben stehen.
-                if matches!(self.sync_base, SyncState::Saved | SyncState::Unsynced(_)) {
+                if matches!(
+                    self.sync_base,
+                    SyncState::Saved | SyncState::Unsynced(_) | SyncState::Unpushed(_)
+                ) {
                     self.sync_base = state;
                 }
             } else {
@@ -229,8 +236,10 @@ impl Workspace {
             .as_ref()
             .and_then(|s| s.provider())
             .map_or("dem Anbieter", Provider::name);
-        if !rep.pulled.is_empty() {
+        if !rep.pulled.is_empty() || !rep.conflict_copies.is_empty() {
             self.refresh_tree(cx);
+        }
+        if !rep.pulled.is_empty() {
             let paths = rep.pulled.clone();
             if let Some(panel) = self.changes.clone() {
                 panel.update(cx, |p, cx| p.set_external(paths, cx));
@@ -280,7 +289,32 @@ impl Workspace {
                 cx,
             );
         }
-        if let Some(b) = &rep.blocked {
+        if rep.pending {
+            let n = rep.conflicts.len();
+            let mut text = if n == 1 {
+                "Konflikt: 1 Datei wurde hier und im Repo geändert. Entscheide, welche Version bleibt; bis dahin bleibt dein Text unverändert.".to_string()
+            } else {
+                format!("Konflikt: {n} Dateien wurden hier und im Repo geändert. Entscheide, welche Version bleibt; bis dahin bleibt dein Text unverändert.")
+            };
+            if rep.unpushed > 0 {
+                text.push_str(&format!(
+                    " {} nicht gepusht.",
+                    if rep.unpushed == 1 {
+                        "1 Commit".to_string()
+                    } else {
+                        format!("{} Commits", rep.unpushed)
+                    }
+                ));
+            }
+            self.git_notice(
+                &text,
+                vec![NoticeAction::new(
+                    "Entscheiden",
+                    NoticeActionKind::ShowChanges,
+                )],
+                cx,
+            );
+        } else if let Some(b) = &rep.blocked {
             let mut actions = Vec::new();
             if !rep.conflicts.is_empty() || b.contains("Abholen wartet") {
                 actions.push(NoticeAction::new(
@@ -289,6 +323,22 @@ impl Workspace {
                 ));
             }
             self.git_notice(b, actions, cx);
+        }
+        if !rep.parked.is_empty() {
+            let names: Vec<String> = rep
+                .parked
+                .iter()
+                .take(3)
+                .map(|p| p.display().to_string())
+                .collect();
+            self.git_notice(
+                &format!(
+                    "Lokale Dateien, die Staged nicht sichert, wurden beim Abholen beiseite gelegt: {}.",
+                    names.join(", ")
+                ),
+                vec![],
+                cx,
+            );
         }
         if !rep.skipped_large.is_empty() {
             let names: Vec<String> = rep
@@ -453,7 +503,7 @@ impl Workspace {
             self.git_not_connected(cx);
             return;
         };
-        if settings.mode() != GitMode::Manual {
+        if settings.mode() != GitMode::Manual && self.git.pending == 0 {
             self.git_notice(
                 "Im Modus „Automatisch“ committet und pusht Staged selbst. Die Änderungsansicht gibt es im Modus „Manuell“.",
                 vec![NoticeAction::new(
@@ -526,6 +576,13 @@ impl Workspace {
                     cx,
                 );
             }
+            ChangesEvent::Resolve(choices) => self.git_request(
+                Op::Resolve {
+                    choices: choices.clone(),
+                },
+                true,
+                cx,
+            ),
             ChangesEvent::Pull => self.git_request(Op::Pull, true, cx),
             ChangesEvent::Push => self.git_request(Op::Push, true, cx),
             ChangesEvent::LoadDiff { path, kind } => self.load_diff(path.clone(), *kind, cx),
@@ -806,6 +863,69 @@ mod tests {
             .notices()
             .iter()
             .any(|n| n.text.contains("1 Datei aus dem Repo"))));
+    }
+
+    #[gpui::test]
+    fn asked_conflicts_wait_visibly_in_automatic_mode_until_decided(cx: &mut TestAppContext) {
+        let r = rig(cx, "provider = \"github\"\nconflict = \"ask\"\n", None);
+        let other = r._tmp.path().join("other");
+        plain(
+            r._tmp.path(),
+            &["clone", "-q", r.remote.to_str().unwrap(), "other"],
+        );
+        std::fs::write(other.join("Eins.md"), "Vom anderen Gerät").unwrap();
+        plain(&other, &["commit", "-q", "-am", "extern"]);
+        plain(&other, &["push", "-q", "origin", "HEAD"]);
+        std::fs::write(r.notes.join("Eins.md"), "Mein Text").unwrap();
+        r.w.update(cx, |ws, _, cx| ws.git_request(Op::Sync, true, cx))
+            .unwrap();
+        cx.run_until_parked();
+        // Der eigene Text bleibt, nichts wurde entschieden, die Leiste sagt es.
+        assert_eq!(
+            std::fs::read_to_string(r.notes.join("Eins.md")).unwrap(),
+            "Mein Text"
+        );
+        assert_eq!(sync_state(cx, r.w), SyncState::Conflict);
+        let bar = r.w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        assert!(bar.read_with(cx, |b, _| b
+            .notices()
+            .iter()
+            .any(|n| n.text.contains("Entscheide") && n.text.contains("nicht gepusht"))));
+        // Die Änderungsansicht öffnet auch im Modus „Automatisch“.
+        r.w.update(cx, |ws, window, cx| ws.toggle_changes(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(r.w.read_with(cx, |s, _| s.changes_visible).unwrap());
+        let panel =
+            r.w.read_with(cx, |s, _| s.changes.clone().unwrap())
+                .unwrap();
+        assert_eq!(panel.read_with(cx, |p, _| p.pending_len()), 1);
+        // Weitere Läufe stapeln nichts.
+        let before = plain(&r.notes, &["rev-list", "--count", "HEAD"]);
+        r.w.update(cx, |ws, _, cx| ws.git_request(Op::Sync, true, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(plain(&r.notes, &["rev-list", "--count", "HEAD"]), before);
+        // Entscheidung über die Ansicht.
+        panel.update(cx, |p, cx| {
+            p.resolve_selected(crate::git::sync::Resolution::Both, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(panel.read_with(cx, |p, _| p.pending_len()), 0);
+        assert_eq!(sync_state(cx, r.w), SyncState::Saved);
+        assert_eq!(
+            std::fs::read_to_string(r.notes.join("Eins.md")).unwrap(),
+            "Mein Text"
+        );
+        let names: Vec<String> = std::fs::read_dir(&r.notes)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|n| n.starts_with("Eins (Konflikt")),
+            "{names:?}"
+        );
     }
 
     #[gpui::test]

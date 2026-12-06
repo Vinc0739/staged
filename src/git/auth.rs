@@ -178,8 +178,16 @@ impl fmt::Display for ApiError {
             ApiError::AlreadyExists => write!(f, "Dieser Name ist schon vergeben."),
             ApiError::Denied => write!(f, "Der Zugriff wurde im Browser abgelehnt."),
             ApiError::Expired => write!(f, "Der Code ist abgelaufen. Starte die Anmeldung neu."),
-            ApiError::Http { status, message } => write!(f, "Der Anbieter antwortete mit Fehler {status}: {message}"),
-            ApiError::Parse(e) => write!(f, "Unerwartete Antwort des Anbieters ({e})."),
+            ApiError::Http { status, message } => write!(
+                f,
+                "Der Anbieter antwortete mit Fehler {status}: {}",
+                super::cli::redact(message, &[])
+            ),
+            ApiError::Parse(e) => write!(
+                f,
+                "Unerwartete Antwort des Anbieters ({}).",
+                super::cli::redact(e, &[])
+            ),
         }
     }
 }
@@ -188,22 +196,93 @@ impl std::error::Error for ApiError {}
 
 // ---------------------------------------------------------------------- Token
 
-/// Zugangstoken; `Debug` und `Display` verraten ihn nicht.
+/// Zugangstoken (mit Erneuerungs-Token und Ablaufzeit, wenn der Anbieter
+/// sie liefert: GitLab immer, GitHub bei ablaufenden App-Tokens).
+/// `Debug` verrät keinen der Werte.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Token(String);
+pub struct Token {
+    access: String,
+    refresh: Option<String>,
+    /// Unix-Sekunden, ab denen der Zugangstoken nicht mehr gilt.
+    expires_at: Option<u64>,
+}
+
+/// So früh vor Ablauf wird erneuert.
+const REFRESH_MARGIN_S: u64 = 120;
+
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 impl Token {
     pub fn new(value: impl Into<String>) -> Token {
-        Token(value.into())
+        Token {
+            access: value.into(),
+            refresh: None,
+            expires_at: None,
+        }
+    }
+
+    pub fn with_refresh(
+        access: impl Into<String>,
+        refresh: Option<String>,
+        expires_at: Option<u64>,
+    ) -> Token {
+        Token {
+            access: access.into(),
+            refresh: refresh.filter(|r| !r.is_empty()),
+            expires_at,
+        }
     }
 
     /// Der Wert, nur zum Senden an den Anbieter oder zum Speichern.
     pub fn expose(&self) -> &str {
-        &self.0
+        &self.access
+    }
+
+    pub fn refresh_token(&self) -> Option<&str> {
+        self.refresh.as_deref()
+    }
+
+    #[cfg(test)]
+    pub fn expires_at(&self) -> Option<u64> {
+        self.expires_at
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.trim().is_empty()
+        self.access.trim().is_empty()
+    }
+
+    /// Läuft bald ab (und lässt sich erneuern)?
+    pub fn needs_refresh(&self, now: u64) -> bool {
+        self.refresh.is_some() && self.expires_at.is_some_and(|e| now + REFRESH_MARGIN_S >= e)
+    }
+
+    /// Form im Schlüsselbund: ein einfacher Token bleibt ein einfacher Text,
+    /// ein erneuerbarer wird als JSON abgelegt.
+    pub fn to_stored(&self) -> String {
+        if self.refresh.is_none() && self.expires_at.is_none() {
+            return self.access.clone();
+        }
+        serde_json::json!({"a": self.access, "r": self.refresh, "e": self.expires_at}).to_string()
+    }
+
+    pub fn from_stored(s: &str) -> Token {
+        if s.starts_with('{') {
+            if let Ok(v) = serde_json::from_str::<Value>(s) {
+                if let Some(a) = v.get("a").and_then(Value::as_str) {
+                    return Token::with_refresh(
+                        a,
+                        v.get("r").and_then(Value::as_str).map(str::to_string),
+                        v.get("e").and_then(Value::as_u64),
+                    );
+                }
+            }
+        }
+        Token::new(s)
     }
 }
 
@@ -234,6 +313,13 @@ pub enum PollOutcome {
     Done(Token),
 }
 
+/// Nur https-Adressen werden im Browser geöffnet.
+pub fn is_https(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        && !url.contains(char::is_whitespace)
+}
+
 pub fn parse_device_code(body: &str) -> Result<DeviceCode, ApiError> {
     let v: Value = serde_json::from_str(body).map_err(|e| ApiError::Parse(e.to_string()))?;
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
@@ -244,11 +330,18 @@ pub fn parse_device_code(body: &str) -> Result<DeviceCode, ApiError> {
         });
     }
     let missing = |k: &str| ApiError::Parse(format!("Feld {k} fehlt"));
+    let https = |u: String| is_https(&u).then_some(u);
+    let uri = s("verification_uri").ok_or_else(|| missing("verification_uri"))?;
+    if !is_https(&uri) {
+        return Err(ApiError::Parse(
+            "Die Anmeldeadresse ist nicht https".to_string(),
+        ));
+    }
     Ok(DeviceCode {
         device_code: s("device_code").ok_or_else(|| missing("device_code"))?,
         user_code: s("user_code").ok_or_else(|| missing("user_code"))?,
-        verification_uri: s("verification_uri").ok_or_else(|| missing("verification_uri"))?,
-        verification_uri_complete: s("verification_uri_complete"),
+        verification_uri: uri,
+        verification_uri_complete: s("verification_uri_complete").and_then(https),
         interval: v
             .get("interval")
             .and_then(Value::as_u64)
@@ -258,11 +351,23 @@ pub fn parse_device_code(body: &str) -> Result<DeviceCode, ApiError> {
     })
 }
 
+/// Liest Zugangs- und Erneuerungs-Token samt Laufzeit aus einer Antwort.
+fn token_from_json(v: &Value, now: u64) -> Option<Token> {
+    let access = v.get("access_token").and_then(Value::as_str)?;
+    Some(Token::with_refresh(
+        access,
+        v.get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        v.get("expires_in").and_then(Value::as_u64).map(|s| now + s),
+    ))
+}
+
 /// Antwort auf eine Abfrage des Token-Endpunkts.
 pub fn parse_poll(body: &str, current_interval: u64) -> Result<PollOutcome, ApiError> {
     let v: Value = serde_json::from_str(body).map_err(|e| ApiError::Parse(e.to_string()))?;
-    if let Some(t) = v.get("access_token").and_then(Value::as_str) {
-        return Ok(PollOutcome::Done(Token::new(t)));
+    if let Some(t) = token_from_json(&v, now_unix()) {
+        return Ok(PollOutcome::Done(t));
     }
     match v.get("error").and_then(Value::as_str) {
         Some("authorization_pending") => Ok(PollOutcome::Pending),
@@ -612,6 +717,39 @@ impl Api {
         parse_device_code(&r.body)
     }
 
+    /// Tauscht den Erneuerungs-Token gegen einen neuen Zugangstoken. Der
+    /// Anbieter dreht den Erneuerungs-Token dabei meist weiter: den neuen speichern.
+    pub fn refresh(&self, client_id: &str, token: &Token) -> Result<Token, ApiError> {
+        let Some(rt) = token.refresh_token() else {
+            return Err(ApiError::Unauthorized);
+        };
+        let req = agent()
+            .post(&self.ep.token_url)
+            .set("Accept", "application/json");
+        let r = finish(req.send_form(&[
+            ("client_id", client_id),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", rt),
+        ]))?;
+        let v: Value = serde_json::from_str(&r.body).map_err(|e| ApiError::Parse(e.to_string()))?;
+        if let Some(mut t) = token_from_json(&v, now_unix()) {
+            if t.refresh.is_none() {
+                t.refresh = Some(rt.to_string()); // Anbieter ohne Rotation
+            }
+            return Ok(t);
+        }
+        match v.get("error").and_then(Value::as_str) {
+            Some("invalid_grant" | "bad_refresh_token" | "invalid_token" | "invalid_client") => {
+                Err(ApiError::Unauthorized)
+            }
+            _ if r.status == 401 => Err(ApiError::Unauthorized),
+            _ => Err(ApiError::Http {
+                status: r.status,
+                message: error_message(&r.body),
+            }),
+        }
+    }
+
     /// Fragt den Token-Endpunkt einmal ab.
     pub fn poll_once(
         &self,
@@ -654,13 +792,13 @@ fn entry(p: Provider) -> Result<keyring::Entry, String> {
 impl TokenStore for Keychain {
     fn save(&self, p: Provider, t: &Token) -> Result<(), String> {
         entry(p)?
-            .set_password(t.expose())
+            .set_password(&t.to_stored())
             .map_err(|e| e.to_string())
     }
 
     fn load(&self, p: Provider) -> Result<Option<Token>, String> {
         match entry(p)?.get_password() {
-            Ok(s) => Ok(Some(Token::new(s))),
+            Ok(s) => Ok(Some(Token::from_stored(&s))),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(e.to_string()),
         }
@@ -679,20 +817,54 @@ pub struct MemoryStore(Mutex<HashMap<&'static str, String>>);
 
 impl TokenStore for MemoryStore {
     fn save(&self, p: Provider, t: &Token) -> Result<(), String> {
-        self.0
-            .lock()
-            .unwrap()
-            .insert(p.key(), t.expose().to_string());
+        self.0.lock().unwrap().insert(p.key(), t.to_stored());
         Ok(())
     }
 
     fn load(&self, p: Provider) -> Result<Option<Token>, String> {
-        Ok(self.0.lock().unwrap().get(p.key()).cloned().map(Token::new))
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .get(p.key())
+            .map(|s| Token::from_stored(s)))
     }
 
     fn delete(&self, p: Provider) -> Result<(), String> {
         self.0.lock().unwrap().remove(p.key());
         Ok(())
+    }
+}
+
+/// Lädt den Token und erneuert ihn, wenn er bald abläuft (oder `force`, etwa
+/// nach einem 401). Der neue Token ersetzt den alten im Schlüsselbund. Ohne
+/// Erneuerungs-Token oder App-ID bleibt alles beim Alten; ist nur das Netz weg,
+/// gilt der alte Token weiter.
+pub fn ensure_fresh(
+    store: &dyn TokenStore,
+    api: &Api,
+    client_id: Option<&str>,
+    now: u64,
+    force: bool,
+) -> Result<Option<Token>, ApiError> {
+    let Some(token) = store.load(api.provider).ok().flatten() else {
+        return Ok(None);
+    };
+    let (true, Some(cid)) = (force || token.needs_refresh(now), client_id) else {
+        return Ok(Some(token));
+    };
+    if token.refresh_token().is_none() {
+        return Ok(Some(token));
+    }
+    match api.refresh(cid, &token) {
+        Ok(fresh) => {
+            store
+                .save(api.provider, &fresh)
+                .map_err(|e| ApiError::Parse(format!("Schlüsselbund: {e}")))?;
+            Ok(Some(fresh))
+        }
+        Err(ApiError::Offline(_)) => Ok(Some(token)),
+        Err(e) => Err(e),
     }
 }
 
@@ -943,5 +1115,154 @@ mod tests {
         let a = api(Provider::GitHub, &base);
         assert_eq!(a.list_repos(&Token::new("t")).unwrap().len(), 1);
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    // ---- Erneuern
+
+    #[test]
+    fn stored_token_roundtrips_and_plain_tokens_stay_plain() {
+        let plain = Token::new("ghp_plain");
+        assert_eq!(plain.to_stored(), "ghp_plain");
+        assert_eq!(Token::from_stored("ghp_plain"), plain);
+        let t = Token::with_refresh("acc", Some("ref".into()), Some(1000));
+        let back = Token::from_stored(&t.to_stored());
+        assert_eq!(back, t);
+        assert_eq!(back.refresh_token(), Some("ref"));
+        assert!(!format!("{back:?}").contains("ref") || format!("{back:?}") == "Token(<geheim>)");
+        // Ein Token, der zufällig mit { beginnt, aber kein JSON ist, bleibt ein Token.
+        assert_eq!(Token::from_stored("{kaputt").expose(), "{kaputt");
+    }
+
+    #[test]
+    fn needs_refresh_only_with_refresh_token_and_near_expiry() {
+        let t = Token::with_refresh("a", Some("r".into()), Some(1000));
+        assert!(!t.needs_refresh(500));
+        assert!(t.needs_refresh(900), "innerhalb der Frist");
+        assert!(t.needs_refresh(2000));
+        assert!(!Token::with_refresh("a", None, Some(1000)).needs_refresh(2000));
+        assert!(!Token::new("a").needs_refresh(2000));
+    }
+
+    #[test]
+    fn device_flow_keeps_refresh_token_and_expiry() {
+        let body =
+            r#"{"access_token":"A","refresh_token":"R","expires_in":7200,"token_type":"bearer"}"#;
+        let PollOutcome::Done(t) = parse_poll(body, 5).unwrap() else {
+            panic!()
+        };
+        assert_eq!(t.refresh_token(), Some("R"));
+        let e = t.expires_at().unwrap();
+        assert!(e > now_unix() + 7000 && e <= now_unix() + 7200);
+    }
+
+    #[test]
+    fn refresh_rotates_tokens_and_ensure_fresh_stores_them() {
+        let (base, seen) = mock(vec![(
+            200,
+            r#"{"access_token":"NEU","refresh_token":"R2","expires_in":7200}"#,
+        )]);
+        let a = api(Provider::GitLab, &base);
+        let store = MemoryStore::default();
+        store
+            .save(
+                Provider::GitLab,
+                &Token::with_refresh("ALT", Some("R1".into()), Some(10)),
+            )
+            .unwrap();
+        let fresh = ensure_fresh(&store, &a, Some("CID"), 5000, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.expose(), "NEU");
+        let saved = store.load(Provider::GitLab).unwrap().unwrap();
+        assert_eq!(saved.expose(), "NEU");
+        assert_eq!(
+            saved.refresh_token(),
+            Some("R2"),
+            "der neue Erneuerungs-Token"
+        );
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].2.contains("grant_type=refresh_token"));
+        assert!(seen[0].2.contains("refresh_token=R1"));
+        assert!(seen[0].2.contains("client_id=CID"));
+    }
+
+    #[test]
+    fn ensure_fresh_leaves_valid_and_unrenewable_tokens_alone() {
+        let (base, seen) = mock(vec![]);
+        let a = api(Provider::GitHub, &base);
+        let store = MemoryStore::default();
+        // Gültig: kein Aufruf.
+        store
+            .save(
+                Provider::GitHub,
+                &Token::with_refresh("OK", Some("R".into()), Some(10_000)),
+            )
+            .unwrap();
+        let t = ensure_fresh(&store, &a, Some("CID"), 100, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.expose(), "OK");
+        // Klassischer Token ohne Erneuerung, auch bei force: unverändert.
+        store.save(Provider::GitHub, &Token::new("PAT")).unwrap();
+        let t = ensure_fresh(&store, &a, Some("CID"), 100, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.expose(), "PAT");
+        // Ohne App-ID kein Versuch.
+        store
+            .save(
+                Provider::GitHub,
+                &Token::with_refresh("OLD", Some("R".into()), Some(1)),
+            )
+            .unwrap();
+        let t = ensure_fresh(&store, &a, None, 100, false).unwrap().unwrap();
+        assert_eq!(t.expose(), "OLD");
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rejected_refresh_token_asks_for_a_new_login_and_offline_keeps_the_old_one() {
+        let (base, _) = mock(vec![(400, r#"{"error":"invalid_grant"}"#)]);
+        let a = api(Provider::GitLab, &base);
+        let store = MemoryStore::default();
+        let old = Token::with_refresh("ALT", Some("R1".into()), Some(10));
+        store.save(Provider::GitLab, &old).unwrap();
+        assert_eq!(
+            ensure_fresh(&store, &a, Some("CID"), 5000, false),
+            Err(ApiError::Unauthorized)
+        );
+        assert_eq!(store.load(Provider::GitLab).unwrap().unwrap(), old);
+        // Server nicht erreichbar: der alte Token bleibt in Gebrauch.
+        let dead = api(Provider::GitLab, "http://127.0.0.1:1");
+        assert_eq!(
+            ensure_fresh(&store, &dead, Some("CID"), 5000, false)
+                .unwrap()
+                .unwrap(),
+            old
+        );
+    }
+
+    #[test]
+    fn verification_address_must_be_https() {
+        assert!(is_https("https://github.com/login/device"));
+        assert!(!is_https("http://github.com/login/device"));
+        assert!(!is_https("file:///etc/passwd"));
+        assert!(!is_https("javascript:alert(1)"));
+        let bad = r#"{"device_code":"d","user_code":"U","verification_uri":"http://evil.example/x","expires_in":60}"#;
+        assert!(parse_device_code(bad).is_err());
+        let partly = r#"{"device_code":"d","user_code":"U","verification_uri":"https://x/d","verification_uri_complete":"file:///x","expires_in":60}"#;
+        assert_eq!(
+            parse_device_code(partly).unwrap().verification_uri_complete,
+            None
+        );
+    }
+
+    #[test]
+    fn api_errors_never_echo_tokens() {
+        let e = ApiError::Http {
+            status: 400,
+            message: "bad token ghp_abcdefghij1234567890 here".into(),
+        };
+        assert!(!e.to_string().contains("ghp_abcdefghij"), "{e}");
     }
 }

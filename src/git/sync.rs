@@ -17,7 +17,14 @@ pub type Result<T> = std::result::Result<T, GitError>;
 pub const MAX_AUTO_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Eintragungen in `.gitignore`: Papierkorb und Zwischendateien des Editors.
-pub const IGNORE_LINES: &[&str] = &[".staged/trash/", ".*.staged-tmp", ".staged-restore-*"];
+pub const IGNORE_LINES: &[&str] = &[
+    ".staged/trash/",
+    ".*.staged-tmp",
+    ".staged-restore-*",
+    ".DS_Store",
+    "Thumbs.db",
+    "desktop.ini",
+];
 const IGNORE_HEADER: &str = "# Staged: interne Dateien, nicht synchronisieren";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -37,6 +44,13 @@ pub struct SyncReport {
     /// Grund, warum etwas bewusst nicht geschah (zu schützender lokaler Text).
     pub blocked: Option<String>,
     pub skipped_large: Vec<PathBuf>,
+    /// Offene Konflikte warten auf die Entscheidung der Nutzerin
+    /// (Richtlinie „Nachfragen“); die Zusammenführung bleibt bestehen.
+    pub pending: bool,
+    /// Commits, die noch nicht beim Remote liegen.
+    pub unpushed: usize,
+    /// Lokale Dateien, die Staged beiseite gelegt hat (`<name>.lokal`).
+    pub parked: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -357,58 +371,270 @@ fn exists_in_repo(git: &Git, rel: &Path) -> bool {
             .is_ok_and(|o| o.success())
 }
 
-/// Löst alle offenen Konflikte nach Vorgabe auf und schließt die
-/// Zusammenführung ab. Keine Seite geht still verloren.
+// ------------------------------------------------- Zustand einer Zusammenführung
+
+pub const FOREIGN_MERGE_MSG: &str =
+    "Ein Merge wurde außerhalb von Staged gestartet — bitte im Terminal abschließen.";
+pub const ASK_MSG: &str = "Es gibt Konflikte. Entscheide, welche Version bleibt.";
+
+/// Wer hat die laufende Zusammenführung begonnen?
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeState {
+    /// Nichts angefangen.
+    Clean,
+    /// Staged hat sie begonnen (Markierung in `.git`) und darf sie beenden.
+    Staged,
+    /// Merge, Cherry-Pick, Revert, Rebase oder ein Konflikt, den Staged nicht
+    /// kennt: nichts anfassen.
+    Foreign,
+}
+
+fn git_path(git: &Git, name: &str) -> PathBuf {
+    let p = git
+        .probe(&["rev-parse", "--git-path", name])
+        .ok()
+        .filter(Output::success)
+        .map(|o| PathBuf::from(o.text().trim()))
+        .unwrap_or_else(|| Path::new(".git").join(name));
+    if p.is_absolute() {
+        p
+    } else {
+        git.dir().join(p)
+    }
+}
+
+fn marker_path(git: &Git) -> PathBuf {
+    git_path(git, "staged-merge")
+}
+
+fn mark_staged_merge(git: &Git, normalized: bool) -> Result<()> {
+    std::fs::write(
+        marker_path(git),
+        if normalized { "normalized" } else { "started" },
+    )
+    .map_err(io)
+}
+
+fn clear_marker(git: &Git) {
+    let _ = std::fs::remove_file(marker_path(git));
+}
+
+fn marker_normalized(git: &Git) -> bool {
+    std::fs::read_to_string(marker_path(git)).is_ok_and(|t| t.trim() == "normalized")
+}
+
+fn other_operation_running(git: &Git) -> bool {
+    ["CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"]
+        .iter()
+        .any(|r| ref_exists(git, r).unwrap_or(true))
+        || git_path(git, "rebase-merge").exists()
+        || git_path(git, "rebase-apply").exists()
+}
+
+pub fn merge_state(git: &Git) -> Result<MergeState> {
+    let merging = merge_in_progress(git)?;
+    let marker = marker_path(git).exists();
+    if marker && !merging {
+        clear_marker(git); // Reste eines beendeten Durchlaufs
+    }
+    if marker && merging && !other_operation_running(git) {
+        return Ok(MergeState::Staged);
+    }
+    if merging || other_operation_running(git) || !unmerged(git)?.is_empty() {
+        return Ok(MergeState::Foreign);
+    }
+    Ok(MergeState::Clean)
+}
+
+// ------------------------------------------------------ Konflikte auflösen
+
+/// Entscheidung für eine Datei mit Konflikt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resolution {
+    Mine,
+    Theirs,
+    /// Lokale Fassung bleibt, die des Repos wird als Konfliktkopie daneben gelegt.
+    Both,
+}
+
+impl Resolution {
+    fn of(policy: ConflictPolicy) -> Option<Resolution> {
+        match policy {
+            ConflictPolicy::KeepBoth => Some(Resolution::Both),
+            ConflictPolicy::Mine => Some(Resolution::Mine),
+            ConflictPolicy::Theirs => Some(Resolution::Theirs),
+            ConflictPolicy::Ask => None,
+        }
+    }
+}
+
+/// Eine Datei, bei der beide Seiten geändert haben (Vorschau für die Auswahl).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingConflict {
+    pub path: PathBuf,
+    /// Lokale Fassung; `None`, wenn lokal gelöscht.
+    pub ours: Option<String>,
+    /// Fassung im Repo; `None`, wenn dort gelöscht.
+    pub theirs: Option<String>,
+}
+
+const PREVIEW_LIMIT: usize = 64 * 1024;
+
+fn preview(bytes: Vec<u8>) -> String {
+    let mut t = String::from_utf8_lossy(&bytes).into_owned();
+    if t.len() > PREVIEW_LIMIT {
+        let mut cut = PREVIEW_LIMIT;
+        while !t.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        t.truncate(cut);
+        t.push_str("\n…");
+    }
+    t
+}
+
+/// Offene Konflikte einer Zusammenführung, die Staged begonnen hat.
+pub fn pending_conflicts(git: &Git) -> Result<Vec<PendingConflict>> {
+    if merge_state(git)? != MergeState::Staged {
+        return Ok(Vec::new());
+    }
+    unmerged(git)?
+        .iter()
+        .map(|p| {
+            Ok(PendingConflict {
+                path: rel_path(p),
+                ours: stage_blob(git, 2, p)?.map(preview),
+                theirs: stage_blob(git, 3, p)?.map(preview),
+            })
+        })
+        .collect()
+}
+
+fn has_markers(bytes: &[u8]) -> bool {
+    bytes
+        .split(|b| *b == b'\n')
+        .any(|l| l.starts_with(b"<<<<<<< "))
+}
+
+fn worktree_bytes(git: &Git, rel: &Path) -> Option<Vec<u8>> {
+    std::fs::read(git.dir().join(rel)).ok()
+}
+
+/// Nach dem Zusammenführen steht in der Datei Gits Konfliktdarstellung.
+/// Staged zeigt stattdessen die lokale Fassung, bis entschieden ist. Eine
+/// Datei, die von Hand verändert wurde, bleibt unberührt.
+fn normalize_worktree(git: &Git, paths: &[String]) -> Result<()> {
+    for p in paths {
+        let rel = rel_path(p);
+        let (Some(ours), Some(w)) = (stage_blob(git, 2, p)?, worktree_bytes(git, &rel)) else {
+            continue;
+        };
+        if w != ours && has_markers(&w) {
+            write_file(git, &rel, &ours)?;
+        }
+    }
+    mark_staged_merge(git, true)
+}
+
+/// Löst eine Datei auf. Weicht der Inhalt auf der Platte von beiden Seiten ab
+/// (von Hand bearbeitet), geht er zuerst in eine Kopie neben die Datei.
+fn resolve_path(
+    git: &Git,
+    p: &str,
+    how: Resolution,
+    date: &str,
+    allow_markers: bool,
+    rep: &mut SyncReport,
+) -> Result<()> {
+    let rel = rel_path(p);
+    let ours = stage_blob(git, 2, p)?;
+    let theirs = stage_blob(git, 3, p)?;
+    if let Some(w) = worktree_bytes(git, &rel) {
+        let known = ours.as_deref() == Some(&w[..]) || theirs.as_deref() == Some(&w[..]);
+        if !known && !(allow_markers && has_markers(&w)) {
+            let copy = conflict_copy_name(&rel, date, &|c| exists_in_repo(git, c));
+            write_file(git, &copy, &w)?;
+            rep.conflict_copies.push(copy);
+        }
+    }
+    if rel.file_name().is_some_and(|n| n == ".gitignore") {
+        // Ignorierlisten werden vereinigt, eine Kopie wäre nutzlos.
+        if let (Some(o), Some(t)) = (&ours, &theirs) {
+            write_file(git, &rel, merge_ignore(o, t).as_bytes())?;
+            git.run(&["add", "--", p])?;
+            rep.conflicts.push(rel);
+            return Ok(());
+        }
+    }
+    let keep: Option<Vec<u8>> = match how {
+        Resolution::Mine => ours.clone(),
+        Resolution::Theirs => theirs.clone(),
+        Resolution::Both => ours.clone().or_else(|| theirs.clone()),
+    };
+    match &keep {
+        Some(bytes) => {
+            write_file(git, &rel, bytes)?;
+            git.run(&["add", "--", p])?;
+        }
+        None => {
+            git.run(&["rm", "-q", "-f", "--", p])?;
+        }
+    }
+    if how == Resolution::Both {
+        if let (Some(o), Some(t)) = (&ours, &theirs) {
+            if o != t {
+                let copy = conflict_copy_name(&rel, date, &|c| exists_in_repo(git, c));
+                write_file(git, &copy, t)?;
+                git.run(&["add", "--", &slash(&copy)])?;
+                rep.conflict_copies.push(copy);
+            }
+        }
+    }
+    rep.conflicts.push(rel);
+    Ok(())
+}
+
+/// Löst offene Konflikte einer Zusammenführung von Staged nach Vorgabe auf.
+/// Bei „Nachfragen“ bleibt die Zusammenführung stehen (nichts wird verworfen).
 fn resolve_conflicts(git: &Git, policy: ConflictPolicy, rep: &mut SyncReport) -> Result<()> {
     let paths = unmerged(git)?;
-    if policy == ConflictPolicy::Ask {
-        // Nichts entscheiden: Zusammenführung zurücknehmen, Nutzerin fragen.
-        git.probe(&["merge", "--abort"])?;
+    let Some(how) = Resolution::of(policy) else {
+        normalize_worktree(git, &paths)?;
         rep.conflicts.extend(paths.iter().map(|p| rel_path(p)));
-        rep.blocked = Some("Es gibt Konflikte. Entscheide, welche Version bleibt.".into());
+        rep.pending = true;
+        rep.blocked = Some(ASK_MSG.into());
         return Ok(());
-    }
+    };
     let date = today();
+    let allow_markers = !marker_normalized(git);
     for p in &paths {
-        let rel = rel_path(p);
-        let ours = stage_blob(git, 2, p)?;
-        let theirs = stage_blob(git, 3, p)?;
-        if rel.file_name().is_some_and(|n| n == ".gitignore") {
-            // Ignorierlisten werden vereinigt, eine Kopie wäre nutzlos.
-            if let (Some(o), Some(t)) = (&ours, &theirs) {
-                write_file(git, &rel, merge_ignore(o, t).as_bytes())?;
-                git.run(&["add", "--", p])?;
-                rep.conflicts.push(rel);
-                continue;
-            }
-        }
-        let keep: Option<Vec<u8>> = match policy {
-            ConflictPolicy::Mine => ours.clone(),
-            ConflictPolicy::Theirs => theirs.clone(),
-            _ => ours.clone().or_else(|| theirs.clone()),
-        };
-        match &keep {
-            Some(bytes) => {
-                write_file(git, &rel, bytes)?;
-                git.run(&["add", "--", p])?;
-            }
-            None => {
-                git.run(&["rm", "-q", "-f", "--", p])?;
-            }
-        }
-        if policy == ConflictPolicy::KeepBoth {
-            if let (Some(o), Some(t)) = (&ours, &theirs) {
-                if o != t {
-                    let copy = conflict_copy_name(&rel, &date, &|c| exists_in_repo(git, c));
-                    write_file(git, &copy, t)?;
-                    git.run(&["add", "--", &slash(&copy)])?;
-                    rep.conflict_copies.push(copy);
-                }
-            }
-        }
-        rep.conflicts.push(rel);
+        resolve_path(git, p, how, &date, allow_markers, rep)?;
     }
     finish_merge(git)
+}
+
+/// Wendet die Entscheidungen der Nutzerin auf eine wartende Zusammenführung an.
+/// Dateien ohne Entscheidung bleiben offen.
+pub fn resolve_pending(git: &Git, choices: &[(PathBuf, Resolution)]) -> Result<SyncReport> {
+    let mut rep = SyncReport::default();
+    if merge_state(git)? != MergeState::Staged {
+        return Err(GitError::Msg(FOREIGN_MERGE_MSG.into()));
+    }
+    let date = today();
+    let allow_markers = !marker_normalized(git);
+    for p in unmerged(git)? {
+        let rel = rel_path(&p);
+        if let Some((_, how)) = choices.iter().find(|(c, _)| slash(c) == slash(&rel)) {
+            resolve_path(git, &p, *how, &date, allow_markers, &mut rep)?;
+        }
+    }
+    if unmerged(git)?.is_empty() {
+        finish_merge(git)?;
+    } else {
+        rep.pending = true;
+        rep.blocked = Some(ASK_MSG.into());
+    }
+    Ok(rep)
 }
 
 /// Vereinigt zwei Ignorierlisten: erst die lokale, dann die fehlenden Zeilen der anderen.
@@ -431,11 +657,67 @@ pub fn merge_ignore(ours: &[u8], theirs: &[u8]) -> String {
     out
 }
 
+/// Schließt eine Zusammenführung ab, die Staged begonnen hat; eine fremde nie.
 fn finish_merge(git: &Git) -> Result<()> {
-    if merge_in_progress(git)? {
+    if merge_state(git)? == MergeState::Staged {
         git.run(&["commit", "--no-edit"])?;
+        clear_marker(git);
     }
     Ok(())
+}
+
+// ------------------------------------------------------- Vorschau der ersten Sicherung
+
+/// Was die erste Sicherung hochladen würde (vor dem Verbinden angezeigt).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Preview {
+    pub files: Vec<PathBuf>,
+    /// Zu große Dateien (über 50 MiB), die draußen bleiben.
+    pub skipped_large: Vec<PathBuf>,
+    /// Die Liste wurde gekürzt (sehr viele Dateien).
+    pub truncated: bool,
+}
+
+const PREVIEW_MAX_FILES: usize = 20_000;
+
+/// Liest den Ordner (ohne Git): ohne `.git`, Papierkorb, Zwischendateien und
+/// Systemmüll wie `Thumbs.db`, `desktop.ini`, `.DS_Store`.
+pub fn first_commit_preview(dir: &Path, include_settings: bool) -> Preview {
+    let mut out = Preview::default();
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(dir.join(&rel)) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let path = rel.join(&name);
+            let Ok(ft) = e.file_type() else { continue };
+            let s = slash(&path);
+            if ft.is_dir() {
+                if name == ".git" || s == ".staged/trash" {
+                    continue;
+                }
+                stack.push(path);
+            } else if ft.is_file() {
+                if is_transient(&path) || (!include_settings && s == super::plan::SETTINGS_FILE) {
+                    continue;
+                }
+                if out.files.len() >= PREVIEW_MAX_FILES {
+                    out.truncated = true;
+                    continue;
+                }
+                if e.metadata().is_ok_and(|m| m.len() > MAX_AUTO_FILE_BYTES) {
+                    out.skipped_large.push(path);
+                } else {
+                    out.files.push(path);
+                }
+            }
+        }
+    }
+    out.files.sort();
+    out.skipped_large.sort();
+    out
 }
 
 // -------------------------------------------------------------------- Commit
@@ -555,6 +837,11 @@ fn commit_auto(git: &Git, paths: &[PathBuf], rep: &mut SyncReport) -> Result<()>
 /// Sicherung von Hand (Änderungsansicht): nur die gewählten Dateien, die
 /// Beschreibung der Nutzerin steht in der ersten Zeile.
 pub fn commit_selected(git: &Git, paths: &[PathBuf], description: &str) -> Result<usize> {
+    match merge_state(git)? {
+        MergeState::Clean => {}
+        MergeState::Foreign => return Err(GitError::Msg(FOREIGN_MERGE_MSG.into())),
+        MergeState::Staged => return Err(GitError::Msg(ASK_MSG.into())),
+    }
     let done = commit_paths(git, paths, &|_, changes| {
         manual_commit_message(description, changes)
     })?;
@@ -587,6 +874,87 @@ fn changed_between(git: &Git, from: &str, to: &str) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// Dateien, die Staged nie von selbst sichert: Zwischendateien, Papierkorb,
+/// die Einstellungsdatei (wenn nicht im Repo gewünscht) und sehr große Dateien.
+fn never_auto(git: &Git, rel: &Path, include_settings: bool) -> bool {
+    let n = slash(rel);
+    is_transient(rel)
+        || n.starts_with(".staged/trash/")
+        || (!include_settings && n == super::plan::SETTINGS_FILE)
+        || std::fs::metadata(git.dir().join(rel))
+            .is_ok_and(|m| m.is_file() && m.len() > MAX_AUTO_FILE_BYTES)
+}
+
+/// Eine lokale Datei, die vor dem Abholen beiseite gelegt wurde.
+struct Parked {
+    rel: PathBuf,
+    aside: PathBuf,
+    /// Nach dem Abholen an ihren Platz zurück (Einstellungen gelten pro Gerät).
+    restore: bool,
+}
+
+/// Legt die lokale Fassung als `<name>.lokal` daneben (geprüft) und macht den
+/// Platz frei, ohne etwas zu verlieren.
+fn park(git: &Git, rel: &Path) -> Result<Parked> {
+    let src = git.dir().join(rel);
+    let aside = conflict_lokal_name(git, rel);
+    let full_aside = git.dir().join(&aside);
+    if src.exists() {
+        std::fs::copy(&src, &full_aside).map_err(io)?;
+        let same = std::fs::read(&src).map_err(io)? == std::fs::read(&full_aside).map_err(io)?;
+        if !same {
+            return Err(GitError::Msg(format!(
+                "Die Datei {} konnte nicht sicher beiseite gelegt werden.",
+                slash(rel)
+            )));
+        }
+        let tracked = git
+            .probe(&["ls-files", "--error-unmatch", "--", &slash(rel)])?
+            .success();
+        if tracked {
+            git.run(&["checkout", "-q", "--", &slash(rel)])?;
+        } else {
+            std::fs::remove_file(&src).map_err(io)?;
+        }
+    }
+    Ok(Parked {
+        rel: rel.to_path_buf(),
+        aside,
+        restore: slash(rel) == super::plan::SETTINGS_FILE,
+    })
+}
+
+fn conflict_lokal_name(git: &Git, rel: &Path) -> PathBuf {
+    let base = slash(rel);
+    let mut n = 1;
+    loop {
+        let name = if n == 1 {
+            format!("{base}.lokal")
+        } else {
+            format!("{base}.lokal {n}")
+        };
+        if !git.dir().join(&name).exists() {
+            return PathBuf::from(name);
+        }
+        n += 1;
+    }
+}
+
+/// Legt beiseite gelegte Dateien zurück: bei Abbruch alle, sonst nur die,
+/// die auf diesem Gerät gelten sollen (Einstellungen).
+fn restore_parked(git: &Git, parked: &[Parked], all: bool) {
+    for p in parked.iter().filter(|p| all || p.restore) {
+        let aside = git.dir().join(&p.aside);
+        let dst = git.dir().join(&p.rel);
+        if let Some(dir) = dst.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if aside.exists() && std::fs::copy(&aside, &dst).is_ok() {
+            let _ = std::fs::remove_file(&aside);
+        }
+    }
+}
+
 fn pull(git: &Git, opts: &SyncOptions, rep: &mut SyncReport) -> Result<()> {
     let Some(branch) = current_branch(git)? else {
         rep.blocked = Some(DETACHED_MSG.into());
@@ -607,6 +975,7 @@ fn pull(git: &Git, opts: &SyncOptions, rep: &mut SyncReport) -> Result<()> {
         })
         .transpose()?;
     let mut unrelated = false;
+    let mut parked: Vec<Parked> = Vec::new();
     if born {
         if git
             .probe(&["merge-base", "--is-ancestor", &up, "HEAD"])?
@@ -635,15 +1004,24 @@ fn pull(git: &Git, opts: &SyncOptions, rep: &mut SyncReport) -> Result<()> {
                 .map(|p| slash(p))
                 .collect()
         };
-        let overlap: Vec<String> = status(git)?
-            .iter()
-            .map(|e| slash(&e.path))
-            .filter(|p| incoming.contains(p))
-            .collect();
-        if !overlap.is_empty() {
+        let mut overlap = 0;
+        for e in status(git)? {
+            if !incoming.contains(&slash(&e.path)) {
+                continue;
+            }
+            if never_auto(git, &e.path, opts.include_settings) {
+                // Staged sichert diese Datei nie von selbst; sie darf das Abholen
+                // nicht für immer blockieren. Die lokale Fassung wird erst
+                // beiseite gelegt.
+                parked.push(park(git, &e.path)?);
+            } else {
+                overlap += 1;
+            }
+        }
+        if overlap > 0 {
+            restore_parked(git, &parked, true);
             rep.blocked = Some(format!(
-                "Abholen wartet: {} lokal geänderte Datei(en) würden überschrieben. Erst sichern (Commit), dann wird abgeholt.",
-                overlap.len()
+                "Abholen wartet: {overlap} lokal geänderte Datei(en) würden überschrieben. Erst sichern (Commit), dann wird abgeholt."
             ));
             return Ok(());
         }
@@ -665,17 +1043,27 @@ fn pull(git: &Git, opts: &SyncOptions, rep: &mut SyncReport) -> Result<()> {
             args.push("--allow-unrelated-histories");
         }
         args.push(&up);
+        mark_staged_merge(git, false)?;
         let o = git.probe(&args)?;
-        if !o.success() {
-            if unmerged(git)?.is_empty() {
-                // Git hat nichts geändert (zum Beispiel unversionierte Datei im Weg).
-                let _ = git.probe(&["merge", "--abort"]);
-                rep.blocked = Some(format!("Abholen nicht möglich: {}", first_line(&o)));
-                return Ok(());
-            }
+        if o.success() {
+            clear_marker(git);
+        } else if unmerged(git)?.is_empty() {
+            // Git hat nichts geändert (zum Beispiel unversionierte Datei im Weg).
+            let _ = git.probe(&["merge", "--abort"]);
+            clear_marker(git);
+            restore_parked(git, &parked, true);
+            rep.blocked = Some(format!("Abholen nicht möglich: {}", first_line(&o)));
+            return Ok(());
+        } else {
             resolve_conflicts(git, opts.conflict, rep)?;
         }
     }
+    restore_parked(git, &parked, false);
+    rep.parked = parked
+        .iter()
+        .filter(|p| !p.restore && p.aside.exists())
+        .map(|p| p.aside.clone())
+        .collect();
     let after = git.run(&["rev-parse", "HEAD"])?.text().trim().to_string();
     rep.pulled = match before {
         Some(b) if b != after => changed_between(git, &b, &after),
@@ -749,6 +1137,10 @@ pub const DETACHED_MSG: &str =
 /// angemeldet“ bedeuten, landen im Bericht, nicht im `Err`.
 pub fn run(actions: &[SyncAction], git: &Git, opts: &SyncOptions) -> Result<SyncReport> {
     let mut rep = SyncReport::default();
+    if merge_state(git)? == MergeState::Foreign {
+        rep.blocked = Some(FOREIGN_MERGE_MSG.into());
+        return Ok(rep);
+    }
     let mut resolved = false;
     for action in actions {
         match action {
@@ -778,11 +1170,45 @@ pub fn run(actions: &[SyncAction], git: &Git, opts: &SyncOptions) -> Result<Sync
             }
         }
     }
+    fill_unpushed(git, &mut rep);
     Ok(rep)
+}
+
+fn clean_stale_index_lock(git: &Git) {
+    super::cli::clean_stale_lock(
+        &git_path(git, "index.lock"),
+        super::cli::children_running(),
+        std::time::Duration::from_secs(60),
+    );
+}
+
+/// Trägt die Zahl der noch nicht hochgeladenen Commits in den Bericht ein.
+pub fn fill_unpushed(git: &Git, rep: &mut SyncReport) {
+    if git.remote_url().is_none() {
+        return;
+    }
+    if let Ok(Some(b)) = current_branch(git) {
+        rep.unpushed = ahead_behind(git, &b).map(|(a, _)| a).unwrap_or(0);
+    }
 }
 
 /// Ein kompletter Durchlauf: Zustand lesen, planen, ausführen.
 pub fn sync_once(git: &Git, opts: &SyncOptions) -> Result<SyncReport> {
+    clean_stale_index_lock(git);
+    match merge_state(git)? {
+        MergeState::Foreign => {
+            return Ok(SyncReport {
+                blocked: Some(FOREIGN_MERGE_MSG.into()),
+                ..Default::default()
+            })
+        }
+        MergeState::Staged => {
+            if unmerged(git)?.is_empty() {
+                finish_merge(git)?;
+            }
+        }
+        MergeState::Clean => {}
+    }
     ensure_ignore(git.dir())?;
     let state = gather_state(git, opts.include_settings)?;
     if state.detached {
@@ -790,9 +1216,6 @@ pub fn sync_once(git: &Git, opts: &SyncOptions) -> Result<SyncReport> {
             blocked: Some(DETACHED_MSG.into()),
             ..Default::default()
         });
-    }
-    if state.conflicted.is_empty() && merge_in_progress(git)? {
-        finish_merge(git)?;
     }
     let remote = RemoteState {
         configured: git.remote_url().is_some(),
@@ -873,7 +1296,7 @@ pub fn connect(git: &Git, url: &str, opts: &SyncOptions) -> Result<SyncReport> {
     ensure_ignore(git.dir())?;
     match git.remote_url() {
         None => {
-            git.run(&["remote", "add", "origin", url])?;
+            git.run(&["remote", "add", "--", "origin", url])?;
         }
         Some(existing) if existing == url => {}
         Some(existing) => {
@@ -1030,5 +1453,44 @@ mod tests {
             Some("trunk")
         );
         assert_eq!(parse_symref("abc\tHEAD\n"), None);
+    }
+
+    #[test]
+    fn first_commit_preview_lists_notes_and_leaves_out_junk_and_internals() {
+        let d = tempfile::tempdir().unwrap();
+        for f in [
+            "a.md",
+            "Ordner/b.md",
+            "Thumbs.db",
+            "Ordner/desktop.ini",
+            ".DS_Store",
+            ".git/config",
+            ".staged/trash/alt.md",
+            ".staged/settings.toml",
+            ".x.staged-tmp",
+        ] {
+            let p = d.path().join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+        let p = first_commit_preview(d.path(), false);
+        assert_eq!(
+            p.files,
+            vec![PathBuf::from("Ordner/b.md"), PathBuf::from("a.md")]
+        );
+        let with = first_commit_preview(d.path(), true);
+        assert!(with.files.contains(&PathBuf::from(".staged/settings.toml")));
+    }
+
+    #[test]
+    fn never_auto_covers_settings_junk_and_trash() {
+        let d = tempfile::tempdir().unwrap();
+        let git = Git::new(d.path(), None);
+        let Ok(git) = git else { return };
+        assert!(never_auto(&git, Path::new(".staged/settings.toml"), false));
+        assert!(!never_auto(&git, Path::new(".staged/settings.toml"), true));
+        assert!(never_auto(&git, Path::new("x/Thumbs.db"), true));
+        assert!(never_auto(&git, Path::new(".staged/trash/a.md"), true));
+        assert!(!never_auto(&git, Path::new("a.md"), false));
     }
 }

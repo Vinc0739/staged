@@ -72,11 +72,22 @@ pub enum SyncAction {
 
 pub const SETTINGS_FILE: &str = ".staged/settings.toml";
 
-/// Vom Editor angelegte Zwischendateien, die nie ins Repo gehören.
-pub fn is_transient(path: &Path) -> bool {
+/// Dateien, die das Betriebssystem anlegt und die nie ins Repo gehören.
+pub const OS_JUNK: &[&str] = &[".DS_Store", "Thumbs.db", "desktop.ini"];
+
+pub fn is_junk(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with(".staged-tmp") || n.starts_with(".staged-restore-"))
+        .is_some_and(|n| OS_JUNK.iter().any(|j| n.eq_ignore_ascii_case(j)))
+}
+
+/// Vom Editor angelegte Zwischendateien und Systemmüll, die nie ins Repo gehören.
+pub fn is_transient(path: &Path) -> bool {
+    is_junk(path)
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".staged-tmp") || n.starts_with(".staged-restore-"))
 }
 
 fn norm(p: &Path) -> String {
@@ -281,6 +292,19 @@ mod tests {
         assert!(
             matches!(&a[0], SyncAction::Commit { paths } if paths.contains(&PathBuf::from(".staged/settings.toml")))
         );
+    }
+
+    #[test]
+    fn os_junk_never_syncs() {
+        for n in [
+            ".DS_Store",
+            "Thumbs.db",
+            "Ordner/desktop.ini",
+            "x/THUMBS.DB",
+        ] {
+            assert!(is_transient(Path::new(n)), "{n}");
+        }
+        assert!(!is_transient(Path::new("Thumbs.md")));
     }
 
     #[test]

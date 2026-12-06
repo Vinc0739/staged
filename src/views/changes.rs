@@ -6,6 +6,7 @@
 
 use crate::git::changes::{format_ago, ChangedFile, DiffLine, DiffLineKind, LogEntry};
 use crate::git::message::ChangeKind;
+use crate::git::sync::{PendingConflict, Resolution};
 use crate::gitsvc::ChangesData;
 use crate::icons::{icon, ICON_SM};
 use crate::theme::{Fonts, ThemeExt};
@@ -43,6 +44,8 @@ pub enum ChangesEvent {
     OpenNote(PathBuf),
     OpenFolder,
     Close,
+    /// Entscheidung für eine wartende Konfliktdatei.
+    Resolve(Vec<(PathBuf, Resolution)>),
 }
 
 pub struct ChangesPanel {
@@ -58,6 +61,10 @@ pub struct ChangesPanel {
     ahead: usize,
     behind: usize,
     external: Option<Vec<PathBuf>>,
+    /// Konflikte, die auf eine Entscheidung warten (Richtlinie „Nachfragen“).
+    pending: Vec<PendingConflict>,
+    pending_sel: usize,
+    unpushed: usize,
     busy: Option<String>,
     error: Option<String>,
     message: Entity<TextField>,
@@ -113,6 +120,9 @@ impl ChangesPanel {
             ahead: 0,
             behind: 0,
             external: None,
+            pending: Vec::new(),
+            pending_sel: 0,
+            unpushed: 0,
             busy: None,
             error: None,
             message,
@@ -138,6 +148,21 @@ impl ChangesPanel {
     }
 
     #[cfg(test)]
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Entscheidet für die gewählte Konfliktdatei (auch für Tests und Tasten).
+    pub fn resolve_selected(&mut self, how: Resolution, cx: &mut Context<Self>) {
+        if let Some(c) = self.pending.get(self.pending_sel) {
+            let path = c.path.clone();
+            self.busy = Some("Konflikt wird aufgelöst…".into());
+            cx.emit(ChangesEvent::Resolve(vec![(path, how)]));
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
     pub fn external(&self) -> Option<&[PathBuf]> {
         self.external.as_deref()
     }
@@ -149,6 +174,9 @@ impl ChangesPanel {
         self.branch = data.branch;
         self.ahead = data.ahead;
         self.behind = data.behind;
+        self.unpushed = data.ahead;
+        self.pending = data.pending;
+        self.pending_sel = self.pending_sel.min(self.pending.len().saturating_sub(1));
         let present: HashSet<&PathBuf> = self.files.iter().map(|f| &f.path).collect();
         self.unchosen.retain(|p| present.contains(p));
         self.selected = keep
@@ -393,6 +421,123 @@ impl Render for ChangesPanel {
 
         match self.tab {
             Tab::Changes => {
+                if !self.pending.is_empty() {
+                    let n = self.pending.len();
+                    let sel = self.pending_sel.min(n - 1);
+                    let cur = self.pending[sel].clone();
+                    let side = |title: &str, text: &Option<String>| {
+                        let body: String = match text {
+                            Some(t) => t.lines().take(10).collect::<Vec<_>>().join("\n"),
+                            None => "(gelöscht)".to_string(),
+                        };
+                        let mut d = div()
+                            .flex_1()
+                            .min_w_0()
+                            .p_2()
+                            .border_1()
+                            .border_color(theme.border_default)
+                            .text_size(small)
+                            .child(
+                                div()
+                                    .text_color(theme.fg_muted)
+                                    .child(SharedString::from(title.to_string())),
+                            );
+                        if let Some(m) = &mono {
+                            d = d.font_family(m.clone());
+                        }
+                        d.child(div().child(SharedString::from(body)))
+                    };
+                    let rows = self.pending.iter().enumerate().map(|(ix, c)| {
+                        div()
+                            .id(("conflict-row", ix))
+                            .h(px(ROW_H))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .when(ix == sel, |d| d.bg(theme.bg_hover))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.pending_sel = ix;
+                                cx.notify();
+                            }))
+                            .child(div().w(px(12.)).text_color(theme.git_modified).child("U"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(SharedString::from(c.path.display().to_string())),
+                            )
+                    });
+                    content = content.child(
+                        div()
+                            .m_3()
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .border_1()
+                            .border_color(theme.git_modified)
+                            .child(SharedString::from(if n == 1 {
+                                "1 Datei wurde hier und im Repo geändert. Welche Version bleibt?"
+                                    .to_string()
+                            } else {
+                                format!("{n} Dateien wurden hier und im Repo geändert. Welche Version bleibt?")
+                            }))
+                            .children(rows)
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(side("Meine Fassung", &cur.ours))
+                                    .child(side("Fassung im Repo", &cur.theirs)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        button("resolve-mine", "Meine", ButtonKind::Secondary, cx)
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.resolve_selected(Resolution::Mine, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        button("resolve-theirs", "Repo", ButtonKind::Secondary, cx)
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.resolve_selected(Resolution::Theirs, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        button(
+                                            "resolve-both",
+                                            "Beide behalten",
+                                            ButtonKind::Primary,
+                                            cx,
+                                        )
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.resolve_selected(Resolution::Both, cx)
+                                        })),
+                                    ),
+                            )
+                            .when(self.unpushed > 0, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(small)
+                                        .text_color(theme.fg_muted)
+                                        .child(SharedString::from(format!(
+                                            "{} nicht gepusht, bis der Konflikt entschieden ist.",
+                                            if self.unpushed == 1 {
+                                                "1 Commit".to_string()
+                                            } else {
+                                                format!("{} Commits", self.unpushed)
+                                            }
+                                        ))),
+                                )
+                            }),
+                    );
+                }
                 if let Some(ext) = self.external.clone() {
                     let n = ext.len();
                     let first = ext.first().cloned();
@@ -885,6 +1030,7 @@ mod tests {
             branch: Some("main".into()),
             ahead: 1,
             behind: 2,
+            pending: Vec::new(),
         }
     }
 
@@ -997,5 +1143,48 @@ mod tests {
             0,
             "b.md steht jetzt oben und bleibt gewählt"
         );
+    }
+
+    #[gpui::test]
+    fn pending_conflicts_show_a_card_and_decisions_become_events(cx: &mut TestAppContext) {
+        let (panel, events, cx) = setup(cx);
+        let mut d = data();
+        d.pending = vec![
+            PendingConflict {
+                path: "n.md".into(),
+                ours: Some("Von A\n".into()),
+                theirs: Some("Von B\n".into()),
+            },
+            PendingConflict {
+                path: "m.md".into(),
+                ours: None,
+                theirs: Some("neu\n".into()),
+            },
+        ];
+        panel.update(cx, |p, cx| p.set_data(d, cx));
+        assert_eq!(panel.read_with(cx, |p, _| p.pending_len()), 2);
+        panel.update(cx, |p, cx| p.resolve_selected(Resolution::Both, cx));
+        panel.update(cx, |p, cx| {
+            p.pending_sel = 1;
+            p.resolve_selected(Resolution::Mine, cx)
+        });
+        let got: Vec<_> = events
+            .borrow()
+            .iter()
+            .filter_map(|e| match e {
+                ChangesEvent::Resolve(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                vec![(PathBuf::from("n.md"), Resolution::Both)],
+                vec![(PathBuf::from("m.md"), Resolution::Mine)],
+            ]
+        );
+        // Nach der Entscheidung ist die Karte weg.
+        panel.update(cx, |p, cx| p.set_data(data(), cx));
+        assert_eq!(panel.read_with(cx, |p, _| p.pending_len()), 0);
     }
 }

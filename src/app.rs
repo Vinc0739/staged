@@ -612,7 +612,13 @@ impl Workspace {
         ));
         subs.push(cx.on_app_quit(|this, cx| {
             this.save_session(cx);
-            async {}
+            // Keine neuen Netzwerkbefehle mehr; einen laufenden Abgleich kurz zu Ende lassen.
+            let wait = cx.background_spawn(async {
+                crate::git::cli::shutdown_and_wait(std::time::Duration::from_secs(8))
+            });
+            async move {
+                wait.await;
+            }
         }));
         subs.push(cx.subscribe_in(
             &statusbar,

@@ -26,6 +26,8 @@ pub enum SyncState {
     Syncing,
     /// So viele Dateien sind noch nicht gesichert.
     Unsynced(usize),
+    /// So viele Commits liegen lokal, aber noch nicht beim Remote.
+    Unpushed(usize),
     Offline,
     Conflict,
 }
@@ -36,6 +38,8 @@ impl SyncState {
             SyncState::Saved => "Gesichert".to_string(),
             SyncState::Syncing => "Sichert…".to_string(),
             SyncState::Unsynced(n) => format!("{n} nicht gesichert"),
+            SyncState::Unpushed(1) => "1 Commit nicht gepusht".to_string(),
+            SyncState::Unpushed(n) => format!("{n} Commits nicht gepusht"),
             SyncState::Offline => "Offline".to_string(),
             SyncState::Conflict => "Konflikt".to_string(),
         }
@@ -45,9 +49,11 @@ impl SyncState {
     /// Sicherns schreibt sie sofort.
     pub fn click_action(self) -> Option<&'static str> {
         match self {
-            SyncState::Saved | SyncState::Syncing | SyncState::Unsynced(_) | SyncState::Offline => {
-                Some("SyncNow")
-            }
+            SyncState::Saved
+            | SyncState::Syncing
+            | SyncState::Unsynced(_)
+            | SyncState::Unpushed(_)
+            | SyncState::Offline => Some("SyncNow"),
             SyncState::Conflict => Some("FocusEditor"),
         }
     }

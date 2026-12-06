@@ -132,6 +132,8 @@ pub struct OnboardingView {
     /// Das Repo, das „Vorhandenes Repo nehmen“ gewählt hat.
     picked: Option<RemoteRepo>,
     use_existing: bool,
+    /// Dateien, die die erste Sicherung hochladen würde.
+    preview: Option<crate::git::sync::Preview>,
     repos: Option<Vec<RemoteRepo>>,
     listing: bool,
     show_list: bool,
@@ -210,6 +212,7 @@ impl OnboardingView {
                 check: NameCheck::Unchecked,
                 picked: None,
                 use_existing: false,
+                preview: None,
                 repos: None,
                 listing: false,
                 show_list: false,
@@ -420,6 +423,8 @@ impl OnboardingView {
         let generation = self.generation;
         let api = self.api(p);
         let tokens = self.tokens.clone();
+        let root = self.root.clone();
+        let include_settings = self.settings.settings_in_repo;
         cx.notify();
         self.work_task = Some(cx.spawn(async move |this, cx| {
             let t = token.clone();
@@ -429,7 +434,8 @@ impl OnboardingView {
                     tokens.save(p, &t).map_err(|e| {
                         format!("Der Token konnte nicht im Schlüsselbund abgelegt werden ({e}).")
                     })?;
-                    Ok::<String, String>(user)
+                    let preview = crate::git::sync::first_commit_preview(&root, include_settings);
+                    Ok::<(String, crate::git::sync::Preview), String>((user, preview))
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -437,8 +443,9 @@ impl OnboardingView {
                     return;
                 }
                 match result {
-                    Ok(user) => {
+                    Ok((user, preview)) => {
                         this.user = Some(user);
+                        this.preview = Some(preview);
                         this.token = Some(token);
                         this.busy = None;
                         this.step = Step::Repo;
@@ -926,6 +933,40 @@ impl Render for OnboardingView {
                 let note = (!slug.is_empty() && slug != self.name_field.read(cx).text())
                     .then(|| format!("Wird angelegt als „{slug}“"));
                 let taken = self.check == NameCheck::Taken;
+                let preview_box = self.preview.as_ref().filter(|p| !p.files.is_empty()).map(|p| {
+                    let shown: Vec<String> = p
+                        .files
+                        .iter()
+                        .take(6)
+                        .map(|f| f.display().to_string())
+                        .collect();
+                    let more = p.files.len().saturating_sub(shown.len());
+                    let mut lines = vec![format!(
+                        "Mit dem ersten Commit werden {} Dateien hochgeladen:",
+                        p.files.len()
+                    )];
+                    lines.extend(shown);
+                    if more > 0 {
+                        lines.push(format!("… und {more} weitere"));
+                    }
+                    if !p.skipped_large.is_empty() {
+                        lines.push(format!(
+                            "{} Datei(en) über 50 MB bleiben draußen. Thumbs.db, desktop.ini und .DS_Store werden nie hochgeladen.",
+                            p.skipped_large.len()
+                        ));
+                    } else {
+                        lines.push("Thumbs.db, desktop.ini und .DS_Store werden nie hochgeladen.".into());
+                    }
+                    div()
+                        .p_2()
+                        .border_1()
+                        .border_color(theme.border_default)
+                        .text_size(small)
+                        .text_color(theme.fg_muted)
+                        .flex()
+                        .flex_col()
+                        .children(lines.into_iter().map(|l| div().truncate().child(SharedString::from(l))))
+                });
                 let repo_rows: Vec<gpui::AnyElement> = self
                     .repos
                     .iter()
@@ -987,6 +1028,7 @@ impl Render for OnboardingView {
                             }).size(px(16.)))
                             .child(SharedString::from(format!("Angemeldet als {user} bei {}", provider.name()))),
                     )
+                    .children(preview_box)
                     .child(
                         div()
                             .flex()

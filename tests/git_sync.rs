@@ -195,8 +195,8 @@ fn other_conflict_policies_choose_a_side() {
     }
 }
 
-#[test]
-fn ask_policy_aborts_the_merge_and_reports_the_files() {
+/// Zwei Geräte, A hat eine Konfliktfassung auf der Platte, B hat gepusht.
+fn conflicted_pair() -> (tempfile::TempDir, PathBuf, Git, PathBuf, Git) {
     let d = tempfile::tempdir().unwrap();
     let remote = bare(d.path(), "main");
     let a_dir = d.path().join("a");
@@ -208,19 +208,215 @@ fn ask_policy_aborts_the_merge_and_reports_the_files() {
     write(&a_dir, "n.md", "Von A\n");
     write(&b_dir, "n.md", "Von B\n");
     sync::sync_once(&b, &auto()).unwrap();
-    let opts = SyncOptions {
+    (d, a_dir, a, b_dir, b)
+}
+
+fn ask() -> SyncOptions {
+    SyncOptions {
         conflict: ConflictPolicy::Ask,
         ..auto()
-    };
-    let ra = sync::sync_once(&a, &opts).unwrap();
+    }
+}
+
+fn commit_count(dir: &Path) -> usize {
+    plain(dir, &["rev-list", "--count", "HEAD"])
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn ask_policy_keeps_the_merge_pending_until_the_user_decides() {
+    let (_d, a_dir, a, b_dir, b) = conflicted_pair();
+    let ra = sync::sync_once(&a, &ask()).unwrap();
+    assert!(ra.pending, "{ra:?}");
     assert_eq!(ra.conflicts, vec![PathBuf::from("n.md")]);
+    assert!(!ra.pushed);
+    assert_eq!(ra.unpushed, 1, "der lokale Commit ist noch nicht oben");
     assert_eq!(
         read(&a_dir, "n.md"),
         "Von A\n",
-        "lokaler Text bleibt unangetastet"
+        "lokaler Text bleibt sichtbar, keine Konfliktmarkierungen"
     );
-    assert!(!ra.pushed);
+    assert_eq!(sync::merge_state(&a).unwrap(), sync::MergeState::Staged);
+
+    // Weitere Läufe stapeln nichts: gleiche Commits, weiter wartend.
+    let before = commit_count(&a_dir);
+    let again = sync::sync_once(&a, &ask()).unwrap();
+    assert!(again.pending && !again.pushed);
+    assert_eq!(commit_count(&a_dir), before);
+    write(&a_dir, "weitere.md", "tippen geht weiter\n");
+    let third = sync::sync_once(&a, &ask()).unwrap();
+    assert!(third.pending);
+    assert_eq!(
+        commit_count(&a_dir),
+        before,
+        "während des Wartens kein Commit"
+    );
+    assert_eq!(read(&a_dir, "weitere.md"), "tippen geht weiter\n");
+
+    // Vorschau für die Auswahl.
+    let pending = sync::pending_conflicts(&a).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].ours.as_deref(), Some("Von A\n"));
+    assert_eq!(pending[0].theirs.as_deref(), Some("Von B\n"));
+
+    // Entscheidung: beide behalten.
+    let done =
+        sync::resolve_pending(&a, &[(PathBuf::from("n.md"), sync::Resolution::Both)]).unwrap();
+    assert!(!done.pending);
+    assert_eq!(done.conflict_copies.len(), 1);
+    assert_eq!(sync::merge_state(&a).unwrap(), sync::MergeState::Clean);
+    let fin = sync::sync_once(&a, &ask()).unwrap();
+    assert!(fin.pushed, "{fin:?}");
+    assert_eq!(fin.unpushed, 0);
+    sync::sync_once(&b, &auto()).unwrap();
+    assert_eq!(names(&a_dir), names(&b_dir));
+    assert_eq!(read(&b_dir, "n.md"), "Von A\n");
+}
+
+#[test]
+fn externally_started_conflicted_merge_stays_untouched() {
+    let (_d, a_dir, a, _b_dir, _b) = conflicted_pair();
+    // A sichert lokal, dann startet jemand im Terminal selbst den Merge.
+    plain(&a_dir, &["add", "-A"]);
+    plain(&a_dir, &["commit", "-q", "-m", "lokal"]);
+    plain(&a_dir, &["fetch", "-q", "origin"]);
+    let o = Command::new("git")
+        .current_dir(&a_dir)
+        .args(["merge", "origin/main"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "der Merge soll Konflikte haben");
+    let on_disk = read(&a_dir, "n.md");
+    assert!(on_disk.contains("<<<<<<<"));
+    let head = plain(&a_dir, &["rev-parse", "HEAD"]);
+
+    assert_eq!(sync::merge_state(&a).unwrap(), sync::MergeState::Foreign);
+    for opts in [auto(), ask(), manual()] {
+        let r = sync::sync_once(&a, &opts).unwrap();
+        assert_eq!(r.blocked.as_deref(), Some(sync::FOREIGN_MERGE_MSG), "{r:?}");
+        assert!(r.conflicts.is_empty() && r.conflict_copies.is_empty() && !r.pushed);
+    }
+    let r = sync::pull_now(&a, &auto()).unwrap();
+    assert_eq!(r.blocked.as_deref(), Some(sync::FOREIGN_MERGE_MSG));
+    let r = sync::push_now(&a, &auto()).unwrap();
+    assert_eq!(r.blocked.as_deref(), Some(sync::FOREIGN_MERGE_MSG));
+    assert!(sync::commit_selected(&a, &[PathBuf::from("n.md")], "x").is_err());
+    assert!(sync::resolve_pending(&a, &[(PathBuf::from("n.md"), sync::Resolution::Mine)]).is_err());
+    assert!(sync::pending_conflicts(&a).unwrap().is_empty());
+
+    assert_eq!(read(&a_dir, "n.md"), on_disk, "Datei unverändert");
+    assert_eq!(plain(&a_dir, &["rev-parse", "HEAD"]), head, "kein Commit");
+    assert!(a_dir.join(".git/MERGE_HEAD").exists(), "Merge bleibt offen");
+    assert!(plain(&a_dir, &["status", "--porcelain"]).contains("UU n.md"));
+}
+
+#[test]
+fn externally_resolved_but_uncommitted_merge_is_not_committed_by_staged() {
+    let (_d, a_dir, a, _b_dir, _b) = conflicted_pair();
+    plain(&a_dir, &["add", "-A"]);
+    plain(&a_dir, &["commit", "-q", "-m", "lokal"]);
+    plain(&a_dir, &["fetch", "-q", "origin"]);
+    let _ = Command::new("git")
+        .current_dir(&a_dir)
+        .args(["merge", "origin/main"])
+        .output()
+        .unwrap();
+    write(&a_dir, "n.md", "Von Hand gelöst\n");
+    plain(&a_dir, &["add", "n.md"]);
+    let head = plain(&a_dir, &["rev-parse", "HEAD"]);
+    let r = sync::sync_once(&a, &auto()).unwrap();
+    assert_eq!(r.blocked.as_deref(), Some(sync::FOREIGN_MERGE_MSG));
+    assert_eq!(plain(&a_dir, &["rev-parse", "HEAD"]), head);
+    assert!(a_dir.join(".git/MERGE_HEAD").exists());
+}
+
+#[test]
+fn hand_edited_conflict_file_is_not_overwritten() {
+    let (_d, a_dir, a, _b_dir, _b) = conflicted_pair();
+    let r = sync::sync_once(&a, &ask()).unwrap();
+    assert!(r.pending);
+    // Die Nutzerin bearbeitet die Datei, während die Frage offen ist.
+    write(&a_dir, "n.md", "Handarbeit\n");
+    let done =
+        sync::resolve_pending(&a, &[(PathBuf::from("n.md"), sync::Resolution::Theirs)]).unwrap();
+    assert_eq!(read(&a_dir, "n.md"), "Von B\n");
+    assert_eq!(done.conflict_copies.len(), 1, "{done:?}");
+    let copy = done.conflict_copies[0].to_string_lossy().into_owned();
+    assert_eq!(
+        read(&a_dir, &copy),
+        "Handarbeit\n",
+        "die Handarbeit bleibt erhalten"
+    );
+}
+
+#[test]
+fn delete_vs_edit_conflict_keeps_the_edit_and_converges() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let a_dir = d.path().join("a");
+    fs::create_dir_all(&a_dir).unwrap();
+    write(&a_dir, "n.md", "x\n");
+    write(&a_dir, "bleibt.md", "y\n");
+    let a = sync::open_or_init(&a_dir).unwrap();
+    sync::connect(&a, &remote, &auto()).unwrap();
+    let (b_dir, b, _) = device(d.path(), "b", &remote);
+    write(&b_dir, "n.md", "B hat bearbeitet\n");
+    sync::sync_once(&b, &auto()).unwrap();
+    fs::remove_file(a_dir.join("n.md")).unwrap();
+    let ra = sync::sync_once(&a, &auto()).unwrap();
+    assert_eq!(ra.conflicts, vec![PathBuf::from("n.md")], "{ra:?}");
+    assert_eq!(
+        read(&a_dir, "n.md"),
+        "B hat bearbeitet\n",
+        "die Bearbeitung geht nicht verloren"
+    );
+    assert!(ra.pushed);
     assert!(plain(&a_dir, &["status", "--porcelain"]).trim().is_empty());
+    sync::sync_once(&b, &auto()).unwrap();
+    assert_eq!(names(&a_dir), names(&b_dir));
+}
+
+#[test]
+fn local_only_settings_never_block_pull_and_survive() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let on = SyncOptions {
+        include_settings: true,
+        ..auto()
+    };
+    let (a_dir, a, _) = device(d.path(), "a", &remote);
+    write(&a_dir, ".staged/settings.toml", "[editor]\nwrap = true\n");
+    write(&a_dir, "a.md", "A\n");
+    sync::sync_once(&a, &on).unwrap();
+    // Gerät B: Einstellungen nicht im Repo, eigene Datei liegt schon da.
+    let b_dir = d.path().join("b");
+    write(&b_dir, ".staged/settings.toml", "[editor]\nwrap = false\n");
+    write(&b_dir, "b.md", "B\n");
+    let b = sync::open_or_init(&b_dir).unwrap();
+    let rb = sync::connect(&b, &remote, &auto()).unwrap();
+    assert!(rb.blocked.is_none(), "{rb:?}");
+    assert_eq!(read(&b_dir, "a.md"), "A\n", "Notizen kamen an");
+    assert_eq!(
+        read(&b_dir, ".staged/settings.toml"),
+        "[editor]\nwrap = false\n",
+        "die lokalen Einstellungen bleiben"
+    );
+    assert!(!b_dir.join(".staged/settings.toml.lokal").exists());
+    // Weitere Läufe bleiben ruhig.
+    write(
+        &a_dir,
+        ".staged/settings.toml",
+        "[editor]\nwrap = true\nx = 1\n",
+    );
+    sync::sync_once(&a, &on).unwrap();
+    let again = sync::sync_once(&b, &auto()).unwrap();
+    assert!(again.blocked.is_none(), "{again:?}");
+    assert_eq!(
+        read(&b_dir, ".staged/settings.toml"),
+        "[editor]\nwrap = false\n"
+    );
 }
 
 #[test]
