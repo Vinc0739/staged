@@ -6,15 +6,15 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, prelude::*, px, Bounds, ClickEvent, Context, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, Pixels, Render, SharedString, Window,
+    canvas, div, prelude::*, px, Bounds, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, KeyDownEvent, Pixels, Render, SharedString, Window,
 };
 
 use crate::icon_color;
 use crate::icons::{icon, ICON_MD};
-use crate::notes::outline::LineEdit;
 use crate::notes::tree::{EntryId, IconChoice};
 use crate::theme::{Fonts, ThemeExt};
+use crate::ui::text_field::TextField;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum NoteHeaderEvent {
@@ -34,7 +34,8 @@ pub struct NoteHeader {
     title: String,
     icon: Option<IconChoice>,
     icon_color: Option<String>,
-    edit: Option<LineEdit>,
+    edit: Option<Entity<TextField>>,
+    edit_blur: Option<gpui::Subscription>,
     icon_bounds: Rc<Cell<Bounds<Pixels>>>,
     _blur: gpui::Subscription,
 }
@@ -57,6 +58,7 @@ impl NoteHeader {
             icon: None,
             icon_color: None,
             edit: None,
+            edit_blur: None,
             icon_bounds: Rc::default(),
             _blur: blur,
         }
@@ -89,15 +91,26 @@ impl NoteHeader {
         if self.entry.is_none() {
             return;
         }
-        self.edit = Some(LineEdit::new(&self.title));
-        window.focus(&self.focus, cx);
+        let title = self.title.clone();
+        let field = cx.new(|cx| {
+            let mut f = TextField::new("note-header-field", "", cx).bare();
+            f.set_text(&title, cx);
+            f.select_all(cx);
+            f
+        });
+        let focus = field.read(cx).focus_handle(cx);
+        // Verlässt der Fokus das Feld (Klick daneben), gilt die Eingabe.
+        self.edit_blur = Some(cx.on_focus_out(&focus, window, |this, _, _, cx| this.commit(cx)));
+        window.focus(&focus, cx);
+        self.edit = Some(field);
         cx.notify();
     }
 
     /// Übernimmt den Text (leer oder unverändert: nichts tun).
     pub fn commit(&mut self, cx: &mut Context<Self>) {
         let Some(edit) = self.edit.take() else { return };
-        let text = edit.text().trim().to_string();
+        self.edit_blur = None;
+        let text = edit.read(cx).text().trim().to_string();
         if let Some(id) = self.entry {
             if !text.is_empty() && text != self.title {
                 cx.emit(NoteHeaderEvent::Rename(id, text));
@@ -108,6 +121,7 @@ impl NoteHeader {
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         if self.edit.take().is_some() {
+            self.edit_blur = None;
             cx.notify();
         }
     }
@@ -121,25 +135,11 @@ impl NoteHeader {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        let m = ev.keystroke.modifiers;
-        let key = ev.keystroke.key.as_str();
         if self.edit.is_none() {
-            // Tastatur: Eingabe oder F2 auf dem Titel bearbeitet ihn.
             return;
         }
-        let command = m.platform || (m.control && !m.alt);
-        let typed = ev
-            .keystroke
-            .key_char
-            .as_ref()
-            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
-        if let (false, Some(text), Some(ed)) = (command, typed, self.edit.as_mut()) {
-            ed.insert(text);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        match key {
+        // Eingabe, Cursor und Auswahl gehören dem Textfeld; hier nur Ende.
+        match ev.keystroke.key.as_str() {
             "enter" => {
                 self.commit(cx);
                 cx.emit(NoteHeaderEvent::Done);
@@ -148,19 +148,7 @@ impl NoteHeader {
                 self.cancel(cx);
                 cx.emit(NoteHeaderEvent::Done);
             }
-            _ => {
-                let Some(ed) = &mut self.edit else { return };
-                match key {
-                    "backspace" => ed.backspace(),
-                    "delete" => ed.delete(),
-                    "left" => ed.left(),
-                    "right" => ed.right(),
-                    "home" => ed.home(),
-                    "end" => ed.end(),
-                    _ => {}
-                }
-                cx.notify();
-            }
+            _ => return,
         }
         cx.stop_propagation();
     }
@@ -171,8 +159,8 @@ impl Render for NoteHeader {
         let theme = cx.theme().clone();
         let fonts = cx.global::<Fonts>();
         let display_font = fonts.families.display.clone();
-        let display_weight = fonts.display_weight(gpui::FontWeight::BOLD);
-        let h2 = fonts.scale.h2;
+        let display_weight = fonts.display_weight(gpui::FontWeight::NORMAL);
+        let title_size = fonts.scale.doc_title;
         let accent = theme.accent;
         let focused = self.focus.is_focused(window);
         let color = self
@@ -219,20 +207,7 @@ impl Render for NoteHeader {
             )
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_icon(cx)));
         let title: gpui::AnyElement = match &self.edit {
-            Some(ed) => {
-                let (before, after) = ed.split();
-                div()
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .when(ed.all_selected(), |d| d.bg(theme.selection))
-                            .child(SharedString::from(before.to_string())),
-                    )
-                    .child(div().w(px(2.)).h(h2).bg(theme.accent))
-                    .child(SharedString::from(after.to_string()))
-                    .into_any_element()
-            }
+            Some(field) => field.clone().into_any_element(),
             None => div()
                 .truncate()
                 .child(SharedString::from(self.title.clone()))
@@ -263,7 +238,7 @@ impl Render for NoteHeader {
                     .cursor_text()
                     .font_family(display_font)
                     .font_weight(display_weight)
-                    .text_size(h2)
+                    .text_size(title_size)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         if !this.is_editing() {
                             this.begin_edit(window, cx)

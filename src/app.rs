@@ -6648,6 +6648,25 @@ mod tests {
     }
 
     #[gpui::test]
+    fn clicking_away_commits_the_page_title(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, VisualTestContext};
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Eins", 2);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let title = vcx.debug_bounds("note-header-title").expect("Titel");
+        vcx.simulate_click(title.center(), Modifiers::none());
+        vcx.simulate_input("Zwei");
+        // Klick auf das Icon (außerhalb des Feldes) übernimmt die Eingabe.
+        let icon = vcx.debug_bounds("note-header-icon").expect("Icon");
+        vcx.simulate_click(icon.center(), Modifiers::none());
+        vcx.run_until_parked();
+        assert!(d.path().join("Zwei.md").exists());
+    }
+
+    #[gpui::test]
     fn double_click_on_a_tree_row_starts_the_inline_rename(cx: &mut TestAppContext) {
         init(cx);
         let d = notes_fixture(&["Eins"]);

@@ -322,6 +322,33 @@ fn utf8_prefix_ok(bytes: &[u8]) -> bool {
     }
 }
 
+/// Erste Zeile der von Staged erzeugten README; daran erkennt man sie.
+pub const README_MARKER: &str = "<!-- staged:readme -->";
+
+/// Ist `path` die von Staged angelegte README (Name ohne Beachtung der
+/// Groß-/Kleinschreibung, erste Zeile ist die Markierung)? Eine selbst
+/// geschriebene `README.md` ist es nie.
+pub fn is_staged_readme(path: &Path) -> bool {
+    use std::io::Read as _;
+    let named = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("readme.md"));
+    if !named {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 64];
+    let n = f.read(&mut buf).unwrap_or(0);
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.trim_start_matches('\u{feff}')
+        .lines()
+        .next()
+        .is_some_and(|l| l.trim() == README_MARKER)
+}
+
 /// Liest die sichtbaren Einträge eines Ordners. Versteckte Namen (`.git`,
 /// `.staged`), Symlinks, Namen ohne UTF-8, Nicht-Markdown-Dateien und Dateien
 /// mit ungültigem UTF-8 werden übersprungen; einzelne Fehler sind nie fatal.
@@ -360,6 +387,9 @@ pub fn read_dir_entries(dir: &Path) -> Result<Vec<DiskEntry>> {
                 modified,
             });
         } else if ft.is_file() && file_name.ends_with(".md") && file_name.len() > 3 {
+            if is_staged_readme(&path) {
+                continue;
+            }
             let mut buf = vec![0u8; 4096];
             let Ok(mut f) = std::fs::File::open(&path) else {
                 continue;
@@ -1114,6 +1144,29 @@ mod tests {
         assert!(rename_no_clobber(&a, &b).is_err());
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "B");
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "A");
+    }
+
+    #[test]
+    fn the_staged_readme_is_hidden_but_a_users_readme_is_not() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("README.md"),
+            format!("{README_MARKER}\n# Meine Notizen\n"),
+        )
+        .unwrap();
+        std::fs::write(d.path().join("Eins.md"), "x").unwrap();
+        let names = |p: &Path| {
+            let mut n: Vec<_> = read_dir_entries(p)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.file_name)
+                .collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names(d.path()), ["Eins.md"]);
+        std::fs::write(d.path().join("README.md"), "# Mein Text\n").unwrap();
+        assert_eq!(names(d.path()), ["Eins.md", "README.md"]);
     }
 
     #[test]

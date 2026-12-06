@@ -13,7 +13,7 @@ use crate::notes::dragdrop::{
     apply_move, plan_drop, undo_move, DropOutcome, DropPlan, Hover, HoverTimer, Line, MoveUndo,
     HOVER_EXPAND,
 };
-use crate::notes::outline::{mark_for, Effect, GitMark, LineEdit, Nav, Outline, Row};
+use crate::notes::outline::{mark_for, Effect, GitMark, Nav, Outline, Row};
 use crate::notes::storage::{watch_root, Coalescer, FsChange, Watcher};
 use crate::notes::tree::{Deleted, EntryId, IconChoice, NodeKind, NoteTree, SortMode};
 use crate::settings::store::SettingsStore;
@@ -25,6 +25,7 @@ use crate::ui::menu::{MenuAnchor, MenuItem, ROW_H};
 use crate::ui::motion::{self, Motion, MotionKind};
 use crate::ui::overlay::OverlayStack;
 use crate::ui::picker::{ListPicker, PickItem};
+use crate::ui::text_field::TextField;
 use crate::views::icon_picker::{ColorOptions, IconPick, IconPicker};
 use gpui::{
     canvas, div, point, prelude::*, px, App, Bounds, ClickEvent, Context, DispatchPhase,
@@ -118,7 +119,7 @@ pub enum ToastUndo {
 
 struct Editing {
     id: EntryId,
-    edit: LineEdit,
+    edit: Entity<TextField>,
     /// Frisch angelegt: Esc behält den Standardnamen.
     creating: bool,
 }
@@ -188,6 +189,8 @@ pub struct SidebarView {
     focus: FocusHandle,
     overlay: Entity<OverlayStack>,
     editing: Option<Editing>,
+    /// Das Namensfeld war fokussiert und ist weg: der Fokus geht an den Baum zurück.
+    refocus: Option<FocusHandle>,
     marks: HashMap<PathBuf, GitMark>,
     open: Option<EntryId>,
     notice: Option<Notice>,
@@ -441,6 +444,7 @@ impl SidebarView {
             focus: cx.focus_handle(),
             overlay,
             editing: None,
+            refocus: None,
             marks: HashMap::new(),
             open: None,
             notice: None,
@@ -877,13 +881,33 @@ impl SidebarView {
         }
     }
 
+    /// Textfeld für das Benennen im Baum: alles markiert, mit Fokus.
+    fn edit_field(
+        &mut self,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextField> {
+        let title = title.to_string();
+        let field = cx.new(|cx| {
+            let mut f = TextField::new("tree-rename", "", cx).bare();
+            f.set_text(&title, cx);
+            f.select_all(cx);
+            f
+        });
+        let focus = field.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        field
+    }
+
     pub fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.selected() else { return };
         let Some(e) = self.tree.get(id) else { return };
-        window.focus(&self.focus, cx);
+        let title = e.title.clone();
+        let edit = self.edit_field(&title, window, cx);
         self.editing = Some(Editing {
             id,
-            edit: LineEdit::new(&e.title),
+            edit,
             creating: false,
         });
         cx.notify();
@@ -914,9 +938,10 @@ impl SidebarView {
                     .get(id)
                     .map(|e| e.title.clone())
                     .unwrap_or_default();
+                let edit = self.edit_field(&title, window, cx);
                 self.editing = Some(Editing {
                     id,
-                    edit: LineEdit::new(&title),
+                    edit,
                     creating: true,
                 });
             }
@@ -991,7 +1016,8 @@ impl SidebarView {
         let Some(Editing { id, edit, creating }) = self.editing.take() else {
             return;
         };
-        let text = edit.text().trim().to_string();
+        self.refocus = Some(edit.read(cx).focus_handle(cx));
+        let text = edit.read(cx).text().trim().to_string();
         let unchanged = self.tree.get(id).is_none_or(|e| e.title == text);
         if !text.is_empty() && !unchanged {
             let old = self.tree.get(id).map(|e| e.title.to_string());
@@ -1007,9 +1033,10 @@ impl SidebarView {
     }
 
     fn cancel_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(Editing { id, creating, .. }) = self.editing.take() else {
+        let Some(Editing { id, creating, edit }) = self.editing.take() else {
             return;
         };
+        self.refocus = Some(edit.read(cx).focus_handle(cx));
         if creating && self.tree.get(id).is_some_and(|e| e.kind == NodeKind::Node) {
             self.open_note(id, cx);
         }
@@ -1017,37 +1044,11 @@ impl SidebarView {
     }
 
     fn on_edit_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        let m = ev.keystroke.modifiers;
-        let command = m.platform || (m.control && !m.alt);
-        let typed = ev
-            .keystroke
-            .key_char
-            .as_ref()
-            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
-        if let (false, Some(text)) = (command, typed) {
-            if let Some(ed) = &mut self.editing {
-                ed.edit.insert(text);
-            }
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
+        // Eingabe, Cursor und Auswahl gehören dem Textfeld; hier nur Ende.
         match ev.keystroke.key.as_str() {
             "enter" => self.commit_edit(cx),
             "escape" => self.cancel_edit(cx),
-            key => {
-                let Some(ed) = &mut self.editing else { return };
-                match key {
-                    "backspace" => ed.edit.backspace(),
-                    "delete" => ed.edit.delete(),
-                    "left" => ed.edit.left(),
-                    "right" => ed.edit.right(),
-                    "home" => ed.edit.home(),
-                    "end" => ed.edit.end(),
-                    _ => {}
-                }
-                cx.notify();
-            }
+            _ => return,
         }
         cx.stop_propagation();
     }
@@ -1961,8 +1962,7 @@ impl SidebarView {
         };
         let title: gpui::AnyElement = match editing {
             Some(ed) => {
-                let (before, after) = ed.edit.split();
-                let sel = ed.edit.all_selected();
+                let field = ed.edit.clone();
                 div()
                     .flex_1()
                     .flex()
@@ -1976,13 +1976,7 @@ impl SidebarView {
                     .on_mouse_down_out(
                         cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| this.commit_edit(cx)),
                     )
-                    .child(
-                        div()
-                            .when(sel, |d| d.bg(theme.selection))
-                            .child(SharedString::from(before.to_string())),
-                    )
-                    .child(div().w(px(1.)).h(px(16.)).bg(theme.fg_default))
-                    .child(SharedString::from(after.to_string()))
+                    .child(field)
                     .into_any_element()
             }
             None => div()
@@ -2116,6 +2110,11 @@ impl SidebarView {
 impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        if let Some(gone) = self.refocus.take() {
+            if gone.is_focused(window) {
+                window.focus(&self.focus, cx);
+            }
+        }
         let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
         let rows = self.outline.rows(&self.tree);
         self.track_row_changes(&rows, cx);
