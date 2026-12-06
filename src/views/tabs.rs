@@ -372,6 +372,26 @@ fn tip(text: String, cx: &mut App) -> AnyView {
     cx.new(|_| Tip(text.into())).into()
 }
 
+/// Seite eines Tabs, an der ein Akzentbalken sitzt.
+#[derive(Clone, Copy)]
+enum Edge {
+    Top,
+    Left,
+    Right,
+}
+
+/// Dicke des Akzentbalkens (aktiver Tab, Ziel beim Ziehen).
+const INDICATOR: f32 = 2.;
+
+fn edge_bar(edge: Edge, color: gpui::Hsla) -> gpui::Div {
+    let bar = div().absolute().bg(color);
+    match edge {
+        Edge::Top => bar.top_0().left_0().right_0().h(px(INDICATOR)),
+        Edge::Left => bar.top_0().bottom_0().left_0().w(px(INDICATOR)),
+        Edge::Right => bar.top_0().bottom_0().right_0().w(px(INDICATOR)),
+    }
+}
+
 impl Render for TabBar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
@@ -452,14 +472,21 @@ impl Render for TabBar {
                         .text_size(ui)
                         .text_color(color)
                         .cursor_pointer()
-                        .when(active, |d| {
-                            d.bg(theme.bg_canvas).border_t_2().border_color(accent)
-                        })
+                        .when(active, |d| d.bg(theme.bg_canvas))
                         .when(!active, |d| {
                             d.bg(theme.bg_sidebar).hover(move |s| s.bg(hover))
                         })
-                        .when(left_edge, |d| d.border_l_2().border_color(accent))
-                        .when(right_edge, |d| d.border_r_2().border_color(accent))
+                        // Eine Regel für jede Markierung: ein 2-px-Balken in
+                        // Akzent, der die Kante nur überdeckt. Die Rahmen
+                        // bleiben einheitlich `border-default`.
+                        .when(active, |d| {
+                            d.child(
+                                edge_bar(Edge::Top, accent)
+                                    .debug_selector(|| "tab-active-indicator".into()),
+                            )
+                        })
+                        .when(left_edge, |d| d.child(edge_bar(Edge::Left, accent)))
+                        .when(right_edge, |d| d.child(edge_bar(Edge::Right, accent)))
                         .children(
                             item.pinned
                                 .then(|| icon("push-pin").size(ICON_SM).color(color)),
@@ -636,6 +663,41 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(150));
         cx.run_until_parked();
         assert_eq!(state(cx), (0, 0));
+    }
+
+    #[gpui::test]
+    fn active_tab_has_one_indicator_with_the_same_thickness_as_every_mark(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::register_fonts(cx).unwrap();
+            crate::theme::init_fonts(cx);
+        });
+        let window = cx.add_window(|_, _| TabBar::new());
+        let bar = window.root(cx).unwrap();
+        bar.update(cx, |b, cx| {
+            b.set_items(vec![item("A"), item("B")], Some(1), cx)
+        });
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let bar_box = vcx.debug_bounds("tab-1").expect("aktiver Tab");
+        let ind = vcx.debug_bounds("tab-active-indicator").expect("Balken");
+        assert_eq!(ind.size.height, px(INDICATOR), "2 px dick");
+        // Über die ganze Breite innerhalb des 1-px-Rahmens rechts.
+        assert_eq!(ind.size.width + px(1.), bar_box.size.width);
+        assert_eq!(ind.top(), bar_box.top());
+    }
+
+    #[test]
+    fn tab_borders_never_take_the_accent_color() {
+        // Eine Regel: der Akzent kommt nur über `edge_bar`, nie über Rahmen,
+        // sonst färbt `border_color` auch die Seiten (dünnerer Rand rechts).
+        let src = include_str!("tabs.rs");
+        let render = &src[src.find("impl Render for TabBar").unwrap()
+            ..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert!(!render.contains("border_t_2"));
+        assert!(!render.contains("border_l_2") && !render.contains("border_r_2"));
+        assert!(!render.contains("border_color(accent)"));
     }
 
     #[test]
