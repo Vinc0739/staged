@@ -39,6 +39,8 @@ pub struct TabItem {
     pub pinned: bool,
     /// Die Datei gibt es nicht mehr; ungespeicherter Text wartet.
     pub deleted: bool,
+    /// Die Startseite: Staged-Logo statt Notiz, nie ungespeichert.
+    pub logo: bool,
 }
 
 /// Meldungen der Leiste an den Arbeitsbereich.
@@ -59,6 +61,9 @@ pub enum TabBarEvent {
 
 /// Text des Tooltips: Titel, Ordner und Zustand in Worten.
 pub fn tooltip_text(item: &TabItem, root: Option<&Path>) -> String {
+    if item.logo {
+        return "Start · Übersicht, Zuletzt geöffnet, Kürzel".to_string();
+    }
     let rel = root
         .and_then(|r| item.path.strip_prefix(r).ok())
         .unwrap_or(&item.path);
@@ -304,6 +309,7 @@ impl ContextMenuProvider for TabBar {
             .iter()
             .find(|i| &i.path == path)
             .is_some_and(|i| i.pinned);
+        let is_logo = self.items.iter().any(|i| &i.path == path && i.logo);
         let item = |id: &'static str, label: &'static str, icon: &'static str| {
             let entry = MenuItem::from_action(id, &*overrides, mac)
                 .unwrap_or_else(|| unreachable!("{id} steht in der Aktionstabelle"));
@@ -327,6 +333,20 @@ impl ContextMenuProvider for TabBar {
         let mut right = item("CloseTabsToRight", "Rechte Tabs schließen", "x");
         if last {
             right = right.disabled("Rechts gibt es keine Tabs.");
+        }
+        if is_logo {
+            // Die Startseite ist keine Datei: kein Pfad, kein Baum.
+            return vec![
+                item("CloseTab", "Schließen", "x"),
+                item("CloseOtherTabs", "Andere schließen", "x"),
+                right,
+                MenuItem::Separator,
+                item(
+                    "PinTab",
+                    if pinned { "Lösen" } else { "Anheften" },
+                    "push-pin",
+                ),
+            ];
         }
         vec![
             item("CloseTab", "Schließen", "x"),
@@ -491,13 +511,21 @@ impl Render for TabBar {
                             item.pinned
                                 .then(|| icon("push-pin").size(ICON_SM).color(color)),
                         )
+                        .children(item.logo.then(|| {
+                            let src = if theme.bg_canvas.l < 0.5 {
+                                "logo-dark.svg"
+                            } else {
+                                "logo-light.svg"
+                            };
+                            gpui::img(src).size(ICON_SM).flex_none()
+                        }))
                         .child(
                             div()
                                 .min_w_0()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .when(item.preview, |d| d.italic())
+                                .when(item.preview && !item.logo, |d| d.italic())
                                 .when(item.deleted, |d| d.line_through())
                                 .child(item.title.clone()),
                         )
@@ -634,6 +662,7 @@ mod tests {
             preview: false,
             pinned: false,
             deleted: false,
+            logo: false,
         }
     }
 

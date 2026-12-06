@@ -11,6 +11,7 @@ use crate::actions::{action_by_id, menu};
 use crate::git_status::{recent_commits, CommitRow, Health, RECENT};
 use crate::icons::{icon, ICON_MD};
 use crate::theme::{Fonts, ThemeExt};
+use crate::ui::action_row::{action_row, row_style, RowVariant};
 use crate::ui::motion::{fade_in, Motion};
 use crate::ui::scrollbar::scroll_pane;
 use crate::views::git_popover::tint_color;
@@ -355,29 +356,25 @@ impl StartView {
         let mono = cx.try_global::<Fonts>().map(|f| f.families.mono.clone());
         let focused = pos.is_some() && pos == self.selected;
         let id: SharedString = id.into();
-        let (hover, active) = (theme.bg_hover, theme.bg_active);
-        let mut row = div()
-            .id(id.clone())
+        // Hauptaktionen (Neue Notiz, Abgleichen, Repo verbinden) tragen die
+        // Akzentfarbe, der Rest ist neutral (gemeinsame `RowVariant`).
+        let variant = match &item {
+            StartItem::Action("NewNote" | "SyncNow" | "ConnectGit") => RowVariant::Primary,
+            _ => RowVariant::Secondary,
+        };
+        let style = row_style(variant, &theme);
+        let mut row = action_row(id.clone(), variant, crate::ui::menu::ROW_H, cx)
             .debug_selector({
                 let id = id.to_string();
                 move || id.clone()
             })
             .relative()
-            .flex()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .h(px(crate::ui::menu::ROW_H))
-            .px_3()
-            .cursor_pointer()
             .when(focused, |d| d.bg(theme.bg_hover))
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(active))
             .child(
                 div()
                     .size(ICON_MD)
                     .flex_none()
-                    .child(icon(icon_name).color(theme.fg_muted)),
+                    .child(icon(icon_name).color(style.icon)),
             )
             .child(div().flex_1().min_w_0().truncate().child(label.into()))
             .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
@@ -404,14 +401,8 @@ impl StartView {
             });
         }
         if focused {
-            // Fokusring: 2 px Akzent, 1 px Abstand zum Zeilenrand.
-            row = row.child(
-                div()
-                    .absolute()
-                    .inset(px(1.))
-                    .border_2()
-                    .border_color(theme.accent),
-            );
+            // Tastaturauswahl: kräftigerer Ton statt Rahmen.
+            row = row.bg(theme.bg_active);
         }
         row.into_any_element()
     }
@@ -437,7 +428,7 @@ impl StartView {
                     .flex()
                     .items_center()
                     .text_size(small)
-                    .text_color(theme.fg_muted)
+                    .text_color(theme.accent)
                     .border_b_1()
                     .border_color(theme.border_default)
                     .child(title),
@@ -445,6 +436,9 @@ impl StartView {
             .child(div().flex().flex_col().py_1().children(rows))
     }
 }
+
+/// Höhe einer Commit-Zeile im Git-Abschnitt.
+const COMMIT_ROW_H: f32 = 24.;
 
 impl Render for StartView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -588,29 +582,54 @@ impl Render for StartView {
                         .child(SharedString::from(b))
                 }))
                 .into_any_element()];
+            // Fester Block für `RECENT` Zeilen: beim Laden Platzhalter, damit
+            // der Abschnitt nicht springt, wenn die Commits eintreffen.
+            let mut block = div()
+                .debug_selector(|| "start-commits".into())
+                .flex()
+                .flex_col()
+                .flex_none()
+                .overflow_hidden()
+                .h(px(COMMIT_ROW_H * RECENT as f32));
             match &self.commits {
-                None => {}
-                Some(list) if list.is_empty() => rows.push(
-                    div()
-                        .px_3()
-                        .h(px(crate::ui::menu::ROW_H))
-                        .flex()
-                        .items_center()
-                        .text_color(theme.fg_muted)
-                        .child("Noch keine Commits.")
-                        .into_any_element(),
-                ),
-                Some(list) => {
-                    for (i, c) in list.iter().enumerate() {
-                        rows.push(
+                None => {
+                    for i in 0..RECENT {
+                        let w = [0.7, 0.5, 0.62, 0.45, 0.56][i % 5];
+                        block = block.child(
                             div()
-                                .id(("start-commit", i))
+                                .id(("start-commit-skeleton", i))
+                                .h(px(COMMIT_ROW_H))
+                                .flex_none()
                                 .flex()
                                 .items_center()
-                                .gap_2()
-                                .h(px(24.))
                                 .px_3()
+                                .child(div().h(px(8.)).w(gpui::relative(w)).bg(theme.bg_hover)),
+                        );
+                    }
+                }
+                Some(list) if list.is_empty() => {
+                    block = block.child(
+                        div()
+                            .px_3()
+                            .h(px(COMMIT_ROW_H))
+                            .flex()
+                            .items_center()
+                            .text_color(theme.fg_muted)
+                            .child("Noch keine Commits."),
+                    );
+                }
+                Some(list) => {
+                    for (i, c) in list.iter().enumerate() {
+                        let marker = if c.auto { theme.success } else { theme.accent };
+                        block = block.child(
+                            action_row(("start-commit", i), RowVariant::Info, COMMIT_ROW_H, cx)
                                 .text_size(small)
+                                .child(
+                                    div()
+                                        .size(ICON_MD)
+                                        .flex_none()
+                                        .child(icon("git-commit").color(marker)),
+                                )
                                 .child(
                                     div()
                                         .flex_1()
@@ -618,17 +637,12 @@ impl Render for StartView {
                                         .truncate()
                                         .child(SharedString::from(c.message.clone())),
                                 )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(theme.fg_muted)
-                                        .child(c.marker()),
-                                )
-                                .into_any_element(),
+                                .child(div().flex_none().text_color(marker).child(c.marker())),
                         );
                     }
                 }
             }
+            rows.push(block.into_any_element());
             for (id, ic, label) in [
                 ("SyncNow", "arrows-clockwise", "Jetzt abgleichen"),
                 ("ShowHistory", "clock-counter-clockwise", "Verlauf öffnen"),
@@ -924,5 +938,40 @@ mod tests {
         none.git = None;
         view.update(cx, |v, cx| v.set_data(none, cx));
         assert!(view.read_with(cx, |v, _| v.commits().is_none()));
+    }
+
+    /// Der Git-Abschnitt ist beim Laden schon so hoch wie mit Commits.
+    #[gpui::test]
+    fn git_section_keeps_its_height_when_commits_arrive(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::init_fonts(cx);
+            cx.set_global(StartHistory(Arc::new(|_: &Path| {
+                Some(vec![row("Eins"), row("Zwei")])
+            })));
+        });
+        let window = cx.add_window(|_, cx| StartView::new(cx));
+        let view = window.root(cx).unwrap();
+        view.update(cx, |v, cx| {
+            v.set_data(data_with_git("/n", Health::Clean), cx)
+        });
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        // Der erste Zeichendurchlauf passierte vor dem Eintreffen der Commits.
+        let loaded = vcx.debug_bounds("start-commits").unwrap();
+        assert!(view.read_with(&vcx, |v, _| v.commits().is_some()));
+        assert_eq!(
+            loaded.size.height,
+            px(COMMIT_ROW_H * RECENT as f32),
+            "feste Höhe"
+        );
+        // Zurück in den Ladezustand: gleiche Höhe.
+        view.update(&mut vcx, |v, cx| {
+            v.commits = None;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let loading = vcx.debug_bounds("start-commits").unwrap();
+        assert_eq!(loading.size, loaded.size);
     }
 }

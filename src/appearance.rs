@@ -92,12 +92,6 @@ pub fn normalize_color(input: &str) -> Option<String> {
     parse_color(input).map(format_color)
 }
 
-/// Auswahlfarben im Farbwähler: Grautöne und kräftige Töne (Hex).
-pub const SWATCHES: &[&str] = &[
-    "#000000", "#333333", "#666666", "#999999", "#cccccc", "#ffffff", "#f85149", "#db6d28",
-    "#d29922", "#3fb950", "#2dba9f", "#4493f8", "#a371f7", "#db61a2",
-];
-
 // ------------------------------------------------------------------ Muster
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

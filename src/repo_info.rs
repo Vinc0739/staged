@@ -22,6 +22,8 @@ Dieses Repository enthält meine Notizen. Es wird von [Staged]({STAGED_URL}) ver
 - Ordner-Einstellungen (Titel, Icon, Reihenfolge) liegen in `.tree.toml` im jeweiligen Ordner.\n\
 - Der Ordner `.staged/` gehört der App: Einstellungen (`.staged/settings.toml`) und der interne Papierkorb (`.staged/trash`). Bitte nicht von Hand ändern.\n\
 \n\
+- Textfarbe und Texthintergrund stehen im Klartext der Notiz als Inline-HTML: `<span style=\"color:#RRGGBB\">Text</span>` und `<span style=\"background:#RRGGBB\">Text</span>`, auch kombiniert (`color:#RRGGBB;background:#RRGGBB`). Nur diese beiden Eigenschaften werden ausgewertet; jedes andere Tag bleibt einfacher Text. In der Markdown-Ansicht siehst du die Tags, in Vorschau und Render die Farben.\n\
+\n\
 ## Sicherung\n\
 \n\
 - Staged committet Änderungen automatisch, alle mit derselben Nachricht (Zeile `Staged-Auto: true` im Commit), damit man sie vom eigenen Commit unterscheidet.\n\

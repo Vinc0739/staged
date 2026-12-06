@@ -468,7 +468,8 @@ fn close_button(
     theme: &crate::theme::Theme,
     cx: &mut Context<OverlayStack>,
 ) -> impl IntoElement {
-    let (hover, active, accent) = (theme.bg_hover, theme.bg_active, theme.accent);
+    let (hover, active) = (theme.bg_hover, theme.bg_active);
+    let (focus_bg, focus_border) = crate::ui::controls::focus_colors(theme);
     div()
         .id(("overlay-close", ix))
         .debug_selector(move || format!("overlay-close-{ix}"))
@@ -484,7 +485,7 @@ fn close_button(
         .text_color(theme.fg_muted)
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(active))
-        .focus_visible(move |s| s.border_2().border_color(accent))
+        .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
         .tooltip(crate::ui::controls::text_tooltip("Schließen (Esc)"))
         .on_click(cx.listener(|this, _, window, cx| {
             this.pop(window, cx);

@@ -9,6 +9,7 @@
 use crate::editor::viewmode::ViewMode;
 use crate::icons::icon;
 use crate::theme::{Fonts, ThemeExt};
+use crate::ui::action_row::{row_style, RowVariant};
 use crate::ui::motion::{slide_in, slide_out, Motion, MotionKind};
 use gpui::{
     div, prelude::*, px, transparent_black, AnyElement, App, Context, EventEmitter, FocusHandle,
@@ -634,15 +635,19 @@ impl Render for StatusBar {
         let focused = self.focus.contains_focused(window, cx);
         let controls = self.controls();
         let selected = controls.get(self.selected).copied();
-        // Fokusring: 2 px accent mit 1 px Abstand, nur wenn die Leiste den
-        // Fokus hat.
+        // Fokus: andere Hintergrundtöne und ein neutraler 1-px-Rand, nur
+        // wenn die Leiste den Fokus hat (kein Akzentblau).
         let ring = |control: Control| {
             let on = focused && selected == Some(control);
-            div().p(px(1.)).border_2().border_color(if on {
-                theme.accent
-            } else {
-                transparent_black()
-            })
+            div()
+                .p(px(1.))
+                .border_1()
+                .border_color(if on {
+                    theme.border_strong
+                } else {
+                    transparent_black()
+                })
+                .when(on, |d| d.bg(theme.bg_active))
         };
 
         let sync = self.sync;
@@ -652,6 +657,19 @@ impl Render for StatusBar {
         } else {
             sync_text(sync, self.branch.is_some())
         };
+        // Gleiche Varianten wie überall: Konflikt = Gefahr, klickbar = neutral
+        // mit Hover, sonst reine Information.
+        let sync_style = row_style(
+            if sync == SyncState::Conflict {
+                RowVariant::Danger
+            } else if sync.click_action().is_some() {
+                RowVariant::Secondary
+            } else {
+                RowVariant::Info
+            },
+            &theme,
+        );
+        let item_style = row_style(RowVariant::Secondary, &theme);
         let sync_button = div()
             .id("status-sync")
             .flex()
@@ -659,11 +677,7 @@ impl Render for StatusBar {
             .h(px(STATUS_H - 8.))
             .px_2()
             .gap_2()
-            .text_color(if sync == SyncState::Conflict {
-                theme.danger
-            } else {
-                theme.fg_muted
-            })
+            .text_color(sync_style.text)
             .when(sync.click_action().is_some(), |d| {
                 let hover = theme.bg_hover;
                 d.cursor_pointer()
@@ -689,11 +703,11 @@ impl Render for StatusBar {
                 .gap_1()
                 .h(px(STATUS_H - 8.))
                 .px_2()
-                .text_color(theme.fg_muted)
+                .text_color(item_style.text)
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .on_click(cx.listener(|this, _, _, cx| this.activate(Control::Branch, cx)))
-                .child(icon("git-branch").size(px(12.)).color(theme.fg_muted))
+                .child(icon("git-branch").size(px(12.)).color(theme.info))
                 .child(SharedString::from(name))
         });
 
@@ -719,11 +733,11 @@ impl Render for StatusBar {
                 .gap_1()
                 .h(px(STATUS_H - 8.))
                 .px_2()
-                .text_color(theme.fg_muted)
+                .text_color(item_style.text)
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .on_click(cx.listener(|this, _, _, cx| this.activate(Control::Mode, cx)))
-                .child(icon("eye").size(px(12.)).color(theme.fg_muted))
+                .child(icon("eye").size(px(12.)).color(theme.accent))
                 .child(mode.label())
         });
 

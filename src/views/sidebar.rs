@@ -173,7 +173,7 @@ impl Render for DragPreview {
             .when_some(family, |d, f| d.font_family(f))
             .bg(theme.bg_active)
             .border_1()
-            .border_color(theme.accent)
+            .border_color(theme.border_strong)
             .text_color(theme.fg_default)
             .child(self.label.clone())
     }
@@ -1788,13 +1788,13 @@ pub fn breadcrumb(sidebar: &Entity<SidebarView>, id: EntryId, cx: &App) -> impl 
         let bounds: Rc<std::cell::Cell<Bounds<Pixels>>> = Rc::default();
         let measure = bounds.clone();
         let handle = sidebar.downgrade();
-        let accent = theme.accent;
+        let (focus_bg, focus_border) = (theme.bg_active, theme.border_strong);
         let hover = theme.bg_hover;
         bar = bar.child(
             div()
                 .id(("crumb", pid.raw()))
                 .relative()
-                // Fokusring: 2 px Akzent, 1 px Abstand; der Rand ist immer da
+                // Fokus: Hintergrundton und neutraler Rand; der Rand ist immer da
                 // (durchsichtig), damit nichts springt.
                 .tab_stop(true)
                 .border_2()
@@ -1805,7 +1805,7 @@ pub fn breadcrumb(sidebar: &Entity<SidebarView>, id: EntryId, cx: &App) -> impl 
                 .items_center()
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
-                .focus_visible(move |s| s.border_color(accent))
+                .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
                 .when(ix == last, |d| d.text_color(theme.fg_default))
                 .child(div().px_1().child(title))
                 .child(
@@ -1995,7 +1995,7 @@ impl SidebarView {
                     .h(px(ROW_H - 6.))
                     .px_1()
                     .border_1()
-                    .border_color(theme.accent)
+                    .border_color(theme.border_strong)
                     .bg(theme.bg_canvas)
                     // Ein Klick daneben übernimmt den Namen (wie Eingabe).
                     .on_mouse_down_out(
@@ -2090,12 +2090,12 @@ impl SidebarView {
             .children(letter)
             .children(dot)
             .children((selected && focused && editing.is_none()).then(|| {
-                // Fokusring: 2 px Akzent, 1 px Abstand zum Zeilenrand.
+                // Tastaturfokus: dezenter neutraler 1-px-Rand.
                 div()
                     .absolute()
-                    .inset(px(1.))
-                    .border_2()
-                    .border_color(theme.accent)
+                    .inset_0()
+                    .border_1()
+                    .border_color(theme.border_strong)
             }))
             .child(
                 canvas(
@@ -2220,7 +2220,7 @@ impl Render for SidebarView {
                              label: &'static str,
                              kind: NodeKind,
                              cx: &mut Context<Self>| {
-            let accent = theme.accent;
+            let (focus_bg, focus_border) = (theme.bg_active, theme.border_strong);
             let hover = theme.bg_hover;
             div()
                 .id(id)
@@ -2232,7 +2232,7 @@ impl Render for SidebarView {
                 .justify_center()
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
-                .focus_visible(move |s| s.border_2().border_color(accent))
+                .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
                 .text_color(theme.fg_muted)
                 .child(icon(name).color(theme.fg_muted))
                 .tooltip(crate::ui::controls::text_tooltip(label))
@@ -2339,8 +2339,9 @@ impl Render for SidebarView {
                                 move |s| s.bg(hover)
                             })
                             .focus_visible({
-                                let accent = theme.accent;
-                                move |s| s.border_2().border_color(accent)
+                                let (focus_bg, focus_border) =
+                                    (theme.bg_active, theme.border_strong);
+                                move |s| s.bg(focus_bg).border_color(focus_border)
                             })
                             .child(icon("trash").color(theme.fg_muted))
                             .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
@@ -2770,8 +2771,9 @@ mod tests {
         vcx.run_until_parked();
         assert_eq!(f.overlay_len(&mut vcx), 1);
         assert_eq!(f.selected_title(&mut vcx).as_deref(), Some("Zeta"));
-        // Neu ▸, Trenner, Umbenennen: Down, Down (Trenner wird übersprungen)
-        vcx.simulate_keystrokes("down enter");
+        // Per Zeiger geöffnet: nichts hervorgehoben. Neu ▸, Trenner,
+        // Umbenennen: Down (Neu), Down (Trenner wird übersprungen).
+        vcx.simulate_keystrokes("down down enter");
         vcx.run_until_parked();
         vcx.simulate_keystrokes("x enter");
         assert_eq!(f.titles(&mut vcx), ["Alpha", "x"]);

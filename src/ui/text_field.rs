@@ -343,7 +343,7 @@ impl TextField {
         TextField {
             id: id.into(),
             edit: LineEdit::default(),
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             placeholder: placeholder.into(),
             marked: None,
             bounds: Bounds::default(),
