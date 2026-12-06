@@ -36,7 +36,9 @@ use crate::notes::headings::{current_heading, outline};
 use crate::notes::links::{backlinks_in, link_at, resolve, LinkTarget};
 use crate::notes::search::collect_notes;
 use crate::notes::storage::write_atomic;
-use crate::notes::tabs::{OpenMode, SessionFile, TabModel, WindowSession};
+use crate::notes::tabs::{
+    recent_from_rel, recent_to_rel, OpenMode, SessionFile, TabModel, WindowSession,
+};
 use crate::notes::trash::InternalTrash;
 use crate::notes::tree::{EntryId, NodeKind};
 use crate::settings::repo_sync::{watch, Watcher};
@@ -842,6 +844,10 @@ impl Workspace {
                 self.editor = None;
                 self.shown = None;
                 self.tabs = TabModel::default();
+                // Zuletzt geöffnet überlebt den Neustart; fehlende Dateien fallen weg.
+                self.recent = stored.as_ref().map_or_else(Vec::new, |s| {
+                    recent_from_rel(&s.recent, root, MAX_RECENT, &|p| p.is_file())
+                });
                 self.tab_views.clear();
                 self.saved_cursors.clear();
                 self.tab_bar
@@ -2196,6 +2202,7 @@ impl Workspace {
             return;
         };
         let mut state = self.tabs.session(&root, &|p| self.cursor_of(p, cx));
+        state.recent = recent_to_rel(&self.recent, &root, MAX_RECENT);
         for (path, mode) in &self.view_modes {
             let rel = path.strip_prefix(&root).ok().map(|r| {
                 r.components()
@@ -3942,6 +3949,10 @@ mod tests {
         cx.update(|cx| {
             cx.set_global(crate::theme::ActiveTheme(Theme::dark()));
             init_fonts(cx);
+            // Kein Git-Prozess im Hintergrund der Startansicht: fester, leerer Verlauf.
+            cx.set_global(crate::views::start::StartHistory(std::sync::Arc::new(
+                |_| Some(Vec::new()),
+            )));
             let (bindings, _) = crate::keymap::build_keymap(&|_| None, cx);
             cx.bind_keys(bindings);
             cx.bind_keys(editor_bindings());
@@ -5973,6 +5984,49 @@ mod tests {
         let other = notes_fixture(&["X"]);
         let w3 = open_window(cx, other.path());
         assert!(tab_state(cx, w3).is_empty());
+    }
+
+    #[gpui::test]
+    fn recent_notes_survive_a_restart_bounded_and_without_missing_files(cx: &mut TestAppContext) {
+        init(cx);
+        let names: Vec<String> = (0..MAX_RECENT + 3).map(|i| format!("N{i:02}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let d = notes_fixture(&refs);
+        let cfg = tempfile::tempdir().unwrap();
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        for n in &names {
+            click_note(cx, w, n, 2);
+        }
+        cx.run_until_parked();
+        let before = w.read_with(cx, |s, _| s.recent().to_vec()).unwrap();
+        assert_eq!(before.len(), MAX_RECENT, "begrenzt");
+        // Neustart; die zweitneueste Notiz ist inzwischen weg.
+        let gone = names[names.len() - 2].clone();
+        std::fs::remove_file(d.path().join(format!("{gone}.md"))).unwrap();
+        let w2 = open_window(cx, d.path());
+        cx.run_until_parked();
+        let after = w2.read_with(cx, |s, _| s.recent().to_vec()).unwrap();
+        let stems = |v: &[PathBuf]| -> Vec<String> {
+            v.iter()
+                .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        let mut expect = stems(&before);
+        expect.retain(|n| *n != gone);
+        assert_eq!(
+            stems(&after),
+            expect,
+            "gleiche Reihenfolge, Fehlendes fällt weg"
+        );
+        assert_eq!(
+            after[0].file_stem().unwrap().to_string_lossy(),
+            *names.last().unwrap()
+        );
+        // Ein anderer Notizordner übernimmt nichts.
+        let other = notes_fixture(&["X"]);
+        let w3 = open_window(cx, other.path());
+        assert!(w3.read_with(cx, |s, _| s.recent().is_empty()).unwrap());
     }
 
     #[gpui::test]

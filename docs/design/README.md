@@ -43,7 +43,7 @@ Regeln für Schrift:
 - Der Text der App ist durchgehend eine Festbreitenschrift. Setze Fließtext in `body`, Seitentitel in `doc-title`, Überschriften in `h1` und `h2` (`display`) und `h3` (`editor`), Oberfläche in `ui`, `ui-strong` und `ui-small`, Code in `code`.
 - Die Größen folgen als Richtlinie einer Skala mit Faktor 1,333 über 16 px: 12, 16, 21, 28, 38, 51, 67 px (small, Basis, h5 bis h1). Die App nutzt davon 21, 28 und 38 px für `h2`, `h1` und `doc-title`. Fließtext und Oberfläche sind dichter (15 und 13 px), weil eine Festbreitenschrift sonst zu breit läuft. Weiche von der Skala ab, wenn der Platz es verlangt.
 - Lies Schrift nie fest aus dem Code. Jede Textfläche zieht ihre Familie aus der Einstellung (`ui_font_family`, `editor_font_family`, `display_font_family`, `mono_font_family`).
-- Die Einstellung nimmt jede installierte Schrift an. Geist Mono, Geist Pixel und JetBrains Mono werden mit der App ausgeliefert, damit der erste Start ohne Installation gleich aussieht.
+- Die Einstellung nimmt jede installierte Schrift an. Geist Sans, Geist Mono, Geist Pixel (mit den Stilen Square, Grid, Circle, Triangle, Line) und JetBrains Mono werden mit der App ausgeliefert, damit der erste Start ohne Installation gleich aussieht.
 - Die Stapel in `tokens.json` enden auf Systemschriften, damit die App nie ohne Text dasteht, wenn eine gewählte Schrift fehlt.
 - Eine Größenstufe wirkt nur auf Editor und Oberfläche gemeinsam (Einstellung „Schriftgröße“, 12 bis 18 px für `body`), alle anderen Größen folgen proportional.
 

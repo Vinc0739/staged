@@ -611,7 +611,7 @@ impl MenuItem {
             .map(|b| crate::keyspec::format_keys(&b.keys, mac));
         Some(MenuItem::Action {
             action: info.id,
-            label: info.label.into(),
+            label: info.menu_label().into(),
             icon: None,
             keys,
             disabled: None,
@@ -710,6 +710,19 @@ const ICON_COL: f32 = 16.;
 /// Misst eine Menüebene mit den echten Schriften und liefert ihre Breite
 /// (ohne Fensterbegrenzung).
 pub fn measure_level(window: &Window, items: &[MenuItem], opts: &MenuOptions, cx: &App) -> f32 {
+    measure_level_within(window, items, opts, opts.size.min_width(), MENU_MAX_W, cx)
+}
+
+/// Wie `measure_level`, aber mit eigenen Grenzen (`min`, `max`); mit
+/// `max = f32::MAX` die ungekürzte Inhaltsbreite.
+pub fn measure_level_within(
+    window: &Window,
+    items: &[MenuItem],
+    opts: &MenuOptions,
+    min: f32,
+    max: f32,
+    cx: &App,
+) -> f32 {
     let (size, ui, mono) = match cx.try_global::<Fonts>() {
         Some(f) => (f.scale.ui, f.families.ui.clone(), f.families.mono.clone()),
         None => (px(14.), "sans-serif".into(), "monospace".into()),
@@ -754,14 +767,7 @@ pub fn measure_level(window: &Window, items: &[MenuItem], opts: &MenuOptions, cx
             MenuItem::Separator => None,
         })
         .collect();
-    level_width(
-        &rows,
-        has_icons,
-        opts.size.min_width(),
-        MENU_MAX_W,
-        f32::MAX,
-        0.,
-    )
+    level_width(&rows, has_icons, min, max, f32::MAX, 0.)
 }
 
 /// Wo ein Menü erscheint.
@@ -2142,6 +2148,55 @@ mod tests {
                 matches!(remapped, Some(MenuItem::Action { keys: Some(k), .. }) if k == "Strg Umschalt M")
             );
             assert!(MenuItem::from_action("Nope", &|_| None, false).is_none());
+        }
+
+        /// Jede Aktionszeile (Menübeschriftung plus Kürzel, ohne Kürzung
+        /// gemessen) passt in die Höchstbreite; die Ebene ist so breit wie die
+        /// breiteste Beschriftung plus das breiteste Kürzel.
+        #[gpui::test]
+        fn every_action_row_fits_label_and_keys_within_the_max_width(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (window, _, _, _) = setup(cx);
+            let items: Vec<MenuItem> = crate::action_table::ACTIONS
+                .iter()
+                .filter_map(|a| MenuItem::from_action(a.id, &|_| None, cfg!(target_os = "macos")))
+                .collect();
+            assert!(items.len() > 100);
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            let (mut too_wide, mut widest) = (Vec::new(), 0f32);
+            vcx.update(|window, cx| {
+                for item in &items {
+                    let MenuItem::Action { action, label, .. } = item else {
+                        continue;
+                    };
+                    assert!(
+                        label.chars().count() <= crate::action_table::MENU_LABEL_MAX,
+                        "{action}: {label}"
+                    );
+                    let w = measure_level_within(
+                        window,
+                        std::slice::from_ref(item),
+                        &opts(),
+                        0.,
+                        f32::MAX,
+                        cx,
+                    );
+                    widest = widest.max(w);
+                    if w > MENU_MAX_W {
+                        too_wide.push((*action, w));
+                    }
+                }
+                // Gemeinsame Ebene: nie schmaler als die breiteste Einzelzeile,
+                // aber auf die Höchstbreite begrenzt.
+                let level = measure_level(window, &items, &opts(), cx);
+                assert!(level <= MENU_MAX_W);
+                assert!(level + 1. >= widest.min(MENU_MAX_W));
+            });
+            assert!(
+                too_wide.is_empty(),
+                "Zeilen über {MENU_MAX_W}: {too_wide:?}"
+            );
         }
 
         #[gpui::test]

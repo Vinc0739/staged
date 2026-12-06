@@ -253,6 +253,65 @@ action_table! {
     ("menu::Confirm", "Menüeintrag auswählen", MENU, &["enter"], Some("Menu"), false, &["menü", "bestätigen"]),
 }
 
+/// Längste Beschriftung in Menüzeilen (Zeichen). Längere Beschreibungen
+/// bleiben in Palette und Tooltip erhalten.
+#[cfg(test)]
+pub const MENU_LABEL_MAX: usize = 24;
+
+/// Kurzfassungen für Menüs; die volle Beschreibung (`label`) bleibt in der
+/// Befehlspalette. Aktionen ohne Eintrag zeigen ihr `label` (höchstens
+/// `MENU_LABEL_MAX` Zeichen, das prüft ein Test).
+static MENU_LABELS: &[(&str, &str)] = &[
+    ("MoveTabLeft", "Tab nach links"),
+    ("MoveTabRight", "Tab nach rechts"),
+    ("ToggleSidebar", "Seitenleiste umschalten"),
+    ("FocusNextPane", "Nächste Seite wählen"),
+    ("FocusNextRegion", "Nächster Bereich"),
+    ("FocusPrevRegion", "Voriger Bereich"),
+    ("ConnectGit", "Git-Konto verbinden…"),
+    ("DisconnectGit", "Git trennen, abmelden"),
+    ("GitPull", "Pull: Änderungen holen"),
+    ("SyncTriggerOnSave", "Auslöser: Beim Speichern"),
+    ("SetSyncInterval", "Sicherungs-Intervall…"),
+    ("ToggleChanges", "Änderungen ein/aus"),
+    ("GitFetch", "Fetch: Stand abrufen"),
+    ("GitCommit", "Commit: Sichern…"),
+    ("ShowHistory", "History anzeigen"),
+    ("ShowNoteHistory", "History dieser Notiz"),
+    ("RestoreFileVersion", "Version zurückholen…"),
+    ("RevertCommit", "Commit rückgängig…"),
+    ("RestoreFromTrash", "Gelöschtes zurückholen"),
+    ("ReopenClosedTab", "Tab wieder öffnen"),
+    ("NextTab", "Nächster Tab (benutzt)"),
+    ("PrevTab", "Voriger Tab (benutzt)"),
+    ("ToggleOutline", "Gliederung umschalten"),
+    ("RecentNotes", "Zuletzt geöffnet…"),
+    ("ToggleFullscreen", "Vollbild umschalten"),
+    ("PageBackgroundDefault", "Hintergrund: Standard"),
+    ("PageBackgroundDots", "Hintergrund: Punkte"),
+    ("PageBackgroundGrid", "Hintergrund: Raster"),
+    ("PageBackgroundLines", "Hintergrund: Linien"),
+    ("PageBackgroundCrosses", "Hintergrund: Kreuze"),
+    ("ToggleViewMode", "Ansicht wechseln"),
+    ("ToggleZen", "Zen-Modus umschalten"),
+    ("UiZoomReset", "UI-Zoom zurücksetzen"),
+    ("editor::SelectHome", "Bis Zeilenanfang wählen"),
+    ("editor::SelectPageUp", "Seite hoch auswählen"),
+    ("editor::SelectPageDown", "Seite runter auswählen"),
+    ("editor::PasteAsPlainText", "Als Text einfügen"),
+    ("editor::InsertDateTime", "Datum und Zeit einfügen"),
+];
+
+impl ActionInfo {
+    /// Beschriftung für Menüzeilen: kurz, damit sie neben dem Kürzel Platz hat.
+    pub fn menu_label(&self) -> &'static str {
+        MENU_LABELS
+            .iter()
+            .find(|(id, _)| *id == self.id)
+            .map_or(self.label, |(_, short)| short)
+    }
+}
+
 /// Sucht die Metadaten zu einer Id.
 pub fn find(id: &str) -> Option<&'static ActionInfo> {
     ACTIONS.iter().find(|a| a.id == id)
@@ -354,5 +413,27 @@ mod tests {
                 assert!(!a.label.is_empty() && !a.category.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn menu_labels_are_short_and_the_full_label_stays_for_the_palette() {
+        for a in ACTIONS {
+            let n = a.menu_label().chars().count();
+            assert!(
+                n <= MENU_LABEL_MAX,
+                "{}: Menübeschriftung {:?} hat {n} Zeichen",
+                a.id,
+                a.menu_label()
+            );
+        }
+        for (id, short) in MENU_LABELS {
+            let a = find(id).unwrap_or_else(|| panic!("{id} unbekannt"));
+            assert!(short.chars().count() < a.label.chars().count(), "{id}");
+            assert_ne!(*short, a.label);
+        }
+        assert_eq!(
+            find("ToggleChanges").unwrap().label,
+            "Änderungen (Diff, Commit) ein- oder ausblenden"
+        );
     }
 }

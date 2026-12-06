@@ -16,9 +16,10 @@ use crate::ui::scrollbar::scroll_pane;
 use crate::views::git_popover::tint_color;
 use gpui::{
     div, img, prelude::*, px, App, ClickEvent, Context, EventEmitter, FocusHandle, Focusable,
-    MouseMoveEvent, Render, ScrollHandle, SharedString, Window,
+    Global, MouseMoveEvent, Render, ScrollHandle, SharedString, Window,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Der Leitsatz unter dem Logo.
 pub const SLOGAN: &str = "Stage your thoughts. Commit your work.";
@@ -205,6 +206,26 @@ pub enum StartEvent {
     OpenNote(PathBuf),
 }
 
+/// Liefert die letzten Commits eines Notizordners (im Hintergrund aufgerufen);
+/// `None`, wenn es keine Historie gibt.
+pub type HistoryProvider = Arc<dyn Fn(&Path) -> Option<Vec<CommitRow>> + Send + Sync>;
+
+/// Global, das den Verlauf der Startansicht ersetzt. Tests setzen es, damit
+/// weder ein Git-Prozess läuft noch die Antwort vom Zufall abhängt; ohne das
+/// Global liest die App den echten Verlauf.
+pub struct StartHistory(pub HistoryProvider);
+
+impl Global for StartHistory {}
+
+/// Der echte Verlauf aus Git.
+pub fn git_history() -> HistoryProvider {
+    Arc::new(|root: &Path| {
+        let git = crate::git::cli::Git::new(root, None).ok()?;
+        let entries = crate::git::history::history(&git, RECENT, None).ok()?;
+        Some(recent_commits(&entries, now_secs()))
+    })
+}
+
 pub struct StartView {
     data: StartData,
     items: Vec<StartItem>,
@@ -278,23 +299,21 @@ impl StartView {
     }
 
     #[cfg(test)]
+    pub fn commits(&self) -> Option<&[CommitRow]> {
+        self.commits.as_deref()
+    }
+
+    #[cfg(test)]
     pub fn selected_item(&self) -> Option<&StartItem> {
         self.selected.and_then(|i| self.items.get(i))
     }
 
     fn load_commits(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        // Tests: der Git-Prozess im Hintergrund stört zeitkritische Sync-Tests.
-        if cfg!(test) {
-            return;
-        }
+        let provider = cx
+            .try_global::<StartHistory>()
+            .map_or_else(git_history, |g| g.0.clone());
         cx.spawn(async move |this, cx| {
-            let rows = cx
-                .background_spawn(async move {
-                    let git = crate::git::cli::Git::new(&root, None).ok()?;
-                    let entries = crate::git::history::history(&git, RECENT, None).ok()?;
-                    Some(recent_commits(&entries, now_secs()))
-                })
-                .await;
+            let rows = cx.background_spawn(async move { provider(&root) }).await;
             this.update(cx, |this, cx| {
                 this.commits = Some(rows.unwrap_or_default());
                 cx.notify();
@@ -732,6 +751,7 @@ impl Render for StartView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn two_columns_only_when_both_fit() {
@@ -831,5 +851,78 @@ mod tests {
         assert_eq!(step(Some(2), 3, false), Some(0));
         assert_eq!(step(Some(0), 3, true), Some(2));
         assert_eq!(step(Some(1), 0, false), None);
+    }
+
+    fn data_with_git(root: &str, health: Health) -> StartData {
+        StartData {
+            root: Some(PathBuf::from(root)),
+            recent: Vec::new(),
+            start: Vec::new(),
+            shortcuts: Vec::new(),
+            git: Some(GitSummary {
+                health,
+                branch: Some("main".into()),
+                sync_text: String::new(),
+            }),
+        }
+    }
+
+    fn row(message: &str) -> CommitRow {
+        CommitRow {
+            message: message.into(),
+            when: "vor 1 Min.".into(),
+            author: "Ich".into(),
+            auto: false,
+        }
+    }
+
+    /// Die Commit-Liste kommt über den austauschbaren Verlauf: kein Git-Prozess,
+    /// Ergebnis nach `run_until_parked` bestimmt, und nur neu geladen, wenn sich
+    /// Ordner oder Sicherungszustand ändern.
+    #[gpui::test]
+    fn commit_list_loads_through_the_injected_history(cx: &mut gpui::TestAppContext) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        cx.update(|cx| {
+            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::init_fonts(cx);
+            cx.set_global(StartHistory(Arc::new(move |root: &Path| {
+                c.fetch_add(1, Ordering::SeqCst);
+                Some(vec![row(&format!("Stand von {}", root.display()))])
+            })));
+        });
+        let window = cx.add_window(|_, cx| StartView::new(cx));
+        let view = window.root(cx).unwrap();
+        assert!(view.read_with(cx, |v, _| v.commits().is_none()));
+        view.update(cx, |v, cx| {
+            v.set_data(data_with_git("/n", Health::Clean), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let msgs = view.read_with(cx, |v, _| {
+            v.commits()
+                .unwrap()
+                .iter()
+                .map(|r| r.message.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(msgs, ["Stand von /n"]);
+        // Gleicher Schlüssel: kein neuer Aufruf.
+        view.update(cx, |v, cx| {
+            v.set_data(data_with_git("/n", Health::Clean), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // Anderer Ordner: neu laden.
+        view.update(cx, |v, cx| {
+            v.set_data(data_with_git("/m", Health::Clean), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // Ohne Repo verschwindet die Liste.
+        let mut none = data_with_git("/m", Health::Clean);
+        none.git = None;
+        view.update(cx, |v, cx| v.set_data(none, cx));
+        assert!(view.read_with(cx, |v, _| v.commits().is_none()));
     }
 }

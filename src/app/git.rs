@@ -1801,6 +1801,10 @@ mod tests {
         cx.update(|cx| {
             cx.set_global(crate::theme::ActiveTheme(Theme::dark()));
             init_fonts(cx);
+            // Kein Git-Prozess im Hintergrund der Startansicht: fester, leerer Verlauf.
+            cx.set_global(crate::views::start::StartHistory(std::sync::Arc::new(
+                |_| Some(Vec::new()),
+            )));
             let (bindings, _) = crate::keymap::build_keymap(&|_| None, cx);
             cx.bind_keys(bindings);
             cx.bind_keys(editor_bindings());

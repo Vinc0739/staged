@@ -121,3 +121,12 @@ Issues and pull requests are welcome, see [docs/CONTRIBUTING.md](docs/CONTRIBUTI
 ## License
 
 [Apache License 2.0](LICENSE). Contributions are licensed the same way.
+
+### Credits
+
+Bundled fonts, all under the SIL Open Font License 1.1 (texts in `assets/fonts` and in the app under Über Staged / Lizenzen):
+
+- [Geist Sans, Geist Mono and Geist Pixel](https://github.com/vercel/geist-font) (Square, Grid, Circle, Triangle, Line): Copyright (c) 2023 Vercel, in collaboration with basement.studio
+- [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono): Copyright (c) JetBrains s.r.o.
+
+Icons: [Phosphor Icons](https://phosphoricons.com) (MIT).

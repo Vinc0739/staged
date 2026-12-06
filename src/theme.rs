@@ -317,6 +317,32 @@ pub struct FontFamilies {
 pub const GEIST_MONO: &str = "Geist Mono";
 pub const GEIST_PIXEL: &str = "Geist Pixel";
 pub const JETBRAINS_MONO: &str = "JetBrains Mono";
+/// Geist Sans heißt in der Schriftdatei nur „Geist“.
+pub const GEIST_SANS: &str = "Geist";
+/// Weitere Geist-Pixel-Stile (je eine eigene Familie, nur Gewicht 400).
+pub const GEIST_PIXEL_SQUARE: &str = "Geist Pixel Square";
+pub const GEIST_PIXEL_GRID: &str = "Geist Pixel Grid";
+pub const GEIST_PIXEL_CIRCLE: &str = "Geist Pixel Circle";
+pub const GEIST_PIXEL_TRIANGLE: &str = "Geist Pixel Triangle";
+pub const GEIST_PIXEL_LINE: &str = "Geist Pixel Line";
+
+/// Alle mit der App gelieferten Familien, in der Reihenfolge der Schriftliste.
+pub const BUNDLED_FAMILIES: &[&str] = &[
+    GEIST_MONO,
+    GEIST_SANS,
+    GEIST_PIXEL,
+    GEIST_PIXEL_SQUARE,
+    GEIST_PIXEL_GRID,
+    GEIST_PIXEL_CIRCLE,
+    GEIST_PIXEL_TRIANGLE,
+    GEIST_PIXEL_LINE,
+    JETBRAINS_MONO,
+];
+
+/// Ob die Familie nur im Gewicht 400 vorliegt (alle Geist-Pixel-Stile).
+pub fn is_pixel_family(name: &str) -> bool {
+    name == GEIST_PIXEL || name.starts_with("Geist Pixel ")
+}
 /// Letzte Stufe jedes Stapels: Systemschrift.
 pub const SYSTEM_MONO: &str = "monospace";
 
@@ -437,6 +463,8 @@ impl Fonts {
 }
 
 /// Löst die Standardfamilien gegen das Textsystem auf und setzt `Fonts`.
+/// Die gelieferten Schriften (`BUNDLED_FAMILIES`) sind danach registriert,
+/// falls `register_fonts` schon lief; fehlt eine, greift der Standardstapel.
 pub fn init_fonts(cx: &mut App) {
     let fonts = {
         let names = cx.text_system().all_font_names();
@@ -450,7 +478,7 @@ pub fn init_fonts(cx: &mut App) {
 /// Geist Pixel gibt es nur in Gewicht 400; jede andere Anforderung wird
 /// darauf gesetzt, damit nie ein verzerrtes Fett entsteht.
 pub fn clamp_weight(family: &str, weight: FontWeight) -> FontWeight {
-    if family == GEIST_PIXEL {
+    if is_pixel_family(family) {
         FontWeight::NORMAL
     } else {
         weight
@@ -825,9 +853,72 @@ mod tests {
             }
             seen.insert(family);
         }
-        for f in [GEIST_MONO, GEIST_PIXEL, JETBRAINS_MONO] {
-            assert!(seen.contains(f), "{f} missing, have {seen:?}");
+        for f in BUNDLED_FAMILIES {
+            assert!(seen.contains(*f), "{f} missing, have {seen:?}");
         }
+    }
+
+    /// Jede Pixel-Familie hat Gewicht 400, Geist Sans gibt es in vier Gewichten.
+    #[test]
+    fn geist_sans_weights_and_pixel_styles_are_embedded() {
+        let mut weights = BTreeSet::new();
+        for p in Assets::iter().filter(|p| p.starts_with("fonts/") && p.ends_with(".ttf")) {
+            let data = Assets::get(&p).unwrap().data;
+            let face = ttf_parser::Face::parse(&data, 0).unwrap();
+            let family = face
+                .names()
+                .into_iter()
+                .find(|n| n.name_id == ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
+                .or_else(|| {
+                    face.names()
+                        .into_iter()
+                        .find(|n| n.name_id == ttf_parser::name_id::FAMILY)
+                })
+                .and_then(|n| n.to_string())
+                .unwrap();
+            if family == GEIST_SANS {
+                weights.insert(face.weight().to_number());
+            }
+        }
+        assert_eq!(
+            weights.into_iter().collect::<Vec<_>>(),
+            [400, 500, 600, 700]
+        );
+        for p in ["Square", "Grid", "Circle", "Triangle", "Line"] {
+            assert!(Assets::get(&format!("fonts/GeistPixel-{p}.ttf")).is_some());
+        }
+        assert!(is_pixel_family(GEIST_PIXEL_LINE) && !is_pixel_family(GEIST_SANS));
+        assert_eq!(
+            clamp_weight(GEIST_PIXEL_GRID, FontWeight::BOLD),
+            FontWeight::NORMAL
+        );
+        assert_eq!(clamp_weight(GEIST_SANS, FontWeight::BOLD), FontWeight::BOLD);
+    }
+
+    #[test]
+    fn defaults_stay_geist_mono_and_geist_pixel_and_sans_is_selectable() {
+        let d = FontFamilies::default();
+        assert_eq!(
+            (
+                d.ui.as_ref(),
+                d.editor.as_ref(),
+                d.display.as_ref(),
+                d.mono.as_ref()
+            ),
+            (GEIST_MONO, GEIST_MONO, GEIST_PIXEL, GEIST_MONO)
+        );
+        let all = |n: &str| BUNDLED_FAMILIES.contains(&n);
+        let sans = FontFamilies {
+            ui: GEIST_SANS.into(),
+            ..FontFamilies::default()
+        };
+        let (resolved, missing) = sans.resolve(&all);
+        assert!(missing.is_empty());
+        assert_eq!(resolved.ui.as_ref(), GEIST_SANS);
+        // Fehlt Geist Sans, greift der Standardstapel.
+        let (resolved, missing) = sans.resolve(&|n| n != GEIST_SANS && all(n));
+        assert_eq!(missing.len(), 1);
+        assert_eq!(resolved.ui.as_ref(), GEIST_MONO);
     }
 
     #[test]

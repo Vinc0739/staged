@@ -35,6 +35,8 @@ use crate::ui::text_field::{TextField, TextFieldEvent};
 const DIALOG_W: f32 = 960.;
 const NAV_W: f32 = 208.;
 const FONT_ROW_H: f32 = 28.;
+/// Vorschauzeile hinter jedem Eintrag der Schriftliste, in der Schrift des Eintrags.
+const FONT_PREVIEW: &str = "Aa Gg 0123";
 const KEY_CELL_W: f32 = 176.;
 const KEY_RESET_W: f32 = 112.;
 /// Feste Zeilenhöhe der Kürzel-Tabelle (Voraussetzung der virtuellen Liste).
@@ -1082,10 +1084,18 @@ impl SettingsView {
             .filter(|t| !t.is_empty() && *t != settings(cx).get_str(key).to_lowercase())
             .unwrap_or_default();
         let mut out = vec![default];
+        let shown = |n: &str| filter.is_empty() || n.to_lowercase().contains(&filter);
+        // Gelieferte Schriften zuerst, dann der Rest der installierten.
+        out.extend(
+            crate::theme::BUNDLED_FAMILIES
+                .iter()
+                .filter(|n| self.installed.iter().any(|i| i == *n) && shown(n))
+                .map(|n| n.to_string()),
+        );
         out.extend(
             self.installed
                 .iter()
-                .filter(|n| filter.is_empty() || n.to_lowercase().contains(&filter))
+                .filter(|n| !crate::theme::BUNDLED_FAMILIES.contains(&n.as_ref()) && shown(n))
                 .map(|n| n.to_string()),
         );
         out
@@ -2040,6 +2050,12 @@ impl SettingsView {
                             .font_family(SharedString::from(name))
                             .child(div().w(px(16.)).flex_none().child(mark))
                             .child(div().flex_1().truncate().child(label))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(theme.fg_muted)
+                                    .child(FONT_PREVIEW),
+                            )
                             .on_mouse_move(cx.listener(
                                 move |this, _: &gpui::MouseMoveEvent, _, cx| {
                                     this.highlight_font(key, ix, cx)
@@ -3946,6 +3962,43 @@ mod tests {
                 .get_str("appearance.font_editor")
                 .to_string()),
             names[1]
+        );
+    }
+
+    #[gpui::test]
+    fn font_list_offers_geist_sans_and_pixel_styles_first_with_unchanged_defaults(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("appearance.font_ui"));
+        let mut all: Vec<&str> = vec!["Arial", "Fira Code"];
+        all.extend(crate::theme::BUNDLED_FAMILIES);
+        install_fonts(&view, cx, &all);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        for key in [
+            "appearance.font_ui",
+            "appearance.font_editor",
+            "appearance.font_display",
+        ] {
+            let names = view.read_with(&vcx, |v, cx| v.font_names(key, cx));
+            for f in ["Geist", "Geist Pixel Square", "Geist Pixel Line"] {
+                assert!(names.iter().any(|n| n == f), "{key}: {f} fehlt");
+            }
+            // Gelieferte vor Fremdschriften.
+            let pos = |f: &str| names.iter().position(|n| n == f).unwrap();
+            assert!(pos("Geist") < pos("Arial") && pos("JetBrains Mono") < pos("Arial"));
+        }
+        assert_eq!(
+            store(&mut vcx, |s| (
+                s.get_str("appearance.font_ui").to_string(),
+                s.get_str("appearance.font_editor").to_string(),
+                s.get_str("appearance.font_display").to_string(),
+            )),
+            (
+                "Geist Mono".into(),
+                "Geist Mono".into(),
+                "Geist Pixel".into()
+            )
         );
     }
 

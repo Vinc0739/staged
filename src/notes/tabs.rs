@@ -430,6 +430,7 @@ impl TabModel {
             active: self.active.as_deref().and_then(index),
             mru: self.mru.iter().filter_map(|p| index(p)).collect(),
             modes: BTreeMap::new(),
+            recent: Vec::new(),
         }
     }
 
@@ -518,6 +519,49 @@ pub struct WindowSession {
     /// Modus); Vorschau ist der Standard und steht nicht darin.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub modes: BTreeMap<String, String>,
+    /// Zuletzt geöffnete Notizen (Pfad relativ zum Notizordner, neueste
+    /// zuerst, begrenzt) für die Startseite.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<String>,
+}
+
+/// Die zuletzt geöffneten Notizen als Pfade relativ zu `root` (höchstens
+/// `max`); Pfade außerhalb des Ordners fallen weg.
+pub fn recent_to_rel(recent: &[PathBuf], root: &Path, max: usize) -> Vec<String> {
+    recent
+        .iter()
+        .filter_map(|p| {
+            let rest = p.strip_prefix(root).ok()?;
+            Some(
+                rest.components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            )
+        })
+        .take(max)
+        .collect()
+}
+
+/// Gegenstück zu `recent_to_rel`: absolute Pfade, ohne Doppelte und ohne
+/// Dateien, die es nicht mehr gibt (`exists`); höchstens `max`.
+pub fn recent_from_rel(
+    rel: &[String],
+    root: &Path,
+    max: usize,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for r in rel {
+        let p = root.join(r);
+        if exists(&p) && !out.contains(&p) {
+            out.push(p);
+        }
+        if out.len() == max {
+            break;
+        }
+    }
+    out
 }
 
 /// Inhalt von `session.toml`: je Fenster ein Abschnitt.
