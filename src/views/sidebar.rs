@@ -104,6 +104,8 @@ impl SidebarOptions {
 pub enum SidebarEvent {
     /// Eine Notiz soll als Seite geöffnet werden.
     Open(EntryId),
+    /// Die Notiz soll als fester Tab bleiben (Doppelklick, Eingabetaste).
+    Pin(EntryId),
     /// Die geöffnete Notiz gibt es nicht mehr.
     Closed,
     /// Der Watcher hat Änderungen an diesen Pfaden gemeldet (auch an Inhalten).
@@ -479,6 +481,14 @@ impl SidebarView {
         cx.emit(SidebarEvent::Open(id));
     }
 
+    /// Zeigt `id` im Baum und wählt es, ohne eine Seite zu öffnen.
+    pub fn reveal(&mut self, id: EntryId, cx: &mut Context<Self>) {
+        self.outline.reveal(&self.tree, id);
+        self.outline.select(id);
+        self.scroll_to_selected();
+        cx.notify();
+    }
+
     fn scroll_to_selected(&self) {
         if let Some(sel) = self.outline.selected() {
             if let Some(ix) = self
@@ -495,19 +505,33 @@ impl SidebarView {
     pub fn navigate(&mut self, nav: Nav, cx: &mut Context<Self>) {
         if let Some(Effect::Open(id)) = self.outline.handle(&self.tree, nav, Instant::now()) {
             self.open_note(id, cx);
+            cx.emit(SidebarEvent::Pin(id));
         }
         self.scroll_to_selected();
         cx.notify();
     }
 
-    /// Klick auf eine Zeile: Ordner klappen nur auf/zu, Notizen öffnen eine Seite.
-    pub fn click_row(&mut self, id: EntryId, window: &mut Window, cx: &mut Context<Self>) {
+    /// Klick auf eine Zeile: Ordner klappen nur auf/zu, Notizen öffnen eine
+    /// Seite; ab dem zweiten Klick bleibt die Notiz als fester Tab.
+    pub fn click_row_n(
+        &mut self,
+        id: EntryId,
+        clicks: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.commit_edit(cx);
         window.focus(&self.focus, cx);
         self.outline.select(id);
         match self.tree.get(id).map(|e| e.kind) {
-            Some(NodeKind::Tree) => self.outline.toggle(id),
-            Some(NodeKind::Node) => self.open_note(id, cx),
+            Some(NodeKind::Tree) if clicks < 2 => self.outline.toggle(id),
+            Some(NodeKind::Tree) => {}
+            Some(NodeKind::Node) => {
+                self.open_note(id, cx);
+                if clicks >= 2 {
+                    cx.emit(SidebarEvent::Pin(id));
+                }
+            }
             None => {}
         }
         cx.notify();
@@ -1334,9 +1358,9 @@ impl SidebarView {
             });
         let me = cx.entity().downgrade();
         with_context_menu(base, ("sidebar-row", ix), me, move || Box::new(id))
-            .on_click(
-                cx.listener(move |this, _: &ClickEvent, window, cx| this.click_row(id, window, cx)),
-            )
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                this.click_row_n(id, ev.click_count(), window, cx)
+            }))
             .into_any_element()
     }
 }
@@ -1688,8 +1712,10 @@ mod tests {
         cx.simulate_keystrokes(f.window.into(), "z");
         assert_eq!(f.selected_title(cx).as_deref(), Some("Zeta"));
         cx.simulate_keystrokes(f.window.into(), "enter");
-        assert_eq!(f.events.borrow().len(), 1);
-        assert!(matches!(f.events.borrow()[0], SidebarEvent::Open(_)));
+        assert!(matches!(
+            f.events.borrow()[..],
+            [SidebarEvent::Open(_), SidebarEvent::Pin(_)]
+        ));
     }
 
     #[gpui::test]

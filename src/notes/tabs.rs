@@ -185,6 +185,19 @@ impl TabModel {
         self.remove(path, cursor)
     }
 
+    /// Nimmt einen Tab heraus, ohne ihn für „Wiederöffnen“ zu merken (die
+    /// Notiz ließ sich nicht öffnen).
+    pub fn forget(&mut self, path: &Path) {
+        if let Some(i) = self.index_of(path) {
+            self.tabs.remove(i);
+        }
+        self.mru.retain(|p| p != path);
+        self.cycle = None;
+        if self.active.as_deref() == Some(path) {
+            self.active = self.mru.first().cloned();
+        }
+    }
+
     /// Trägt den Cursor eines schon geschlossenen Tabs nach (Sammel-Schließen).
     pub fn set_closed_cursor(&mut self, path: &Path, cursor: usize) {
         if let Some(c) = self.closed.iter_mut().find(|c| c.path == path) {
@@ -819,6 +832,19 @@ mod tests {
         open_all(&mut m, &["a", "b"]);
         m.renamed(Path::new("/n/a.md"), Path::new("/n/b.md"));
         assert_eq!(names(&m), ["b"]);
+    }
+
+    #[test]
+    fn forget_drops_a_tab_without_a_trace() {
+        let mut m = TabModel::default();
+        open_all(&mut m, &["a", "b"]);
+        m.forget(&p("b"));
+        assert_eq!(names(&m), ["a"]);
+        assert_eq!(m.active_path(), Some(p("a")));
+        assert!(
+            m.reopen(&|_| true).is_none(),
+            "nicht zum Wiederöffnen gemerkt"
+        );
     }
 
     #[test]

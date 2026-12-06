@@ -495,7 +495,7 @@ mod tests {
     #[gpui::test]
     fn keyboard_restores_the_selected_entry(cx: &mut TestAppContext) {
         let (_d, root, w) = setup(cx, &["a.md", "b.md"]);
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-t");
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-delete");
         let view = w.read_with(cx, |h, _| h.view.clone().unwrap()).unwrap();
         assert_eq!(view.read_with(cx, |v, _| v.items().len()), 2);
         cx.simulate_keystrokes(w.into(), "down enter");
@@ -508,7 +508,7 @@ mod tests {
     #[gpui::test]
     fn permanent_delete_needs_a_confirmation(cx: &mut TestAppContext) {
         let (_d, root, w) = setup(cx, &["a.md", "b.md"]);
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-t");
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-delete");
         let view = w.read_with(cx, |h, _| h.view.clone().unwrap()).unwrap();
         cx.simulate_keystrokes(w.into(), "delete");
         assert!(matches!(

@@ -4,36 +4,43 @@
 
 use crate::action_table::ACTIONS;
 use crate::actions::{
-    EmptyTrash, FocusEditor, FocusNextRegion, FocusPrevRegion, FocusSidebar, GoBack, GoForward,
-    NewNote, NewTree, OpenPalette, OpenSettings, QuickOpen, RestoreFromTrash, ShowHotkeys,
-    ShowTrash, SyncNow, ToggleSidebar,
+    CloseAllTabs, CloseOtherTabs, CloseTab, CloseTabsToRight, CopyPath, EmptyTrash, FocusEditor,
+    FocusNextRegion, FocusPrevRegion, FocusSidebar, GoBack, GoForward, GotoTab1, GotoTab2,
+    GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7, GotoTab8, GotoTab9, MoveTabLeft,
+    MoveTabRight, NewNote, NewTree, NextTab, OpenPalette, OpenSettings, PinTab, PrevTab, QuickOpen,
+    ReopenClosedTab, RestoreFromTrash, RevealInTree, ShowAllTabs, ShowHotkeys, ShowTrash, SyncNow,
+    TabLeft, TabRight, ToggleSidebar,
 };
 use crate::editor::buffer::Selection;
 use crate::editor::view::{
     editor_bindings, notes_moved, notify_disk_changed, EditorOptions, EditorView, NoteBuffer,
 };
+use crate::notes::storage::write_atomic;
+use crate::notes::tabs::{OpenMode, SessionFile, TabModel};
 use crate::notes::trash::InternalTrash;
 use crate::notes::tree::{EntryId, NodeKind};
 use crate::settings::repo_sync::{watch, Watcher};
 use crate::settings::{SettingsNotice, SettingsStore, Source};
 use crate::theme::{init_fonts, register_fonts, set_theme, Fonts, Theme, ThemeExt, ThemeMode};
 use crate::ui::context_menu::{ContextMenuEnv, KeyOverrides};
-use crate::ui::menu::MenuOptions;
+use crate::ui::menu::{MenuAnchor, MenuOptions};
 use crate::ui::overlay::OverlayStack;
 use crate::ui::palette::{
     registry_items, take_prefill_for, Palette, PaletteEvent, PaletteItem, PaletteKind,
 };
+use crate::ui::picker::{ListPicker, PickItem};
 use crate::views::hotkeys::{HotkeyEvent, HotkeySheet};
 use crate::views::sidebar::{breadcrumb, SidebarEvent, SidebarOptions, SidebarView};
 use crate::views::statusbar::{
     char_count, take_reported, word_count, Notice, NoticeAction, NoticeActionKind, NoticeQueue,
     StatusBar, StatusBarEvent, SyncState,
 };
+use crate::views::tabs::{TabBar, TabBarEvent, TabItem, TAB_H};
 use crate::views::trash::{TrashEvent, TrashView};
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight,
-    Global, MouseButton, MouseMoveEvent, MouseUpEvent, Subscription, Task, Window, WindowBounds,
-    WindowOptions,
+    div, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, Entity, FocusHandle,
+    Focusable, FontWeight, Global, ModifiersChangedEvent, MouseButton, MouseMoveEvent,
+    MouseUpEvent, Stateful, Subscription, Task, Window, WindowBounds, WindowOptions,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -230,6 +237,12 @@ fn snapshot(cx: &App) -> Option<Snapshot> {
     cx.try_global::<AppSettings>().map(|s| Snapshot::of(&s.0))
 }
 
+/// Die Sitzungsdatei (Tabs je Fenster) liegt neben der Einstellungsdatei.
+fn session_path(cx: &App) -> Option<PathBuf> {
+    let settings = cx.try_global::<AppSettings>()?;
+    Some(settings.0.user_path().parent()?.join("session.toml"))
+}
+
 fn overrides_fn(map: HashMap<String, String>) -> KeyOverrides {
     Rc::new(move |id: &str| map.get(id).cloned())
 }
@@ -388,8 +401,21 @@ pub fn next_region(current: Option<Region>, available: &[Region], back: bool) ->
 const MAX_RECENT: usize = 10;
 /// Entprellzeit, bevor die Fenstergröße gespeichert wird.
 const WINDOW_SAVE_DELAY: Duration = Duration::from_millis(500);
+/// So lange bleibt die Tab-Liste nach dem letzten Strg Tab, falls das Loslassen
+/// der Taste nicht gemeldet wird.
+const CYCLE_COMMIT: Duration = Duration::from_millis(3000);
+/// Name des Fensters in der Sitzungsdatei.
+const WINDOW_NAME: &str = "main";
 /// Wie oft der Einstellungs-Watcher abgefragt wird.
 const SETTINGS_POLL: Duration = Duration::from_millis(250);
+
+/// Welche Tabs „Schließen“ trifft.
+#[derive(Clone, Copy)]
+enum CloseWhich {
+    Others,
+    Right,
+    All,
+}
 
 /// Root-View: Seitenleiste, Seite, Statusleiste.
 pub struct Workspace {
@@ -403,6 +429,19 @@ pub struct Workspace {
     /// Die als Seite geöffnete Notiz.
     page: Option<EntryId>,
     editor: Option<Entity<EditorView>>,
+    /// Pfad des Tabs, den `editor` gerade zeigt.
+    shown: Option<PathBuf>,
+    tabs: TabModel,
+    /// Eine Ansicht je Tab, der schon einmal gezeigt wurde (hält Puffer,
+    /// Rückgängig-Verlauf und Scrollstand).
+    tab_views: HashMap<PathBuf, OpenTab>,
+    /// Gemerkte Cursor wiederhergestellter Tabs, bis ihre Ansicht entsteht.
+    saved_cursors: HashMap<PathBuf, usize>,
+    tab_bar: Entity<TabBar>,
+    /// Wie die nächste Seitenleisten-Öffnung als Tab erscheint.
+    pending_mode: Option<OpenMode>,
+    session_path: Option<PathBuf>,
+    cycle_task: Option<Task<()>>,
     editor_options: EditorOptions,
     sidebar_options: SidebarOptions,
     statusbar: Entity<StatusBar>,
@@ -412,6 +451,8 @@ pub struct Workspace {
     recent: Vec<PathBuf>,
     sync_base: SyncState,
     last_save_error: Option<String>,
+    /// Die Meldung „Tabs nicht gemerkt“ kam schon.
+    session_warned: bool,
     files_root_setting: String,
     /// Letzte Anfrage an den Einstellungsdialog (Task 12 öffnet ihn dort).
     settings_request: Option<Option<String>>,
@@ -424,8 +465,24 @@ pub struct Workspace {
     settings_watcher: Option<Watcher>,
     _settings_poll: Option<Task<()>>,
     _sidebar_events: Option<Subscription>,
-    _note_sub: Option<Subscription>,
     _subs: Vec<Subscription>,
+}
+
+/// Ein offener Tab: die Ansicht und das Beobachten ihres Puffers.
+struct OpenTab {
+    view: Entity<EditorView>,
+    _sub: Subscription,
+}
+
+/// Verschiebt `path`, wenn er unter `from` liegt, nach `to`.
+fn remap(path: &mut PathBuf, from: &Path, to: &Path) {
+    if let Ok(rest) = path.strip_prefix(from) {
+        *path = if rest.as_os_str().is_empty() {
+            to.to_path_buf()
+        } else {
+            to.join(rest)
+        };
+    }
 }
 
 impl Workspace {
@@ -436,7 +493,17 @@ impl Workspace {
         overlay.update(cx, |stack, _| stack.set_root_focus(focus.clone()));
         let snap = snapshot(cx);
         let statusbar = cx.new(StatusBar::new);
+        let tab_bar = cx.new(|_| TabBar::new());
         let mut subs = Vec::new();
+        subs.push(
+            cx.subscribe_in(&tab_bar, window, |this, _, ev: &TabBarEvent, window, cx| {
+                this.on_tab_bar_event(ev, window, cx)
+            }),
+        );
+        subs.push(cx.on_app_quit(|this, cx| {
+            this.save_session(cx);
+            async {}
+        }));
         subs.push(cx.subscribe_in(
             &statusbar,
             window,
@@ -484,6 +551,14 @@ impl Workspace {
             root: None,
             page: None,
             editor: None,
+            shown: None,
+            tabs: TabModel::default(),
+            tab_views: HashMap::new(),
+            saved_cursors: HashMap::new(),
+            tab_bar,
+            pending_mode: None,
+            session_path: session_path(cx),
+            cycle_task: None,
             editor_options,
             sidebar_options,
             statusbar,
@@ -492,6 +567,7 @@ impl Workspace {
             recent: Vec::new(),
             sync_base: SyncState::Saved,
             last_save_error: None,
+            session_warned: false,
             files_root_setting: files_root,
             settings_request: None,
             hotkeys: None,
@@ -503,7 +579,6 @@ impl Workspace {
             settings_watcher: None,
             _settings_poll: None,
             _sidebar_events: None,
-            _note_sub: None,
             _subs: subs,
         };
         ws.say_conflicts(conflicts, cx);
@@ -548,11 +623,17 @@ impl Workspace {
                 self.root = Some(root.to_path_buf());
                 self.page = None;
                 self.editor = None;
-                self._note_sub = None;
+                self.shown = None;
+                self.tabs = TabModel::default();
+                self.tab_views.clear();
+                self.saved_cursors.clear();
+                self.tab_bar
+                    .update(cx, |bar, _| bar.set_root(Some(root.to_path_buf())));
                 self.history = NavHistory::default();
                 self.refresh_status(cx);
                 self.attach_sidebar(sidebar, window, cx);
                 self.purge_old_trash(cx);
+                self.restore_tabs(cx);
             }
             Err(err) => self.say(
                 Notice::new(
@@ -594,15 +675,21 @@ impl Workspace {
                             this.on_open(*id, &path, window, cx);
                         }
                     }
-                    SidebarEvent::Closed => {
-                        this.page = None;
-                        this.editor = None;
-                        this._note_sub = None;
-                        this.refresh_status(cx);
+                    SidebarEvent::Pin(id) => {
+                        let path = sidebar.read(cx).tree().get(*id).map(|e| e.path.clone());
+                        if let Some(path) = path {
+                            this.tabs.make_permanent(&path);
+                            this.tabs_changed(cx);
+                        }
                     }
-                    SidebarEvent::FilesChanged(paths) => notify_disk_changed(paths, cx),
+                    SidebarEvent::Closed => this.prune_tabs(cx),
+                    SidebarEvent::FilesChanged(paths) => {
+                        notify_disk_changed(paths, cx);
+                        this.prune_tabs(cx);
+                    }
                     SidebarEvent::PathsMoved(moves) => {
                         for (from, to) in moves {
+                            this.tab_renamed(from, to);
                             this.history.renamed(from, to);
                             for r in &mut this.recent {
                                 if let Ok(rest) = r.strip_prefix(from) {
@@ -610,7 +697,8 @@ impl Workspace {
                                 }
                             }
                         }
-                        notes_moved(moves, cx)
+                        notes_moved(moves, cx);
+                        this.tabs_changed(cx);
                     }
                     SidebarEvent::Failed(text) => {
                         let root = this.root.clone().unwrap_or_default();
@@ -663,6 +751,7 @@ impl Workspace {
     // ------------------------------------------------------------ Notiz öffnen
 
     fn on_open(&mut self, id: EntryId, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = self.pending_mode.take().unwrap_or(OpenMode::Preview);
         // Beim Zurück/Vor zeigt der Verlauf schon auf das Ziel; den Cursor der
         // alten Notiz hat `go_history` vorher gemerkt.
         let restore = self.navigating.take();
@@ -673,14 +762,24 @@ impl Workspace {
         self.recent.retain(|r| r != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(MAX_RECENT);
-        self.page = Some(id);
         let had_focus = self
             .editor
             .as_ref()
             .is_some_and(|e| e.focus_handle(cx).contains_focused(window, cx));
-        self.editor = self.open_editor(path, cx);
+        let replaced = self.tabs.open(path, mode).replaced;
+        if let Some(old) = replaced {
+            self.drop_view(&old, cx);
+        }
+        let Some(view) = self.ensure_view(path, cx) else {
+            // Die Meldung steht schon in der Statusleiste.
+            self.tabs.forget(path);
+            self.tabs_changed(cx);
+            return;
+        };
+        self.page = Some(id);
+        self.editor = Some(view);
+        self.shown = Some(path.to_path_buf());
         self.last_save_error = None;
-        self.watch_editor(cx);
         if let (Some(cursor), Some(editor)) = (restore, &self.editor) {
             editor.read(cx).note().clone().update(cx, |note, cx| {
                 note.edit(cx, |b| {
@@ -695,6 +794,7 @@ impl Workspace {
                 window.focus(&focus, cx);
             }
         }
+        self.tabs_changed(cx);
         self.refresh_status(cx);
     }
 
@@ -777,14 +877,31 @@ impl Workspace {
 
     // ------------------------------------------------------------------ Status
 
-    fn watch_editor(&mut self, cx: &mut Context<Self>) {
-        self._note_sub = self.editor.as_ref().map(|e| {
-            let note = e.read(cx).note().clone();
-            cx.observe(&note, |this, note, cx| this.note_changed(&note, cx))
-        });
-    }
-
     fn note_changed(&mut self, note: &Entity<NoteBuffer>, cx: &mut Context<Self>) {
+        let key = self
+            .tab_views
+            .iter()
+            .find(|(_, t)| t.view.read(cx).note() == note)
+            .map(|(k, _)| k.clone());
+        if let Some(key) = &key {
+            // Bearbeiten macht eine Vorschau fest.
+            if note.read(cx).is_dirty() && self.tabs.get(key).is_some_and(|t| t.preview) {
+                self.tabs.make_permanent(key);
+                self.tabs_changed(cx);
+            } else {
+                self.refresh_tabs(cx);
+            }
+            if self.is_gone(key, cx) {
+                self.close_tab(key, cx);
+            }
+        }
+        let is_active = self
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.read(cx).note() == note);
+        if !is_active {
+            return;
+        }
         let error = note.read(cx).error().map(str::to_string);
         if error != self.last_save_error {
             self.last_save_error = error.clone();
@@ -894,7 +1011,7 @@ impl Workspace {
                 }
             }
             NoticeActionKind::RetryOpen(path) => {
-                if !self.open_path(path, None, cx) {
+                if !self.open_path_as(path, None, OpenMode::Permanent, cx) {
                     self.say(
                         Notice::new(
                             format!("Die Notiz {} gibt es nicht mehr.", path.display()),
@@ -1036,15 +1153,9 @@ impl Workspace {
     /// Wechselt den Notizordner: offene Änderungen werden zuerst gesichert,
     /// die Repo-Schicht der Einstellungen zeigt auf den neuen Ordner.
     fn switch_root(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let was_dirty = self
-            .editor
-            .as_ref()
-            .is_some_and(|e| e.read(cx).note().read(cx).is_dirty());
-        self.sync_now(cx);
-        let still_dirty = self
-            .editor
-            .as_ref()
-            .is_some_and(|e| e.read(cx).note().read(cx).is_dirty());
+        let was_dirty = self.any_dirty(cx);
+        self.save_all(cx);
+        let still_dirty = self.any_dirty(cx);
         let text = match (was_dirty, still_dirty) {
             (_, true) => format!(
                 "Notizordner gewechselt: {}. Ungespeicherte Änderungen werden als Kopie neben der Notiz gesichert.",
@@ -1276,7 +1387,7 @@ impl Workspace {
             |this, _, ev: &PaletteEvent, _, cx| match ev {
                 PaletteEvent::OpenSetting(key) => this.open_settings_at(Some(key.clone()), cx),
                 PaletteEvent::OpenNote(path) => {
-                    this.open_path(Path::new(path), None, cx);
+                    this.open_path_as(Path::new(path), None, OpenMode::Permanent, cx);
                 }
                 PaletteEvent::GotoHeading(_) => {}
             },
@@ -1329,11 +1440,7 @@ impl Workspace {
             .try_global::<AppSettings>()
             .map_or(30, |s| s.0.get_i64("files.trash_retention_days").max(0))
             as u32;
-        let protect: Vec<PathBuf> = self
-            .editor
-            .iter()
-            .map(|e| e.read(cx).note().read(cx).path().to_path_buf())
-            .collect();
+        let protect: Vec<PathBuf> = self.tabs.tabs().iter().map(|t| t.path.clone()).collect();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
@@ -1445,6 +1552,597 @@ impl Workspace {
         }
     }
 
+    // ----------------------------------------------------------------- Tabs
+
+    fn tab_title(&self, path: &Path, cx: &App) -> String {
+        self.sidebar
+            .as_ref()
+            .and_then(|sb| {
+                let tree = sb.read(cx).tree();
+                Some(tree.get(tree.find(path)?)?.title.clone())
+            })
+            .unwrap_or_else(|| {
+                path.file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+    }
+
+    /// Cursor des Tabs: aus der Ansicht, sonst der gemerkte.
+    fn cursor_of(&self, path: &Path, cx: &App) -> usize {
+        match self.tab_views.get(path) {
+            Some(t) => t.view.read(cx).note().read(cx).buffer().selection().head,
+            None => self.saved_cursors.get(path).copied().unwrap_or(0),
+        }
+    }
+
+    fn tab_items(&self, cx: &App) -> Vec<TabItem> {
+        self.tabs
+            .tabs()
+            .iter()
+            .map(|t| {
+                let note = self
+                    .tab_views
+                    .get(&t.path)
+                    .map(|v| v.view.read(cx).note().read(cx));
+                TabItem {
+                    path: t.path.clone(),
+                    title: self.tab_title(&t.path, cx),
+                    dirty: note.is_some_and(|n| n.is_dirty()),
+                    preview: t.preview,
+                    pinned: t.pinned,
+                    deleted: note.is_some_and(|n| n.is_deleted()),
+                }
+            })
+            .collect()
+    }
+
+    /// Gibt der Tab-Leiste den aktuellen Stand.
+    fn refresh_tabs(&mut self, cx: &mut Context<Self>) {
+        let items = self.tab_items(cx);
+        let active = self.tabs.active_index();
+        self.tab_bar
+            .update(cx, |bar, cx| bar.set_items(items, active, cx));
+        cx.notify();
+    }
+
+    /// Die Tabs haben sich geändert: Leiste auffrischen und Sitzung merken.
+    fn tabs_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_tabs(cx);
+        self.save_session(cx);
+    }
+
+    /// Schreibt Tabs, Reihenfolge und Cursor in die Sitzungsdatei.
+    fn save_session(&mut self, cx: &mut Context<Self>) {
+        let (Some(file), Some(root)) = (self.session_path.clone(), self.root.clone()) else {
+            return;
+        };
+        let state = self.tabs.session(&root, &|p| self.cursor_of(p, cx));
+        let mut doc = std::fs::read_to_string(&file)
+            .map(|t| SessionFile::parse(&t))
+            .unwrap_or_default();
+        doc.set_window(WINDOW_NAME, state);
+        let written = file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| write_atomic(&file, doc.to_toml().as_bytes()));
+        match written {
+            Ok(()) => self.session_warned = false,
+            Err(e) if !self.session_warned => {
+                self.session_warned = true;
+                self.say(
+                    Notice::new(
+                        format!("Die offenen Tabs konnten nicht gemerkt werden ({e:#})."),
+                        vec![NoticeAction::new(
+                            "Ordner öffnen",
+                            NoticeActionKind::RevealPath(
+                                file.parent().unwrap_or(&file).to_path_buf(),
+                            ),
+                        )],
+                    ),
+                    cx,
+                );
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Stellt die Tabs der letzten Sitzung her (nur Dateien, die es gibt).
+    fn restore_tabs(&mut self, cx: &mut Context<Self>) {
+        let (Some(file), Some(root)) = (self.session_path.clone(), self.root.clone()) else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            return;
+        };
+        let session = SessionFile::parse(&text);
+        let Some(state) = session.window(WINDOW_NAME) else {
+            return;
+        };
+        let (model, cursors) = TabModel::restore(state, &root, &|p| p.is_file());
+        self.tabs = model;
+        self.saved_cursors = cursors;
+        self.show_active_tab(cx);
+        self.tabs_changed(cx);
+    }
+
+    /// Ansicht des Tabs; sie entsteht beim ersten Zeigen. Ein Fehler beim
+    /// Öffnen wird zur Meldung.
+    fn ensure_view(&mut self, path: &Path, cx: &mut Context<Self>) -> Option<Entity<EditorView>> {
+        if let Some(t) = self.tab_views.get(path) {
+            return Some(t.view.clone());
+        }
+        let view = self.open_editor(path, cx)?;
+        let note = view.read(cx).note().clone();
+        if let Some(cursor) = self.saved_cursors.remove(path) {
+            note.update(cx, |n, cx| {
+                n.edit(cx, |b| {
+                    let at = b.floor(cursor.min(b.len()));
+                    b.set_selection(Selection::caret(at));
+                })
+            });
+        }
+        let sub = cx.observe(&note, |this, note, cx| this.note_changed(&note, cx));
+        self.tab_views.insert(
+            path.to_path_buf(),
+            OpenTab {
+                view: view.clone(),
+                _sub: sub,
+            },
+        );
+        Some(view)
+    }
+
+    /// Gibt die Ansicht eines Tabs frei. Ungespeicherter Text wird vorher
+    /// geschrieben; geht das nicht (Konflikt, gelöschte Datei), sichert das
+    /// Freigeben des Puffers eine Kopie daneben.
+    fn drop_view(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tab_views.remove(path) {
+            let note = tab.view.read(cx).note().clone();
+            note.update(cx, |n, cx| {
+                n.save_now(cx);
+                // Konflikt oder verschwundene Datei: Kopie daneben, sofort und
+                // unabhängig davon, wann die Ansicht freigegeben wird.
+                n.flush_for_exit(cx);
+            });
+        }
+    }
+
+    /// Schließt einen Tab; ist er sichtbar, zeigt der zuletzt benutzte.
+    fn close_tab(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let cursor = self.cursor_of(path, cx);
+        if self.tabs.close(path, cursor).is_none() {
+            return;
+        }
+        self.drop_view(path, cx);
+        self.saved_cursors.remove(path);
+        self.after_close(cx);
+    }
+
+    /// Räumt auf, nachdem das Modell Tabs `gone` entfernt hat.
+    fn finish_close(&mut self, gone: Vec<PathBuf>, cx: &mut Context<Self>) {
+        for p in &gone {
+            let cursor = self.cursor_of(p, cx);
+            self.tabs.set_closed_cursor(p, cursor);
+            self.drop_view(p, cx);
+            self.saved_cursors.remove(p);
+        }
+        self.after_close(cx);
+    }
+
+    fn after_close(&mut self, cx: &mut Context<Self>) {
+        if self.tabs.active_path() != self.shown {
+            self.show_active_tab(cx);
+        }
+        self.tabs_changed(cx);
+    }
+
+    /// Zeigt den aktiven Tab des Modells; lässt er sich nicht zeigen, fällt er weg.
+    fn show_active_tab(&mut self, cx: &mut Context<Self>) {
+        loop {
+            match self.tabs.active_path() {
+                Some(path) => {
+                    let cursor = self.saved_cursors.get(&path).copied();
+                    if self.open_path(&path, cursor, cx) {
+                        break;
+                    }
+                    self.tabs.forget(&path);
+                    self.drop_view(&path, cx);
+                }
+                None => {
+                    self.editor = None;
+                    self.shown = None;
+                    self.page = None;
+                    self.refresh_status(cx);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Ob die Notiz des Tabs weg ist: nicht im Baum, nicht auf der Platte und
+    /// kein ungespeicherter Text. Wartet Text, bleibt der Tab (mit Hinweis).
+    fn is_gone(&self, path: &Path, cx: &App) -> bool {
+        let Some(sidebar) = &self.sidebar else {
+            return false;
+        };
+        if sidebar.read(cx).tree().find(path).is_some() {
+            return false;
+        }
+        let dirty = self
+            .tab_views
+            .get(path)
+            .is_some_and(|t| t.view.read(cx).note().read(cx).is_dirty());
+        !dirty && !path.exists()
+    }
+
+    /// Notizen können verschwunden sein: ihre Tabs schließen. Mit ungespeichertem
+    /// Text bleibt der Tab; die Notiz zeigt dann ihre Leiste „gelöscht“.
+    fn prune_tabs(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<PathBuf> = self.tabs.tabs().iter().map(|t| t.path.clone()).collect();
+        let mut closed = false;
+        for path in paths {
+            if self.is_gone(&path, cx) {
+                self.close_tab(&path, cx);
+                closed = true;
+            } else if self
+                .sidebar
+                .as_ref()
+                .is_some_and(|sb| sb.read(cx).tree().find(&path).is_none() && !path.exists())
+            {
+                if let Some(t) = self.tab_views.get(&path) {
+                    let note = t.view.read(cx).note().clone();
+                    note.update(cx, |n, cx| n.disk_changed(cx));
+                }
+            }
+        }
+        if !closed {
+            self.refresh_tabs(cx);
+        }
+    }
+
+    fn tab_renamed(&mut self, from: &Path, to: &Path) {
+        self.tabs.renamed(from, to);
+        let keys: Vec<PathBuf> = self
+            .tab_views
+            .keys()
+            .filter(|k| k.starts_with(from))
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(tab) = self.tab_views.remove(&key) {
+                let mut new = key.clone();
+                remap(&mut new, from, to);
+                self.tab_views.insert(new, tab);
+            }
+        }
+        let moved: Vec<(PathBuf, usize)> = self
+            .saved_cursors
+            .iter()
+            .filter(|(k, _)| k.starts_with(from))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for (key, cursor) in moved {
+            self.saved_cursors.remove(&key);
+            let mut new = key;
+            remap(&mut new, from, to);
+            self.saved_cursors.insert(new, cursor);
+        }
+        if let Some(shown) = &mut self.shown {
+            remap(shown, from, to);
+        }
+    }
+
+    /// Öffnet `path` mit der gewünschten Tab-Art über die Seitenleiste.
+    fn open_path_as(
+        &mut self,
+        path: &Path,
+        cursor: Option<usize>,
+        mode: OpenMode,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.pending_mode = Some(mode);
+        let opened = self.open_path(path, cursor, cx);
+        if !opened {
+            self.pending_mode = None;
+        }
+        opened
+    }
+
+    fn on_tab_bar_event(&mut self, ev: &TabBarEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            TabBarEvent::Activate(path) => {
+                if self.shown.as_deref() != Some(path) {
+                    self.open_path(path, None, cx);
+                }
+            }
+            TabBarEvent::MakePermanent(path) => {
+                self.tabs.make_permanent(path);
+                self.tabs_changed(cx);
+            }
+            TabBarEvent::Close(path) => self.close_tab(path, cx),
+            TabBarEvent::Move { path, to } => {
+                self.tabs.move_to(path, *to);
+                self.tabs_changed(cx);
+            }
+            TabBarEvent::ShowAll => self.show_all_tabs(window, cx),
+        }
+    }
+
+    fn close_active_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.tabs.active_path() {
+            self.close_tab(&path, cx);
+        }
+    }
+
+    fn close_tabs(&mut self, which: CloseWhich, cx: &mut Context<Self>) {
+        let Some(active) = self.tabs.active_path() else {
+            return;
+        };
+        let gone = match which {
+            CloseWhich::Others => self.tabs.close_others(&active),
+            CloseWhich::Right => self.tabs.close_right(&active),
+            CloseWhich::All => self.tabs.close_all(),
+        };
+        if !gone.is_empty() {
+            self.finish_close(gone, cx);
+        }
+    }
+
+    fn reopen_closed_tab(&mut self, cx: &mut Context<Self>) {
+        let Some(closed) = self.tabs.reopen(&|p| p.is_file()) else {
+            self.say(
+                Notice::info("Es gibt keinen geschlossenen Tab zum Wiederöffnen.", vec![]),
+                cx,
+            );
+            return;
+        };
+        self.tabs.open(&closed.path, OpenMode::Permanent);
+        if closed.pinned {
+            self.tabs.toggle_pin(&closed.path);
+        }
+        self.saved_cursors
+            .insert(closed.path.clone(), closed.cursor);
+        if !self.open_path_as(&closed.path, None, OpenMode::Permanent, cx) {
+            self.tabs.forget(&closed.path);
+            self.saved_cursors.remove(&closed.path);
+            self.say(
+                Notice::info(
+                    format!("Die Notiz {} gibt es nicht mehr.", closed.path.display()),
+                    vec![],
+                ),
+                cx,
+            );
+        }
+        self.tabs_changed(cx);
+    }
+
+    fn goto_tab(&mut self, n: usize, cx: &mut Context<Self>) {
+        if let Some(path) = self.tabs.nth(n) {
+            self.open_path(&path, None, cx);
+        }
+    }
+
+    fn step_tab(&mut self, back: bool, cx: &mut Context<Self>) {
+        if let Some(path) = self.tabs.adjacent(back) {
+            self.open_path(&path, None, cx);
+        }
+    }
+
+    fn pin_active_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.tabs.active_path() {
+            self.tabs.toggle_pin(&path);
+            self.tabs_changed(cx);
+        }
+    }
+
+    fn move_active_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(path) = self.tabs.active_path() {
+            self.tabs.move_by(&path, delta);
+            self.tabs_changed(cx);
+        }
+    }
+
+    /// Ein Druck auf Strg Tab: die Auswahl der Liste rückt weiter; gewechselt
+    /// wird beim Loslassen von Strg (oder nach einer Pause).
+    fn cycle_tabs(&mut self, back: bool, cx: &mut Context<Self>) {
+        if self.tabs.cycle_step(back).is_none() {
+            return;
+        }
+        self.cycle_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CYCLE_COMMIT).await;
+            this.update(cx, |this, cx| this.commit_cycle(cx)).ok();
+        }));
+        cx.notify();
+    }
+
+    fn commit_cycle(&mut self, cx: &mut Context<Self>) {
+        self.cycle_task = None;
+        if let Some(path) = self.tabs.cycle_commit() {
+            self.open_path(&path, None, cx);
+        }
+        cx.notify();
+    }
+
+    /// Liste „Alle Tabs“.
+    fn show_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            self.say(Notice::info("Es sind keine Tabs offen.", vec![]), cx);
+            return;
+        }
+        let paths: Vec<PathBuf> = self.tabs.tabs().iter().map(|t| t.path.clone()).collect();
+        let items: Vec<PickItem> = self
+            .tab_items(cx)
+            .into_iter()
+            .map(|t| {
+                let label = if t.dirty {
+                    format!("{} ● ungespeichert", t.title)
+                } else {
+                    t.title.clone()
+                };
+                let detail = self
+                    .root
+                    .as_deref()
+                    .and_then(|r| t.path.strip_prefix(r).ok())
+                    .unwrap_or(&t.path)
+                    .display()
+                    .to_string();
+                PickItem::new(label).icon("file-text").detail(detail)
+            })
+            .collect();
+        let selected = self.tabs.active_index().unwrap_or(0);
+        let restore = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        let anchor = MenuAnchor::AtPoint(point(
+            window.viewport_size().width - px(320.),
+            px(TAB_H + 4.),
+        ));
+        let me = cx.entity().downgrade();
+        ListPicker::open(
+            &self.overlay,
+            items,
+            selected,
+            anchor,
+            restore,
+            window,
+            cx,
+            move |ix, _, cx| {
+                if let Some(path) = paths.get(ix) {
+                    me.update(cx, |this, cx| {
+                        this.open_path(path, None, cx);
+                    })
+                    .ok();
+                }
+            },
+        );
+    }
+
+    /// Zeigt die aktive Notiz im Baum und gibt ihm den Fokus.
+    fn reveal_in_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(sidebar), Some(path)) = (self.sidebar.clone(), self.tabs.active_path()) else {
+            return;
+        };
+        self.sidebar_visible = true;
+        let id = sidebar.read(cx).tree().find(&path);
+        if let Some(id) = id {
+            sidebar.update(cx, |sb, cx| sb.reveal(id, cx));
+            let focus = sidebar.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn copy_active_path(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.tabs.active_path() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+        self.say(Notice::info("Pfad kopiert.", vec![]), cx);
+    }
+
+    /// Schreibt alle offenen Notizen sofort.
+    fn save_all(&mut self, cx: &mut Context<Self>) {
+        let notes: Vec<Entity<NoteBuffer>> = self
+            .tab_views
+            .values()
+            .map(|t| t.view.read(cx).note().clone())
+            .collect();
+        for note in notes {
+            note.update(cx, |n, cx| n.save_now(cx));
+        }
+    }
+
+    fn any_dirty(&self, cx: &App) -> bool {
+        self.tab_views
+            .values()
+            .any(|t| t.view.read(cx).note().read(cx).is_dirty())
+    }
+
+    /// Die Aktionen der Tabs am Wurzelelement.
+    fn bind_tab_actions(
+        &self,
+        root: Stateful<gpui::Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<gpui::Div> {
+        macro_rules! goto {
+            ($root:ident, $($ty:ident => $n:expr),*) => {
+                $( let $root = $root.on_action(cx.listener(|this, _: &$ty, _, cx| this.goto_tab($n, cx))); )*
+            };
+        }
+        let root = root
+            .on_action(cx.listener(|this, _: &CloseTab, _, cx| this.close_active_tab(cx)))
+            .on_action(cx.listener(|this, _: &ReopenClosedTab, _, cx| this.reopen_closed_tab(cx)))
+            .on_action(cx.listener(|this, _: &NextTab, _, cx| this.cycle_tabs(false, cx)))
+            .on_action(cx.listener(|this, _: &PrevTab, _, cx| this.cycle_tabs(true, cx)))
+            .on_action(cx.listener(|this, _: &TabRight, _, cx| this.step_tab(false, cx)))
+            .on_action(cx.listener(|this, _: &TabLeft, _, cx| this.step_tab(true, cx)))
+            .on_action(
+                cx.listener(|this, _: &ShowAllTabs, window, cx| this.show_all_tabs(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &PinTab, _, cx| this.pin_active_tab(cx)))
+            .on_action(cx.listener(|this, _: &CloseOtherTabs, _, cx| {
+                this.close_tabs(CloseWhich::Others, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CloseTabsToRight, _, cx| {
+                this.close_tabs(CloseWhich::Right, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &CloseAllTabs, _, cx| this.close_tabs(CloseWhich::All, cx)),
+            )
+            .on_action(cx.listener(|this, _: &MoveTabLeft, _, cx| this.move_active_tab(-1, cx)))
+            .on_action(cx.listener(|this, _: &MoveTabRight, _, cx| this.move_active_tab(1, cx)))
+            .on_action(cx.listener(|this, _: &CopyPath, _, cx| this.copy_active_path(cx)))
+            .on_action(
+                cx.listener(|this, _: &RevealInTree, window, cx| this.reveal_in_tree(window, cx)),
+            );
+        goto!(
+            root,
+            GotoTab1 => 1, GotoTab2 => 2, GotoTab3 => 3, GotoTab4 => 4, GotoTab5 => 5,
+            GotoTab6 => 6, GotoTab7 => 7, GotoTab8 => 8, GotoTab9 => 9
+        );
+        root
+    }
+
+    /// Liste beim Wechseln mit Strg Tab.
+    fn cycle_overlay(&self, cx: &App) -> Option<gpui::AnyElement> {
+        let (order, selected) = self.tabs.cycle_list()?;
+        let theme = cx.theme().clone();
+        let rows: Vec<_> = order
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                div()
+                    .h(px(28.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .when(i == selected, |d| d.bg(theme.bg_active))
+                    .child(self.tab_title(p, cx))
+            })
+            .collect();
+        Some(
+            div()
+                .absolute()
+                .top(px(TAB_H + 48.))
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("tab-cycle")
+                        .min_w(px(280.))
+                        .max_h(px(360.))
+                        .overflow_hidden()
+                        .py_1()
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .bg(theme.bg_overlay)
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
+    }
+
     // ------------------------------------------------------------ Zugriffe (Tests)
 
     #[cfg(test)]
@@ -1506,7 +2204,7 @@ impl Render for Workspace {
         } else {
             theme.border_default
         };
-        div()
+        let root = div()
             .id("staged-root")
             .track_focus(&self.focus)
             .on_action(
@@ -1563,83 +2261,93 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &NewTree, window, cx| {
                 this.new_entry(NodeKind::Tree, window, cx)
-            }))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            }));
+        let root = self.bind_tab_actions(root, cx);
+        let cycle = self.cycle_overlay(cx);
+        root.on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
+            if this.tabs.cycle_list().is_some() && !(ev.modifiers.control || ev.modifiers.platform)
+            {
+                this.commit_cycle(cx);
+            }
+        }))
+        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            if this.resizing {
+                this.set_sidebar_width(f32::from(ev.position.x), false, cx);
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseUpEvent, _, cx| {
                 if this.resizing {
-                    this.set_sidebar_width(f32::from(ev.position.x), false, cx);
+                    this.resizing = false;
+                    let w = this.sidebar_width;
+                    this.set_sidebar_width(w, true, cx);
                 }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.resizing {
-                        this.resizing = false;
-                        let w = this.sidebar_width;
-                        this.set_sidebar_width(w, true, cx);
-                    }
-                }),
-            )
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(theme.bg_canvas)
-            .text_color(theme.fg_default)
-            .font_family(ui_font)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .when(self.sidebar_visible(), |d| {
-                        d.child(
-                            div()
-                                .w(px(self.sidebar_width))
-                                .h_full()
-                                .flex_none()
-                                .bg(theme.bg_sidebar)
-                                .children(self.sidebar.clone()),
-                        )
-                        .child(
-                            div()
-                                .id("sidebar-resize")
-                                .w(px(4.))
-                                .h_full()
-                                .flex_none()
-                                .cursor_col_resize()
-                                .border_l_1()
-                                .border_color(resize_color)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.resizing = true;
-                                        cx.notify();
-                                    }),
-                                ),
-                        )
-                    })
+            }),
+        )
+        .flex()
+        .flex_col()
+        .size_full()
+        .bg(theme.bg_canvas)
+        .text_color(theme.fg_default)
+        .font_family(ui_font)
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .when(self.sidebar_visible(), |d| {
+                    d.child(
+                        div()
+                            .w(px(self.sidebar_width))
+                            .h_full()
+                            .flex_none()
+                            .bg(theme.bg_sidebar)
+                            .children(self.sidebar.clone()),
+                    )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div().w_full().flex().justify_center().px_6().pt_6().child(
-                                    div()
-                                        .w_full()
-                                        .max_w(px(self.editor_options.page_width))
-                                        .child(header),
-                                ),
-                            )
-                            .children(
-                                self.editor
-                                    .clone()
-                                    .map(|e| div().flex_1().min_h_0().child(e)),
+                            .id("sidebar-resize")
+                            .w(px(4.))
+                            .h_full()
+                            .flex_none()
+                            .cursor_col_resize()
+                            .border_l_1()
+                            .border_color(resize_color)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.resizing = true;
+                                    cx.notify();
+                                }),
                             ),
-                    ),
-            )
-            .child(self.statusbar.clone())
-            .child(self.overlay.clone())
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .children((!self.tabs.is_empty()).then(|| self.tab_bar.clone()))
+                        .child(
+                            div().w_full().flex().justify_center().px_6().pt_6().child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(self.editor_options.page_width))
+                                    .child(header),
+                            ),
+                        )
+                        .children(
+                            self.editor
+                                .clone()
+                                .map(|e| div().flex_1().min_h_0().child(e)),
+                        ),
+                ),
+        )
+        .child(self.statusbar.clone())
+        .children(cycle)
+        .child(self.overlay.clone())
     }
 }
 
@@ -2096,11 +2804,41 @@ mod tests {
         ),
     ];
 
+    /// Tabs und Navigation: ihr Tastaturweg steht in
+    /// `every_navigation_feature_reachable_by_keyboard`.
+    const NAV_FEATURES: &[&str] = &[
+        "CloseTab",
+        "ReopenClosedTab",
+        "NextTab",
+        "PrevTab",
+        "TabRight",
+        "TabLeft",
+        "GotoTab1",
+        "GotoTab2",
+        "GotoTab3",
+        "GotoTab4",
+        "GotoTab5",
+        "GotoTab6",
+        "GotoTab7",
+        "GotoTab8",
+        "GotoTab9",
+        "ShowAllTabs",
+        "PinTab",
+        "CloseOtherTabs",
+        "CloseTabsToRight",
+        "CloseAllTabs",
+        "MoveTabLeft",
+        "MoveTabRight",
+        "CopyPath",
+        "RevealInTree",
+    ];
+
     fn workspace_actions() -> Vec<&'static crate::action_table::ActionInfo> {
         ACTIONS
             .iter()
             .filter(|a| a.context.is_none() && !a.id.contains("::"))
             .filter(|a| !NOT_IN_WORKSPACE.iter().any(|(id, _)| *id == a.id))
+            .filter(|a| !NAV_FEATURES.contains(&a.id))
             .collect()
     }
 
@@ -2892,5 +3630,568 @@ mod tests {
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
         cx.simulate_keystrokes(window.into(), "escape");
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 0);
+    }
+
+    // ------------------------------------------------------------------ Tabs
+
+    fn entry_of(cx: &mut TestAppContext, w: WindowHandle<Workspace>, title: &str) -> EntryId {
+        sidebar_of(cx, w).read_with(cx, |s, _| {
+            let t = s.tree();
+            *t.children(t.root_id())
+                .iter()
+                .find(|id| t.get(**id).unwrap().title == title)
+                .unwrap()
+        })
+    }
+
+    /// Klickt eine Zeile im Baum (`clicks` = 2: Doppelklick).
+    fn click_note(cx: &mut TestAppContext, w: WindowHandle<Workspace>, title: &str, clicks: usize) {
+        let id = entry_of(cx, w, title);
+        let sb = sidebar_of(cx, w);
+        w.update(cx, |_, window, cx| {
+            sb.update(cx, |s, cx| s.click_row_n(id, clicks, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// Titel der Tabs in Reihenfolge, mit `~` für Vorschau und `*` für angeheftet.
+    fn tab_state(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> Vec<String> {
+        w.read_with(cx, |s, _| {
+            s.tabs
+                .tabs()
+                .iter()
+                .map(|t| {
+                    let name = t.path.file_stem().unwrap().to_string_lossy().into_owned();
+                    format!(
+                        "{}{}{}",
+                        if t.preview { "~" } else { "" },
+                        if t.pinned { "*" } else { "" },
+                        name
+                    )
+                })
+                .collect()
+        })
+        .unwrap()
+    }
+
+    fn active_tab(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> Option<String> {
+        w.read_with(cx, |s, _| {
+            s.tabs
+                .active_path()
+                .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+        })
+        .unwrap()
+    }
+
+    fn shown_note(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> Option<String> {
+        w.read_with(cx, |s, _| {
+            s.shown
+                .as_ref()
+                .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+        })
+        .unwrap()
+    }
+
+    fn notes_fixture(names: &[&str]) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        for n in names {
+            std::fs::write(d.path().join(format!("{n}.md")), format!("Text {n}")).unwrap();
+        }
+        d
+    }
+
+    #[gpui::test]
+    fn single_click_opens_preview_tab_double_click_pins(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["Eins", "Zwei", "Drei"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Eins", 1);
+        assert_eq!(tab_state(cx, w), ["~Eins"]);
+        click_note(cx, w, "Zwei", 1);
+        assert_eq!(tab_state(cx, w), ["~Zwei"], "die Vorschau wird ersetzt");
+        assert_eq!(shown_note(cx, w).as_deref(), Some("Zwei"));
+        click_note(cx, w, "Zwei", 2);
+        assert_eq!(tab_state(cx, w), ["Zwei"], "Doppelklick macht den Tab fest");
+        click_note(cx, w, "Drei", 1);
+        assert_eq!(tab_state(cx, w), ["Zwei", "~Drei"]);
+        // Bearbeiten macht die Vorschau fest.
+        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_input(w.into(), "x");
+        assert_eq!(tab_state(cx, w), ["Zwei", "Drei"]);
+        // Enter im Baum öffnet fest.
+        cx.simulate_keystrokes(w.into(), "ctrl-0 home down enter");
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["Zwei", "Drei", "Eins"]);
+    }
+
+    #[gpui::test]
+    fn ctrl_tab_cycles_in_mru_order(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["A", "B", "C"]);
+        let w = open_window(cx, d.path());
+        for n in ["A", "B", "C"] {
+            click_note(cx, w, n, 2);
+        }
+        assert_eq!(active_tab(cx, w).as_deref(), Some("C"));
+        cx.simulate_keystrokes(w.into(), "ctrl-tab");
+        let list = w
+            .read_with(cx, |s, _| s.tabs.cycle_list())
+            .unwrap()
+            .unwrap();
+        assert_eq!(list.1, 1, "die Liste steht auf dem zuletzt benutzten");
+        assert_eq!(list.0.len(), 3);
+        // Beim Loslassen von Strg (hier: nach der Pause) wird gewechselt.
+        cx.executor()
+            .advance_clock(CYCLE_COMMIT + Duration::from_millis(10));
+        cx.run_until_parked();
+        assert_eq!(shown_note(cx, w).as_deref(), Some("B"));
+        // Zwei Drücke gehen zwei Schritte in der MRU-Liste weiter: B, C, A.
+        cx.simulate_keystrokes(w.into(), "ctrl-tab ctrl-tab");
+        cx.executor()
+            .advance_clock(CYCLE_COMMIT + Duration::from_millis(10));
+        cx.run_until_parked();
+        assert_eq!(shown_note(cx, w).as_deref(), Some("A"));
+        // Rückwärts beginnt beim am längsten nicht benutzten (MRU: A, B, C).
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-tab");
+        w.update(cx, |s, _, cx| s.commit_cycle(cx)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(shown_note(cx, w).as_deref(), Some("C"));
+        // Das Loslassen von Strg beendet den Wechsel sofort (MRU: C, A, B).
+        cx.simulate_keystrokes(w.into(), "ctrl-tab");
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.simulate_modifiers_change(gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(w
+            .read_with(&vcx, |s, _| s.tabs.cycle_list().is_none())
+            .unwrap());
+        assert_eq!(shown_note(&mut vcx, w).as_deref(), Some("A"));
+    }
+
+    #[gpui::test]
+    fn alt_digits_jump_and_tab_order_keys_work(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["A", "B", "C"]);
+        let w = open_window(cx, d.path());
+        for n in ["A", "B", "C"] {
+            click_note(cx, w, n, 2);
+        }
+        cx.simulate_keystrokes(w.into(), "alt-1");
+        cx.run_until_parked();
+        assert_eq!(shown_note(cx, w).as_deref(), Some("A"));
+        cx.simulate_keystrokes(w.into(), "alt-9");
+        cx.run_until_parked();
+        assert_eq!(shown_note(cx, w).as_deref(), Some("C"), "9 = letzter Tab");
+        cx.simulate_keystrokes(w.into(), "ctrl-pageup");
+        cx.run_until_parked();
+        assert_eq!(shown_note(cx, w).as_deref(), Some("B"));
+        cx.simulate_keystrokes(w.into(), "ctrl-pagedown ctrl-pagedown");
+        cx.run_until_parked();
+        assert_eq!(shown_note(cx, w).as_deref(), Some("A"), "umlaufend");
+        // Umsortieren per Tastatur.
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-pagedown");
+        assert_eq!(tab_state(cx, w), ["B", "A", "C"]);
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-pageup ctrl-shift-pageup");
+        assert_eq!(tab_state(cx, w), ["A", "B", "C"]);
+        // Anheften: der Tab wandert nach vorn und bleibt dort.
+        cx.simulate_keystrokes(w.into(), "alt-3 ctrl-alt-p");
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["*C", "A", "B"]);
+    }
+
+    #[gpui::test]
+    fn closed_tab_reopens_with_cursor(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["Eins", "Zwei"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Eins", 2);
+        click_note(cx, w, "Zwei", 2);
+        cx.simulate_keystrokes(w.into(), "ctrl-1 end");
+        let at = w
+            .read_with(cx, |s, cx| s.cursor_of(&s.tabs.active_path().unwrap(), cx))
+            .unwrap();
+        assert!(at > 0);
+        cx.simulate_keystrokes(w.into(), "ctrl-w");
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["Eins"]);
+        assert_eq!(shown_note(cx, w).as_deref(), Some("Eins"));
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-t");
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["Eins", "Zwei"]);
+        assert_eq!(shown_note(cx, w).as_deref(), Some("Zwei"));
+        let back = w
+            .read_with(cx, |s, cx| s.cursor_of(&s.tabs.active_path().unwrap(), cx))
+            .unwrap();
+        assert_eq!(back, at, "Cursor wie beim Schließen");
+        // Nichts mehr zum Wiederöffnen: eine Meldung statt eines Fehlers.
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-t");
+        let bar = w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        assert!(bar.read_with(cx, |b, _| b
+            .notices()
+            .iter()
+            .any(|n| n.text.contains("geschlossenen Tab"))));
+    }
+
+    #[gpui::test]
+    fn closing_the_last_tab_empties_the_page(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Eins", 2);
+        cx.simulate_keystrokes(w.into(), "ctrl-w");
+        cx.run_until_parked();
+        assert!(tab_state(cx, w).is_empty());
+        assert!(w
+            .read_with(cx, |s, _| s.editor.is_none() && s.page.is_none())
+            .unwrap());
+        cx.simulate_keystrokes(w.into(), "ctrl-w");
+    }
+
+    #[gpui::test]
+    fn close_others_right_and_all_keep_pinned_tabs(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["A", "B", "C", "D"]);
+        let w = open_window(cx, d.path());
+        for n in ["A", "B", "C", "D"] {
+            click_note(cx, w, n, 2);
+        }
+        cx.simulate_keystrokes(w.into(), "alt-1 ctrl-alt-p alt-3");
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["*A", "B", "C", "D"]);
+        cx.simulate_keystrokes(w.into(), "ctrl-alt-r");
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["*A", "B", "C"]);
+        cx.simulate_keystrokes(w.into(), "ctrl-alt-t");
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["*A", "C"]);
+        assert_eq!(shown_note(cx, w).as_deref(), Some("C"));
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-w");
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["*A"]);
+        assert_eq!(shown_note(cx, w).as_deref(), Some("A"));
+    }
+
+    #[gpui::test]
+    fn dirty_tab_close_never_loses_text(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["Eins", "Zwei"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Eins", 2);
+        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_input(w.into(), "z");
+        // Schließen vor dem Autospeichern schreibt zuerst.
+        cx.simulate_keystrokes(w.into(), "ctrl-w");
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("Eins.md")).unwrap(),
+            "zText Eins"
+        );
+        // Ein Tab im Hintergrund mit ungespeichertem Text: „Andere schließen“.
+        click_note(cx, w, "Eins", 2);
+        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_input(w.into(), "y");
+        click_note(cx, w, "Zwei", 2);
+        cx.simulate_keystrokes(w.into(), "ctrl-alt-t");
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["Zwei"]);
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("Eins.md")).unwrap(),
+            "yzText Eins"
+        );
+        // Datei verschwunden, Text wartet: Kopie daneben, nichts geht verloren.
+        click_note(cx, w, "Zwei", 2);
+        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_input(w.into(), "q");
+        std::fs::remove_file(d.path().join("Zwei.md")).unwrap();
+        let dirty = w.read_with(cx, |s, cx| s.any_dirty(cx)).unwrap();
+        assert!(dirty, "der Text steht im Puffer");
+        cx.simulate_keystrokes(w.into(), "ctrl-w");
+        cx.run_until_parked();
+        let st = w
+            .read_with(cx, |s, _| (s.tab_views.len(), s.editor.is_some()))
+            .unwrap();
+        assert_eq!(st, (0, false));
+        let copy = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().contains("Zwei.konflikt-"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "Kopie fehlt: {:?}",
+                    std::fs::read_dir(d.path())
+                        .unwrap()
+                        .map(|e| e.unwrap().path())
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "qText Zwei");
+    }
+
+    #[gpui::test]
+    fn tabs_restore_after_restart(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["A", "B", "C"]);
+        let cfg = tempfile::tempdir().unwrap();
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        for n in ["A", "B", "C"] {
+            click_note(cx, w, n, 2);
+        }
+        cx.simulate_keystrokes(w.into(), "alt-2 ctrl-1 end ctrl-alt-p");
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["*B", "A", "C"]);
+        assert!(cfg.path().join("session.toml").exists());
+        // Neustart: neues Fenster auf denselben Ordner, A ist inzwischen weg.
+        std::fs::remove_file(d.path().join("A.md")).unwrap();
+        let w2 = open_window(cx, d.path());
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w2), ["*B", "C"], "nur vorhandene Dateien");
+        assert_eq!(shown_note(cx, w2).as_deref(), Some("B"));
+        let cursor = w2
+            .read_with(cx, |s, cx| s.cursor_of(&s.tabs.active_path().unwrap(), cx))
+            .unwrap();
+        assert_eq!(cursor, "Text B".len(), "Cursor wie beim Beenden");
+        // Ein anderer Notizordner übernimmt nichts.
+        let other = notes_fixture(&["X"]);
+        let w3 = open_window(cx, other.path());
+        assert!(tab_state(cx, w3).is_empty());
+    }
+
+    #[gpui::test]
+    fn deleted_notes_close_their_tab_but_waiting_text_keeps_it(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["A", "B"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "A", 2);
+        click_note(cx, w, "B", 2);
+        let sb = sidebar_of(cx, w);
+        let removed = |name: &str| crate::notes::storage::FsChange {
+            path: d.path().canonicalize().unwrap().join(name),
+            kind: crate::notes::storage::FsChangeKind::Removed,
+        };
+        // A (sauber, im Hintergrund) verschwindet: der Tab schließt.
+        std::fs::remove_file(d.path().join("A.md")).unwrap();
+        sb.update(cx, |s, cx| s.apply_fs_changes(&[removed("A.md")], cx));
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["B"]);
+        // B hat ungespeicherten Text: der Tab bleibt, die Notiz fragt.
+        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_input(w.into(), "x");
+        std::fs::remove_file(d.path().join("B.md")).unwrap();
+        sb.update(cx, |s, cx| s.apply_fs_changes(&[removed("B.md")], cx));
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["B"]);
+        let bar = w.read_with(cx, |s, _| s.tab_bar.clone()).unwrap();
+        assert!(bar.read_with(cx, |b, _| b.items()[0].deleted && b.items()[0].dirty));
+        // „Verwerfen“ in der Leiste der Notiz: nun ist sie wirklich weg.
+        let note = w
+            .read_with(cx, |s, cx| {
+                s.editor.clone().unwrap().read(cx).note().clone()
+            })
+            .unwrap();
+        note.update(cx, |n, cx| {
+            n.resolve_deleted(crate::editor::buffer::DeletedChoice::Discard, cx)
+        });
+        cx.run_until_parked();
+        assert!(tab_state(cx, w).is_empty());
+    }
+
+    #[gpui::test]
+    fn renames_move_tabs_and_their_buffers(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["Eins", "Zwei"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Eins", 2);
+        click_note(cx, w, "Zwei", 2);
+        cx.simulate_keystrokes(w.into(), "alt-1 ctrl-0 f2");
+        cx.simulate_input(w.into(), "Neu");
+        cx.simulate_keystrokes(w.into(), "enter");
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["Neu", "Zwei"]);
+        assert_eq!(shown_note(cx, w).as_deref(), Some("Neu"));
+        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_input(w.into(), "x");
+        cx.simulate_keystrokes(w.into(), "ctrl-w");
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("Neu.md")).unwrap(),
+            "xText Eins"
+        );
+    }
+
+    #[gpui::test]
+    fn the_tab_bar_shows_state_and_reorders_by_mouse(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, VisualTestContext};
+        init(cx);
+        let d = notes_fixture(&["A", "B", "C"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "A", 2);
+        click_note(cx, w, "B", 1);
+        click_note(cx, w, "C", 2);
+        let bar = w.read_with(cx, |s, _| s.tab_bar.clone()).unwrap();
+        let items = bar.read_with(cx, |b, _| b.items().to_vec());
+        // B war nur eine Vorschau und wurde von C ersetzt: es bleiben A und C.
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "A");
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let a = vcx.debug_bounds("tab-0").expect("Tab A");
+        let c = vcx.debug_bounds("tab-1").expect("Tab C");
+        // C vor A ziehen.
+        vcx.simulate_mouse_down(c.center(), MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(
+            gpui::point(a.left() + px(4.), a.center().y),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        assert!(bar.read_with(&vcx, |b, _| b.is_dragging()));
+        vcx.simulate_mouse_up(
+            gpui::point(a.left() + px(4.), a.center().y),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        vcx.run_until_parked();
+        assert_eq!(tab_state(&mut vcx, w), ["C", "A"]);
+        assert!(!bar.read_with(&vcx, |b, _| b.is_dragging()));
+    }
+
+    #[gpui::test]
+    fn every_navigation_feature_reachable_by_keyboard(cx: &mut TestAppContext) {
+        init(cx);
+        // Nichts in „Tabs“ darf fehlen.
+        for a in ACTIONS.iter().filter(|a| a.category == "Tabs") {
+            assert!(NAV_FEATURES.contains(&a.id), "{} ohne Tastaturtest", a.id);
+        }
+        for id in NAV_FEATURES {
+            let info = crate::action_table::find(id).unwrap();
+            assert!(!info.default_keys.is_empty(), "{id} ohne Kürzel");
+            assert!(info.in_palette, "{id} nicht in der Befehlspalette");
+        }
+        for id in NAV_FEATURES.iter().copied() {
+            let d = notes_fixture(&["A", "B", "C", "D"]);
+            let w = open_window(cx, d.path());
+            for n in ["A", "B", "C", "D"] {
+                click_note(cx, w, n, 2);
+            }
+            let keys = crate::action_table::find(id).unwrap().default_keys[0];
+            let press = |cx: &mut TestAppContext| {
+                cx.simulate_keystrokes(w.into(), keys);
+                cx.run_until_parked();
+            };
+            let state = |cx: &mut TestAppContext| tab_state(cx, w);
+            match id {
+                "CloseTab" => {
+                    press(cx);
+                    assert_eq!(state(cx), ["A", "B", "C"]);
+                }
+                "ReopenClosedTab" => {
+                    cx.simulate_keystrokes(w.into(), "ctrl-w");
+                    assert_eq!(state(cx).len(), 3);
+                    press(cx);
+                    assert_eq!(state(cx), ["A", "B", "C", "D"]);
+                }
+                "NextTab" | "PrevTab" => {
+                    press(cx);
+                    assert!(w
+                        .read_with(cx, |s, _| s.tabs.cycle_list().is_some())
+                        .unwrap());
+                    w.update(cx, |s, _, cx| s.commit_cycle(cx)).unwrap();
+                    cx.run_until_parked();
+                    let want = if id == "NextTab" { "C" } else { "A" };
+                    assert_eq!(shown_note(cx, w).as_deref(), Some(want), "{id}");
+                }
+                "TabRight" => {
+                    press(cx);
+                    assert_eq!(shown_note(cx, w).as_deref(), Some("A"));
+                }
+                "TabLeft" => {
+                    press(cx);
+                    assert_eq!(shown_note(cx, w).as_deref(), Some("C"));
+                }
+                n if n.starts_with("GotoTab") => {
+                    press(cx);
+                    let n: usize = n["GotoTab".len()..].parse().unwrap();
+                    let want = match n {
+                        1 => "A",
+                        2 => "B",
+                        3 => "C",
+                        _ => "D",
+                    };
+                    assert_eq!(shown_note(cx, w).as_deref(), Some(want), "{id}");
+                }
+                "ShowAllTabs" => {
+                    let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
+                    press(cx);
+                    assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
+                    cx.simulate_keystrokes(w.into(), "escape");
+                    assert_eq!(overlay.read_with(cx, |o, _| o.len()), 0);
+                }
+                "PinTab" => {
+                    press(cx);
+                    assert_eq!(state(cx), ["*D", "A", "B", "C"]);
+                }
+                "CloseOtherTabs" => {
+                    press(cx);
+                    assert_eq!(state(cx), ["D"]);
+                }
+                "CloseTabsToRight" => {
+                    cx.simulate_keystrokes(w.into(), "alt-2");
+                    cx.run_until_parked();
+                    press(cx);
+                    assert_eq!(state(cx), ["A", "B"]);
+                }
+                "CloseAllTabs" => {
+                    press(cx);
+                    assert!(state(cx).is_empty());
+                }
+                "MoveTabLeft" => {
+                    press(cx);
+                    assert_eq!(state(cx), ["A", "B", "D", "C"]);
+                }
+                "MoveTabRight" => {
+                    cx.simulate_keystrokes(w.into(), "alt-1");
+                    cx.run_until_parked();
+                    press(cx);
+                    assert_eq!(state(cx), ["B", "A", "C", "D"]);
+                }
+                "CopyPath" => {
+                    press(cx);
+                    let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+                    assert!(text.ends_with("D.md"), "{text}");
+                }
+                "RevealInTree" => {
+                    cx.simulate_keystrokes(w.into(), "ctrl-1");
+                    press(cx);
+                    assert_eq!(focused_region(cx, w), Some(Region::Sidebar));
+                }
+                other => panic!("{other}: Tastaturweg ohne Test"),
+            }
+        }
+        // Dasselbe über die Befehlspalette: Name tippen, Eingabe.
+        let d = notes_fixture(&["A", "B"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "A", 2);
+        click_note(cx, w, "B", 2);
+        cx.simulate_keystrokes(w.into(), "ctrl-k");
+        cx.simulate_input(w.into(), "> Andere Tabs schließen");
+        cx.simulate_keystrokes(w.into(), "enter");
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["B"]);
+    }
+
+    #[gpui::test]
+    fn all_tabs_list_opens_the_chosen_tab_by_keyboard(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["A", "B", "C"]);
+        let w = open_window(cx, d.path());
+        for n in ["A", "B", "C"] {
+            click_note(cx, w, n, 2);
+        }
+        let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
+        cx.simulate_keystrokes(w.into(), "alt-0");
+        assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
+        cx.simulate_keystrokes(w.into(), "up up enter");
+        cx.run_until_parked();
+        assert_eq!(shown_note(cx, w).as_deref(), Some("A"));
     }
 }
