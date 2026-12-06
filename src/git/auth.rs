@@ -19,7 +19,7 @@ use serde_json::Value;
 /// oder werden hier eingetragen, sobald die Apps registriert sind (siehe README,
 /// Abschnitt „Git-Anmeldung einrichten“). Leer heißt: kein Browser-Login,
 /// nur „Personal Access Token einfügen“.
-pub const GITHUB_CLIENT_ID: &str = "";
+pub const GITHUB_CLIENT_ID: &str = "Ov23liXrbSembQANoOv9";
 pub const GITLAB_CLIENT_ID: &str = "";
 
 /// Minimale Rechte: GitHub `repo` (private Repos anlegen und pushen),
@@ -967,9 +967,12 @@ mod tests {
     }
 
     #[test]
-    fn client_id_comes_from_env_or_is_missing() {
+    fn client_id_defaults_to_builtin_and_env_overrides() {
         let none = |_: &str| None;
-        assert_eq!(Provider::GitHub.client_id_with(&none), None);
+        assert_eq!(
+            Provider::GitHub.client_id_with(&none).as_deref(),
+            Some("Ov23liXrbSembQANoOv9")
+        );
         let env = |k: &str| (k == "STAGED_GITHUB_CLIENT_ID").then(|| " Iv1.abc ".to_string());
         assert_eq!(
             Provider::GitHub.client_id_with(&env).as_deref(),

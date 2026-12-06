@@ -127,6 +127,19 @@ pub fn segmented(
     on_select: Option<OnSelect>,
     cx: &App,
 ) -> Div {
+    segmented_with_disabled(id, labels, selected, &[], on_select, cx)
+}
+
+/// Wie [`segmented`], aber die Segmente in `disabled` sind ausgegraut: nicht
+/// klickbar, nicht per Tab erreichbar.
+pub fn segmented_with_disabled(
+    id: impl Into<SharedString>,
+    labels: &[&str],
+    selected: usize,
+    disabled: &[usize],
+    on_select: Option<OnSelect>,
+    cx: &App,
+) -> Div {
     let theme = cx.theme();
     let id: SharedString = id.into();
     let last = labels.len().saturating_sub(1);
@@ -138,17 +151,19 @@ pub fn segmented(
         .overflow_hidden()
         .children(labels.iter().enumerate().map(|(ix, label)| {
             let active = ix == selected;
+            let off = disabled.contains(&ix);
             let seg_id = SharedString::from(format!("{id}-{ix}"));
             let sel = seg_id.clone();
             let seg = ring(
                 div()
                     .id(seg_id)
                     .debug_selector(move || sel.to_string())
-                    .tab_stop(true)
+                    .tab_stop(!off)
                     .flex()
                     .items_center()
                     .px_3()
-                    .cursor_pointer()
+                    .when(off, |d| d.text_color(theme.fg_disabled).cursor_default())
+                    .when(!off, |d| d.cursor_pointer())
                     .when(ix != last, |d| {
                         d.border_r_1().border_color(theme.border_strong)
                     })
@@ -159,11 +174,11 @@ pub fn segmented(
                 theme,
             );
             match &on_select {
-                Some(f) => {
+                Some(f) if !off => {
                     let f = f.clone();
                     seg.on_click(move |_, window, cx| f(ix, window, cx))
                 }
-                None => seg,
+                _ => seg,
             }
         }))
 }

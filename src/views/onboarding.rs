@@ -13,7 +13,7 @@ use crate::git::sync::SyncReport;
 use crate::gitsvc::{connect_folder, GitSettings};
 use crate::icons::{icon, ICON_SM};
 use crate::theme::{Fonts, ThemeExt};
-use crate::ui::controls::{button, segmented, ButtonKind};
+use crate::ui::controls::{button, segmented, segmented_with_disabled, ButtonKind, CONTROL_H};
 use crate::ui::overlay::{OverlayStack, Placement};
 use crate::ui::text_field::{TextField, TextFieldEvent};
 use gpui::{
@@ -787,13 +787,26 @@ impl Render for OnboardingView {
                                     })),
                             )
                             .child(
-                                button("login-gitlab", "", ButtonKind::Secondary, cx)
+                                div()
+                                    .id("login-gitlab")
+                                    .debug_selector(|| "login-gitlab".to_string())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .gap_2()
-                                    .child(icon("gitlab-logo").size(px(18.)))
+                                    .h(px(CONTROL_H))
+                                    .px_3()
+                                    .border_1()
+                                    .border_color(theme.border_default)
+                                    .text_color(theme.fg_disabled)
+                                    .cursor_default()
+                                    .child(icon("gitlab-logo").size(px(18.)).color(theme.fg_disabled))
                                     .child("Mit GitLab anmelden")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.begin_browser_login(Provider::GitLab, cx)
-                                    })),
+                                    .child(
+                                        div()
+                                            .text_size(small)
+                                            .child("GitLab kommt später"),
+                                    ),
                             )
                             .child(
                                 button("login-token", "", ButtonKind::Ghost, cx)
@@ -826,10 +839,11 @@ impl Render for OnboardingView {
                         provider.scope()
                     )))
                     .child(
-                        segmented(
+                        segmented_with_disabled(
                             "onboarding-provider",
-                            &["GitHub", "GitLab"],
+                            &["GitHub", "GitLab kommt später"],
                             usize::from(provider == Provider::GitLab),
+                            &[1],
                             Some(std::rc::Rc::new({
                                 let me = cx.entity();
                                 move |ix, _, cx| {
