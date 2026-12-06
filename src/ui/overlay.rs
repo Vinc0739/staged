@@ -427,6 +427,22 @@ impl OverlayStack {
     }
 }
 
+/// Die eine Fläche aller schwebenden Bedienelemente (Dialoge, Menüs,
+/// Popover, Toasts, Tooltips, Formatleiste): Overlay-Hintergrund, 1 px Rand
+/// aus dem Theme und der Popover-Schatten. `strong`: kräftigerer Rand für
+/// Auswahlflächen, die sich vom Text dahinter absetzen müssen.
+pub fn panel_surface(theme: &crate::theme::Theme, strong: bool) -> gpui::Div {
+    div()
+        .bg(theme.bg_overlay)
+        .border_1()
+        .border_color(if strong {
+            theme.border_strong
+        } else {
+            theme.border_default
+        })
+        .shadow(theme.popover_shadow())
+}
+
 /// Größe des Schließen-Knopfs.
 pub const CLOSE_SIZE: f32 = 24.;
 /// Platz, den ein Kopfbereich rechts für den Schließen-Knopf freihält.
@@ -481,15 +497,11 @@ impl Render for OverlayStack {
         let top = self.entries.len().saturating_sub(1);
         let (ui_size, ui_family) = ui_text_base(cx);
         let closing = self.closing.iter().map(|c| {
-            let mut panel = div()
+            let mut panel = panel_surface(&theme, false)
                 .id(("overlay-closing", c.serial))
                 .relative()
                 .text_size(ui_size)
                 .when_some(ui_family.clone(), |d, f| d.font_family(f))
-                .bg(theme.bg_overlay)
-                .border_1()
-                .border_color(theme.border_default)
-                .shadow(theme.popover_shadow())
                 .child(c.view.clone())
                 // Fängt jede Mausbewegung ab: das ausblendende Overlay ist inert.
                 .child(div().absolute().top_0().left_0().size_full().occlude());
@@ -506,7 +518,7 @@ impl Render for OverlayStack {
         div()
             .children(closing)
             .children(self.entries.iter().enumerate().map(|(ix, entry)| {
-                let mut panel = div()
+                let mut panel = panel_surface(&theme, entry.strong_border)
                     .id(("overlay", ix))
                     // Mausrad und Klicks gehören dem Overlay, nicht der Seite dahinter.
                     .occlude()
@@ -514,14 +526,6 @@ impl Render for OverlayStack {
                     .track_focus(&entry.panel_focus)
                     .text_size(ui_size)
                     .when_some(ui_family.clone(), |d, f| d.font_family(f))
-                    .bg(theme.bg_overlay)
-                    .border_1()
-                    .border_color(if entry.strong_border {
-                        theme.border_strong
-                    } else {
-                        theme.border_default
-                    })
-                    .shadow(theme.popover_shadow())
                     .child(entry.view.clone());
                 if entry.closable {
                     panel = panel.relative().child(close_button(ix, &theme, cx));
@@ -566,6 +570,64 @@ mod tests {
     };
     use gpui::{size, AppContext as _};
     use std::time::Duration;
+
+    /// Alle schwebenden Flächen laufen über `panel_surface`: Schatten und Rand
+    /// stehen nur dort, und jeder Konstruktor ruft sie auf.
+    #[test]
+    fn every_overlay_constructor_uses_the_shared_panel_surface() {
+        let sources: &[(&str, &str)] = &[
+            ("ui/overlay.rs", include_str!("overlay.rs")),
+            ("ui/menu.rs", include_str!("menu.rs")),
+            ("ui/controls.rs", include_str!("controls.rs")),
+            (
+                "views/slash_menu.rs",
+                include_str!("../views/slash_menu.rs"),
+            ),
+            (
+                "views/selection_toolbar.rs",
+                include_str!("../views/selection_toolbar.rs"),
+            ),
+            ("views/statusbar.rs", include_str!("../views/statusbar.rs")),
+            ("editor/view.rs", include_str!("../editor/view.rs")),
+        ];
+        for (name, src) in sources {
+            let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(src);
+            assert!(
+                prod.contains("panel_surface("),
+                "{name} baut seine Fläche nicht über panel_surface"
+            );
+            if *name != "ui/overlay.rs" {
+                assert!(
+                    !prod.contains(".shadow("),
+                    "{name}: Schatten nur über panel_surface"
+                );
+            }
+        }
+        // Und kein anderes Overlay-Modul stellt eigene Schatten her.
+        for (name, src) in [
+            (
+                "views/git_popover.rs",
+                include_str!("../views/git_popover.rs"),
+            ),
+            ("views/history.rs", include_str!("../views/history.rs")),
+            ("views/prompt.rs", include_str!("../views/prompt.rs")),
+            ("views/settings.rs", include_str!("../views/settings.rs")),
+            (
+                "views/icon_picker.rs",
+                include_str!("../views/icon_picker.rs"),
+            ),
+            (
+                "views/onboarding.rs",
+                include_str!("../views/onboarding.rs"),
+            ),
+        ] {
+            let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(src);
+            assert!(
+                !prod.contains(".shadow(") && !prod.contains("popover_shadow"),
+                "{name} setzt Rand und Schatten nicht selbst: der Overlay-Stapel tut es"
+            );
+        }
+    }
 
     const M: f32 = 8.;
 

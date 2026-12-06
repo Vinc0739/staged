@@ -145,15 +145,11 @@ pub fn selection_toolbar(
     }
     deferred(
         anchored().position(placement.origin).child(
-            div()
+            crate::ui::overlay::panel_surface(&theme, false)
                 .id("selection-toolbar")
                 .debug_selector(|| "selection-toolbar".to_string())
                 .w(placement.size.width)
                 .h(placement.size.height)
-                .bg(theme.bg_overlay)
-                .border_1()
-                .border_color(theme.border_default)
-                .shadow(theme.popover_shadow())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(row),
         ),

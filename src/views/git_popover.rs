@@ -36,9 +36,9 @@ pub enum GitPopoverEvent {
 /// Farbe zum Farbton des Zustands.
 pub fn tint_color(tint: Tint, theme: &Theme) -> Hsla {
     match tint {
-        Tint::Good => theme.git_added,
+        Tint::Good => theme.success,
         Tint::Warn => theme.git_modified,
-        Tint::Info => theme.accent,
+        Tint::Info => theme.info,
         Tint::Muted => theme.fg_muted,
         Tint::Bad => theme.danger,
     }

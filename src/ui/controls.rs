@@ -188,12 +188,9 @@ struct Tooltip(SharedString);
 impl gpui::Render for Tooltip {
     fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        div()
+        crate::ui::overlay::panel_surface(&theme, true)
             .px_2()
             .py_1()
-            .border_1()
-            .border_color(theme.border_strong)
-            .bg(theme.bg_overlay)
             .text_color(theme.fg_default)
             .child(self.0.clone())
     }

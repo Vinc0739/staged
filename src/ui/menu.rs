@@ -1205,13 +1205,9 @@ impl Render for MenuView {
                             }))
                             .child(div().w(px(BRIDGE)).h_full().flex_none())
                             .child(crate::ui::motion::fade_in(
-                                div()
+                                crate::ui::overlay::panel_surface(&theme, false)
                                     .flex_1()
                                     .h_full()
-                                    .bg(theme.bg_overlay)
-                                    .border_1()
-                                    .border_color(theme.border_default)
-                                    .shadow(theme.popover_shadow())
                                     .child(level),
                                 SharedString::from(format!("menu-sub-in-{:?}", &open[..depth])),
                                 &motion,

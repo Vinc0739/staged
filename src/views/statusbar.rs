@@ -707,7 +707,7 @@ impl Render for StatusBar {
             let left = remaining_fraction(self.elapsed[n], ttl.unwrap_or_default());
             let tone = match notice.level {
                 NoticeLevel::Error => theme.danger,
-                NoticeLevel::Info => theme.accent,
+                NoticeLevel::Info => theme.info,
             };
             let actions = notice.actions.iter().enumerate().map(|(a, action)| {
                 ring(Control::Action(n, a)).child(
@@ -731,7 +731,7 @@ impl Render for StatusBar {
                         .child(action.label.clone()),
                 )
             });
-            let row = div()
+            let row = crate::ui::overlay::panel_surface(&theme, true)
                 .id(("notice", n))
                 .debug_selector(move || format!("toast-{n}"))
                 .relative()
@@ -743,9 +743,6 @@ impl Render for StatusBar {
                 .pr_2()
                 .pt_2()
                 .pb_3()
-                .border_1()
-                .border_color(theme.border_strong)
-                .bg(theme.bg_overlay)
                 .occlude()
                 .child(
                     // Streifen am Rand in der Farbe der Meldung.

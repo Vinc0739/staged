@@ -31,6 +31,10 @@ pub struct Theme {
     pub git_added: Hsla,
     pub git_deleted: Hsla,
     pub danger: Hsla,
+    /// Erfolg, gesichert (Statuspunkt, Häkchen).
+    pub success: Hsla,
+    /// Hinweise und Informationen (Toasts, Statuspunkt „Info“).
+    pub info: Hsla,
     /// Farbe von `shadow-popover` (Versatz und Unschärfe sind fest).
     pub shadow_popover: Hsla,
 }
@@ -86,6 +90,8 @@ impl Theme {
             git_added: c(0x1a7f37),
             git_deleted: c(0xcf222e),
             danger: c(0xcf222e),
+            success: c(0x1a7f37),
+            info: c(0x0b7285),
             shadow_popover: rgba_f(31, 35, 40, 0.12),
         }
     }
@@ -114,6 +120,8 @@ impl Theme {
             git_added: c(0x3fb950),
             git_deleted: c(0xf85149),
             danger: c(0xf85149),
+            success: c(0x3fb950),
+            info: c(0x2dba9f),
             shadow_popover: rgba_f(1, 4, 9, 0.6),
         }
     }
@@ -183,6 +191,8 @@ impl Theme {
             "git_added" => &mut self.git_added,
             "git_deleted" => &mut self.git_deleted,
             "danger" => &mut self.danger,
+            "success" => &mut self.success,
+            "info" => &mut self.info,
             _ => return None,
         })
     }
@@ -239,6 +249,8 @@ impl Theme {
             ("git-added", self.git_added),
             ("git-deleted", self.git_deleted),
             ("danger", self.danger),
+            ("success", self.success),
+            ("info", self.info),
         ]
     }
 }
@@ -673,6 +685,8 @@ mod tests {
             "git-added",
             "git-deleted",
             "danger",
+            "success",
+            "info",
         ];
         for (name, col) in Theme::dark().named_colors() {
             if colored.contains(&name) {
