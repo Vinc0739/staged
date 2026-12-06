@@ -5,6 +5,7 @@ mod appearance;
 mod assets;
 mod editor;
 mod git;
+mod git_status;
 mod gitsvc;
 mod icon_color;
 mod icon_index;

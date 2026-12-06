@@ -1254,9 +1254,9 @@ impl Workspace {
     ) {
         match ev {
             StatusBarEvent::SyncClicked(state) => {
-                // Bei Git: ein kleines Menü mit den Sync-Optionen; sonst gleich sichern.
+                // Bei Git: ein Popover mit Zustand, Sync-Optionen und letzten Commits; sonst gleich sichern.
                 if *state != SyncState::Conflict && self.git.settings.is_some() {
-                    self.open_sync_menu(window, cx);
+                    self.open_git_popover(window, cx);
                 } else if let Some(action) =
                     state.click_action().and_then(crate::actions::action_by_id)
                 {

@@ -69,6 +69,10 @@ pub(super) struct GitState {
     pub last_notice: Option<String>,
     /// So viele Konfliktdateien warten auf eine Entscheidung.
     pub pending: usize,
+    /// So viele Commits liegen beim Remote und fehlen hier.
+    pub behind: usize,
+    /// Das offene Popover am Git-Bereich der Statusleiste.
+    pub popover: Option<WeakEntity<crate::views::git_popover::GitPopover>>,
     pub onboarding: Option<WeakEntity<OnboardingView>>,
     /// Andere Endpunkte für die Anmeldung (Tests mit lokalem Server).
     pub overrides: Overrides,
@@ -173,30 +177,54 @@ impl Workspace {
         }
     }
 
-    /// Das kleine Menü am Sync-Status: Modus, Auslöser, Intervall, „Jetzt abgleichen“.
-    pub(super) fn open_sync_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(env) = cx.try_global::<crate::ui::context_menu::ContextMenuEnv>() else {
-            return;
-        };
-        let (options, overrides, mac) = (env.options.clone(), env.overrides.clone(), env.mac);
-        let mut items =
-            crate::views::titlebar::menu_items(crate::views::titlebar::SYNC_MENU, &*overrides, mac);
-        crate::views::titlebar::decorate_sync(&mut items, &settings_now(cx));
+    /// Das Popover am Git-Bereich der Statusleiste: Zustand, Sicherungsoptionen,
+    /// letzte Commits und Links.
+    pub(super) fn open_git_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let restore = self
             .editor
             .as_ref()
             .map(|e| e.focus_handle(cx))
             .unwrap_or_else(|| self.focus.clone());
-        let vp = window.viewport_size();
-        crate::ui::menu::MenuView::open(
+        let (sync, branch) = {
+            let bar = self.statusbar.read(cx);
+            (bar.sync(), bar.branch().map(str::to_string))
+        };
+        let health = crate::git_status::Health::of(sync, self.git.behind);
+        let can_browser = self
+            .root
+            .as_ref()
+            .and_then(|root| crate::git::cli::Git::new(root, None).ok())
+            .and_then(|git| git.remote_url())
+            .and_then(|url| crate::repo_info::browser_url(&url))
+            .is_some();
+        let view = crate::views::git_popover::GitPopover::open(
             &self.overlay,
-            items,
-            options,
-            MenuAnchor::AtPoint(gpui::point(px(16.), vp.height - px(36.))),
+            self.root.clone(),
+            health,
+            branch,
+            can_browser,
             restore,
             window,
             cx,
         );
+        self.git.popover = Some(view.downgrade());
+        cx.subscribe(
+            &view,
+            |this, _, ev: &crate::views::git_popover::GitPopoverEvent, cx| {
+                let crate::views::git_popover::GitPopoverEvent::SetInterval(n) = ev;
+                this.set_sync_interval(*n, cx);
+            },
+        )
+        .detach();
+    }
+
+    /// Setzt das Intervall der automatischen Sicherung (Popover).
+    pub(super) fn set_sync_interval(&mut self, seconds: i64, cx: &mut Context<Self>) {
+        self.persist("git.auto_interval_s", Value::Integer(seconds), cx);
+        let now = settings_now(cx);
+        if self.git.settings.as_ref().is_some_and(|g| *g != now) {
+            self.git_restart(cx);
+        }
     }
 
     /// Die https-Adresse des Repos im Browser (aus der `origin`-URL). Ohne
@@ -210,21 +238,14 @@ impl Workspace {
             .and_then(|git| git.remote_url())
             .and_then(|remote| crate::repo_info::browser_url(&remote));
         match url {
-            Some(url) => self.open_url_checked(&url, cx),
-            None => self.say(
+            Some(url) if url.starts_with("https://") => cx.open_url(&url),
+            _ => self.say(
                 Notice::new(
                     "Für dieses Repo gibt es keine Adresse im Browser (nur https wird geöffnet).",
                     vec![],
                 ),
                 cx,
             ),
-        }
-    }
-
-    /// Öffnet nur https-Adressen.
-    pub(super) fn open_url_checked(&mut self, url: &str, cx: &mut Context<Self>) {
-        if url.starts_with("https://") {
-            cx.open_url(url);
         }
     }
 
@@ -339,6 +360,9 @@ impl Workspace {
             }
             let state = gitsvc::sync_state(&out);
             self.git.pending = out.pending.len();
+            self.git.behind = out.behind;
+            let behind = out.behind;
+            self.statusbar.update(cx, |b, cx| b.set_behind(behind, cx));
             if *op == Op::Status {
                 // Nur die Zählung auffrischen; Offline und Konflikt bleiben stehen.
                 if matches!(
@@ -2826,6 +2850,141 @@ mod tests {
             dialog.read_with(cx, |d, _| d.highlighted()),
             Some("git.auto_interval_s")
         );
+    }
+
+    #[gpui::test]
+    fn status_popover_shows_state_options_and_the_last_five_commits(cx: &mut TestAppContext) {
+        let r = rig(cx, "provider = \"github\"\n", None);
+        // Sechs Commits; das Popover zeigt die letzten fünf, neueste zuerst.
+        for i in 0..6 {
+            std::fs::write(r.notes.join("Eins.md"), format!("v{i}\n")).unwrap();
+            plain(&r.notes, &["commit", "-qam", &format!("Stand {i}")]);
+        }
+        r.w.update(cx, |ws, window, cx| ws.open_git_popover(window, cx))
+            .unwrap();
+        for _ in 0..40 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(25));
+            let ready =
+                r.w.read_with(cx, |s, cx| {
+                    s.git
+                        .popover
+                        .as_ref()
+                        .and_then(|p| p.upgrade())
+                        .is_some_and(|p| p.read(cx).commits().is_some())
+                })
+                .unwrap();
+            if ready {
+                break;
+            }
+        }
+        let pop =
+            r.w.read_with(cx, |s, _| s.git.popover.clone().unwrap().upgrade().unwrap())
+                .unwrap();
+        let rows = pop.read_with(cx, |p, _| p.commits().unwrap().to_vec());
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].message, "Stand 5");
+        assert_eq!(rows[4].message, "Stand 1");
+        {
+            let mut vcx = gpui::VisualTestContext::from_window(r.w.into(), cx);
+            for id in [
+                "git-popover",
+                "git-popover-dot",
+                "git-popover-headline",
+                "git-popover-sync",
+                "git-popover-history",
+                "git-popover-changes",
+                "git-popover-interval-ok",
+                "git-popover-mode-0",
+                "git-popover-mode-1",
+                "git-popover-trigger-0",
+                "git-popover-trigger-2",
+            ] {
+                assert!(vcx.debug_bounds(id).is_some(), "{id}");
+            }
+        }
+        // Intervall: falsche Eingabe bleibt draußen, richtige gilt sofort.
+        pop.update(cx, |p, cx| {
+            p.interval_field().update(cx, |f, cx| f.set_text("2", cx));
+            p.apply_interval_for_test(cx)
+        });
+        assert!(pop.read_with(cx, |p, _| p.interval_error().is_some()));
+        pop.update(cx, |p, cx| {
+            p.interval_field().update(cx, |f, cx| f.set_text("90", cx));
+            p.apply_interval_for_test(cx)
+        });
+        cx.run_until_parked();
+        let seconds = cx.update(|cx| cx.global::<AppSettings>().0.get_i64("git.auto_interval_s"));
+        assert_eq!(seconds, 90);
+        // Modus und Auslöser laufen über dieselben Actions wie das Git-Menü.
+        r.w.update(cx, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::actions::SyncModeManual), cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let mode = cx.update(|cx| cx.global::<AppSettings>().0.get_str("git.mode").to_string());
+        assert_eq!(mode, "manual");
+        // Esc schließt.
+        cx.simulate_keystrokes(r.w.into(), "escape");
+        assert_eq!(overlays(cx, r.w), 0);
+    }
+
+    #[gpui::test]
+    fn repo_in_browser_is_offered_only_for_https_remotes(cx: &mut TestAppContext) {
+        let r = rig(cx, "provider = \"github\"\n", None);
+        let bar = r.w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        // Lokales Remote: kein Link im Popover, die Action meldet es.
+        r.w.update(cx, |ws, window, cx| ws.open_git_popover(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        {
+            let mut vcx = gpui::VisualTestContext::from_window(r.w.into(), cx);
+            assert!(vcx.debug_bounds("git-popover-browser").is_none());
+        }
+        cx.simulate_keystrokes(r.w.into(), "escape");
+        r.w.update(cx, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::actions::OpenRepoInBrowser), cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(bar.read_with(cx, |b, _| b
+            .notices()
+            .iter()
+            .any(|n| n.text.contains("keine Adresse im Browser"))));
+        // https-Remote: der Link erscheint.
+        plain(
+            &r.notes,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/vinc/notizen.git",
+            ],
+        );
+        r.w.update(cx, |ws, window, cx| ws.open_git_popover(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let mut vcx = gpui::VisualTestContext::from_window(r.w.into(), cx);
+        assert!(vcx.debug_bounds("git-popover-browser").is_some());
+    }
+
+    #[gpui::test]
+    fn status_dot_follows_the_sync_state_and_behind_count(cx: &mut TestAppContext) {
+        let r = rig(cx, "provider = \"github\"\n", None);
+        let bar = r.w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        let dot = |cx: &mut TestAppContext, bar: &Entity<StatusBar>| {
+            bar.update(cx, |_, cx| cx.notify());
+            let mut vcx = gpui::VisualTestContext::from_window(r.w.into(), cx);
+            vcx.debug_bounds("status-dot").is_some()
+        };
+        assert!(dot(cx, &bar));
+        bar.update(cx, |b, cx| b.set_behind(2, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            crate::git_status::Health::of(bar.read_with(cx, |b, _| b.sync()), 2),
+            crate::git_status::Health::Behind(2)
+        );
+        assert!(dot(cx, &bar));
     }
 
     fn gutter_len(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> usize {

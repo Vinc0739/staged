@@ -229,20 +229,6 @@ const SYNC_OPTIONS: &[Entry] = &[
     A("SetSyncInterval"),
 ];
 
-/// Das kleine Menü am Sync-Status der Statusleiste.
-pub const SYNC_MENU: &[Entry] = &[
-    A("SyncModeAuto"),
-    A("SyncModeManual"),
-    Sep,
-    A("SyncTriggerInterval"),
-    A("SyncTriggerOnSave"),
-    A("SyncTriggerOnClose"),
-    Sep,
-    A("SetSyncInterval"),
-    Sep,
-    A("SyncNow"),
-];
-
 const GIT: &[Entry] = &[
     A("SyncNow"),
     Sub("Sicherung", SYNC_OPTIONS),
@@ -1524,7 +1510,7 @@ mod tests {
                 "SetSyncInterval"
             ]
         );
-        let mut items = menu_items(SYNC_MENU, &none, false);
+        let mut items = menu_items(SYNC_OPTIONS, &none, false);
         decorate_sync(
             &mut items,
             &settings_with("[git]\nauto_trigger = \"on_close\"\nauto_interval_s = 90\n"),
@@ -1549,11 +1535,11 @@ mod tests {
         assert!(interval.1, "Intervall gilt nur beim Auslöser Intervall");
         assert_eq!(interval.2, "Intervall: 90 s …");
         assert!(
-            state("SyncNow").is_some(),
-            "„Jetzt abgleichen“ im Statusmenü"
+            state("SyncNow").is_none(),
+            "„Jetzt abgleichen“ steht im Menü Git und im Popover, nicht in den Optionen"
         );
         // Modus „Manuell“: Auslöser nicht wählbar; Intervall in Minuten.
-        let mut items = menu_items(SYNC_MENU, &none, false);
+        let mut items = menu_items(SYNC_OPTIONS, &none, false);
         decorate_sync(
             &mut items,
             &settings_with("[git]\nmode = \"manual\"\nauto_interval_s = 300\n"),

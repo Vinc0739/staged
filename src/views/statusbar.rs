@@ -230,6 +230,8 @@ enum Control {
 
 pub struct StatusBar {
     sync: SyncState,
+    /// So viele Commits liegen beim Remote und fehlen hier.
+    behind: usize,
     /// Der ausgecheckte Branch (`None`: Git nicht verbunden).
     branch: Option<String>,
     /// Ansicht der gezeigten Notiz (`None`: keine Notiz).
@@ -268,6 +270,7 @@ impl StatusBar {
     pub fn new(cx: &mut Context<Self>) -> Self {
         StatusBar {
             sync: SyncState::Saved,
+            behind: 0,
             branch: None,
             view_mode: None,
             words: None,
@@ -281,7 +284,6 @@ impl StatusBar {
         }
     }
 
-    #[cfg(test)]
     pub fn sync(&self) -> SyncState {
         self.sync
     }
@@ -289,6 +291,13 @@ impl StatusBar {
     pub fn set_sync(&mut self, sync: SyncState, cx: &mut Context<Self>) {
         if self.sync != sync {
             self.sync = sync;
+            cx.notify();
+        }
+    }
+
+    pub fn set_behind(&mut self, behind: usize, cx: &mut Context<Self>) {
+        if self.behind != behind {
+            self.behind = behind;
             cx.notify();
         }
     }
@@ -301,7 +310,6 @@ impl StatusBar {
         }
     }
 
-    #[cfg(test)]
     pub fn branch(&self) -> Option<&str> {
         self.branch.as_deref()
     }
@@ -503,13 +511,19 @@ impl Render for StatusBar {
         };
 
         let sync = self.sync;
-        let sync_label = sync.label();
+        let health = crate::git_status::Health::of(sync, self.behind);
+        let sync_label = if matches!(health, crate::git_status::Health::Behind(_)) {
+            health.headline()
+        } else {
+            sync.label()
+        };
         let sync_button = div()
             .id("status-sync")
             .flex()
             .items_center()
             .h(px(STATUS_H - 8.))
             .px_2()
+            .gap_2()
             .text_color(if sync == SyncState::Conflict {
                 theme.danger
             } else {
@@ -521,6 +535,14 @@ impl Render for StatusBar {
                     .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(|this, _, _, cx| this.activate(Control::Sync, cx)))
             })
+            .child(
+                // Statuspunkt als Quadrat: Farbton und Text sagen dasselbe.
+                div()
+                    .debug_selector(|| "status-dot".into())
+                    .size(px(8.))
+                    .flex_none()
+                    .bg(crate::views::git_popover::tint_color(health.tint(), &theme)),
+            )
             .child(sync_label);
 
         let branch_button = self.branch.clone().map(|name| {

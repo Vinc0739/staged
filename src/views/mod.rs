@@ -2,6 +2,7 @@ pub mod background;
 pub mod changes;
 pub mod diff;
 pub mod find_bar;
+pub mod git_popover;
 pub mod goto;
 pub mod history;
 pub mod hotkeys;
