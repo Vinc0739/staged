@@ -2201,6 +2201,7 @@ mod tests {
         );
         let (base, seen) = mock(vec![
             (200, r#"{"login":"vinc"}"#),
+            (200, "[]"),
             (404, r#"{"message":"Not Found"}"#),
             (201, repo_json),
         ]);
@@ -2234,7 +2235,10 @@ mod tests {
             view.read_with(cx, |v, _| v.check().clone()),
             crate::views::onboarding::NameCheck::Free
         );
-        view.update(cx, |v, cx| v.create_or_connect(cx));
+        view.update(cx, |v, cx| {
+            v.set_new_mode_for_test(true);
+            v.create_or_connect(cx)
+        });
         cx.run_until_parked();
         assert_eq!(
             view.read_with(cx, |v, _| v.step()),
@@ -2267,7 +2271,7 @@ mod tests {
         assert!(readme.contains(".staged/") && readme.contains("Staged-Auto"));
         let seen = seen.lock().unwrap();
         assert!(
-            seen[2].2.contains(r#""private":true"#),
+            seen[3].2.contains(r#""private":true"#),
             "Standard ist privat: {}",
             seen[2].2
         );
@@ -2322,22 +2326,20 @@ mod tests {
         assert_eq!(view.read_with(cx, |v, _| v.step()), Step::Repo);
         settle(cx, 1);
         let mut vcx = gpui::VisualTestContext::from_window(r.w.into(), cx);
-        assert!(vcx.debug_bounds("section-new-repo").is_some());
+        // Ein Schritt nach dem anderen: zuerst die Liste, „Neues Repo“ ist ein Link.
         assert!(vcx.debug_bounds("section-existing-repo").is_some());
-        let (a, b) = (
-            vcx.debug_bounds("section-new-repo").unwrap(),
-            vcx.debug_bounds("section-existing-repo").unwrap(),
-        );
-        assert!(
-            b.origin.y >= a.origin.y + a.size.height,
-            "Abschnitte überlappen nicht"
-        );
-        // Die Liste lädt auf Wunsch; ein Fehler bleibt im Abschnitt mit eigenem Retry.
-        view.update(&mut vcx, |v, cx| v.show_existing_repos(cx));
-        vcx.run_until_parked();
-        assert!(vcx.debug_bounds("repos-retry").is_some());
-        view.update(&mut vcx, |v, cx| v.show_existing_repos(cx));
-        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("section-new-repo").is_none());
+        assert!(vcx.debug_bounds("link-new").is_some());
+        // Die Liste lädt beim Betreten; ein Fehler bleibt mit eigenem Retry stehen.
+        for _ in 0..4 {
+            vcx.run_until_parked();
+            if view.read_with(&vcx, |v, _| v.repo_count()) == Some(2) {
+                break;
+            }
+            if vcx.debug_bounds("repos-retry").is_some() {
+                view.update(&mut vcx, |v, cx| v.show_existing_repos(cx));
+            }
+        }
         assert_eq!(view.read_with(&vcx, |v, _| v.repo_count()), Some(2));
     }
 

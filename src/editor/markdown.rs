@@ -586,7 +586,7 @@ mod tests {
         assert_eq!(slots.to_source(6), 10);
         assert_eq!(slots.to_source(10), 16);
         // Ein Icon schützt seinen Bereich vor dem Ausblenden.
-        let with_icon = IconSlots::from_line("a :ph-star: b", &|_| true).with_hidden(&[2..4]);
+        let with_icon = IconSlots::from_line("a :ph-star: b", &|_| true).with_hidden(&[2..4, 4..4]);
         assert_eq!(with_icon.slots.len(), 1);
     }
 
