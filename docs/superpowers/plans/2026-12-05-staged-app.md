@@ -86,7 +86,7 @@ src/git/sync.rs                  SyncPlan (rein) + git-CLI-Ausführung
 docs/design/                     Design-System-Kopie (nur lesen)
 ```
 
-Reihenfolge: Phase A (Task 1–4) Fundament, Phase B (Task 5–8) Tastatur, Menüs, Palette, Phase C (Task 9–12) Inhalt und Einstellungen, Phase D (Task 13–17) Git, Tabellen, Splitview, Dokumente (PDF/PowerPoint), Feinschliff. Task 15 und 16 hängen von Task 11 und 9 ab und laufen vor Task 17. Nachträge nach Feedback (2026-12-05): Task 18 (Papierkorb-Fix, Ordner-Symbol, Git-Statusfarbe) läuft direkt nach Task 10; Task 19 (Titelleiste) und Task 20 (Bewegung) laufen direkt nach Task 11; Task 21 (Versionen, Verlauf, Diff, Commit-Nachrichten) läuft direkt nach Task 13; Task 22 (Zusammenführen) ist ausdrücklich später und wird nicht umgesetzt. Weitere Nachträge nach Feedback (2026-12-05, später am Tag): Task 23 (Editor-Reife) und Task 24 (Slash-Befehle, Einfügen-Menü, Icons im Text) laufen direkt nach Task 11 und haben Vorrang vor Task 19; danach Task 25 (Tabs und Navigation) und Task 26 (Drag & Drop, vollständige Phosphor-Icon-Auswahl); erst dann Task 19, 20, 12, 13, 21, 14–17. Jeder Task endet mit lauffähigem, getestetem Stand.
+Reihenfolge: Phase A (Task 1–4) Fundament, Phase B (Task 5–8) Tastatur, Menüs, Palette, Phase C (Task 9–12) Inhalt und Einstellungen, Phase D (Task 13–17) Git, Tabellen, Splitview, Dokumente (PDF/PowerPoint), Feinschliff. Task 15 und 16 hängen von Task 11 und 9 ab und laufen vor Task 17. Nachträge nach Feedback (2026-12-05): Task 18 (Papierkorb-Fix, Ordner-Symbol, Git-Statusfarbe) läuft direkt nach Task 10; Task 19 (Titelleiste) und Task 20 (Bewegung) laufen direkt nach Task 11; Task 21 (Versionen, Verlauf, Diff, Commit-Nachrichten) läuft direkt nach Task 13; Task 27 (Git-Gutter und Sync-Auslöser: Intervall, Beim Schließen) läuft direkt nach Task 21. Task 22 (Zusammenführen) ist ausdrücklich später und wird nicht umgesetzt. Weitere Nachträge nach Feedback (2026-12-05, später am Tag): Task 23 (Editor-Reife) und Task 24 (Slash-Befehle, Einfügen-Menü, Icons im Text) laufen direkt nach Task 11 und haben Vorrang vor Task 19; danach Task 25 (Tabs und Navigation) und Task 26 (Drag & Drop, vollständige Phosphor-Icon-Auswahl); erst dann Task 19, 20, 12, 13, 21, 14–17. Jeder Task endet mit lauffähigem, getestetem Stand.
 
 ---
 
@@ -785,6 +785,30 @@ fn contrast_of_fg_muted_on_bg_surfaces_meets_4_5() { /* hell und dunkel */ }
 - [ ] **Step 1: Failing Tests.** `auto_message_has_counts_files_and_trailer`; `auto_message_is_deterministic_and_single_line_summary_under_72_chars` (bei vielen Dateien „… und 12 weitere“); `branch_names_are_slugged`; `create_switch_branch_in_temp_repo_keeps_both_trees`; `switch_with_uncommitted_changes_saves_first_and_loses_nothing`; `delete_active_branch_is_refused`; `history_marks_auto_and_manual_commits`; `diff_parses_added_removed_modified_and_renamed`; `restore_file_version_creates_new_commit`; `diff_view_keyboard_next_prev_hunk`; `sync_runs_on_selected_branch`.
 - [ ] **Step 2: Run** Expected: FAIL. **Step 3: Implement** (git-CLI mit festem `--format`, kein Parsen von lokalisierter Ausgabe: `LC_ALL=C`). **Step 4: Run** Expected: PASS.
 - [ ] **Step 5: Commit** `git commit -m "feat: versions, uniform auto messages, history and diff"`
+
+---
+
+### Task 27: Zeilen-Markierungen für Änderungen (Git-Gutter) und Sync-Auslöser
+
+Anlass: Vinc: „Bei Änderungen in einer Datei soll jede Zeile links bei Änderungen/Neuerungen gekennzeichnet werden wie die GitLens/Git-Gutter in VS Code, aber nicht nervend. Die Auto-Sync-Option soll direkt daneben eine Option zum Einstellen des Intervalls haben und die Option, erst beim Schließen zu committen.“
+
+**Files:**
+- Create: `src/git/linediff.rs` (rein: Zeilen-Diff Puffer gegen Basis), `src/editor/gutter.rs`
+- Modify: `src/editor/view.rs`, `src/git/gitsvc.rs`/`sync.rs` (Basis-Text aus HEAD, Auslöser), `src/settings/schema.rs`, `src/views/settings.rs`, `src/views/statusbar.rs`, `src/views/titlebar.rs` (Git-Menü), `src/action_table.rs`
+- Test: Module, `src/editor/view.rs`, `tests/git_sync.rs`
+
+**Interfaces:**
+- Consumes: Task 10/23 (Editor), Task 13 (Git-Dienst), Task 12 (Einstellungen), Task 21 (Branches/History).
+- Produces:
+  - `pub fn line_changes(base: &str, current: &str) -> Vec<LineChange { range: Range<usize>, kind: Added | Modified | Deleted }>` (rein, Zeilen-Diff, Myers oder `similar`; Zeilenenden CRLF/LF neutral; große Notizen begrenzt und im Hintergrund).
+  - Basis-Text der Datei aus dem letzten Commit des aktiven Branches (`git cat-file`/`show HEAD:<pfad>`, gecacht, aktualisiert nach Commit/Pull/Branch-Wechsel); unversionierte Datei: alle Zeilen „Neu“ nur wenn das Repo aktiv ist; kein Repo oder nicht verbunden: keine Markierungen.
+  - Gutter links vom Text, 3 px breite Leiste: Neu (`git_added`), Geändert (`git_modified`), Gelöscht als kleines Dreieck zwischen den Zeilen (`git_deleted`); gedämpft (60 % Deckkraft), keine Animation außer dem Einblenden (Task 20), keine Zahlen, Breite verschiebt den Text nicht (liegt im Seitenrand). Aktualisierung entprellt (300 ms) im Hintergrund, nie auf dem UI-Thread blockierend. Hover (nach 500 ms) oder `alt-F3` zeigt kleines Popover „Geändert: 3 Zeilen“ mit ursprünglichem Text und den Aktionen „Änderung zurücksetzen“ (ein Undo-Schritt) und „Diff öffnen“ (Task 21); `alt-F5`/`shift-alt-F5` springt zur nächsten/vorherigen Änderung; Zustände tragen nie nur Farbe (Form: Leiste vs. Dreieck, Tooltip mit Wort).
+  - Einstellungen: `editor.git_gutter` (Aus/Dezent/Deutlich, Standard Dezent), `editor.git_gutter_deleted` (an/aus).
+  - Sync-Auslöser (Einstellung `git.auto_trigger`): „Intervall“ (Standard; zeigt direkt daneben `git.auto_interval_s` 5–3600 s, Standard 30, als Zahlenfeld mit Einheit im Einstellungsdialog neben `git.mode`), „Nach jedem Speichern“ (entprellt), „Beim Schließen“ (Commit und Push erst beim Schließen von Notiz/Tab bzw. beim Beenden der App, plus beim Fensterverlust nach 10 Minuten Inaktivität nicht; nur beim Schließen). „Beim Schließen“ darf nie Text verlieren: beim Beenden zuerst alle Notizen sichern, dann Commit (mit der einheitlichen Nachricht), Push im Hintergrund mit Wartezeit wie Task 13; schlägt der Push beim Beenden fehl (offline), bleibt der Commit lokal und wird beim nächsten Start gepusht; Statusleiste sagt „N Commits nicht gepusht“. Pull läuft in allen Auslösern beim Start und manuell über „Jetzt abgleichen“. Die Sync-Optionen stehen im Git-Menü, in der Statusleiste (Klick auf den Sync-Status öffnet ein kleines Menü mit Modus, Auslöser, Intervall, „Jetzt abgleichen“) und im Einstellungsdialog nebeneinander.
+
+- [ ] **Step 1: Failing Tests.** `line_changes_marks_added_modified_deleted`; `line_changes_ignores_eol_style_difference`; `unversioned_file_in_active_repo_is_all_added`; `no_repo_means_no_markers`; `gutter_updates_after_edit_debounced`; `gutter_clears_after_commit`; `hover_popover_shows_original_text`; `revert_hunk_is_one_undo_step`; `next_change_jumps`; `gutter_does_not_shift_text`; `interval_setting_sits_next_to_mode_and_is_clamped`; `trigger_on_close_commits_when_note_closes`; `trigger_on_close_saves_all_before_commit_at_quit`; `trigger_on_close_offline_keeps_commit_local_and_pushes_next_start`; `interval_trigger_respects_setting_changes_live`.
+- [ ] **Step 2: Run** Expected: FAIL. **Step 3: Implement.** **Step 4: Run** Expected: PASS.
+- [ ] **Step 5: Commit** `git commit -m "feat: git gutter markers and sync trigger options"`
 
 ---
 
