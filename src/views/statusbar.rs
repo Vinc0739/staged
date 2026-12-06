@@ -94,6 +94,8 @@ pub fn word_count_label(n: usize) -> String {
 pub enum NoticeActionKind {
     /// Notiz noch einmal speichern.
     RetrySave(PathBuf),
+    /// Den Text einer offenen Notiz als Kopie neben die Datei schreiben.
+    SaveCopy(PathBuf),
     /// Notiz noch einmal öffnen.
     RetryOpen(PathBuf),
     /// Den Papierkorb öffnen.

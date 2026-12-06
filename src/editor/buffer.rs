@@ -735,6 +735,11 @@ impl Document {
         self.conflict.as_deref()
     }
 
+    /// Der Text steht in einer Kopie; der Puffer gilt als gesichert.
+    pub fn mark_saved_after_copy(&mut self) {
+        self.mark_saved();
+    }
+
     fn mark_saved(&mut self) {
         self.saved_revision = self.buffer.revision();
     }

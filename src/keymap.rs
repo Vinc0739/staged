@@ -242,27 +242,45 @@ pub fn resolve_keymap(overrides: &Overrides) -> (Vec<ResolvedBinding>, Vec<Confl
 /// (Cmd auf dem Mac), GPUI löst `secondary` entsprechend auf.
 pub fn build_keymap(overrides: &Overrides, cx: &App) -> (Vec<KeyBinding>, Vec<Conflict>) {
     let (resolved, conflicts) = resolve_keymap(overrides);
-    let bindings = resolved
+    let make = |keys: &str, id: &str, context: Option<&str>| {
+        let action = crate::actions::action_by_id(id)?;
+        let keys = keys
+            .split_whitespace()
+            .map(|k| match k.strip_prefix("ctrl-") {
+                Some(rest) => format!("secondary-{rest}"),
+                None => k.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let predicate = context.and_then(|c| {
+            gpui::KeyBindingContextPredicate::parse(c)
+                .ok()
+                .map(std::rc::Rc::new)
+        });
+        KeyBinding::load(&keys, action, predicate, false, None, cx).ok()
+    };
+    let mut bindings: Vec<KeyBinding> = resolved
         .iter()
-        .filter_map(|b| {
-            let action = crate::actions::action_by_id(b.action.id)?;
-            let keys = b
-                .keys
-                .split_whitespace()
-                .map(|k| match k.strip_prefix("ctrl-") {
-                    Some(rest) => format!("secondary-{rest}"),
-                    None => k.to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            let predicate = b.context.as_deref().and_then(|c| {
-                gpui::KeyBindingContextPredicate::parse(c)
-                    .ok()
-                    .map(std::rc::Rc::new)
-            });
-            KeyBinding::load(&keys, action, predicate, false, None, cx).ok()
-        })
+        .filter_map(|b| make(&b.keys, b.action.id, b.context.as_deref()))
         .collect();
+    // Weitere Standardkürzel derselben Aktion (etwa `Strg +` neben `Strg =`)
+    // gelten, solange der Nutzer das Kürzel nicht selbst gesetzt hat.
+    for action in ACTIONS.iter().filter(|a| a.default_keys.len() > 1) {
+        if overrides(action.id).is_some() {
+            continue;
+        }
+        for extra in &action.default_keys[1..] {
+            let Some(strokes) = parse_keys(extra) else {
+                continue;
+            };
+            let context = effective_context(action.context, &strokes[0]);
+            bindings.extend(make(
+                &canonical_keys(&strokes),
+                action.id,
+                context.as_deref(),
+            ));
+        }
+    }
     (bindings, conflicts)
 }
 
@@ -492,10 +510,8 @@ mod tests {
         assert!(conflicts.is_empty());
         assert_eq!(
             bindings.len(),
-            ACTIONS
-                .iter()
-                .filter(|a| !a.default_keys.is_empty())
-                .count()
+            ACTIONS.iter().map(|a| a.default_keys.len()).sum::<usize>(),
+            "jedes Standardkürzel, auch zusätzliche, wird gebunden"
         );
         let (bindings, _) =
             cx.update(|cx| build_keymap(&|a| (a == "NewNote").then(|| "alt-shift-q".into()), cx));

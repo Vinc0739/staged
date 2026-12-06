@@ -4,6 +4,7 @@
 
 use crate::notes::storage::{is_hidden_name, parse_front_matter};
 use regex::{Regex, RegexBuilder};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -138,6 +139,8 @@ pub struct FileHits {
     pub hits: Vec<LineHit>,
     /// Es gab mehr Treffer, als die Grenze zeigt.
     pub truncated: bool,
+    /// Der Text kommt aus einem geöffneten, noch nicht gespeicherten Puffer.
+    pub unsaved: bool,
 }
 
 /// Grenzen, damit große Notizordner die Oberfläche nicht beschäftigen.
@@ -192,11 +195,21 @@ pub fn search_text(m: &Matcher, text: &str, max: usize) -> (Vec<LineHit>, bool) 
 /// „…“ an den abgeschnittenen Enden. Liefert den Text und den Treffer darin.
 pub fn excerpt(line: &str, start: usize, end: usize, max: usize) -> (String, Range<usize>) {
     let line = line.trim_end();
-    let lead = line.len() - line.trim_start().len();
-    let from = if start >= lead && start - lead > max / 3 {
+    // Die Offsets gehören zur ungekürzten Zeile: auf die gekürzte begrenzen und
+    // auf Zeichengrenzen legen, damit nie ein Schnitt in die Irre geht.
+    let clamp = |x: usize| {
+        let mut x = x.min(line.len());
+        while !line.is_char_boundary(x) {
+            x -= 1;
+        }
+        x
+    };
+    let start = clamp(start);
+    let end = clamp(end).max(start);
+    let lead = (line.len() - line.trim_start().len()).min(start);
+    let from = if start - lead > max / 3 {
         // So viel Vorlauf, dass der Treffer nicht am Rand klebt.
-        let keep = max / 3;
-        let mut s = start - keep;
+        let mut s = start - max / 3;
         while !line.is_char_boundary(s) {
             s -= 1;
         }
@@ -217,7 +230,8 @@ pub fn excerpt(line: &str, start: usize, end: usize, max: usize) -> (String, Ran
     if to < line.len() {
         text.push('…');
     }
-    (text, start - from + prefix..end.min(to) - from + prefix)
+    let hit_end = end.min(to);
+    (text, start - from + prefix..hit_end - from + prefix)
 }
 
 /// Markdown-Dateien unter `root` (oder nur unter `folder`), sortiert. Versteckte
@@ -291,6 +305,7 @@ pub fn search_files(
     limits: &Limits,
     budget: usize,
     cancel: &AtomicBool,
+    unsaved: &HashMap<PathBuf, String>,
 ) -> Outcome {
     let mut out = Outcome {
         files: Vec::new(),
@@ -309,17 +324,25 @@ pub fn search_files(
             break;
         }
         out.summary.files_scanned += 1;
-        let too_big = std::fs::metadata(path).is_ok_and(|md| md.len() > limits.max_file_bytes);
-        let text = if too_big {
-            None
-        } else {
-            std::fs::read_to_string(path).ok()
+        // Ein offener, ungespeicherter Puffer geht der Platte vor: Treffer und
+        // Zeilen gehören dann zu dem, was im Editor steht.
+        let open = unsaved.get(path);
+        let too_big = open.is_none()
+            && std::fs::metadata(path).is_ok_and(|md| md.len() > limits.max_file_bytes);
+        let text = match open {
+            Some(t) => Some(t.clone()),
+            None if too_big => None,
+            None => std::fs::read_to_string(path).ok(),
         };
         let Some(text) = text else {
             out.summary.skipped += 1;
             continue;
         };
-        let (_, body) = parse_front_matter(&text);
+        let body = if open.is_some() {
+            text.as_str()
+        } else {
+            parse_front_matter(&text).1
+        };
         let (hits, more) = search_text(m, body, limits.max_hits_per_file.min(left));
         if hits.is_empty() {
             continue;
@@ -331,6 +354,7 @@ pub fn search_files(
             path: path.clone(),
             hits,
             truncated: more,
+            unsaved: open.is_some(),
         });
     }
     out
@@ -556,7 +580,7 @@ mod tests {
             ..Limits::default()
         };
         let files = collect_notes(d.path(), None, 100, &cancel);
-        let out = search_files(&files, &m, &limits, 100, &cancel);
+        let out = search_files(&files, &m, &limits, 100, &cancel, &HashMap::new());
         assert_eq!(out.files.len(), 1, "nur a.md");
         let hit = &out.files[0].hits[0];
         assert_eq!(hit.line, 1, "Zeile im Text ohne Front-Matter");
@@ -575,7 +599,14 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let files = collect_notes(d.path(), None, 100, &cancel);
         cancel.store(true, Ordering::Relaxed);
-        let out = search_files(&files, &m, &Limits::default(), 100, &cancel);
+        let out = search_files(
+            &files,
+            &m,
+            &Limits::default(),
+            100,
+            &cancel,
+            &HashMap::new(),
+        );
         assert!(out.summary.cancelled);
         assert!(out.files.is_empty());
     }
@@ -589,10 +620,63 @@ mod tests {
         let m = Matcher::new(&q("x")).unwrap();
         let cancel = AtomicBool::new(false);
         let files = collect_notes(d.path(), None, 100, &cancel);
-        let out = search_files(&files, &m, &Limits::default(), 7, &cancel);
+        let out = search_files(&files, &m, &Limits::default(), 7, &cancel, &HashMap::new());
         let total: usize = out.files.iter().map(|f| f.hits.len()).sum();
         assert_eq!(total, 7);
         assert!(out.summary.truncated);
         assert!(out.summary.files_scanned < 5 || out.files.len() < 5);
+    }
+
+    #[test]
+    fn excerpt_survives_offsets_inside_trimmed_whitespace_and_multibyte_text() {
+        // `\s{10}$` trifft Leerzeichen, die `excerpt` abschneidet.
+        let line = format!("Grüße äöü{}", " ".repeat(150));
+        let m = Matcher::new(&SearchQuery {
+            text: r"\s{10}$".into(),
+            regex: true,
+            ..SearchQuery::default()
+        })
+        .unwrap();
+        let (hits, _) = search_text(&m, &line, 10);
+        assert_eq!(hits.len(), 1);
+        let h = &hits[0];
+        let (text, range) = excerpt(&h.text, h.start, h.end, 110);
+        assert!(range.start <= range.end && range.end <= text.len());
+        assert!(text.is_char_boundary(range.start) && text.is_char_boundary(range.end));
+        // Auch mit Offsets mitten in einem Zeichen oder hinter dem Ende.
+        for (a, b) in [(3, 4), (0, 500), (400, 500), (6, 7)] {
+            let (t, r) = excerpt("Grüße äöü   ", a, b, 5);
+            assert!(
+                r.start <= r.end && r.end <= t.len(),
+                "{a}..{b}: {r:?} {t:?}"
+            );
+            assert!(t.is_char_boundary(r.start) && t.is_char_boundary(r.end));
+        }
+        let (t, r) = excerpt("    eingerückt", 1, 3, 40);
+        assert!(r.end <= t.len());
+    }
+
+    #[test]
+    fn unsaved_buffers_win_over_the_file_on_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.md");
+        std::fs::write(&p, "alt\n").unwrap();
+        let m = Matcher::new(&q("neu")).unwrap();
+        let mut open = HashMap::new();
+        open.insert(p.clone(), "alt\nneu im Puffer\n".to_string());
+        let cancel = AtomicBool::new(false);
+        let out = search_files(
+            std::slice::from_ref(&p),
+            &m,
+            &Limits::default(),
+            10,
+            &cancel,
+            &open,
+        );
+        assert_eq!(out.files.len(), 1);
+        assert!(out.files[0].unsaved);
+        assert_eq!(out.files[0].hits[0].line, 1);
+        let none = search_files(&[p], &m, &Limits::default(), 10, &cancel, &HashMap::new());
+        assert!(none.files.is_empty(), "auf der Platte steht es nicht");
     }
 }

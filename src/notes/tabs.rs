@@ -194,13 +194,6 @@ impl TabModel {
         }
     }
 
-    /// Trägt den Cursor eines schon geschlossenen Tabs nach (Sammel-Schließen).
-    pub fn set_closed_cursor(&mut self, path: &Path, cursor: usize) {
-        if let Some(c) = self.closed.iter_mut().find(|c| c.path == path) {
-            c.cursor = cursor;
-        }
-    }
-
     fn close_where(
         &mut self,
         keep_active: Option<&Path>,

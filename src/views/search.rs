@@ -18,6 +18,7 @@ use gpui::{
     Focusable, FontWeight, HighlightStyle, KeyDownEvent, MouseMoveEvent, Render, ScrollHandle,
     StyledText, Subscription, Task, WeakEntity, Window,
 };
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -92,7 +93,14 @@ pub fn resolve_folder(root: &Path, text: &str) -> Result<Option<PathBuf>, String
         return Err("Der Ordner muss im Notizordner liegen (ohne „..“ und ohne Laufwerk).".into());
     }
     let dir = root.join(rel);
-    if dir.is_dir() {
+    // Eine Verknüpfung darf nicht aus dem Notizordner hinausführen.
+    let inside = match (dir.canonicalize(), root.canonicalize()) {
+        (Ok(d), Ok(r)) => d.starts_with(r),
+        _ => false,
+    };
+    if dir.is_dir() && !inside {
+        Err("Der Ordner muss im Notizordner liegen (keine Verknüpfung nach draußen).".into())
+    } else if dir.is_dir() {
         Ok(Some(dir))
     } else {
         Err(format!("Den Ordner „{text}“ gibt es im Notizordner nicht."))
@@ -122,6 +130,12 @@ pub struct SearchView {
     generation: u64,
     cancel: Arc<AtomicBool>,
     task: Option<Task<()>>,
+    /// Text offener, ungespeicherter Notizen: er geht der Platte vor.
+    unsaved: Arc<HashMap<PathBuf, String>>,
+    #[cfg(test)]
+    cancel_after_batches: Option<usize>,
+    #[cfg(test)]
+    batches: usize,
     debounce: Option<Task<()>>,
     scroll: ScrollHandle,
     overlay: WeakEntity<OverlayStack>,
@@ -145,6 +159,7 @@ impl SearchView {
         root: PathBuf,
         prefill: &str,
         folder: &str,
+        unsaved: HashMap<PathBuf, String>,
         restore_focus: FocusHandle,
         window: &mut Window,
         cx: &mut App,
@@ -205,6 +220,11 @@ impl SearchView {
                 generation: 0,
                 cancel: Arc::new(AtomicBool::new(false)),
                 task: None,
+                unsaved: Arc::new(unsaved),
+                #[cfg(test)]
+                cancel_after_batches: None,
+                #[cfg(test)]
+                batches: 0,
                 debounce: None,
                 scroll: ScrollHandle::new(),
                 overlay: overlay.downgrade(),
@@ -237,6 +257,11 @@ impl SearchView {
     }
 
     // ------------------------------------------------------------ Zustand
+
+    #[cfg(test)]
+    pub fn cancel_after_batches(&mut self, n: usize) {
+        self.cancel_after_batches = Some(n);
+    }
 
     #[cfg(test)]
     pub fn is_running(&self) -> bool {
@@ -286,7 +311,7 @@ impl SearchView {
             )
         };
         if self.truncated && !self.running {
-            text.push_str(" · Liste gekürzt, grenze die Suche ein");
+            text.push_str(" · Ergebnis gekürzt, grenze die Suche ein");
         }
         if self.skipped > 0 && !self.running {
             text.push_str(&format!(
@@ -374,6 +399,7 @@ impl SearchView {
         self.searched = true;
         let root = self.root.clone();
         let limits = Limits::default();
+        let unsaved = self.unsaved.clone();
         self.task = Some(cx.spawn(async move |this, cx| {
             let bg = cx.background_executor().clone();
             let files = {
@@ -383,6 +409,9 @@ impl SearchView {
                 })
                 .await
             };
+            if files.len() >= limits.max_files {
+                this.update(cx, |this, _| this.truncated = true).ok();
+            }
             let mut budget = MAX_HITS;
             for chunk in files.chunks(BATCH) {
                 if cancel.load(Ordering::Relaxed) || budget == 0 {
@@ -390,8 +419,11 @@ impl SearchView {
                 }
                 let chunk = chunk.to_vec();
                 let (matcher, limits, cancel) = (matcher.clone(), limits.clone(), cancel.clone());
+                let unsaved = unsaved.clone();
                 let out = bg
-                    .spawn(async move { search_files(&chunk, &matcher, &limits, budget, &cancel) })
+                    .spawn(async move {
+                        search_files(&chunk, &matcher, &limits, budget, &cancel, &unsaved)
+                    })
                     .await;
                 match this.update(cx, |this, cx| this.absorb(generation, out, cx)) {
                     Ok(Some(left)) => budget = left,
@@ -417,6 +449,14 @@ impl SearchView {
         self.rows = flatten(&self.results);
         if self.selected.is_none() {
             self.selected = step_hit(&self.rows, None, 1);
+        }
+        #[cfg(test)]
+        {
+            self.batches += 1;
+            if self.cancel_after_batches.is_some_and(|n| self.batches >= n) {
+                self.cancel_search(cx);
+                return None;
+            }
         }
         cx.notify();
         let left = MAX_HITS.saturating_sub(self.hits);
@@ -571,6 +611,12 @@ impl Render for SearchView {
                     .font_weight(FontWeight::BOLD)
                     .child(icon("file-text").size(ICON_SM).color(theme.fg_muted))
                     .child(div().flex_1().min_w_0().truncate().child(name))
+                    .children(file.unsaved.then(|| {
+                        div()
+                            .flex_none()
+                            .text_color(theme.fg_muted)
+                            .child("ungespeichert")
+                    }))
                     .child(
                         div()
                             .flex_none()
@@ -760,6 +806,7 @@ mod tests {
                 })
                 .collect(),
             truncated: false,
+            unsaved: false,
         }
     }
 
@@ -805,5 +852,18 @@ mod tests {
         assert!(resolve_folder(d.path(), "Gibtsnicht")
             .unwrap_err()
             .contains("gibt es im Notizordner nicht"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_folder_may_not_lead_out_of_the_notes_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = d.path().join("notes");
+        std::fs::create_dir_all(root.join("echt")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("raus")).unwrap();
+        std::os::unix::fs::symlink(root.join("echt"), root.join("innen")).unwrap();
+        assert!(resolve_folder(&root, "raus").is_err());
+        assert!(resolve_folder(&root, "innen").unwrap().is_some());
     }
 }

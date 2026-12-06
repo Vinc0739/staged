@@ -296,6 +296,16 @@ impl NoteBuffer {
 
     /// Beim Beenden: speichern, oder bei Konflikt und verschwundener Datei
     /// eine Kopie daneben; ein Fehlschlag bleibt als Meldung stehen.
+    /// Schreibt den Text als Kopie neben die Datei („Als Kopie speichern“);
+    /// danach gilt er als gesichert.
+    pub fn save_copy(&mut self, cx: &mut Context<Self>) -> anyhow::Result<PathBuf> {
+        let copy = self.doc.recovery_save()?;
+        self.doc.mark_saved_after_copy();
+        self.error = Some(format!("Kopie gesichert unter {}", copy.display()));
+        cx.notify();
+        Ok(copy)
+    }
+
     pub fn flush_for_exit(&mut self, cx: &mut Context<Self>) {
         let result = self.doc.flush_for_release();
         let shown = match &result {

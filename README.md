@@ -77,7 +77,7 @@ Notizen öffnen als Tabs: Ein Klick zeigt eine Vorschau (kursiv), die der nächs
 | Link folgen, Verweise auf diese Seite | `F12` oder `Strg`-Klick, `Umschalt F12` |
 | Alle Notizen speichern | `Strg Alt S` |
 | Vollbild, Zen-Modus | `F11`, `Umschalt F11` |
-| Zoom Editor / Oberfläche | `Strg =` `Strg -`, `Strg Umschalt =` `Strg Umschalt -` (zurücksetzen: `Strg Alt Z`, `Strg Alt Umschalt Z`) |
+| Zoom Editor / Oberfläche | Editor `Strg =` / `Strg +` (auch als `Strg Umschalt =` auf US-Tastaturen), `Strg -`; Oberfläche `Strg Alt Bild↑` / `Strg Alt Bild↓` (zurücksetzen: `Strg Alt Z`, `Strg Alt Umschalt Z`) |
 
 Geändert gegenüber früheren Versionen: Der Papierkorb liegt jetzt auf `Strg Umschalt Entf` (vorher `Strg Umschalt T`, das nun den letzten Tab wieder öffnet); „Seite schließen“ liegt auf `Strg Alt W`. Die Tabs nutzen `Alt 1` bis `Alt 9`, weil `Strg 1` und `Strg 2` den Fokus wechseln.
 

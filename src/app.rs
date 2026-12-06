@@ -21,7 +21,7 @@ use crate::notes::headings::{current_heading, outline};
 use crate::notes::links::{backlinks_in, link_at, resolve, LinkTarget};
 use crate::notes::search::collect_notes;
 use crate::notes::storage::write_atomic;
-use crate::notes::tabs::{OpenMode, SessionFile, TabModel};
+use crate::notes::tabs::{OpenMode, SessionFile, TabModel, WindowSession};
 use crate::notes::trash::InternalTrash;
 use crate::notes::tree::{EntryId, NodeKind};
 use crate::settings::repo_sync::{watch, Watcher};
@@ -428,6 +428,12 @@ struct PendingJump {
     end: usize,
 }
 
+/// Schlüssel des Fensters in der Sitzungsdatei: je Notizordner ein Eintrag,
+/// damit der Wechsel zurück die alten Tabs wiederbringt.
+fn window_key(root: &Path) -> String {
+    format!("{WINDOW_NAME}@{}", root.display())
+}
+
 /// Zoom in Prozent aus den Einstellungen (100 ohne).
 fn zoom_setting(cx: &App, key: &str) -> i64 {
     cx.try_global::<AppSettings>()
@@ -678,6 +684,20 @@ impl Workspace {
     /// Lädt den Notizbaum unter `root` in die Seitenleiste. Ein Fehler wird
     /// zur Meldung mit „Erneut versuchen“.
     pub fn open_root(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        // Offene Tabs erst sichern; gelingt das nicht, bleibt alles wie es ist.
+        let open: Vec<PathBuf> = self.tab_views.keys().cloned().collect();
+        for path in &open {
+            if !self.flush_ok(path, cx) {
+                return;
+            }
+        }
+        for path in &open {
+            self.drop_view(path, cx);
+        }
+        // Die Tabs des alten Ordners merken, die des neuen vorab lesen: beim
+        // Umbau würde sonst der leere Zustand darüber geschrieben.
+        self.save_session(cx);
+        let stored = self.stored_session(root);
         let overlay = self.overlay.clone();
         match SidebarView::open_root(root, self.sidebar_options, overlay, cx) {
             Ok(sidebar) => {
@@ -694,7 +714,7 @@ impl Workspace {
                 self.refresh_status(cx);
                 self.attach_sidebar(sidebar, window, cx);
                 self.purge_old_trash(cx);
-                self.restore_tabs(cx);
+                self.restore_tabs(stored, cx);
             }
             Err(err) => self.say(
                 Notice::new(
@@ -827,6 +847,13 @@ impl Workspace {
             .editor
             .as_ref()
             .is_some_and(|e| e.focus_handle(cx).contains_focused(window, cx));
+        let mut probe = self.tabs.clone();
+        if let Some(old) = probe.open(path, mode).replaced {
+            if !self.flush_ok(&old, cx) {
+                // Der Text der Vorschau ist nicht gesichert: sie bleibt als fester Tab.
+                self.tabs.make_permanent(&old);
+            }
+        }
         let replaced = self.tabs.open(path, mode).replaced;
         if let Some(old) = replaced {
             self.drop_view(&old, cx);
@@ -1076,6 +1103,35 @@ impl Workspace {
                         ),
                         cx,
                     ),
+                }
+            }
+            NoticeActionKind::SaveCopy(path) => {
+                let note = self
+                    .tab_views
+                    .get(path)
+                    .map(|t| t.view.read(cx).note().clone());
+                if let Some(note) = note {
+                    match note.update(cx, |n, cx| n.save_copy(cx)) {
+                        Ok(copy) => self.say(
+                            Notice::info(
+                                format!("Kopie gesichert: {}", copy.display()),
+                                vec![NoticeAction::new(
+                                    "Ordner öffnen",
+                                    NoticeActionKind::RevealPath(
+                                        copy.parent().unwrap_or(path).to_path_buf(),
+                                    ),
+                                )],
+                            ),
+                            cx,
+                        ),
+                        Err(e) => self.say(
+                            Notice::new(
+                                format!("Die Kopie konnte nicht gespeichert werden ({e})."),
+                                vec![],
+                            ),
+                            cx,
+                        ),
+                    }
                 }
             }
             NoticeActionKind::RetryOpen(path) => {
@@ -1707,7 +1763,7 @@ impl Workspace {
         let mut doc = std::fs::read_to_string(&file)
             .map(|t| SessionFile::parse(&t))
             .unwrap_or_default();
-        doc.set_window(WINDOW_NAME, state);
+        doc.set_window(&window_key(&root), state);
         let written = file
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
@@ -1734,19 +1790,18 @@ impl Workspace {
         }
     }
 
+    /// Die gemerkten Tabs des Notizordners `root` aus der Sitzungsdatei.
+    fn stored_session(&self, root: &Path) -> Option<WindowSession> {
+        let text = std::fs::read_to_string(self.session_path.as_ref()?).ok()?;
+        SessionFile::parse(&text).window(&window_key(root)).cloned()
+    }
+
     /// Stellt die Tabs der letzten Sitzung her (nur Dateien, die es gibt).
-    fn restore_tabs(&mut self, cx: &mut Context<Self>) {
-        let (Some(file), Some(root)) = (self.session_path.clone(), self.root.clone()) else {
+    fn restore_tabs(&mut self, state: Option<WindowSession>, cx: &mut Context<Self>) {
+        let (Some(state), Some(root)) = (state, self.root.clone()) else {
             return;
         };
-        let Ok(text) = std::fs::read_to_string(&file) else {
-            return;
-        };
-        let session = SessionFile::parse(&text);
-        let Some(state) = session.window(WINDOW_NAME) else {
-            return;
-        };
-        let (model, cursors) = TabModel::restore(state, &root, &|p| p.is_file());
+        let (model, cursors) = TabModel::restore(&state, &root, &|p| p.is_file());
         self.tabs = model;
         self.saved_cursors = cursors;
         self.show_active_tab(cx);
@@ -1780,6 +1835,47 @@ impl Workspace {
         Some(view)
     }
 
+    /// Sichert den Text des Tabs, bevor er geschlossen wird. `false`, wenn er
+    /// danach noch ungesichert ist: Der Tab bleibt dann offen, mit Meldung.
+    fn flush_ok(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let Some(note) = self
+            .tab_views
+            .get(path)
+            .map(|t| t.view.read(cx).note().clone())
+        else {
+            return true;
+        };
+        note.update(cx, |n, cx| n.save_now(cx));
+        if note.read(cx).is_dirty() {
+            note.update(cx, |n, cx| n.flush_for_exit(cx));
+        }
+        if !note.read(cx).is_dirty() {
+            return true;
+        }
+        let dir = path.parent().unwrap_or(path).to_path_buf();
+        self.say(
+            Notice::new(
+                format!(
+                    "Der Tab {} bleibt offen: Sein Text konnte nicht gesichert werden.",
+                    self.tab_title(path, cx)
+                ),
+                vec![
+                    NoticeAction::new(
+                        "Erneut versuchen",
+                        NoticeActionKind::RetrySave(path.to_path_buf()),
+                    ),
+                    NoticeAction::new(
+                        "Als Kopie speichern",
+                        NoticeActionKind::SaveCopy(path.to_path_buf()),
+                    ),
+                    NoticeAction::new("Ordner öffnen", NoticeActionKind::RevealPath(dir)),
+                ],
+            ),
+            cx,
+        );
+        false
+    }
+
     /// Gibt die Ansicht eines Tabs frei. Ungespeicherter Text wird vorher
     /// geschrieben; geht das nicht (Konflikt, gelöschte Datei), sichert das
     /// Freigeben des Puffers eine Kopie daneben.
@@ -1796,25 +1892,21 @@ impl Workspace {
     }
 
     /// Schließt einen Tab; ist er sichtbar, zeigt der zuletzt benutzte.
-    fn close_tab(&mut self, path: &Path, cx: &mut Context<Self>) {
+    fn close_tab(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        if self.tabs.get(path).is_none() {
+            return false;
+        }
+        if !self.flush_ok(path, cx) {
+            return false;
+        }
         let cursor = self.cursor_of(path, cx);
         if self.tabs.close(path, cursor).is_none() {
-            return;
+            return false;
         }
         self.drop_view(path, cx);
         self.saved_cursors.remove(path);
         self.after_close(cx);
-    }
-
-    /// Räumt auf, nachdem das Modell Tabs `gone` entfernt hat.
-    fn finish_close(&mut self, gone: Vec<PathBuf>, cx: &mut Context<Self>) {
-        for p in &gone {
-            let cursor = self.cursor_of(p, cx);
-            self.tabs.set_closed_cursor(p, cursor);
-            self.drop_view(p, cx);
-            self.saved_cursors.remove(p);
-        }
-        self.after_close(cx);
+        true
     }
 
     fn after_close(&mut self, cx: &mut Context<Self>) {
@@ -1947,7 +2039,9 @@ impl Workspace {
                 self.tabs.make_permanent(path);
                 self.tabs_changed(cx);
             }
-            TabBarEvent::Close(path) => self.close_tab(path, cx),
+            TabBarEvent::Close(path) => {
+                self.close_tab(path, cx);
+            }
             TabBarEvent::Move { path, to } => {
                 self.tabs.move_to(path, *to);
                 self.tabs_changed(cx);
@@ -1966,13 +2060,19 @@ impl Workspace {
         let Some(active) = self.tabs.active_path() else {
             return;
         };
+        // Welche Tabs fallen, sagt eine Kopie des Modells; geschlossen wird
+        // einzeln und hört beim ersten Tab auf, dessen Text nicht gesichert
+        // werden kann.
+        let mut probe = self.tabs.clone();
         let gone = match which {
-            CloseWhich::Others => self.tabs.close_others(&active),
-            CloseWhich::Right => self.tabs.close_right(&active),
-            CloseWhich::All => self.tabs.close_all(),
+            CloseWhich::Others => probe.close_others(&active),
+            CloseWhich::Right => probe.close_right(&active),
+            CloseWhich::All => probe.close_all(),
         };
-        if !gone.is_empty() {
-            self.finish_close(gone, cx);
+        for path in gone {
+            if !self.close_tab(&path, cx) {
+                break;
+            }
         }
     }
 
@@ -2133,7 +2233,25 @@ impl Workspace {
             .and_then(|e| e.read(cx).selected_line(cx))
             .unwrap_or_default();
         let restore = window.focused(cx).unwrap_or_else(|| self.focus.clone());
-        let view = SearchView::open(&self.overlay, root, &prefill, "", restore, window, cx);
+        let unsaved: HashMap<PathBuf, String> = self
+            .tab_views
+            .iter()
+            .filter_map(|(path, t)| {
+                let note = t.view.read(cx).note().read(cx);
+                note.is_dirty()
+                    .then(|| (path.clone(), note.buffer().text()))
+            })
+            .collect();
+        let view = SearchView::open(
+            &self.overlay,
+            root,
+            &prefill,
+            "",
+            unsaved,
+            restore,
+            window,
+            cx,
+        );
         cx.subscribe_in(&view, window, |this, _, ev: &SearchEvent, window, cx| {
             let SearchEvent::Open {
                 path,
@@ -2169,7 +2287,11 @@ impl Workspace {
             let buf = editor.read(cx).note().read(cx).buffer();
             let line = jump.line.min(buf.line_count().saturating_sub(1));
             let at = buf.line_start(line);
-            (at + jump.start)..(at + jump.end)
+            // Der Puffer kann sich seit der Suche geändert haben: auf die
+            // Zeile begrenzen (select_range legt auf Zeichengrenzen).
+            let len = buf.line_end(line).saturating_sub(at);
+            let start = jump.start.min(len);
+            (at + start)..(at + jump.end.min(len).max(start))
         };
         editor.update(cx, |e, cx| e.select_range(range, window, cx));
         let focus = editor.focus_handle(cx);
@@ -4526,6 +4648,157 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_tab_whose_text_cannot_be_saved_stays_open(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["A", "B"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "A", 2);
+        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_input(w.into(), "z");
+        click_note(cx, w, "B", 2);
+        // Das Ziel lässt sich nicht beschreiben: statt der Datei steht ein Ordner.
+        std::fs::remove_file(d.path().join("A.md")).unwrap();
+        std::fs::create_dir(d.path().join("A.md")).unwrap();
+        let a_dirty = |cx: &mut TestAppContext| {
+            w.read_with(cx, |s, cx| {
+                s.tab_views
+                    .iter()
+                    .any(|(p, t)| p.ends_with("A.md") && t.view.read(cx).note().read(cx).is_dirty())
+            })
+            .unwrap()
+        };
+        assert!(a_dirty(cx));
+        // Andere schließen hört beim Tab mit ungesichertem Text auf.
+        cx.simulate_keystrokes(w.into(), "ctrl-alt-t");
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["A", "B"]);
+        assert!(a_dirty(cx), "der Text bleibt im Puffer");
+        let notices = w
+            .read_with(cx, |s, cx| {
+                s.statusbar
+                    .read(cx)
+                    .notices()
+                    .iter()
+                    .map(|n| n.text.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert!(
+            notices.iter().any(|n| n.contains("bleibt offen")),
+            "{notices:?}"
+        );
+        // Alle schließen und Ordnerwechsel ebenso.
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-w");
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["A", "B"]);
+        w.update(cx, |s, window, cx| s.open_root(d.path(), window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["A", "B"]);
+        assert!(a_dirty(cx));
+        // „Als Kopie speichern“ sichert den Text; danach lässt sich der Tab schließen.
+        let apath = d.path().join("A.md");
+        w.update(cx, |s, window, cx| {
+            s.run_notice_action(&NoticeActionKind::SaveCopy(apath.clone()), window, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let copy = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().contains("A.konflikt-"))
+            .expect("Kopie");
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "zText A");
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-w");
+        cx.run_until_parked();
+        assert!(tab_state(cx, w).is_empty());
+    }
+
+    #[gpui::test]
+    fn search_sees_unsaved_text_and_the_jump_survives_changes(cx: &mut TestAppContext) {
+        init(cx);
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("A.md"), "eins\nzwei\n").unwrap();
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "A", 2);
+        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_input(w.into(), "nur im Puffer ");
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-f");
+        cx.simulate_input(w.into(), "im Puffer");
+        cx.executor()
+            .advance_clock(crate::views::search::DEBOUNCE * 2);
+        cx.run_until_parked();
+        let search = search_of(cx, w);
+        let (files, unsaved) = search.read_with(cx, |s, _| {
+            (
+                s.results().len(),
+                s.results().first().is_some_and(|f| f.unsaved),
+            )
+        });
+        assert_eq!((files, unsaved), (1, true));
+        // Der Treffer zeigt hinter das Ende der Zeile (der Text änderte sich):
+        // der Sprung klemmt, statt zu paniken.
+        let jump = PendingJump {
+            path: d.path().join("A.md"),
+            line: 99,
+            start: 500,
+            end: 900,
+        };
+        cx.simulate_keystrokes(w.into(), "escape");
+        w.update(cx, |s, window, cx| s.apply_jump(&jump, window, cx))
+            .unwrap();
+        assert!(caret_line(cx, w) < 3);
+    }
+
+    #[gpui::test]
+    fn tabs_return_when_you_switch_back_to_a_notes_folder(cx: &mut TestAppContext) {
+        init(cx);
+        let a = notes_fixture(&["A1", "A2"]);
+        let b = notes_fixture(&["B1"]);
+        let cfg = tempfile::tempdir().unwrap();
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, a.path());
+        click_note(cx, w, "A1", 2);
+        click_note(cx, w, "A2", 2);
+        w.update(cx, |s, window, cx| s.open_root(b.path(), window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(tab_state(cx, w).is_empty());
+        click_note(cx, w, "B1", 2);
+        w.update(cx, |s, window, cx| s.open_root(a.path(), window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["A1", "A2"]);
+        w.update(cx, |s, window, cx| s.open_root(b.path(), window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["B1"]);
+    }
+
+    #[gpui::test]
+    fn a_cancel_after_work_has_started_keeps_only_the_first_batch(cx: &mut TestAppContext) {
+        init(cx);
+        let d = many_notes(300);
+        let w = open_window(cx, d.path());
+        cx.simulate_keystrokes(w.into(), "ctrl-shift-f");
+        let search = search_of(cx, w);
+        search.update(cx, |s, _| s.cancel_after_batches(1));
+        cx.simulate_input(w.into(), "needle");
+        cx.executor()
+            .advance_clock(crate::views::search::DEBOUNCE * 2);
+        cx.run_until_parked();
+        let (hits, cancelled, running) = search.read_with(cx, |s, _| {
+            (
+                s.results().iter().map(|f| f.hits.len()).sum::<usize>(),
+                s.was_cancelled(),
+                s.is_running(),
+            )
+        });
+        assert!(cancelled && !running);
+        assert!(hits > 0 && hits < 300, "nur das erste Häppchen: {hits}");
+    }
+
+    #[gpui::test]
     fn tabs_restore_after_restart(cx: &mut TestAppContext) {
         init(cx);
         let d = notes_fixture(&["A", "B", "C"]);
@@ -4887,6 +5160,11 @@ mod tests {
                     }
                 }
                 "UiZoomIn" | "UiZoomOut" | "UiZoomReset" => {
+                    // US-Layout: Strg und + ist Strg Umschalt =; im Editor zoomt es den Text.
+                    cx.simulate_keystrokes(w.into(), "ctrl-1 ctrl-shift-=");
+                    assert_eq!(w.read_with(cx, |s, _| s.editor_zoom).unwrap(), 110);
+                    cx.simulate_keystrokes(w.into(), "ctrl-alt-z");
+                    assert_eq!(w.read_with(cx, |s, _| s.editor_zoom).unwrap(), 100);
                     let ui =
                         |cx: &mut TestAppContext| cx.update(|cx| cx.global::<Fonts>().scale.ui);
                     let base = ui(cx);
@@ -4897,7 +5175,7 @@ mod tests {
                         "UiZoomOut" => assert!(zoom == 90 && now < base),
                         _ => {
                             assert_eq!(zoom, 100);
-                            cx.simulate_keystrokes(w.into(), "ctrl-shift-=");
+                            cx.simulate_keystrokes(w.into(), "ctrl-alt-pageup");
                             assert_eq!(w.read_with(cx, |s, _| s.ui_zoom).unwrap(), 110);
                             press(cx);
                             assert_eq!(ui(cx), base);
