@@ -141,6 +141,14 @@ pub fn deferred(key: &str) -> Option<&'static str> {
     }
 }
 
+/// Auswahlwerte, die der Dialog zeigt, aber noch nicht wählbar macht.
+pub fn disabled_choices(key: &str) -> &'static [&'static str] {
+    match key {
+        "git.provider" => &["gitlab"],
+        _ => &[],
+    }
+}
+
 /// Ob der Wert vom Standard abweicht; nur dann gibt es „Zurücksetzen“.
 pub fn differs_from_default(value: &Value, def: &SettingDef) -> bool {
     value != &def.default
@@ -471,7 +479,23 @@ mod tests {
             step_value(spacing, &Value::Float(1.6), 1),
             Some(Value::Float(1.7))
         );
-        let text = find("git.provider").unwrap();
+        let text = find("git.repo_name").unwrap();
         assert_eq!(step_value(text, &Value::String(String::new()), 1), None);
+    }
+
+    #[test]
+    fn the_provider_is_a_choice_and_gitlab_is_not_selectable_yet() {
+        let def = find("git.provider").unwrap();
+        let Kind::Choice(options) = def.kind else {
+            panic!("Anbieter ist eine Auswahl, kein Textfeld");
+        };
+        assert!(options
+            .iter()
+            .any(|(v, l)| *v == "github" && *l == "GitHub"));
+        assert!(options
+            .iter()
+            .any(|(v, l)| *v == "gitlab" && l.contains("kommt später")));
+        assert_eq!(disabled_choices("git.provider"), ["gitlab"]);
+        assert!(disabled_choices("git.mode").is_empty());
     }
 }

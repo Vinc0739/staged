@@ -26,7 +26,9 @@ use crate::settings::schema::{find, Kind, SettingDef, REGISTRY};
 use crate::settings::transfer::{self, ImportPlan};
 use crate::settings::{SettingsNotice, SettingsStore, Source};
 use crate::theme::{FontFamilies, FontRole, ThemeExt};
-use crate::ui::controls::{button, segmented, switch, tag, ButtonKind, OnSelect, CONTROL_H};
+use crate::ui::controls::{
+    button, segmented_with_disabled, switch, tag, ButtonKind, OnSelect, CONTROL_H,
+};
 use crate::ui::overlay::{OverlayStack, Placement};
 use crate::ui::text_field::{TextField, TextFieldEvent};
 
@@ -1356,7 +1358,11 @@ impl SettingsView {
                     .debug_selector(move || format!("error-{key}"))
                     .child(e)
             }));
+        // Wachsen darf die Hülle nur in der Sync-Reihe: dort füllen beide Zeilen
+        // die Reihenhöhe, damit ihre Trennlinien auf einer Höhe liegen.
         div()
+            .debug_selector(move || format!("rowbox-{key}"))
+            .flex_grow_1()
             .border_b_1()
             .border_color(theme.border_default)
             .child(row)
@@ -1399,10 +1405,17 @@ impl SettingsView {
                     me.update(cx, |this, cx| this.set_value(key, value, cx))
                         .ok();
                 });
-                segmented(
+                let off: Vec<usize> = options
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (v, _))| browse::disabled_choices(key).contains(v))
+                    .map(|(ix, _)| ix)
+                    .collect();
+                segmented_with_disabled(
                     SharedString::from(format!("seg-{key}")),
                     &labels,
                     selected,
+                    &off,
                     Some(on_select),
                     cx,
                 )
@@ -2949,6 +2962,32 @@ impl Render for SettingsView {
                 }
             }
             children.extend(sync_options_row(group));
+            if self.category == "Git" && !self.searching() {
+                children.push(
+                    div()
+                        .flex()
+                        .px_3()
+                        .py_2()
+                        .child(
+                            button(
+                                "open-repo-in-browser",
+                                "Repo im Browser öffnen",
+                                ButtonKind::Secondary,
+                                cx,
+                            )
+                            .debug_selector(|| "open-repo-in-browser".into())
+                            .on_click(cx.listener(
+                                |_, _: &ClickEvent, window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(crate::actions::OpenRepoInBrowser),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .into_any_element(),
+                );
+            }
             if keys_tab {
                 children.extend(self.key_table(window, cx));
             }
@@ -3077,7 +3116,7 @@ fn sync_options_row(group: Vec<AnyElement>) -> Option<AnyElement> {
                 .children(
                     group
                         .into_iter()
-                        .map(|el| div().flex_1().min_w(px(300.)).child(el)),
+                        .map(|el| div().flex_1().min_w(px(300.)).flex().flex_col().child(el)),
                 )
                 .into_any_element(),
         ),
@@ -3265,6 +3304,15 @@ mod tests {
     }
 
     #[gpui::test]
+    fn git_settings_offer_the_repo_in_the_browser(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let _view = open(&fx, cx, Some("git.mode"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("open-repo-in-browser").is_some());
+    }
+
+    #[gpui::test]
     fn interval_setting_sits_next_to_mode_and_is_clamped(cx: &mut TestAppContext) {
         let fx = fixture(cx, "");
         let view = open(&fx, cx, Some("git.mode"));
@@ -3281,6 +3329,15 @@ mod tests {
             "{mode:?} {interval:?}"
         );
         assert!((mode.top() - interval.top()).abs() < px(2.));
+        let box_of = |cx: &mut VisualTestContext, key: &str| {
+            cx.debug_bounds(Box::leak(format!("rowbox-{key}").into_boxed_str()))
+                .expect("Zeilenhülle")
+        };
+        assert_eq!(
+            box_of(&mut vcx, "git.mode").bottom(),
+            box_of(&mut vcx, "git.auto_interval_s").bottom(),
+            "Trennlinien von Modus und Intervall auf einer Höhe"
+        );
         assert!(trigger.top() >= mode.bottom() - px(1.), "Auslöser darunter");
         // Der Auslöser wählt sich per Klick; Zahlen werden auf 5 bis 3600 begrenzt.
         goto(&view, &mut vcx, "git.auto_trigger");
