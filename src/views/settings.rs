@@ -1033,6 +1033,16 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Die Maus über einer Zeile bewegt die Hervorhebung dorthin (wie die Pfeiltasten).
+    fn highlight_font(&mut self, key: &'static str, ix: usize, cx: &mut Context<Self>) {
+        if let Some(list) = &mut self.font_list {
+            if list.key == key && list.selected != ix {
+                list.selected = ix;
+                cx.notify();
+            }
+        }
+    }
+
     fn step_font_list(
         &mut self,
         delta: isize,
@@ -1955,6 +1965,7 @@ impl SettingsView {
                             };
                         div()
                             .id(("font-row", ix))
+                            .debug_selector(move || format!("font-row-{ix}"))
                             .flex()
                             .items_center()
                             .gap_2()
@@ -1965,6 +1976,11 @@ impl SettingsView {
                             .font_family(SharedString::from(name))
                             .child(div().w(px(16.)).flex_none().child(mark))
                             .child(div().flex_1().truncate().child(label))
+                            .on_mouse_move(cx.listener(
+                                move |this, _: &gpui::MouseMoveEvent, _, cx| {
+                                    this.highlight_font(key, ix, cx)
+                                },
+                            ))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.pick_font(key, ix, window, cx)
                             }))
@@ -3802,6 +3818,49 @@ mod tests {
                 .get_str("appearance.font_editor")
                 .to_string()),
             names[1]
+        );
+    }
+
+    #[gpui::test]
+    fn clicking_a_font_row_picks_that_row_not_the_highlighted_one(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("appearance.font_editor"));
+        install_fonts(&view, cx, &["Geist Mono", "Fira Code", "JetBrains Mono"]);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        click(&mut vcx, "fonts-appearance.font_editor");
+        let names = view.read_with(&vcx, |v, cx| v.font_names("appearance.font_editor", cx));
+        // Tastatur: Hervorhebung auf Zeile 1.
+        view.update_in(&mut vcx, |v, window, cx| {
+            let h = v.focus_of("appearance.font_editor", cx);
+            window.focus(&h, cx);
+            assert!(v.step_font_list(1, window, cx));
+        });
+        vcx.run_until_parked();
+        let selected = |vcx: &mut VisualTestContext| {
+            view.read_with(vcx, |v, _| v.font_list.as_ref().map(|l| l.selected))
+        };
+        assert_eq!(selected(&mut vcx), Some(1));
+        // Maus über Zeile 2 bewegt die Hervorhebung.
+        let two = vcx.debug_bounds("font-row-2").expect("Zeile 2");
+        vcx.simulate_mouse_move(two.center(), None, Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(selected(&mut vcx), Some(2), "Hover bewegt die Hervorhebung");
+        // Pfeil danach bewegt von dort weiter.
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.step_font_list(-1, window, cx);
+        });
+        assert_eq!(selected(&mut vcx), Some(1));
+        // Klick auf Zeile 2 wählt Zeile 2, nicht die hervorgehobene 1.
+        click(&mut vcx, "font-row-2");
+        assert_eq!(
+            store(&mut vcx, |s| s
+                .get_str("appearance.font_editor")
+                .to_string()),
+            names[2]
+        );
+        assert!(
+            view.read_with(&vcx, |v, _| v.font_list.is_none()),
+            "Liste schließt nach der Wahl"
         );
     }
 

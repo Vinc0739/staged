@@ -13,7 +13,10 @@ use gpui::{
     Focusable, KeyDownEvent, Render, SharedString, Subscription, WeakEntity, Window,
 };
 
-const WIDTH: f32 = 440.;
+/// Kompakt wie die anderen Eingaben (Gehe zu Zeile, Suchen).
+const WIDTH: f32 = 360.;
+const PROMPT_H: f32 = 112.;
+const CONFIRM_H: f32 = 164.;
 
 // ------------------------------------------------------------------ Eingabe
 
@@ -87,7 +90,7 @@ impl PromptDialog {
         let width = px(WIDTH).min(vp.width - px(16.));
         let placement = Placement {
             origin: point((vp.width - width) / 2., px(72.).min(vp.height / 8.)),
-            size: size(width, px(148.)),
+            size: size(width, px(PROMPT_H)),
             flipped_x: false,
             flipped_y: false,
             scrolls: false,
@@ -251,10 +254,10 @@ impl ConfirmDialog {
         cx: &mut App,
     ) -> Entity<ConfirmDialog> {
         let vp = window.viewport_size();
-        let width = px(WIDTH + 40.).min(vp.width - px(16.));
+        let width = px(WIDTH + 20.).min(vp.width - px(16.));
         let placement = Placement {
             origin: point((vp.width - width) / 2., px(72.).min(vp.height / 8.)),
-            size: size(width, px(200.)),
+            size: size(width, px(CONFIRM_H)),
             flipped_x: false,
             flipped_y: false,
             scrolls: false,

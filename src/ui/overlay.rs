@@ -8,9 +8,9 @@ use crate::actions::menu;
 use crate::theme::ThemeExt;
 use crate::ui::motion::{self, Motion, MotionKind};
 use gpui::{
-    anchored, deferred, div, point, px, AnyView, Bounds, Context, FocusHandle, InteractiveElement,
-    IntoElement, MouseDownEvent, ParentElement, Pixels, Point, Render, Size,
-    StatefulInteractiveElement, Styled, WeakFocusHandle, Window,
+    anchored, deferred, div, point, prelude::FluentBuilder as _, px, AnyView, App, Bounds, Context,
+    FocusHandle, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Pixels, Point,
+    Render, Size, StatefulInteractiveElement, Styled, WeakFocusHandle, Window,
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -462,6 +462,16 @@ fn close_button(
         .child(crate::icons::icon("x").size(px(14.)).color(theme.fg_muted))
 }
 
+/// Grundschrift jedes Overlays: die UI-Schrift in UI-Größe. Ohne sie erbt der
+/// Inhalt die Fenstervorgabe (16 px, Systemschrift), weil die Wurzel keine
+/// Größe setzt; Ansichten dürfen sie wie bisher überschreiben.
+pub fn ui_text_base(cx: &App) -> (Pixels, Option<gpui::SharedString>) {
+    match cx.try_global::<crate::theme::Fonts>() {
+        Some(f) => (f.scale.ui, Some(f.families.ui.clone())),
+        None => (px(13.), None),
+    }
+}
+
 impl Render for OverlayStack {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
@@ -469,10 +479,13 @@ impl Render for OverlayStack {
         let viewport = window.viewport_size();
         let fit = |p: Option<Placement>| p.map(|p| fit_placement(p, viewport, px(FIT_MARGIN)));
         let top = self.entries.len().saturating_sub(1);
+        let (ui_size, ui_family) = ui_text_base(cx);
         let closing = self.closing.iter().map(|c| {
             let mut panel = div()
                 .id(("overlay-closing", c.serial))
                 .relative()
+                .text_size(ui_size)
+                .when_some(ui_family.clone(), |d, f| d.font_family(f))
                 .bg(theme.bg_overlay)
                 .border_1()
                 .border_color(theme.border_default)
@@ -499,6 +512,8 @@ impl Render for OverlayStack {
                     .occlude()
                     .key_context("Menu")
                     .track_focus(&entry.panel_focus)
+                    .text_size(ui_size)
+                    .when_some(ui_family.clone(), |d, f| d.font_family(f))
                     .bg(theme.bg_overlay)
                     .border_1()
                     .border_color(if entry.strong_border {
@@ -1035,5 +1050,53 @@ mod tests {
             stack.read_with(cx, |s, _| (s.len(), s.closing_len())),
             (0, 0)
         );
+    }
+
+    struct Probe {
+        seen: Rc<RefCell<Option<(Pixels, String)>>>,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let seen = self.seen.clone();
+            div().size_full().child(gpui::canvas(
+                move |_, window, _| {
+                    let st = window.text_style();
+                    *seen.borrow_mut() = Some((
+                        st.font_size.to_pixels(window.rem_size()),
+                        st.font_family.to_string(),
+                    ));
+                },
+                |_, _, _, _| {},
+            ))
+        }
+    }
+
+    #[gpui::test]
+    fn overlay_content_gets_the_ui_font_and_size(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        cx.update(|cx| {
+            cx.set_global(crate::theme::Fonts::new(
+                &crate::theme::FontFamilies::default(),
+                15.,
+                &|_| true,
+            ))
+        });
+        let seen = Rc::new(RefCell::new(None));
+        let s2 = seen.clone();
+        window
+            .update(cx, |_, window, cx| {
+                let view = cx.new(|_| Probe { seen: s2 });
+                stack.update(cx, |s, cx| {
+                    s.push_placed(view, placement_at(100., 100.), base.clone(), window, cx)
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| cx.refresh_windows());
+        cx.run_until_parked();
+        let (size, family) = seen.borrow().clone().expect("gezeichnet");
+        assert_eq!(size, px(13.), "UI-Größe statt der Fenstervorgabe");
+        assert_eq!(family, crate::theme::GEIST_MONO, "UI-Schrift");
     }
 }
