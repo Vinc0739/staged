@@ -1059,7 +1059,7 @@ impl SidebarView {
         }
         let m = ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
-        if m.control && !m.alt && key == "z" {
+        if (m.control || m.platform) && !m.alt && key == "z" {
             if let Some(undo) = self.notice.as_ref().and_then(|n| n.undo.clone()) {
                 self.undo_delete(&undo, cx);
                 cx.stop_propagation();

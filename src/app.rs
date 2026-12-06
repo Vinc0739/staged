@@ -3881,7 +3881,8 @@ mod tests {
     }
 
     fn open_window(cx: &mut TestAppContext, root: &Path) -> WindowHandle<Workspace> {
-        let r = root.to_path_buf();
+        // Kanonisch (macOS: `/var` -> `/private/var`), wie es die App speichert.
+        let r = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         cx.add_window(move |window, cx| Workspace::with_root(&r, window, cx))
     }
 
@@ -3954,7 +3955,7 @@ mod tests {
         std::fs::write(d.path().join("Zwei.md"), "Zwei").unwrap();
         let w = open_window(cx, d.path());
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1 end"));
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("ctrl-1 end"));
         let ed = w.read_with(cx, |s, _| s.editor.clone().unwrap()).unwrap();
         let cursor = ed.read_with(cx, |e, cx| e.note().read(cx).buffer().selection());
         assert_eq!(cursor, Selection::caret(10));
@@ -4860,7 +4861,7 @@ mod tests {
         std::fs::write(d.path().join("Zwei.md"), "Zwei").unwrap();
         let w = open_window(cx, d.path());
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1 end"));
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("ctrl-1 end"));
         open_note(cx, w, "Zwei");
         cx.simulate_keystrokes(
             w.into(),
@@ -5548,7 +5549,7 @@ mod tests {
         let w = open_window(cx, d.path());
         click_note(cx, w, "Eins", 2);
         click_note(cx, w, "Zwei", 2);
-        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1 end"));
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("ctrl-1 end"));
         let at = w
             .read_with(cx, |s, cx| s.cursor_of(&s.tabs.active_path().unwrap(), cx))
             .unwrap();
@@ -5832,7 +5833,7 @@ mod tests {
         }
         cx.simulate_keystrokes(
             w.into(),
-            &crate::test_keys::keys("alt-2 ctrl-1 end ctrl-alt-p"),
+            &crate::test_keys::editor_keys("alt-2 ctrl-1 end ctrl-alt-p"),
         );
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["*B", "A", "C"]);
