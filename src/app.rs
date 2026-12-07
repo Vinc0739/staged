@@ -875,6 +875,7 @@ impl Workspace {
                 self.view_modes.clear();
                 self.history = NavHistory::default();
                 self.refresh_status(cx);
+                self.refresh_outline(cx);
                 self.attach_sidebar(sidebar, window, cx);
                 self.purge_old_trash(cx);
                 self.restore_tabs(stored, cx);
@@ -2548,6 +2549,7 @@ impl Workspace {
                     self.shown = None;
                     self.page = None;
                     self.refresh_status(cx);
+                    self.refresh_outline(cx);
                     break;
                 }
             }
@@ -3002,6 +3004,8 @@ impl Workspace {
         if !self.outline_visible {
             return;
         }
+        let open = self.editor.is_some();
+        self.outline.update(cx, |o, cx| o.set_note_open(open, cx));
         let (items, current) = match &self.editor {
             Some(editor) => {
                 let buf = editor.read(cx).note().read(cx).buffer();
@@ -6947,6 +6951,33 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "alt-r");
         cx.run_until_parked();
         assert!(search.read_with(cx, |s, _| s.error().is_none()));
+    }
+
+    #[gpui::test]
+    fn the_outline_clears_when_the_last_note_closes_and_on_the_start_tab(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        std::fs::write(d.path().join("N.md"), "# Eins\ntext\n## Zwei\n").unwrap();
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "N", 2);
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-alt-o"));
+        let outline = w.read_with(cx, |s, _| s.outline.clone()).unwrap();
+        assert_eq!(outline.read_with(cx, |o, _| o.items().len()), 2);
+        // Startseite: keine Notiz, leerer Zustand.
+        cx.dispatch_action(w.into(), OpenStart);
+        cx.run_until_parked();
+        assert_eq!(outline.read_with(cx, |o, _| o.items().len()), 0);
+        assert!(!outline.read_with(cx, |o, _| o.note_open()));
+        // Zurück zur Notiz, dann Tab schließen: die Gliederung folgt.
+        click_note(cx, w, "N", 2);
+        assert_eq!(outline.read_with(cx, |o, _| o.items().len()), 2);
+        assert!(outline.read_with(cx, |o, _| o.note_open()));
+        cx.dispatch_action(w.into(), CloseTab);
+        cx.run_until_parked();
+        assert_eq!(outline.read_with(cx, |o, _| o.items().len()), 0);
+        assert!(!outline.read_with(cx, |o, _| o.note_open()));
     }
 
     #[gpui::test]

@@ -28,6 +28,8 @@ pub struct OutlineView {
     selected: usize,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    /// Ob eine Notiz offen ist; sonst zeigt die Gliederung einen leeren Zustand.
+    note_open: bool,
 }
 
 impl EventEmitter<OutlineEvent> for OutlineView {}
@@ -46,7 +48,21 @@ impl OutlineView {
             selected: 0,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            note_open: true,
         }
+    }
+
+    /// Merkt, ob eine Notiz offen ist („Keine Notiz geöffnet“ sonst).
+    pub fn set_note_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.note_open != open {
+            self.note_open = open;
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn note_open(&self) -> bool {
+        self.note_open
     }
 
     /// Setzt Überschriften und die aktuelle; die Tastaturauswahl folgt der
@@ -204,7 +220,11 @@ impl Render for OutlineView {
                                 .px_2()
                                 .text_size(small)
                                 .text_color(theme.fg_muted)
-                                .child("Diese Notiz hat keine Überschriften."),
+                                .child(if self.note_open {
+                                    "Diese Notiz hat keine Überschriften."
+                                } else {
+                                    "Keine Notiz geöffnet"
+                                }),
                         )
                     }),
             ))
