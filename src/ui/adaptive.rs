@@ -14,7 +14,7 @@ use crate::ui::motion::{Curve, Motion};
 use crate::ui::overlay::{OverlayStack, Placement};
 
 /// Anteil der Fensterhöhe, den eine Trefferliste samt Eingabe höchstens füllt.
-pub const MAX_FRACTION: f32 = 0.6;
+pub const MAX_FRACTION: f32 = 0.6; // window_h * 3 / 5 (exakt in f32)
 /// Höhe der kompakten Zeile „Keine Treffer“.
 pub const EMPTY_H: f32 = 32.;
 /// Dauer des Höhenwechsels.
@@ -22,7 +22,7 @@ pub const ANIMATION: Duration = Duration::from_millis(160);
 
 /// Höchste Höhe des gesamten Feldes (Eingabe, Liste, Fuß) im Fenster.
 pub fn max_panel_height(window_h: f32) -> f32 {
-    window_h * MAX_FRACTION
+    window_h * 3. / 5.
 }
 
 /// Höhe der Liste: leer = kompakte Zeile, sonst Zeilen mal Zeilenhöhe,
@@ -50,6 +50,18 @@ pub fn visible_rows(results: usize, max_rows: usize) -> usize {
 /// Gesamthöhe des Feldes: Eingabe und Fuß plus Liste.
 pub fn panel_height(chrome: f32, results: usize, row_h: f32, max_rows: usize) -> f32 {
     chrome + list_height(visible_rows(results, max_rows), row_h, f32::MAX)
+}
+
+/// Gesamthöhe, wenn die Zeilenhöhen unterschiedlich sind (Gruppen, Auszüge):
+/// `content` ist die Summe der Zeilenhöhen in Pixeln (0 = leer).
+pub fn fit_panel(chrome: f32, content: f32, window_h: f32) -> f32 {
+    let max = max_panel_height(window_h).max(chrome + EMPTY_H);
+    chrome
+        + if content <= 0. {
+            EMPTY_H
+        } else {
+            content.min(max - chrome)
+        }
 }
 
 /// Lässt die Höhe eines Overlays in `ANIMATION` zum Ziel gleiten. Die View
@@ -158,6 +170,14 @@ mod tests {
         assert_eq!(panel_height(74., 2, 36., 11), 74. + 72.);
         assert_eq!(panel_height(74., 0, 36., 11), 74. + EMPTY_H);
         assert_eq!(panel_height(74., 99, 36., 11), 74. + 11. * 36.);
+    }
+
+    #[test]
+    fn fit_panel_sums_uneven_rows_and_clamps_to_sixty_percent() {
+        assert_eq!(fit_panel(100., 0., 800.), 100. + EMPTY_H);
+        assert_eq!(fit_panel(100., 90., 800.), 190.);
+        assert_eq!(fit_panel(100., 5000., 800.), 480.);
+        assert_eq!(fit_panel(500., 10., 400.), 500. + 10., "Rahmen allein darf größer sein");
     }
 
     #[test]
