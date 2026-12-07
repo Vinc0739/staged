@@ -11,8 +11,9 @@ use crate::icon_index::{
 };
 use crate::icons::icon;
 use crate::theme::{Fonts, ThemeExt};
+use crate::ui::adaptive::HeightAnimator;
 use crate::ui::menu::MenuAnchor;
-use crate::ui::overlay::{place, place_at_point, OverlayStack, Side};
+use crate::ui::overlay::{place, place_at_point, OverlayStack, Placement, Side};
 use crate::ui::text_field::{TextField, TextFieldEvent};
 use gpui::{
     canvas, div, point, prelude::*, px, size, App, Bounds, ClickEvent, Context, Entity,
@@ -37,6 +38,18 @@ const PANEL_H: f32 = CHROME_H + VISIBLE_ROWS as f32 * CELL;
 const CAT_ROW_H: f32 = 26.;
 const MARGIN: f32 = 8.;
 const MAX_RECENT: usize = 27;
+/// Weniger Zeilen als diese zeigt das Feld nie (die Kategorien brauchen Platz).
+const MIN_ROWS: usize = 3;
+
+/// Platzierung mit Höhe `h`; war das Feld nach oben geklappt, bleibt die
+/// Unterkante am Anker.
+fn shrink_placement(base: Placement, h: f32) -> Placement {
+    let mut p = crate::ui::adaptive::with_height(base, h);
+    if base.flipped_y {
+        p.origin.y = base.origin.y + base.size.height - px(h);
+    }
+    p
+}
 
 /// Datei neben den Einstellungen, in der „Zuletzt verwendet“ gespeichert wird.
 fn recent_path(cx: &App) -> Option<std::path::PathBuf> {
@@ -113,6 +126,9 @@ pub struct IconPicker {
     cols: usize,
     rows: usize,
     show_side: bool,
+    /// Platzierung in voller Höhe; die Höhe folgt der Trefferzahl.
+    base: Placement,
+    anim: HeightAnimator,
     color: Option<String>,
     color_hook: Option<ColorOptions>,
     typing: Typing,
@@ -205,6 +221,8 @@ impl IconPicker {
                 cols: COLS,
                 rows: VISIBLE_ROWS,
                 show_side: true,
+                base: placement,
+                anim: HeightAnimator::default(),
                 color: color.as_ref().and_then(|c| c.current.clone()),
                 hex: color
                     .as_ref()
@@ -538,6 +556,18 @@ impl IconPicker {
         cx.stop_propagation();
     }
 
+    /// Höhe des Feldes für die aktuelle Trefferzahl.
+    fn wanted_height(&self) -> f32 {
+        let chrome = if self.color_hook.is_some() {
+            CHROME_H
+        } else {
+            CHROME_H - COLOR_H
+        };
+        let rows = self.cells.len().div_ceil(self.cols.max(1));
+        let shown = rows.clamp(MIN_ROWS, self.rows.max(MIN_ROWS));
+        (chrome + shown as f32 * CELL).min(f32::from(self.base.size.height))
+    }
+
     /// Anzahl der tatsächlich gezeichneten Zellen (für den Virtualisierungstest).
     #[cfg(test)]
     fn rendered_cells(&self) -> usize {
@@ -563,6 +593,20 @@ impl Focusable for IconPicker {
 impl Render for IconPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_layout(window.viewport_size());
+        // Wenige Treffer, niedriges Feld: die Höhe folgt der Zeilenzahl der
+        // Ergebnisse (mindestens `MIN_ROWS`, höchstens was ins Fenster passt).
+        let want = self.wanted_height();
+        let base = self.base;
+        let me = cx.entity_id();
+        let overlay = self.overlay.clone();
+        self.anim.retarget(
+            want,
+            overlay,
+            me,
+            move |h| shrink_placement(base, h),
+            window,
+            cx,
+        );
         let theme = cx.theme().clone();
         let (ui_size, small, mono) = match cx.try_global::<Fonts>() {
             Some(f) => (f.scale.ui, f.scale.ui_small, Some(f.families.mono.clone())),
@@ -1129,6 +1173,32 @@ mod tests {
             .unwrap();
         assert_eq!(cells, index().len(), "kein Zuletzt: Ansicht „Alle“");
         assert!(rendered <= COLS * VISIBLE_ROWS && rendered < cells / 10);
+    }
+
+    #[gpui::test]
+    fn picker_height_follows_the_number_of_result_rows(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        let (w, _) = setup(cx, None, &[]);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let height = |vcx: &mut VisualTestContext| {
+            w.update(vcx, |h, _, cx| {
+                h.picker.as_ref().unwrap().read(cx).wanted_height()
+            })
+            .unwrap()
+        };
+        let full = height(&mut vcx);
+        w.update(&mut vcx, |h, _, cx| {
+            h.picker
+                .as_ref()
+                .unwrap()
+                .update(cx, |p, cx| p.set_query("zzzzzzzz".into(), cx))
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        let none = height(&mut vcx);
+        assert!(none < full, "{none} < {full}");
+        assert!(none >= CHROME_H - COLOR_H + MIN_ROWS as f32 * CELL);
     }
 
     #[gpui::test]

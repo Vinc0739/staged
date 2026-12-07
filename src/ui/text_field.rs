@@ -1071,6 +1071,7 @@ mod tests {
         const NAVIGATION_ONLY: &[&str] = &[
             "src/ui/menu.rs",
             "src/ui/picker.rs",
+            "src/ui/select_popup.rs",
             "src/views/sidebar.rs",
             "src/views/titlebar.rs",
             "src/ui/text_field.rs",

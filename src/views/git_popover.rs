@@ -1,7 +1,7 @@
 //! Popover am Git-Bereich der Statusleiste als schmales senkrechtes Menü:
 //! Kopfzeile mit Statuspunkt, dann Zeilen („Jetzt abgleichen“,
 //! „Sicherungsmodus“, „Auslöser“, „Intervall“), die letzten fünf Commits und
-//! Verlauf, Änderungen und Repo im Browser. Modus und Auslöser klappen als
+//! Verlauf, Änderungen und Repo im Browser. Modus und Auslöser öffnen als
 //! Auswahl unter ihrer Zeile auf und laufen über dieselben Actions wie das
 //! Git-Menü. Zeilenhöhe, Schrift und Fokusring sind die der anderen Menüs;
 //! `↑↓` wählen, `Eingabe` führt aus, `Esc` schließt.
@@ -19,14 +19,17 @@ use crate::ui::action_row::{action_row, row_style, RowVariant};
 use crate::ui::menu::{MenuSize, PAD};
 use crate::ui::overlay::{OverlayStack, Placement};
 use crate::ui::scrollbar::scroll_pane;
+use crate::ui::select_popup::{OnPick, SelectOption, SelectPopup};
 use crate::ui::text_field::{TextField, TextFieldEvent};
 use crate::views::statusbar::STATUS_H;
 use gpui::{
-    div, point, prelude::*, px, size, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, Hsla, MouseMoveEvent, Render, ScrollHandle, SharedString, Subscription, WeakEntity,
-    Window,
+    canvas, div, point, prelude::*, px, size, App, Bounds, ClickEvent, Context, Entity,
+    EventEmitter, FocusHandle, Focusable, Hsla, MouseMoveEvent, Pixels, Render, ScrollHandle,
+    SharedString, Subscription, WeakEntity, Window,
 };
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 /// Schmalste und breiteste Breite des Popovers in Pixeln.
 pub const MIN_W: f32 = 280.;
@@ -39,11 +42,11 @@ const ERROR_H: f32 = 20.;
 const MARGIN: f32 = 8.;
 const GAP_ABOVE_BAR: f32 = 4.;
 
-/// Was aufgeklappt ist.
+/// Welche Auswahlliste gemeint ist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Expand {
-    Mode,
-    Trigger,
+    Mode = 0,
+    Trigger = 1,
 }
 
 /// Eine wählbare Zeile des Popovers (Reihenfolge von oben nach unten).
@@ -51,7 +54,6 @@ pub enum Expand {
 pub enum PopRow {
     Sync,
     Mode,
-    Choice(Expand, usize),
     Trigger,
     Interval,
     History,
@@ -61,16 +63,10 @@ pub enum PopRow {
 
 /// Die per Tastatur wählbaren Zeilen. Auslöser und Intervall gelten nur im
 /// Modus „Automatisch“ (bzw. beim Auslöser „Intervall“) und fehlen sonst.
-pub fn rows(expanded: Option<Expand>, choices: &SyncChoices, can_browser: bool) -> Vec<PopRow> {
+pub fn rows(choices: &SyncChoices, can_browser: bool) -> Vec<PopRow> {
     let mut out = vec![PopRow::Sync, PopRow::Mode];
-    if expanded == Some(Expand::Mode) {
-        out.extend((0..2).map(|i| PopRow::Choice(Expand::Mode, i)));
-    }
     if choices.trigger_enabled {
         out.push(PopRow::Trigger);
-        if expanded == Some(Expand::Trigger) {
-            out.extend((0..3).map(|i| PopRow::Choice(Expand::Trigger, i)));
-        }
     }
     if choices.interval_enabled {
         out.push(PopRow::Interval);
@@ -82,13 +78,12 @@ pub fn rows(expanded: Option<Expand>, choices: &SyncChoices, can_browser: bool) 
     out
 }
 
-/// Zeilen, die das Popover zeichnet (auch gesperrte): Kopf, Sicherungszeilen
-/// samt Auswahl, Commits, Links.
-pub fn drawn_rows(expanded: Option<Expand>, can_browser: bool) -> usize {
-    let choices = usize::from(expanded == Some(Expand::Mode)) * 2
-        + usize::from(expanded == Some(Expand::Trigger)) * 3;
+/// Zeilen, die das Popover zeichnet (auch gesperrte): Kopf, Sicherungszeilen,
+/// Links. Die Auswahllisten von Modus und Auslöser schweben als eigenes
+/// Overlay darüber und ändern diese Zahl nie.
+pub fn drawn_rows(can_browser: bool) -> usize {
     // Kopf, Sync, Modus, Auslöser, Intervall, Verlauf, Änderungen, Browser.
-    1 + 4 + choices + 2 + usize::from(can_browser)
+    1 + 4 + 2 + usize::from(can_browser)
 }
 
 /// Höhe des Abschnittskopfs „Letzte Commits“.
@@ -98,14 +93,9 @@ pub const SECTION_H: f32 = 24.;
 /// optional die Fehlerzeile. Der Commit-Bereich reserviert immer `RECENT`
 /// Zeilen samt Abschnittskopf, egal ob geladen, leer oder noch ladend: so
 /// öffnet das Popover in Endgröße und springt nicht, wenn Commits eintreffen.
-pub fn content_height(
-    row_h: f32,
-    expanded: Option<Expand>,
-    can_browser: bool,
-    with_error: bool,
-) -> f32 {
+pub fn content_height(row_h: f32, can_browser: bool, with_error: bool) -> f32 {
     2. * PAD
-        + row_h * (drawn_rows(expanded, can_browser) + RECENT) as f32
+        + row_h * (drawn_rows(can_browser) + RECENT) as f32
         + SECTION_H
         + 3. * SEPARATOR_H
         + if with_error { ERROR_H } else { 0. }
@@ -165,7 +155,8 @@ pub struct GitPopover {
     interval: Entity<TextField>,
     interval_error: Option<String>,
     seen_interval: i64,
-    expanded: Option<Expand>,
+    /// Wo Modus- und Auslöser-Zeile zuletzt gezeichnet wurden (Anker der Listen).
+    anchors: [Rc<Cell<Bounds<Pixels>>>; 2],
     selected: Option<usize>,
     /// Größe, mit der das Overlay gerade platziert ist.
     placed: (f32, f32),
@@ -261,7 +252,7 @@ impl GitPopover {
                 interval,
                 interval_error: None,
                 seen_interval: seconds,
-                expanded: None,
+                anchors: [Rc::default(), Rc::default()],
                 selected: None,
                 placed: (0., 0.),
                 focus: cx.focus_handle(),
@@ -313,11 +304,6 @@ impl GitPopover {
     }
 
     #[cfg(test)]
-    pub fn expanded(&self) -> Option<Expand> {
-        self.expanded
-    }
-
-    #[cfg(test)]
     pub fn placed(&self) -> (f32, f32) {
         self.placed
     }
@@ -331,7 +317,7 @@ impl GitPopover {
     }
 
     fn selectable(&self, cx: &App) -> Vec<PopRow> {
-        rows(self.expanded, &self.choices(cx), self.can_browser)
+        rows(&self.choices(cx), self.can_browser)
     }
 
     fn clamp_selection(&mut self, cx: &App) {
@@ -358,12 +344,7 @@ impl GitPopover {
         // gekürzt): sonst änderte sich die Größe, sobald Commits eintreffen.
         // Rahmen, seitlicher Innenabstand, Icon-Spalte samt Lücke.
         let content_w = 2. + 24. + 16. + 8. + widest;
-        let content_h = content_height(
-            row_h,
-            self.expanded,
-            self.can_browser,
-            self.interval_error.is_some(),
-        );
+        let content_h = content_height(row_h, self.can_browser, self.interval_error.is_some());
         popover_size(content_w, content_h, viewport)
     }
 
@@ -432,29 +413,64 @@ impl GitPopover {
         cx.notify();
     }
 
-    fn toggle(&mut self, which: Expand, cx: &mut Context<Self>) {
-        self.expanded = (self.expanded != Some(which)).then_some(which);
-        self.clamp_selection(cx);
-        cx.notify();
+    /// Öffnet die Auswahlliste von Modus oder Auslöser als schwebendes Overlay
+    /// unter der Zeile; das Popover selbst bleibt unverändert.
+    fn open_select(&mut self, which: Expand, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(overlay) = self.overlay.upgrade() else {
+            return;
+        };
+        let choices = self.choices(cx);
+        let (options, current, ids, id): (Vec<SelectOption>, usize, &'static [&'static str], _) =
+            match which {
+                Expand::Mode => (
+                    [GitMode::Auto, GitMode::Manual]
+                        .map(|m| SelectOption::new(mode_label(m)))
+                        .to_vec(),
+                    usize::from(choices.mode == GitMode::Manual),
+                    &MODE_ACTIONS,
+                    "git-popover-mode-select",
+                ),
+                Expand::Trigger => (
+                    [
+                        SyncTrigger::Interval,
+                        SyncTrigger::OnSave,
+                        SyncTrigger::OnClose,
+                    ]
+                    .map(|t| SelectOption::new(trigger_label(t)))
+                    .to_vec(),
+                    match choices.trigger {
+                        SyncTrigger::Interval => 0,
+                        SyncTrigger::OnSave => 1,
+                        SyncTrigger::OnClose => 2,
+                    },
+                    &TRIGGER_ACTIONS,
+                    "git-popover-trigger-select",
+                ),
+            };
+        let anchor = self.anchors[which as usize].get();
+        let on_pick: OnPick = Rc::new(move |i, window, cx| {
+            if let Some(action) = ids.get(i).and_then(|id| action_by_id(id)) {
+                window.dispatch_action(action, cx);
+            }
+        });
+        SelectPopup::open(
+            &overlay,
+            anchor,
+            options,
+            Some(current),
+            id,
+            self.focus.clone(),
+            on_pick,
+            window,
+            cx,
+        );
     }
 
     fn activate(&mut self, row: PopRow, window: &mut Window, cx: &mut Context<Self>) {
         match row {
             PopRow::Sync => self.run("SyncNow", window, cx),
-            PopRow::Mode => self.toggle(Expand::Mode, cx),
-            PopRow::Trigger => self.toggle(Expand::Trigger, cx),
-            PopRow::Choice(which, i) => {
-                let id = match which {
-                    Expand::Mode => MODE_ACTIONS[i.min(1)],
-                    Expand::Trigger => TRIGGER_ACTIONS[i.min(2)],
-                };
-                self.expanded = None;
-                self.clamp_selection(cx);
-                if let Some(action) = action_by_id(id) {
-                    window.dispatch_action(action, cx);
-                }
-                cx.notify();
-            }
+            PopRow::Mode => self.open_select(Expand::Mode, window, cx),
+            PopRow::Trigger => self.open_select(Expand::Trigger, window, cx),
             PopRow::Interval => {
                 let focus = self.interval.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
@@ -527,6 +543,18 @@ impl GitPopover {
                 .when_some(disabled_tip.filter(|_| !style.interactive), |d, tip| {
                     d.tooltip(crate::ui::controls::text_tooltip(tip))
                 });
+        let anchor = match row {
+            Some(PopRow::Mode) => Some(self.anchors[0].clone()),
+            Some(PopRow::Trigger) => Some(self.anchors[1].clone()),
+            _ => None,
+        };
+        if let Some(cell) = anchor {
+            el = el.child(
+                canvas(move |b, _, _| cell.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            );
+        }
         if !indent {
             el = el.child(
                 div()
@@ -663,34 +691,13 @@ impl Render for GitPopover {
             Some("git-commit"),
             "Sicherungsmodus",
             Some(mode_label(choices.mode).into()),
-            Some(if self.expanded == Some(Expand::Mode) {
-                "caret-down"
-            } else {
-                "caret-right"
-            }),
+            Some("caret-down"),
             false,
             RowVariant::Secondary,
             Some(theme.info),
             None,
             cx,
         ));
-        if self.expanded == Some(Expand::Mode) {
-            for (i, mode) in [GitMode::Auto, GitMode::Manual].into_iter().enumerate() {
-                list.push(self.row_el(
-                    Some(PopRow::Choice(Expand::Mode, i)),
-                    ["git-popover-mode-0", "git-popover-mode-1"][i],
-                    None,
-                    mode_label(mode),
-                    (choices.mode == mode).then(|| "gewählt".into()),
-                    None,
-                    true,
-                    RowVariant::Secondary,
-                    None,
-                    None,
-                    cx,
-                ));
-            }
-        }
         list.push(self.row_el(
             auto.then_some(PopRow::Trigger),
             "git-popover-trigger",
@@ -701,11 +708,7 @@ impl Render for GitPopover {
             } else {
                 "nur automatisch".into()
             }),
-            auto.then_some(if self.expanded == Some(Expand::Trigger) {
-                "caret-down"
-            } else {
-                "caret-right"
-            }),
+            auto.then_some("caret-down"),
             false,
             if auto {
                 RowVariant::Secondary
@@ -716,34 +719,6 @@ impl Render for GitPopover {
             Some("Nur bei automatischem Sichern verfügbar."),
             cx,
         ));
-        if auto && self.expanded == Some(Expand::Trigger) {
-            for (i, t) in [
-                SyncTrigger::Interval,
-                SyncTrigger::OnSave,
-                SyncTrigger::OnClose,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                list.push(self.row_el(
-                    Some(PopRow::Choice(Expand::Trigger, i)),
-                    [
-                        "git-popover-trigger-0",
-                        "git-popover-trigger-1",
-                        "git-popover-trigger-2",
-                    ][i],
-                    None,
-                    trigger_label(t),
-                    (choices.trigger == t).then(|| "gewählt".into()),
-                    None,
-                    true,
-                    RowVariant::Secondary,
-                    None,
-                    None,
-                    cx,
-                ));
-            }
-        }
         // Intervall: Zahlenfeld in der Zeile.
         let interval_on = choices.interval_enabled;
         let interval_focused = self.selected.is_some()
@@ -996,9 +971,9 @@ mod tests {
     }
 
     #[test]
-    fn rows_follow_mode_trigger_and_expansion() {
+    fn rows_follow_mode_and_trigger() {
         let auto = choices(GitMode::Auto, SyncTrigger::Interval);
-        let r = rows(None, &auto, true);
+        let r = rows(&auto, true);
         assert_eq!(
             r,
             vec![
@@ -1011,30 +986,21 @@ mod tests {
                 PopRow::Browser
             ]
         );
-        let r = rows(Some(Expand::Trigger), &auto, false);
-        assert_eq!(
-            r.iter()
-                .filter(|x| matches!(x, PopRow::Choice(Expand::Trigger, _)))
-                .count(),
-            3
-        );
-        assert!(!r.contains(&PopRow::Browser));
+        assert!(!rows(&auto, false).contains(&PopRow::Browser));
         let save = choices(GitMode::Auto, SyncTrigger::OnSave);
-        assert!(!rows(None, &save, false).contains(&PopRow::Interval));
+        assert!(!rows(&save, false).contains(&PopRow::Interval));
         let manual = choices(GitMode::Manual, SyncTrigger::Interval);
-        let r = rows(Some(Expand::Mode), &manual, false);
+        let r = rows(&manual, false);
         assert!(!r.contains(&PopRow::Trigger) && !r.contains(&PopRow::Interval));
-        assert_eq!(r[2], PopRow::Choice(Expand::Mode, 0));
     }
 
     #[test]
     fn content_height_counts_rows_separators_and_commits() {
-        let base = content_height(28., None, true, false);
+        let base = content_height(28., true, false);
         assert_eq!(
             base,
             8. + 28. * (1. + 4. + 2. + 1. + RECENT as f32) + SECTION_H + 27.
         );
-        assert!(content_height(28., Some(Expand::Trigger), true, false) > base);
-        assert_eq!(content_height(28., None, true, true), base + ERROR_H);
+        assert_eq!(content_height(28., true, true), base + ERROR_H);
     }
 }

@@ -411,6 +411,7 @@ impl StartView {
         &self,
         title: &'static str,
         rows: Vec<gpui::AnyElement>,
+        max_h: Option<f32>,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let theme = cx.theme();
@@ -433,7 +434,15 @@ impl StartView {
                     .border_color(theme.border_default)
                     .child(title),
             )
-            .child(div().flex().flex_col().py_1().children(rows))
+            .child(
+                div()
+                    .id(title)
+                    .flex()
+                    .flex_col()
+                    .py_1()
+                    .when_some(max_h, |d, h| d.max_h(px(h)).overflow_y_scroll())
+                    .children(rows),
+            )
     }
 }
 
@@ -441,7 +450,7 @@ impl StartView {
 const COMMIT_ROW_H: f32 = 24.;
 
 impl Render for StartView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let motion = Motion::of(cx);
         let (ui_size, small, h1, display, weight) = match cx.try_global::<Fonts>() {
@@ -496,8 +505,12 @@ impl Render for StartView {
                 cx,
             ));
         }
-        let start = self.section("Start", start_rows, cx);
+        let start = self.section("Start", start_rows, None, cx);
 
+        // Zuletzt geöffnet: so hoch wie die Liste, höchstens ein Viertel der
+        // Fensterhöhe (die Seite hat noch Kopf, Start und Tipps), dann scrollt sie.
+        let recent_cap =
+            (f32::from(window.viewport_size().height) / 4.).max(3. * crate::ui::menu::ROW_H);
         // Zuletzt geöffnet
         let recent_rows: Vec<gpui::AnyElement> = if self.data.recent.is_empty() {
             vec![div()
@@ -527,7 +540,7 @@ impl Render for StartView {
                 })
                 .collect()
         };
-        let recent = self.section("Zuletzt geöffnet", recent_rows, cx);
+        let recent = self.section("Zuletzt geöffnet", recent_rows, Some(recent_cap), cx);
 
         // Schnellzugriff
         let shortcut_rows: Vec<gpui::AnyElement> = self
@@ -547,7 +560,7 @@ impl Render for StartView {
                 )
             })
             .collect();
-        let shortcuts = self.section("Schnellzugriff", shortcut_rows, cx);
+        let shortcuts = self.section("Schnellzugriff", shortcut_rows, None, cx);
 
         // Git
         let git = self.data.git.clone().map(|g| {
@@ -658,7 +671,7 @@ impl Render for StartView {
                     cx,
                 ));
             }
-            self.section("Git", rows, cx)
+            self.section("Git", rows, None, cx)
         });
 
         // Tipps
@@ -674,6 +687,7 @@ impl Render for StartView {
                         .into_any_element()
                 })
                 .collect(),
+            None,
             cx,
         );
 

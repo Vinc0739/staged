@@ -34,6 +34,13 @@ pub fn list_height(rows: usize, row_h: f32, max_h: f32) -> f32 {
     }
 }
 
+/// Höchsthöhe einer Liste, die in einer Seite oder einem Formular steht:
+/// 60 % der Fensterhöhe abzüglich dessen, was darum herum steht (`around`),
+/// aber Platz für mindestens drei Zeilen.
+pub fn embedded_cap(window_h: f32, around: f32, row_h: f32) -> f32 {
+    (max_panel_height(window_h) - around).max(3. * row_h)
+}
+
 /// Wie viele Zeilen höchstens sichtbar sind, wenn über und unter der Liste
 /// `chrome` Pixel für Eingabe und Fuß stehen.
 pub fn max_rows(window_h: f32, chrome: f32, row_h: f32) -> usize {
@@ -137,6 +144,12 @@ pub fn with_height(base: Placement, height: f32) -> Placement {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn embedded_cap_is_sixty_percent_minus_surroundings_and_keeps_three_rows() {
+        assert_eq!(embedded_cap(1000., 200., 28.), 400.);
+        assert_eq!(embedded_cap(300., 200., 28.), 84.);
+    }
+
     use super::*;
 
     #[test]

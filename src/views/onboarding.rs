@@ -28,6 +28,14 @@ use std::time::Duration;
 const VIEW_W: f32 = 520.;
 const VIEW_H: f32 = 600.;
 /// Wartezeit nach der letzten Eingabe, bevor der Name geprüft wird.
+/// Zeilenhöhe der Repo-Liste, Platz um die Liste herum (Titel, Schritte,
+/// Filter, Link) und die Höhe der Leer-Meldung.
+const REPO_ROW_H: f32 = 28.;
+const REPO_AROUND_H: f32 = 330.;
+const REPO_EMPTY_H: f32 = 40.;
+/// Höchsthöhe der Repo-Liste im festen Fenster der Einrichtung.
+const REPO_MAX_H: f32 = 224.;
+
 const CHECK_DEBOUNCE: Duration = Duration::from_millis(350);
 pub const SUGGESTED_NAME: &str = "notizen";
 
@@ -758,7 +766,7 @@ fn tone_color(t: Tone, theme: &crate::theme::Theme) -> gpui::Hsla {
 }
 
 impl Render for OnboardingView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let (display, small) = match cx.try_global::<Fonts>() {
             Some(f) => (f.scale.ui * 1.6, f.scale.ui_small),
@@ -1089,6 +1097,18 @@ impl Render for OnboardingView {
                 let filter_text = self.repo_filter.read(cx).text().to_string();
                 let all_repos = self.repos.clone().unwrap_or_default();
                 let shown = filter_repos(&all_repos, &filter_text);
+                // Wenige Repos, kurze Liste; viele scrollen ab 60 % der Fensterhöhe.
+                let repo_list_h = crate::ui::adaptive::list_height(
+                    shown.len(),
+                    REPO_ROW_H,
+                    crate::ui::adaptive::embedded_cap(
+                        f32::from(window.viewport_size().height),
+                        REPO_AROUND_H,
+                        REPO_ROW_H,
+                    )
+                    .min(REPO_MAX_H),
+                )
+                .max(REPO_EMPTY_H);
                 let repo_rows: Vec<gpui::AnyElement> = shown
                     .iter()
                     .map(|&i| {
@@ -1102,7 +1122,7 @@ impl Render for OnboardingView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .h(px(28.))
+                            .h(px(REPO_ROW_H))
                             .px_2()
                             .flex_none()
                             .cursor_pointer()
@@ -1287,7 +1307,7 @@ impl Render for OnboardingView {
                         sec = sec
                             .child(div().flex().child(self.repo_filter.clone()))
                             .child(
-                                div().h(px(224.)).flex().flex_col().child(
+                                div().h(px(repo_list_h)).flex().flex_col().child(
                                     crate::ui::scrollbar::scroll_pane(
                                         "repo-scrollbar",
                                         &self.repo_scroll,

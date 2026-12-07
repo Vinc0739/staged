@@ -12,6 +12,7 @@ pub mod overlay;
 pub mod palette;
 pub mod picker;
 pub mod scrollbar;
+pub mod select_popup;
 pub mod spinner;
 pub mod text_field;
 pub mod tooltip;

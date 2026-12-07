@@ -30,6 +30,7 @@ use crate::ui::controls::{
     button, segmented, segmented_with_disabled, switch, ButtonKind, OnSelect, CONTROL_H,
 };
 use crate::ui::overlay::{OverlayStack, Placement};
+use crate::ui::select_popup::{OnPick as OnPickFn, SelectOption, SelectPopup};
 use crate::ui::text_field::{TextField, TextFieldEvent};
 
 const DIALOG_W: f32 = 960.;
@@ -181,9 +182,15 @@ pub struct SettingsView {
     _slider_commit: Option<Task<()>>,
     /// Welches Theme die Farben im Reiter „Aussehen“ bearbeiten: `true` Dunkel.
     colors_dark: bool,
+    /// Zeichenort der Auswahl-Knöpfe (Anker der schwebenden Listen).
+    select_anchors: HashMap<&'static str, Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>>,
     overlay: WeakEntity<OverlayStack>,
     _subs: Vec<Subscription>,
 }
+
+/// Bis zu so vielen Optionen steht eine Auswahl als Segmente in der Zeile,
+/// darüber als Auswahlknopf mit schwebender Liste.
+const MAX_SEGMENTS: usize = 3;
 
 fn settings(cx: &App) -> &SettingsStore {
     &cx.global::<AppSettings>().0
@@ -326,6 +333,7 @@ impl SettingsView {
                 slider_preview: None,
                 _slider_commit: None,
                 colors_dark: active_dark(cx),
+                select_anchors: HashMap::new(),
                 overlay: overlay_weak,
                 _subs: subs,
             }
@@ -718,7 +726,7 @@ impl SettingsView {
     pub(crate) fn begin_import(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
         let result = std::fs::read_to_string(path)
             .map_err(|e| format!("Die Datei ließ sich nicht lesen ({e})."))
-            .and_then(|text| transfer::plan_import(settings(cx), &text));
+            .and_then(|text| transfer::plan_import(settings(cx), &text, active_dark(cx)));
         match result {
             Ok(plan) => {
                 self.import = Some(plan);
@@ -1657,15 +1665,19 @@ impl SettingsView {
                     .filter(|(_, (v, _))| browse::disabled_choices(key).contains(v))
                     .map(|(ix, _)| ix)
                     .collect();
-                segmented_with_disabled(
-                    SharedString::from(format!("seg-{key}")),
-                    &labels,
-                    selected,
-                    &off,
-                    Some(on_select),
-                    cx,
-                )
-                .into_any_element()
+                if options.len() > MAX_SEGMENTS {
+                    self.select_control(key, &labels, selected, &off, on_select, cx)
+                } else {
+                    segmented_with_disabled(
+                        SharedString::from(format!("seg-{key}")),
+                        &labels,
+                        selected,
+                        &off,
+                        Some(on_select),
+                        cx,
+                    )
+                    .into_any_element()
+                }
             }
             Kind::Color => self.color_control(def, value, window, cx),
             Kind::Path if key == "background.image" => self.image_control(def, value, cx),
@@ -2267,6 +2279,81 @@ impl SettingsView {
                             ),
                     ),
             )
+            .into_any_element()
+    }
+
+    /// Auswahlknopf für Einstellungen mit vielen Optionen: die Liste schwebt als
+    /// eigenes Overlay unter dem Knopf, die Zeile selbst ändert sich nicht.
+    fn select_control(
+        &mut self,
+        key: &'static str,
+        labels: &[&'static str],
+        selected: usize,
+        off: &[usize],
+        on_select: OnSelect,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let anchor = self.select_anchors.entry(key).or_default().clone();
+        let cell = anchor.clone();
+        let labels_owned: Vec<&'static str> = labels.to_vec();
+        let off_owned: Vec<usize> = off.to_vec();
+        let me = cx.weak_entity();
+        let label = labels.get(selected).copied().unwrap_or_default();
+        div()
+            .id(SharedString::from(format!("select-{key}")))
+            .debug_selector(move || format!("select-{key}"))
+            .relative()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(CONTROL_H))
+            .px_3()
+            .min_w(px(160.))
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.bg_overlay)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.bg_hover))
+            .child(
+                canvas(move |b, _, _| cell.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(crate::icons::icon("caret-down").color(theme.fg_muted))
+            .on_click(move |_: &ClickEvent, window, cx| {
+                let labels = labels_owned.clone();
+                let off = off_owned.clone();
+                let on_select = on_select.clone();
+                let anchor = anchor.get();
+                me.update(cx, |this, cx| {
+                    let Some(overlay) = this.overlay.upgrade() else {
+                        return;
+                    };
+                    let options = labels
+                        .iter()
+                        .enumerate()
+                        .map(|(i, l)| SelectOption {
+                            label: (*l).into(),
+                            disabled: off.contains(&i),
+                        })
+                        .collect();
+                    let pick: OnPickFn = Rc::new(move |ix, window, cx| on_select(ix, window, cx));
+                    SelectPopup::open(
+                        &overlay,
+                        anchor,
+                        options,
+                        Some(selected),
+                        "settings-select",
+                        this.focus.clone(),
+                        pick,
+                        window,
+                        cx,
+                    );
+                })
+                .ok();
+            })
             .into_any_element()
     }
 
@@ -3814,6 +3901,36 @@ mod tests {
             click(&mut vcx, "plus-appearance.font_size");
         }
         assert_eq!(store(&mut vcx, |s| s.get_i64("appearance.font_size")), 18);
+    }
+
+    #[gpui::test]
+    fn many_option_choices_float_a_list_and_leave_the_row_alone(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("background.pattern"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        vcx.run_until_parked();
+        goto(&view, &mut vcx, "background.pattern");
+        let row = vcx.debug_bounds("row-background.pattern").expect("Zeile");
+        let dialog = vcx.debug_bounds("settings").map(|b| b.size);
+        click(&mut vcx, "select-background.pattern");
+        let list = vcx
+            .debug_bounds("settings-select-popup")
+            .expect("schwebende Liste");
+        assert_eq!(
+            vcx.debug_bounds("row-background.pattern"),
+            Some(row),
+            "die Zeile bleibt, wie sie ist"
+        );
+        assert_eq!(vcx.debug_bounds("settings").map(|b| b.size), dialog);
+        assert!(list.size.height > px(40.));
+        // Zweite Option per Tastatur wählen: schreibt den Wert, Liste ist zu.
+        vcx.simulate_keystrokes("down enter");
+        vcx.run_until_parked();
+        assert_ne!(
+            store(&mut vcx, |s| s.get_str("background.pattern").to_string()),
+            "none"
+        );
+        assert!(vcx.debug_bounds("settings-select-popup").is_none());
     }
 
     #[gpui::test]
