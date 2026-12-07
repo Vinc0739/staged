@@ -33,7 +33,16 @@ pub struct LineEdit {
     text: String,
     caret: usize,
     anchor: usize,
+    /// Rückgängig/Wiederholen: Text, Cursor und Anker vor der Änderung.
+    undo: Vec<(String, usize, usize)>,
+    redo: Vec<(String, usize, usize)>,
+    /// Die letzte Änderung war Tippen eines Zeichens ohne Leerraum: weitere
+    /// Zeichen derselben Folge bilden mit ihr einen Undo-Schritt.
+    typing: bool,
 }
+
+/// Wie viele Schritte das Feld zurücknimmt.
+const UNDO_DEPTH: usize = 100;
 
 impl LineEdit {
     pub fn new(text: &str) -> Self {
@@ -43,6 +52,9 @@ impl LineEdit {
             text,
             caret: end,
             anchor: end,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            typing: false,
         }
     }
 
@@ -175,6 +187,7 @@ impl LineEdit {
     }
 
     fn move_to(&mut self, to: usize, extend: bool) {
+        self.typing = false;
         self.caret = to;
         if !extend {
             self.anchor = to;
@@ -218,6 +231,7 @@ impl LineEdit {
     }
 
     pub fn select_all(&mut self) {
+        self.typing = false;
         self.anchor = 0;
         self.caret = self.text.len();
     }
@@ -225,9 +239,47 @@ impl LineEdit {
     /// Ersetzt `range` und setzt den Cursor dahinter; Zeilenumbrüche entfallen.
     pub fn replace(&mut self, range: Range<usize>, with: &str) {
         let with = first_line(with);
+        let typed = range.is_empty()
+            && with.chars().count() == 1
+            && !with.chars().any(char::is_whitespace);
+        if !(typed && self.typing) {
+            self.undo
+                .push((self.text.clone(), self.caret, self.anchor));
+            if self.undo.len() > UNDO_DEPTH {
+                self.undo.remove(0);
+            }
+        }
+        self.typing = typed;
+        self.redo.clear();
         self.text.replace_range(range.clone(), &with);
         self.caret = range.start + with.len();
         self.anchor = self.caret;
+    }
+
+    /// Nimmt die letzte Änderung zurück; `false`, wenn es nichts gibt.
+    pub fn undo(&mut self) -> bool {
+        let Some((text, caret, anchor)) = self.undo.pop() else {
+            return false;
+        };
+        self.redo
+            .push((std::mem::replace(&mut self.text, text), self.caret, self.anchor));
+        self.caret = caret;
+        self.anchor = anchor;
+        self.typing = false;
+        true
+    }
+
+    /// Stellt die zurückgenommene Änderung wieder her.
+    pub fn redo(&mut self) -> bool {
+        let Some((text, caret, anchor)) = self.redo.pop() else {
+            return false;
+        };
+        self.undo
+            .push((std::mem::replace(&mut self.text, text), self.caret, self.anchor));
+        self.caret = caret;
+        self.anchor = anchor;
+        self.typing = false;
+        true
     }
 
     /// Tippen oder Einfügen: ersetzt die Auswahl.
@@ -474,6 +526,9 @@ impl TextField {
             "delete" if word => edited = e.delete_word_right(),
             "delete" => edited = e.delete(),
             "a" if command => e.select_all(),
+            "z" if command && m.shift => edited = e.redo(),
+            "z" if command => edited = e.undo(),
+            "y" if command => edited = e.redo(),
             "c" | "x" if command => {
                 if e.has_selection() && !self.secret {
                     cx.write_to_clipboard(ClipboardItem::new_string(e.selected_text().to_string()));
@@ -815,6 +870,78 @@ mod tests {
     }
 
     #[test]
+    fn undo_and_redo_step_back_per_typing_run_deletion_and_paste() {
+        let mut e = LineEdit::new("");
+        for c in "hallo".chars() {
+            e.insert(&c.to_string());
+        }
+        e.insert(" ");
+        for c in "welt".chars() {
+            e.insert(&c.to_string());
+        }
+        assert_eq!(e.text(), "hallo welt");
+        assert!(e.undo());
+        assert_eq!(e.text(), "hallo ", "ein Wort pro Schritt");
+        assert!(e.undo());
+        assert_eq!(e.text(), "hallo");
+        assert!(e.redo());
+        assert_eq!(e.text(), "hallo ");
+        // Neue Änderung verwirft die Wiederholung.
+        e.insert("x");
+        assert!(!e.redo());
+        e.select_all();
+        assert!(e.backspace());
+        assert_eq!(e.text(), "");
+        assert!(e.undo());
+        assert_eq!(e.text(), "hallo x");
+        assert_eq!(e.selection(), 0..7, "Auswahl kehrt zurück");
+        let mut e = LineEdit::new("a");
+        assert!(!e.undo() && !e.redo(), "frisches Feld hat keinen Verlauf");
+    }
+
+    /// Eine gemeinsame Folge für alle Bearbeitungen, die jedes Eingabefeld der
+    /// App beherrschen muss (alle Felder sind `TextField`, siehe
+    /// `no_view_builds_its_own_text_input`).
+    #[test]
+    fn shared_editing_operations_suite() {
+        let mut e = LineEdit::new("eins zwei drei");
+        // Wortweise bewegen und löschen (Strg+Pfeile, Strg+Rücktaste/Entf).
+        e.home(false);
+        e.word_right_move(false);
+        assert_eq!(e.caret(), 5);
+        e.word_right_move(true);
+        assert_eq!(e.selected_text(), "zwei ");
+        assert!(e.delete_word_left());
+        assert_eq!(e.text(), "eins drei");
+        e.home(false);
+        assert!(e.delete_word_right());
+        assert_eq!(e.text(), "drei");
+        // Alles markieren, ersetzen (auch Mehrzeiliges und AltGr-Zeichen).
+        e.select_all();
+        e.insert("@€\nzweite Zeile");
+        assert_eq!(e.text(), "@€");
+        // Doppelklick wählt ein Wort, Dreifachklick alles.
+        e.set_text("ein wort");
+        e.select_word_at(5);
+        assert_eq!(e.selected_text(), "wort");
+        e.select_all();
+        assert_eq!(e.selected_text(), "ein wort");
+        // Zeichen- und Auswahl-Bewegung mit Umschalt, Pos1/Ende.
+        e.home(false);
+        e.right(true);
+        e.right(true);
+        assert_eq!(e.selection(), 0..2);
+        e.end(true);
+        assert_eq!(e.selection(), 0..8);
+        // Zurück und wieder vor.
+        e.insert("neu");
+        assert!(e.undo());
+        assert_eq!(e.text(), "ein wort");
+        assert!(e.redo());
+        assert_eq!(e.text(), "neu");
+    }
+
+    #[test]
     fn set_caret_and_double_click_word() {
         let mut e = LineEdit::new("ein wort ä");
         e.set_caret(2, false);
@@ -930,5 +1057,49 @@ mod tests {
         vcx.executor().advance_clock(BLINK);
         vcx.run_until_parked();
         assert!(f.read_with(&vcx, |f, _| f.caret_on), "Cursor wieder an");
+    }
+
+    /// Alle Texteingaben laufen über `TextField`: keine View sammelt getippte
+    /// Zeichen selbst. Erlaubt ist `key_char` nur für Tastaturnavigation
+    /// (Menü, Baum, Liste, Menüleiste) und im Editor.
+    #[test]
+    fn no_view_builds_its_own_text_input() {
+        const NAVIGATION_ONLY: &[&str] = &[
+            "src/ui/menu.rs",
+            "src/ui/picker.rs",
+            "src/views/sidebar.rs",
+            "src/views/titlebar.rs",
+            "src/ui/text_field.rs",
+        ];
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        walk(&root.join("src"), &mut files);
+        let mut offenders = Vec::new();
+        for f in files {
+            let rel = f.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            if NAVIGATION_ONLY.contains(&rel.as_str()) || rel.starts_with("src/editor/") {
+                continue;
+            }
+            // Nur den Code vor den Tests prüfen.
+            let text = std::fs::read_to_string(&f).unwrap();
+            let code = text.split("#[cfg(test)]").next().unwrap_or("");
+            let forbidden = ["key_char", "query.push", "query.pop()", "format!(\"{}{}\", self.query"];
+            for w in forbidden {
+                if code.contains(w) {
+                    offenders.push(format!("{rel}: {w}"));
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "eigene Texteingabe: {offenders:?}");
     }
 }
