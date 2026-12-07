@@ -13,9 +13,9 @@ use crate::ui::context_menu::{
 use crate::ui::menu::MenuItem;
 use crate::ui::motion::{self, Motion, MotionKind};
 use gpui::{
-    canvas, div, prelude::*, px, AnyView, App, Bounds, ClickEvent, Context, EventEmitter,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollHandle,
-    SharedString, Window,
+    canvas, div, prelude::*, px, App, Bounds, ClickEvent, Context, EventEmitter, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollHandle, SharedString,
+    Window,
 };
 use std::any::Any;
 use std::cell::RefCell;
@@ -372,26 +372,6 @@ impl ContextMenuProvider for TabBar {
     }
 }
 
-struct Tip(SharedString);
-
-impl Render for Tip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        div()
-            .px_2()
-            .py_1()
-            .border_1()
-            .border_color(theme.border_strong)
-            .bg(theme.bg_overlay)
-            .text_color(theme.fg_default)
-            .child(self.0.clone())
-    }
-}
-
-fn tip(text: String, cx: &mut App) -> AnyView {
-    cx.new(|_| Tip(text.into())).into()
-}
-
 /// Seite eines Tabs, an der ein Akzentbalken sitzt.
 #[derive(Clone, Copy)]
 enum Edge {
@@ -565,7 +545,7 @@ impl Render for TabBar {
                     with_context_menu(base, ("tab", ix), me.clone(), move || {
                         Box::new(menu_path.clone())
                     })
-                    .tooltip(move |_, cx| tip(tip_text.clone(), cx))
+                    .tooltip(crate::ui::tooltip::text_tooltip(tip_text.clone()))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -640,7 +620,7 @@ impl Render for TabBar {
                     .cursor_pointer()
                     .text_color(theme.fg_muted)
                     .hover(move |s| s.bg(hover))
-                    .tooltip(|_, cx| tip("Alle Tabs".to_string(), cx))
+                    .tooltip(crate::ui::tooltip::text_tooltip("Alle Tabs"))
                     .child(icon("caret-down").size(ICON_SM).color(theme.fg_muted))
                     .on_click(
                         cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(TabBarEvent::ShowAll)),

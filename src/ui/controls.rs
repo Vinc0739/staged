@@ -188,26 +188,8 @@ pub fn segmented_with_disabled(
         }))
 }
 
-struct Tooltip(SharedString);
-
-impl gpui::Render for Tooltip {
-    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        crate::ui::overlay::panel_surface(&theme, true)
-            .px_2()
-            .py_1()
-            .text_color(theme.fg_default)
-            .child(self.0.clone())
-    }
-}
-
-/// Tooltip-Erzeuger für `.tooltip(...)`: kleiner Rahmen mit Text, ohne Radius.
-pub fn text_tooltip(
-    text: impl Into<SharedString>,
-) -> impl Fn(&mut gpui::Window, &mut App) -> gpui::AnyView + 'static {
-    let text: SharedString = text.into();
-    move |_, cx| cx.new(|_| Tooltip(text.clone())).into()
-}
+/// Alias auf den gemeinsamen Tooltip (`ui::tooltip`).
+pub use crate::ui::tooltip::text_tooltip;
 
 /// Kleine Markierung (Tag) wie „Neu“ oder ein Dateityp.
 pub fn tag(label: impl Into<SharedString>, cx: &App) -> Div {
