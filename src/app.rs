@@ -3,6 +3,7 @@
 //! `window.*`, `keymap.*`).
 
 mod git;
+mod links;
 use self::git::BranchPick;
 use crate::appearance::Pattern;
 
@@ -33,8 +34,7 @@ use crate::editor::view::{
 use crate::editor::viewmode::ViewMode;
 use crate::gitsvc::GitSettings;
 use crate::notes::headings::{current_heading, outline};
-use crate::notes::link_index::{LinkIndex, MAX_FILE_BYTES};
-use crate::notes::links::{link_at, resolve, LinkTarget};
+use crate::notes::links::link_at;
 use crate::notes::search::collect_notes;
 use crate::notes::storage::write_atomic;
 use crate::notes::tabs::{
@@ -252,6 +252,7 @@ struct Snapshot {
     ui_zoom: i64,
     editor_zoom: i64,
     show_outline: bool,
+    update_links_on_rename: bool,
     show_start_view: bool,
     alt_opens_menu: bool,
     /// Fenstergröße und -zustand beim nächsten Start.
@@ -280,6 +281,7 @@ impl Snapshot {
             ui_zoom: store.get_i64("appearance.ui_zoom"),
             editor_zoom: store.get_i64("appearance.editor_zoom"),
             show_outline: store.get_bool("appearance.show_outline"),
+            update_links_on_rename: store.get_bool("notes.update_links_on_rename"),
             show_start_view: store.get_bool("general.show_start_view"),
             alt_opens_menu: store.get_bool("general.alt_opens_menu"),
             window: (
@@ -398,6 +400,22 @@ impl NavHistory {
 
     /// Eine neu geöffnete Notiz. Dieselbe Notiz zweimal zählt einmal; ein
     /// neuer Weg verwirft das „Vor“.
+    /// Wie `visit`, auch für dieselbe Notiz (Sprung zu einer Überschrift),
+    /// damit Zurück an die Stelle davor führt.
+    pub fn visit_again(&mut self, path: &Path) {
+        if !self.entries.is_empty() {
+            self.entries.truncate(self.pos + 1);
+        }
+        self.entries.push(NavEntry {
+            path: path.to_path_buf(),
+            cursor: 0,
+        });
+        if self.entries.len() > Self::MAX {
+            self.entries.remove(0);
+        }
+        self.pos = self.entries.len() - 1;
+    }
+
     pub fn visit(&mut self, path: &Path) {
         if self.current().is_some_and(|e| e.path == path) {
             return;
@@ -590,7 +608,7 @@ pub struct Workspace {
     zen: bool,
     ui_zoom: i64,
     editor_zoom: i64,
-    backlinks_task: Option<Task<()>>,
+    links: links::LinkState,
     /// Trefferstelle, die die nächste Öffnung der Notiz markiert.
     pending_jump: Option<PendingJump>,
     trash_view: Option<Entity<TrashView>>,
@@ -610,6 +628,7 @@ pub struct Workspace {
 /// Ein offener Tab: die Ansicht und das Beobachten ihres Puffers.
 struct OpenTab {
     view: Entity<EditorView>,
+    _link_events: Subscription,
     _sub: Subscription,
     _events: Subscription,
 }
@@ -651,9 +670,11 @@ impl Workspace {
         subs.push(cx.subscribe_in(
             &outline,
             window,
-            |this, _, ev: &OutlineEvent, window, cx| {
-                let OutlineEvent::Jump { line, .. } = *ev;
-                this.goto_line(line, 0, window, cx);
+            |this, _, ev: &OutlineEvent, window, cx| match ev {
+                OutlineEvent::Jump { line, .. } => this.goto_line(*line, 0, window, cx),
+                OutlineEvent::OpenBacklink { path, line } => {
+                    this.open_backlink(path, *line, window, cx)
+                }
             },
         ));
         subs.push(
@@ -800,7 +821,7 @@ impl Workspace {
             zen: false,
             ui_zoom: zoom_setting(cx, "appearance.ui_zoom"),
             editor_zoom: zoom_setting(cx, "appearance.editor_zoom"),
-            backlinks_task: None,
+            links: links::LinkState::default(),
             pending_jump: None,
             trash_view: None,
             shown_conflicts: Default::default(),
@@ -886,6 +907,7 @@ impl Workspace {
                 self.refresh_status(cx);
                 self.refresh_outline(cx);
                 self.attach_sidebar(sidebar, window, cx);
+                self.links_root_changed(cx);
                 self.purge_old_trash(cx);
                 self.restore_tabs(stored, cx);
                 self.open_default_start(cx);
@@ -945,6 +967,7 @@ impl Workspace {
                     SidebarEvent::Closed => this.prune_tabs(cx),
                     SidebarEvent::FilesChanged(paths) => {
                         notify_disk_changed(paths, cx);
+                        this.links_files_changed(paths, cx);
                         this.prune_tabs(cx);
                         this.git_note_written(cx);
                     }
@@ -959,6 +982,7 @@ impl Workspace {
                             }
                         }
                         notes_moved(moves, cx);
+                        this.links_paths_moved(moves, cx);
                         this.tabs_changed(cx);
                         this.git_note_written(cx);
                     }
@@ -1037,6 +1061,7 @@ impl Workspace {
         self.recent.retain(|r| r != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(MAX_RECENT);
+        self.links_recent_changed(cx);
         // Auch von der Startseite aus wandert der Fokus in die Notiz.
         let had_focus = self
             .editor
@@ -1058,7 +1083,7 @@ impl Workspace {
         if let Some(old) = replaced {
             self.drop_view(&old, cx);
         }
-        let Some(view) = self.ensure_view(path, cx) else {
+        let Some(view) = self.ensure_view(path, window, cx) else {
             // Die Meldung steht schon in der Statusleiste.
             self.tabs.forget(path);
             self.tabs_changed(cx);
@@ -1085,6 +1110,7 @@ impl Workspace {
         self.tabs_changed(cx);
         self.refresh_status(cx);
         self.refresh_outline(cx);
+        self.refresh_backlinks(cx);
         if self.pending_jump.as_ref().is_some_and(|j| j.path == path) {
             if let Some(j) = self.pending_jump.take() {
                 self.apply_jump(&j, window, cx);
@@ -1373,6 +1399,7 @@ impl Workspace {
                     });
                 }
             }
+            NoticeActionKind::UndoLinkUpdate => self.undo_link_update(cx),
             NoticeActionKind::RetrySave(path) => {
                 // Scheitert der neue Versuch mit demselben Fehler, soll die
                 // Meldung wieder erscheinen.
@@ -2428,7 +2455,12 @@ impl Workspace {
 
     /// Ansicht des Tabs; sie entsteht beim ersten Zeigen. Ein Fehler beim
     /// Öffnen wird zur Meldung.
-    fn ensure_view(&mut self, path: &Path, cx: &mut Context<Self>) -> Option<Entity<EditorView>> {
+    fn ensure_view(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<EditorView>> {
         if let Some(t) = self.tab_views.get(path) {
             return Some(t.view.clone());
         }
@@ -2451,10 +2483,18 @@ impl Workspace {
             &note,
             |this, _, _: &crate::editor::view::EditorEvent, cx| this.git_note_written(cx),
         );
+        let _link_events = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, ev: &crate::editor::linkenv::LinkEvent, window, cx| {
+                this.on_link_event(ev, window, cx)
+            },
+        );
         self.tab_views.insert(
             path.to_path_buf(),
             OpenTab {
                 view: view.clone(),
+                _link_events,
                 _sub: sub,
                 _events: events,
             },
@@ -3168,100 +3208,6 @@ impl Workspace {
             return;
         }
         self.pick_notes(entries, window, cx);
-    }
-
-    /// Folgt dem Link unter dem Cursor: Notiz im Tab, Adresse im Browser.
-    fn follow_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(editor), Some(root), Some(from)) =
-            (self.editor.clone(), self.root.clone(), self.shown.clone())
-        else {
-            return;
-        };
-        let (text, head) = {
-            let buf = editor.read(cx).note().read(cx).buffer();
-            (buf.text(), buf.selection().head)
-        };
-        let Some(link) = link_at(&text, head) else {
-            self.say(
-                Notice::info("Unter dem Cursor steht kein Link.", vec![]),
-                cx,
-            );
-            return;
-        };
-        let dir = from.parent().unwrap_or(&root).to_path_buf();
-        match resolve(&link.target, &dir, &root, &|p| p.is_file()) {
-            LinkTarget::Note(path) => {
-                if self.shown.as_deref() != Some(path.as_path()) {
-                    self.open_path_as(&path, None, OpenMode::Permanent, cx);
-                }
-            }
-            LinkTarget::External(url) => cx.open_url(&url),
-            LinkTarget::Unsupported(target) => self.say(
-                Notice::info(format!("„{target}“ wird nicht geöffnet."), vec![]),
-                cx,
-            ),
-            LinkTarget::Ambiguous(_) => {}
-            LinkTarget::Missing(target) => self.say(
-                Notice::new(
-                    format!("Das Ziel „{target}“ gibt es nicht."),
-                    vec![NoticeAction::new(
-                        "Ordner öffnen",
-                        NoticeActionKind::RevealPath(dir),
-                    )],
-                ),
-                cx,
-            ),
-        }
-        let _ = window;
-    }
-
-    /// Sucht im Hintergrund alle Notizen, die auf die angezeigte verweisen.
-    fn show_backlinks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(root), Some(target)) = (self.root.clone(), self.shown.clone()) else {
-            self.say(Notice::info("Es ist keine Notiz geöffnet.", vec![]), cx);
-            return;
-        };
-        self.backlinks_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let scan_root = root.clone();
-            let scan_target = target.clone();
-            let found = cx
-                .background_executor()
-                .spawn(async move {
-                    let never = std::sync::atomic::AtomicBool::new(false);
-                    let mut index = LinkIndex::new(&scan_root);
-                    for file in collect_notes(&scan_root, None, 20_000, &never) {
-                        let small =
-                            std::fs::metadata(&file).is_ok_and(|m| m.len() <= MAX_FILE_BYTES);
-                        match small.then(|| std::fs::read_to_string(&file).ok()).flatten() {
-                            Some(text) => index.set(&file, &text),
-                            None => index.set_unreadable(&file),
-                        };
-                    }
-                    let out: Vec<(PathBuf, usize, String)> = index
-                        .backlinks(&scan_target)
-                        .into_iter()
-                        .map(|b| (b.from, b.line, b.snippet))
-                        .collect();
-                    out
-                })
-                .await;
-            this.update_in(cx, |this, window, cx| {
-                this.backlinks_task = None;
-                if found.is_empty() {
-                    this.say(
-                        Notice::info("Keine andere Notiz verweist auf diese Seite.", vec![]),
-                        cx,
-                    );
-                    return;
-                }
-                let entries = found
-                    .into_iter()
-                    .map(|(path, line, snippet)| (path, Some(line), snippet))
-                    .collect();
-                this.pick_notes(entries, window, cx);
-            })
-            .ok();
-        }));
     }
 
     /// Kopiert „Ordner › Unterordner › Notiz“ der angezeigten Notiz.
@@ -6791,13 +6737,15 @@ mod tests {
                     assert_eq!(shown_note(cx, w).as_deref(), Some("A"));
                 }
                 "ShowBacklinks" => {
-                    let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
+                    let outline = w.read_with(cx, |s, _| s.outline.clone()).unwrap();
                     cx.simulate_keystrokes(w.into(), "alt-1");
                     cx.run_until_parked();
                     press(cx);
                     cx.executor().advance_clock(Duration::from_millis(50));
                     cx.run_until_parked();
-                    assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
+                    assert!(w.read_with(cx, |s, _| s.outline_visible).unwrap());
+                    assert_eq!(focused_region(cx, w), Some(Region::Outline));
+                    assert!(outline.read_with(cx, |o, _| !o.backlink_rows().is_empty()));
                     cx.simulate_keystrokes(w.into(), "enter");
                     cx.run_until_parked();
                     assert_ne!(shown_note(cx, w).as_deref(), Some("A"));
@@ -7038,6 +6986,69 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(outline.read_with(cx, |o, _| o.current()), Some(1));
+    }
+
+    #[gpui::test]
+    fn backlinks_panel_lists_linking_notes_and_jumps(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        std::fs::write(d.path().join("Ziel.md"), "# Ziel\ntext").unwrap();
+        std::fs::write(d.path().join("A.md"), "eins\nSiehe [[ziel]] hier").unwrap();
+        std::fs::write(d.path().join("B.md"), "[x](Ziel.md) und [[Anderes]]").unwrap();
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Ziel", 2);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        w.update(cx, |s, window, cx| s.show_backlinks(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let outline = w.read_with(cx, |s, _| s.outline.clone()).unwrap();
+        let rows = outline.read_with(cx, |o, _| o.backlink_rows().to_vec());
+        let got: Vec<(String, usize)> = rows.iter().map(|r| (r.title.clone(), r.line)).collect();
+        assert_eq!(got, [("A".to_string(), 1), ("B".to_string(), 0)]);
+        assert_eq!(rows[0].snippet, "Siehe [[ziel]] hier");
+        assert_eq!(
+            outline.read_with(cx, |o, _| o.tab()),
+            crate::views::outline::PanelTab::Backlinks
+        );
+        // Ein Klick springt an die Stelle.
+        outline.update(cx, |o, cx| o.open_backlink(0, cx));
+        cx.run_until_parked();
+        assert_eq!(shown_note(cx, w).as_deref(), Some("A"));
+        assert_eq!(caret_line(cx, w), 1);
+    }
+
+    #[gpui::test]
+    fn renaming_a_note_updates_links_and_can_be_undone(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        std::fs::write(d.path().join("Alt.md"), "text").unwrap();
+        std::fs::write(d.path().join("A.md"), "[[Alt]] und [x](Alt.md#K)").unwrap();
+        let w = open_window(cx, d.path());
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        click_note(cx, w, "Alt", 2);
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("alt-1 ctrl-0 f2"));
+        cx.simulate_input(w.into(), "Neu");
+        cx.simulate_keystrokes(w.into(), "enter");
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let read = || std::fs::read_to_string(d.path().join("A.md")).unwrap();
+        assert_eq!(read(), "[[Neu]] und [x](Neu.md#K)");
+        let bar = w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        let notice: Vec<String> = bar.read_with(cx, |b, _| {
+            b.notices().iter().map(|n| n.text.clone()).collect()
+        });
+        assert!(
+            notice.iter().any(|t| t == "2 Links aktualisiert"),
+            "{notice:?}"
+        );
+        w.update(cx, |s, _, cx| s.undo_link_update(cx)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(read(), "[[Alt]] und [x](Alt.md#K)");
     }
 
     #[gpui::test]

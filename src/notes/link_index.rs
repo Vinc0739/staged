@@ -92,16 +92,14 @@ impl LinkIndex {
         }
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     /// Anzahl der Notizen im Index.
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.files.len()
     }
 
     /// Ob der Notizordner mehr Notizen hat, als der Index aufnimmt.
+    #[cfg(test)]
     pub fn truncated(&self) -> bool {
         self.truncated
     }
@@ -212,6 +210,15 @@ impl LinkIndex {
             }
         }
         out
+    }
+
+    /// Alle Notizen im Index, die `prefix` selbst sind oder darunter liegen.
+    pub fn files_under(&self, prefix: &Path) -> Vec<PathBuf> {
+        self.files
+            .keys()
+            .filter(|p| p.starts_with(prefix))
+            .cloned()
+            .collect()
     }
 
     /// Notizen, in denen ein Link auf eine der `targets` zeigt.
@@ -333,6 +340,21 @@ fn rewritten_target(
         }
     };
     format!("{name}{anchor_raw}")
+}
+
+/// Wohin `path` durch `moves` (alt, neu) gewandert ist.
+pub fn map_moved(path: &Path, moves: &[(PathBuf, PathBuf)]) -> PathBuf {
+    let by_old: HashMap<&Path, &Path> = moves
+        .iter()
+        .map(|(from, to)| (from.as_path(), to.as_path()))
+        .collect();
+    path.ancestors()
+        .find_map(|a| {
+            by_old
+                .get(a)
+                .map(|to| to.join(path.strip_prefix(a).unwrap_or(Path::new(""))))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// Ordnet jedem aktuellen Pfad den alten zu: ein Eintrag der Liste gilt für
@@ -692,6 +714,14 @@ mod tests {
         ]);
         let targets: HashSet<PathBuf> = [p("/n/Plan.md")].into();
         assert_eq!(ix.sources_linking_to(&targets), [p("/n/A.md")]);
+    }
+
+    #[test]
+    fn map_moved_follows_files_and_folders() {
+        let moves = [(p("/n/A"), p("/n/B")), (p("/n/x.md"), p("/n/y.md"))];
+        assert_eq!(map_moved(Path::new("/n/A/q.md"), &moves), p("/n/B/q.md"));
+        assert_eq!(map_moved(Path::new("/n/x.md"), &moves), p("/n/y.md"));
+        assert_eq!(map_moved(Path::new("/n/z.md"), &moves), p("/n/z.md"));
     }
 
     #[test]

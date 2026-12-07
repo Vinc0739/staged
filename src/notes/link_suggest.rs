@@ -133,7 +133,11 @@ pub fn rank_notes(
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then(a.1.cmp(&b.1))
-            .then(a.2.rel.len().cmp(&b.2.rel.len()))
+            .then(if query.is_empty() {
+                std::cmp::Ordering::Equal
+            } else {
+                a.2.rel.len().cmp(&b.2.rel.len())
+            })
             .then(a.2.rel.to_lowercase().cmp(&b.2.rel.to_lowercase()))
     });
     let mut out: Vec<Suggestion> = scored
@@ -266,10 +270,12 @@ impl LinkPopup {
     }
 
     /// Hält die Auswahl in der Liste.
+    #[cfg(test)]
     pub fn clamp(&mut self, rows: usize) {
         self.selected = self.selected.min(rows.saturating_sub(1));
     }
 
+    #[cfg(test)]
     pub fn is_heading(&self) -> bool {
         matches!(self.input, PopupInput::Heading { .. })
     }

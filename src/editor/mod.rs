@@ -6,6 +6,7 @@ pub mod buffer;
 pub mod colorspan;
 pub mod find;
 pub mod gutter;
+pub mod linkenv;
 pub mod markdown;
 pub mod ops;
 pub mod slash;

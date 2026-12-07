@@ -149,6 +149,21 @@ fn split_alias(inner: &str) -> (&str, Option<&str>) {
     (inner, None)
 }
 
+/// Byte-Abstand des Anzeigetextes in `inner` (dem Teil zwischen `[[` und
+/// `]]`), wenn es einen gibt.
+pub fn wiki_alias_start(inner: &str) -> Option<usize> {
+    let (_, alias) = split_alias(inner);
+    alias.map(|a| inner.len() - a.len())
+}
+
+/// Ob das Ziel eine Notiz meint (ohne oder mit `.md`), nicht etwa ein PDF.
+pub fn is_note_target(target: &str) -> bool {
+    let path = target.split(['#', '?']).next().unwrap_or_default();
+    Path::new(path)
+        .extension()
+        .is_none_or(|e| e.eq_ignore_ascii_case("md"))
+}
+
 /// Ein Wiki-Link ab `[[` bei `i`: Link und Ende.
 fn parse_wiki(line: &str, i: usize, line_start: usize) -> Option<(Link, usize)> {
     let rest = &line[i + 2..];
@@ -457,10 +472,6 @@ impl NoteIndex {
 
     pub fn notes(&self) -> &[PathBuf] {
         &self.notes
-    }
-
-    pub fn contains(&self, path: &Path) -> bool {
-        self.set.contains(path)
     }
 
     fn rel_key(&self, path: &Path) -> Option<String> {

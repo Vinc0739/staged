@@ -56,6 +56,8 @@ pub fn slash_placement(caret: Bounds<Pixels>, rows: usize, viewport: Size<Pixels
 pub struct SlashRow {
     pub label: SharedString,
     pub icon: &'static str,
+    /// Gedämpfter Zusatz rechts (z. B. der Ordner).
+    pub detail: SharedString,
 }
 
 /// Das Menü, verankert bei `at` (unter dem Cursor). `on_pick` bekommt den
@@ -105,6 +107,15 @@ pub fn slash_menu(
                     .when(ix == selected, |d| d.bg(theme.bg_hover))
                     .child(icon(row.icon).size(ICON_MD).color(theme.fg_muted))
                     .child(div().flex_1().truncate().child(row.label.clone()))
+                    .when(!row.detail.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .max_w(px(110.))
+                                .truncate()
+                                .text_color(theme.fg_muted)
+                                .child(row.detail.clone()),
+                        )
+                    })
                     .on_mouse_move(move |_, window, cx| on_hover(ix, window, cx))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();

@@ -80,6 +80,8 @@ pub struct EditorOptions {
     /// Geschriebene Textfarben dem Theme anpassen (`editor.adapt_text_colors`).
     pub adapt_text_colors: bool,
     pub cursor_style: CursorShape,
+    /// Einfacher Klick öffnet Links in der Render-Ansicht (`editor.link_click`).
+    pub link_click_plain: bool,
     /// „Weniger Bewegung“: der Cursor blinkt nicht.
     pub reduce_motion: bool,
     /// Änderungsmarken am Rand (`editor.git_gutter*`).
@@ -107,6 +109,7 @@ impl Default for EditorOptions {
             selection_toolbar: true,
             adapt_text_colors: false,
             cursor_style: CursorShape::Bar,
+            link_click_plain: true,
             reduce_motion: false,
             gutter: GutterOptions::default(),
         }
@@ -125,6 +128,7 @@ impl EditorOptions {
             cursor_blink: store.get_bool("editor.cursor_blink"),
             selection_toolbar: store.get_bool("editor.selection_toolbar"),
             adapt_text_colors: store.get_bool("editor.adapt_text_colors"),
+            link_click_plain: store.get_str("editor.link_click") != "ctrl_click",
             cursor_style: match store.get_str("editor.cursor_style") {
                 "block" => CursorShape::Block,
                 "underline" => CursorShape::Underline,
@@ -160,6 +164,11 @@ pub struct NoteBuffer {
 }
 
 impl EventEmitter<EditorEvent> for NoteBuffer {}
+
+/// Stand, für den die Spans gelten: Text, Notizliste, Rohansicht.
+type SpanKey = (u64, u64, bool);
+
+mod linkui;
 
 /// Alle offenen Notizen nach Pfad; schwach, damit geschlossene Puffer
 /// freigegeben werden (und beim Freigeben ungespeicherten Text sichern).
@@ -607,6 +616,7 @@ struct Flags {
     italic: bool,
     code: bool,
     link: bool,
+    broken: bool,
     marker: bool,
     muted: bool,
     /// Textfarbe und Hintergrund aus `<span style="…">` (der innerste gewinnt).
@@ -624,6 +634,7 @@ fn flags_for(spans: &[&StyledSpan]) -> (Flags, Block, u8) {
             SpanKind::Italic => f.italic = true,
             SpanKind::Code => f.code = true,
             SpanKind::Link => f.link = true,
+            SpanKind::LinkBroken => f.broken = true,
             SpanKind::Marker => f.marker = true,
             SpanKind::ListMarker => f.muted = true,
             SpanKind::Tint(t) => {
@@ -1294,6 +1305,12 @@ impl gpui::Element for FlowElement {
                 view.update(cx, |v, cx| v.drag_move(ev, window, cx));
             }
         });
+        let view = self.view.clone();
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+            if phase == gpui::DispatchPhase::Bubble {
+                view.update(cx, |v, cx| v.link_hover(ev, cx));
+            }
+        });
         if self.gutter.is_some() {
             let view = self.view.clone();
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
@@ -1459,7 +1476,18 @@ pub struct EditorView {
     reveal: bool,
     /// Fokus der Schaltflächen der Konfliktleiste.
     banner_focus: [FocusHandle; 3],
-    spans: Option<(u64, SharedString, Rc<Vec<StyledSpan>>)>,
+    spans: Option<(SpanKey, SharedString, Rc<Vec<StyledSpan>>)>,
+    /// Links der Notiz je Stand des Textes.
+    link_list: Option<(u64, Rc<Vec<crate::notes::links::Link>>)>,
+    link_popup: Option<crate::notes::link_suggest::LinkPopup>,
+    link_rows: Option<linkui::LinkRows>,
+    link_headings: Option<(PathBuf, Rc<Vec<crate::notes::headings::OutlineItem>>)>,
+    link_scroll: ScrollHandle,
+    /// Link unter der Maus und Zeigerstelle.
+    hover_link: Option<linkui::HoverLink>,
+    hover_pos: Point<Pixels>,
+    /// Ob ein Klick jetzt dem Link unter der Maus folgen würde.
+    hover_follow: bool,
     _note_sub: Subscription,
     /// Phase des blinkenden Cursors und der Takt dahinter.
     cursor_on: bool,
@@ -1575,6 +1603,14 @@ impl EditorView {
             reveal: false,
             banner_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             spans: None,
+            link_list: None,
+            link_popup: None,
+            link_rows: None,
+            link_headings: None,
+            link_scroll: ScrollHandle::new(),
+            hover_link: None,
+            hover_pos: Point::default(),
+            hover_follow: false,
             _note_sub: sub,
             cursor_on: true,
             blink: None,
@@ -1665,6 +1701,7 @@ impl EditorView {
         self.reveal = true;
         let out = self.note.update(cx, |n, cx| n.edit(cx, f));
         self.slash_sync(cx);
+        self.link_popup_sync(cx);
         self.restart_blink(cx);
         out
     }
@@ -1706,7 +1743,7 @@ impl EditorView {
     fn focus_changed(&mut self, focused: bool, cx: &mut Context<Self>) {
         if self.focused != focused {
             self.focused = focused;
-            if !focused && self.slash.take().is_some() {
+            if !focused && (self.slash.take().is_some() || self.link_popup.take().is_some()) {
                 cx.notify();
             }
             self.restart_blink(cx);
@@ -2180,6 +2217,7 @@ impl EditorView {
         self.focus.focus(window, cx);
         // Ein Klick in den Text beendet das Menü, auch wenn der Cursor am Befehl bleibt.
         self.slash = None;
+        self.link_popup = None;
         self.gutter.popover = None;
         self.preferred_x = None;
         self.end_composition(cx);
@@ -2187,8 +2225,11 @@ impl EditorView {
         let offset = self.offset_at(ev.position, cx);
         let sel = self.selection(cx);
         // Strg-Klick auf einen Link folgt ihm (wie F12).
+        let plain_follow = self.options.link_click_plain
+            && self.mode.hides_syntax()
+            && !ev.modifiers.secondary(cx);
         if ev.click_count <= 1
-            && ev.modifiers.secondary(cx)
+            && (ev.modifiers.secondary(cx) || plain_follow)
             && !ev.modifiers.shift
             && !ev.modifiers.alt
         {
@@ -2493,14 +2534,29 @@ impl EditorView {
     }
 
     fn spans(&mut self, cx: &App) -> (SharedString, Rc<Vec<StyledSpan>>) {
-        let note = self.note.read(cx);
-        let rev = note.buffer().revision();
+        let rev = self.note.read(cx).buffer().revision();
+        let key = (rev, crate::editor::linkenv::env_rev(cx), self.mode.is_raw());
         match &self.spans {
-            Some((r, t, s)) if *r == rev => (t.clone(), s.clone()),
+            Some((k, t, s)) if *k == key => (t.clone(), s.clone()),
             _ => {
-                let text: SharedString = note.buffer().text().into();
-                let spans = Rc::new(style_spans(&text));
-                self.spans = Some((rev, text.clone(), spans.clone()));
+                let text: SharedString = self.note.read(cx).buffer().text().into();
+                let mut spans = style_spans(&text);
+                if !key.2 {
+                    let list = self.link_list(cx);
+                    let env = cx.try_global::<crate::editor::linkenv::LinkEnv>();
+                    let from = self.note.read(cx).path().to_path_buf();
+                    spans.extend(linkui::decorate(&text, &list, &|l| {
+                        env.map(|e| linkui::is_broken(&e.index, l, &from))
+                    }));
+                    spans.sort_by(|a, b| {
+                        a.range
+                            .start
+                            .cmp(&b.range.start)
+                            .then(b.range.end.cmp(&a.range.end))
+                    });
+                }
+                let spans = Rc::new(spans);
+                self.spans = Some((key, text.clone(), spans.clone()));
                 (text, spans)
             }
         }
@@ -2818,6 +2874,9 @@ impl EditorView {
 
     /// Pfeil im Menü; `false`, wenn keins offen ist (dann bewegt sich der Text).
     fn slash_step(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        if self.link_popup.is_some() {
+            return self.link_step(delta, cx);
+        }
         if self.slash.is_none() {
             return false;
         }
@@ -2835,6 +2894,9 @@ impl EditorView {
     /// Enter/Tab im Menü; `false`, wenn keins offen ist oder nichts passt
     /// (das Menü schließt dann, und die Taste wirkt im Text).
     fn slash_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.link_popup.is_some() {
+            return self.link_confirm(window, cx);
+        }
         let Some(st) = self.slash.as_ref() else {
             return false;
         };
@@ -2890,6 +2952,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         match block {
+            InsertBlock::PageLink => self.open_link_popup(range, window, cx),
             InsertBlock::Icon => self.open_icon_picker(range, window, cx),
             InsertBlock::TextColor => {
                 self.open_tint_picker(TintKind::Text, Some(range), window, cx)
@@ -3139,6 +3202,7 @@ impl EditorView {
             .map(|c| SlashRow {
                 label: c.label.into(),
                 icon: c.icon,
+                detail: SharedString::default(),
             })
             .collect();
         let placement = slash_placement(at, rows.len(), window.viewport_size());
@@ -3574,7 +3638,8 @@ impl ContextMenuProvider for EditorView {
             MenuItem::from_action(id, &*overrides, mac)
                 .unwrap_or_else(|| unreachable!("{id} steht in der Aktionstabelle"))
         };
-        vec![
+        let mut menu = self.link_menu_items(&*overrides, mac, cx);
+        menu.extend(vec![
             item("editor::Cut"),
             item("editor::Copy"),
             item("editor::Paste"),
@@ -3631,7 +3696,8 @@ impl ContextMenuProvider for EditorView {
             MenuItem::Separator,
             item("editor::Find"),
             item("editor::Replace"),
-        ]
+        ]);
+        menu
     }
 }
 
@@ -3704,6 +3770,9 @@ impl EntityInputHandler for EditorView {
                 });
                 if let Some(o) = typed {
                     self.apply_outcome(o, window, cx);
+                    if ch == '[' {
+                        self.link_popup_open(cx);
+                    }
                     return;
                 }
             }
@@ -3713,6 +3782,8 @@ impl EntityInputHandler for EditorView {
             self.edit(cx, |b| b.end_group());
         } else if plain && text == "/" {
             self.slash_open(cx);
+        } else if plain && text == "[" {
+            self.link_popup_open(cx);
         }
     }
 
@@ -3927,6 +3998,8 @@ impl Render for EditorView {
             }),
         };
         let slash = self.slash_element(&theme, window, cx);
+        let link_popup = self.link_element(&theme, window, cx);
+        let link_hover = self.link_hover_element(window, cx);
         let toolbar = {
             let t = text_for_toolbar.clone();
             self.toolbar_element(&theme, &t, &spans_for_toolbar, window, cx)
@@ -3958,7 +4031,11 @@ impl Render for EditorView {
             .flex_col()
             .border_2()
             .border_color(gpui::transparent_black())
-            .cursor(CursorStyle::IBeam)
+            .cursor(if self.hover_follow {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            })
             .on_action(cx.listener(|this, _: &Backspace, w, cx| {
                 if let Some(r) = this.with_buffer(cx, ops::backspace_pair) {
                     this.replace_range(r, "", w, cx);
@@ -4129,8 +4206,9 @@ impl Render for EditorView {
                 }
             }))
             .on_action(cx.listener(|t, _: &SlashClose, _, cx| {
-                if t.slash.is_some() {
+                if t.slash.is_some() || t.link_popup.is_some() {
                     t.slash = None;
+                    t.link_popup = None;
                     cx.notify();
                 } else if t.toolbar_shown(cx) {
                     t.toolbar_dismissed = Some(t.note.read(cx).buffer().selection());
@@ -4159,7 +4237,20 @@ impl Render for EditorView {
             .on_action(
                 cx.listener(|t, _: &InsertDocumentLink, w, cx| t.insert_command("document", w, cx)),
             )
-            .on_action(cx.listener(|t, _: &InsertPageLink, w, cx| t.insert_command("page", w, cx)))
+            .on_action(cx.listener(|t, _: &InsertPageLink, w, cx| {
+                let at = t.selection(cx).range().end;
+                t.open_link_popup(at..at, w, cx)
+            }))
+            .on_action(
+                cx.listener(|t, _: &crate::actions::editor::OpenLinkInNewTab, _, cx| {
+                    t.follow_link_event(true, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|t, _: &crate::actions::editor::RemoveLink, w, cx| {
+                    t.remove_link(w, cx)
+                }),
+            )
             .on_action(cx.listener(|t, _: &InsertIcon, w, cx| t.insert_command("icon", w, cx)))
             .on_action(cx.listener(|t, _: &InsertEmoji, w, cx| t.insert_command("emoji", w, cx)))
             .on_action(
@@ -4180,6 +4271,7 @@ impl Render for EditorView {
                         .when(!wrap, |d| d.overflow_scroll().flex().items_start())
                         .track_scroll(&self.scroll)
                         .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                        .on_mouse_down(MouseButton::Right, cx.listener(Self::right_down))
                         .child(
                             div()
                                 .flex()
@@ -4217,6 +4309,8 @@ impl Render for EditorView {
             .children(find_bar)
             .child(editor)
             .children(slash)
+            .children(link_popup)
+            .children(link_hover)
             .children(toolbar)
             .children(gutter_popover)
     }
@@ -6178,6 +6272,77 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "enter");
         cx.simulate_input(w.into(), "```\n/");
         assert!(!slash_open(&w, cx), "nicht im Code-Block");
+    }
+
+    fn link_env(cx: &mut TestAppContext, root: &Path, names: &[&str]) {
+        let notes: Vec<PathBuf> = names.iter().map(|n| root.join(format!("{n}.md"))).collect();
+        let index = std::sync::Arc::new(crate::notes::links::NoteIndex::new(root, notes));
+        let entries = std::sync::Arc::new(crate::notes::link_suggest::entries(&index));
+        cx.update(|cx| {
+            cx.set_global(crate::editor::linkenv::LinkEnv {
+                index,
+                entries,
+                recent: Vec::new(),
+                rev: 1,
+            })
+        });
+    }
+
+    fn link_labels(w: &WindowHandle<EditorView>, cx: &mut TestAppContext) -> Vec<String> {
+        w.update(cx, |v, _, cx| {
+            v.link_rows(cx).iter().map(|s| s.label()).collect()
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn typing_double_bracket_opens_the_link_popup_and_enter_inserts(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p) = note_file("");
+        for n in ["Plan", "Planung", "Küche"] {
+            std::fs::write(d.path().join(format!("{n}.md")), "# Ziele\n## Rückblick").unwrap();
+        }
+        link_env(cx, d.path(), &["n", "Plan", "Planung", "Küche"]);
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "[");
+        assert!(
+            w.read_with(cx, |v, _| v.link_popup.is_none()).unwrap(),
+            "ein [ genügt nicht"
+        );
+        cx.simulate_input(w.into(), "[");
+        assert_eq!(text(&w, cx), "[[]]");
+        assert!(w.read_with(cx, |v, _| v.link_popup.is_some()).unwrap());
+        assert_eq!(link_labels(&w, cx), ["Küche", "Plan", "Planung"]);
+        cx.simulate_input(w.into(), "plan");
+        assert_eq!(link_labels(&w, cx)[0], "Plan");
+        cx.simulate_keystrokes(w.into(), "down enter");
+        assert_eq!(text(&w, cx), "[[Planung]]");
+        assert!(w.read_with(cx, |v, _| v.link_popup.is_none()).unwrap());
+        assert_eq!(selection(&w, cx).head, "[[Planung]]".len());
+    }
+
+    #[gpui::test]
+    fn link_popup_switches_to_headings_stops_at_pipe_and_escape_closes(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p) = note_file("");
+        std::fs::write(d.path().join("Plan.md"), "# Ziele\n## Rückblick\n").unwrap();
+        link_env(cx, d.path(), &["n", "Plan"]);
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "[[Plan#");
+        assert_eq!(link_labels(&w, cx), ["Ziele", "Rückblick"]);
+        cx.simulate_input(w.into(), "rück");
+        cx.simulate_keystrokes(w.into(), "tab");
+        assert_eq!(text(&w, cx), "[[Plan#Rückblick]]");
+        cx.simulate_input(w.into(), " [[Plan|");
+        assert!(
+            w.read_with(cx, |v, _| v.link_popup.is_none()).unwrap(),
+            "| stoppt"
+        );
+        cx.simulate_input(w.into(), " [[x");
+        assert!(w.read_with(cx, |v, _| v.link_popup.is_some()).unwrap());
+        assert_eq!(link_labels(&w, cx), ["Neue Notiz „x“ anlegen"]);
+        cx.simulate_keystrokes(w.into(), "escape");
+        assert!(w.read_with(cx, |v, _| v.link_popup.is_none()).unwrap());
     }
 
     #[gpui::test]
