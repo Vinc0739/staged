@@ -11,6 +11,7 @@ use super::plan::{
     is_transient, plan_sync, sync_paths, ConflictPolicy, GitMode, RemoteState, RepoState,
     SyncAction,
 };
+use super::remote::{self, RemoteDecision, RemotePolicy, RemoteResolution};
 
 pub type Result<T> = std::result::Result<T, GitError>;
 
@@ -1441,19 +1442,82 @@ pub fn parse_symref(out: &str) -> Option<String> {
 /// Verbindet den Ordner mit dem Remote und gleicht zum ersten Mal ab:
 /// Ordner ohne Repo wird initialisiert, vorhandene Notizen werden gesichert,
 /// ein vorhandenes Remote (auch mit fremder Historie) wird zusammengeführt.
+/// Ein anderes `origin` wird nie still überschrieben.
 pub fn connect(git: &Git, url: &str, opts: &SyncOptions) -> Result<SyncReport> {
+    connect_with(git, url, opts, RemotePolicy::Fail)
+}
+
+/// Wie `connect`; `policy` sagt, was bei einem anderen vorhandenen `origin`
+/// geschieht (nur auf ausdrücklichen Wunsch der Nutzerin etwas anderes als
+/// Abbrechen). Ein in diesem Aufruf angelegtes `origin` wird bei einem Fehler
+/// wieder entfernt, damit kein Rest den nächsten Versuch blockiert.
+pub fn connect_with(
+    git: &Git,
+    url: &str,
+    opts: &SyncOptions,
+    policy: RemotePolicy,
+) -> Result<SyncReport> {
     ensure_ignore(git.dir())?;
-    match git.remote_url() {
-        None => {
-            git.run(&["remote", "add", "--", "origin", url])?;
-        }
-        Some(existing) if existing == url => {}
-        Some(existing) => {
+    let existing = git.remote_url();
+    let decision = remote::decide(existing.as_deref(), url);
+    let mut added = false;
+    match remote::resolve(&decision, policy, url) {
+        RemoteResolution::Conflict { existing, .. } => {
             return Err(GitError::Msg(format!(
                 "Der Ordner ist schon mit einem anderen Remote verbunden ({existing})."
             )))
         }
+        RemoteResolution::Use {
+            url: use_url,
+            replace,
+        } => match decision {
+            RemoteDecision::Add => {
+                git.run(&["remote", "add", "--", "origin", &use_url])?;
+                added = true;
+            }
+            _ if replace => {
+                set_remote_url(git, &use_url)?;
+            }
+            _ => {}
+        },
     }
+    let result = connect_first_sync(git, opts);
+    if added && result.is_err() {
+        let _ = git.run(&["remote", "remove", "origin"]);
+    }
+    result
+}
+
+/// Lässt `origin` auf `url` zeigen (legt es bei Bedarf an) und vergisst die
+/// Stände des alten Remotes: sonst hielte der Abgleich alles für „schon
+/// hochgeladen“. Commits und Dateien bleiben unberührt.
+pub fn set_remote_url(git: &Git, url: &str) -> Result<()> {
+    if git.remote_url().is_some() {
+        git.run(&["remote", "set-url", "origin", url])?;
+    } else {
+        git.run(&["remote", "add", "--", "origin", url])?;
+    }
+    if let Ok(refs) = git.run(&[
+        "for-each-ref",
+        "--format=%(refname)",
+        "refs/remotes/origin/",
+    ]) {
+        for name in refs.text().lines().filter(|l| !l.trim().is_empty()) {
+            let _ = git.run(&["update-ref", "-d", name.trim()]);
+        }
+    }
+    Ok(())
+}
+
+/// Entfernt `origin`; Dateien, Historie und Branches bleiben.
+pub fn remove_remote(git: &Git) -> Result<()> {
+    if git.remote_url().is_some() {
+        git.run(&["remote", "remove", "origin"])?;
+    }
+    Ok(())
+}
+
+fn connect_first_sync(git: &Git, opts: &SyncOptions) -> Result<SyncReport> {
     let mut rep = SyncReport::default();
     // Standard-Branch des Remotes herausfinden, bevor wir den ersten Commit schreiben.
     let remote_default = match git.run_network(&["ls-remote", "--symref", "origin", "HEAD"]) {

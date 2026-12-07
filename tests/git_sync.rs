@@ -877,3 +877,65 @@ fn changes_panel_data_lists_files_with_counts_diff_and_history() {
         "die erste automatische Sicherung steht auch im Verlauf"
     );
 }
+
+#[test]
+fn connecting_with_another_spelling_of_the_same_remote_is_not_a_conflict() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let (dir, g, _) = device(d.path(), "a", &remote);
+    // Gleiches Repo mit Schrägstrich am Ende und `.git` hinten: kein Fehler.
+    let again = format!("{remote}/");
+    sync::connect(&g, &again, &auto()).expect("gleiches Repo");
+    assert_eq!(g.remote_url().as_deref(), Some(remote.as_str()));
+    drop(dir);
+}
+
+#[test]
+fn a_different_remote_is_refused_unless_the_user_chose_keep_or_replace() {
+    use git::remote::RemotePolicy;
+    let d = tempfile::tempdir().unwrap();
+    let remote_a = bare(d.path(), "main");
+    let other = d.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    let remote_b = bare(&other, "main");
+    let (dir, g, _) = device(d.path(), "a", &remote_a);
+    write(&dir, "n.md", "Text\n");
+    // Standard: nichts wird überschrieben.
+    let err = sync::connect(&g, &remote_b, &auto())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("schon mit einem anderen Remote"), "{err}");
+    assert_eq!(g.remote_url().as_deref(), Some(remote_a.as_str()));
+    // Vorhandenes behalten: das neue wird nicht angefasst.
+    sync::connect_with(&g, &remote_b, &auto(), RemotePolicy::KeepExisting).unwrap();
+    assert_eq!(g.remote_url().as_deref(), Some(remote_a.as_str()));
+    // Ersetzen: Historie bleibt, die Commits gehen ins neue Repo.
+    let before = plain(&dir, &["rev-list", "--count", "HEAD"]);
+    sync::connect_with(&g, &remote_b, &auto(), RemotePolicy::Replace).unwrap();
+    assert_eq!(g.remote_url().as_deref(), Some(remote_b.as_str()));
+    let after = plain(&dir, &["rev-list", "--count", "HEAD"]);
+    assert!(after.trim().parse::<u32>().unwrap() >= before.trim().parse::<u32>().unwrap());
+    let in_b = plain(Path::new(&remote_b), &["rev-list", "--count", "--all"]);
+    assert!(
+        in_b.trim().parse::<u32>().unwrap() >= 1,
+        "Historie liegt im neuen Remote"
+    );
+}
+
+#[test]
+fn a_failed_first_connect_leaves_no_origin_behind() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("a");
+    fs::create_dir_all(&dir).unwrap();
+    write(&dir, "n.md", "Text\n");
+    let g = sync::open_or_init(&dir).unwrap();
+    let missing = d.path().join("gibt-es-nicht.git");
+    let res = sync::connect(&g, &missing.to_string_lossy(), &auto());
+    if res.is_err() {
+        assert_eq!(
+            g.remote_url(),
+            None,
+            "ein gescheiterter Versuch darf keinen origin zurücklassen"
+        );
+    }
+}

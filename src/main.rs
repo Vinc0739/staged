@@ -7,6 +7,7 @@ mod app;
 mod appearance;
 mod assets;
 mod editor;
+mod folders;
 mod git;
 mod git_status;
 mod gitsvc;

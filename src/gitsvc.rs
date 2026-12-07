@@ -18,6 +18,7 @@ use crate::git::diff::{self, FileDiff};
 use crate::git::history::{self, HistoryEntry, Restored};
 use crate::git::message::ChangeKind;
 use crate::git::plan::{sync_paths, ConflictPolicy, GitMode, SyncTrigger};
+use crate::git::remote::{self, RemoteDecision, RemotePolicy};
 use crate::git::sync::{self, SyncOptions, SyncReport};
 use crate::notes::outline::GitMark;
 use crate::settings::store::SettingsStore;
@@ -727,8 +728,33 @@ fn gate() -> std::sync::MutexGuard<'static, ()> {
     GATE.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Warum das Verbinden nicht geklappt hat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectFailure {
+    /// Der Ordner hat schon ein anderes Remote: die Nutzerin entscheidet
+    /// (behalten, ersetzen, abbrechen).
+    Conflict {
+        existing: String,
+        wanted: String,
+    },
+    Other(String),
+}
+
+impl std::fmt::Display for ConnectFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConnectFailure::Conflict { existing, wanted } => write!(
+                f,
+                "Der Ordner ist schon mit einem anderen Remote verbunden ({existing}). Du wolltest {wanted} verbinden."
+            ),
+            ConnectFailure::Other(s) => write!(f, "{s}"),
+        }
+    }
+}
+
 /// Verbindet den Notizordner mit dem Repo und gleicht zum ersten Mal ab
-/// (im Hintergrund-Thread aufrufen).
+/// (im Hintergrund-Thread aufrufen). Ein anderes vorhandenes Remote wird nie
+/// still überschrieben.
 pub fn connect_folder(
     root: &Path,
     provider: Provider,
@@ -736,15 +762,118 @@ pub fn connect_folder(
     clone_url: &str,
     settings: &GitSettings,
 ) -> Result<SyncReport, String> {
+    connect_folder_with(
+        root,
+        provider,
+        token,
+        clone_url,
+        settings,
+        RemotePolicy::Fail,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Wie `connect_folder`, mit der Entscheidung der Nutzerin für den Fall, dass
+/// der Ordner schon ein anderes Remote hat.
+pub fn connect_folder_with(
+    root: &Path,
+    provider: Provider,
+    token: &Token,
+    clone_url: &str,
+    settings: &GitSettings,
+    policy: RemotePolicy,
+) -> Result<SyncReport, ConnectFailure> {
     let _busy = crate::git::cli::busy();
     let _gate = gate();
-    let git =
-        sync::with_credentials(root, git_credentials(provider, token)).map_err(|e| explain(&e))?;
-    let report = sync::connect(&git, clone_url, &settings.options()).map_err(|e| explain(&e))?;
+    let git = sync::with_credentials(root, git_credentials(provider, token))
+        .map_err(|e| ConnectFailure::Other(explain(&e)))?;
+    if policy == RemotePolicy::Fail {
+        if let RemoteDecision::Conflict { existing, wanted } =
+            remote::decide(git.remote_url().as_deref(), clone_url)
+        {
+            return Err(ConnectFailure::Conflict { existing, wanted });
+        }
+    }
+    let report = sync::connect_with(&git, clone_url, &settings.options(), policy)
+        .map_err(|e| ConnectFailure::Other(explain(&e)))?;
     // Nach dem ersten Abgleich: ein Repo mit eigener README bleibt unberührt.
     // Die neue Datei geht beim nächsten Sichern mit.
     let _ = crate::repo_info::ensure_readme(root);
     Ok(report)
+}
+
+/// Was die App über einen Notizordner und sein Repo weiß (nur lokale
+/// Git-Aufrufe; im Hintergrund lesen).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderInfo {
+    pub root: PathBuf,
+    /// Der Ordner existiert.
+    pub exists: bool,
+    /// Wurzel des Git-Repos (gleich `root`, wenn der Ordner selbst das Repo ist).
+    pub git_root: Option<PathBuf>,
+    pub branch: Option<String>,
+    pub remote_name: Option<String>,
+    pub remote_url: Option<String>,
+    pub provider: Option<Provider>,
+    /// Das Repo ließ sich nicht lesen.
+    pub error: Option<String>,
+}
+
+impl FolderInfo {
+    pub fn is_repo(&self) -> bool {
+        self.git_root.is_some()
+    }
+}
+
+/// Liest Ordner, Repo, Branch und Remote.
+pub fn inspect_folder(root: &Path) -> FolderInfo {
+    let mut info = FolderInfo {
+        root: root.to_path_buf(),
+        exists: root.is_dir(),
+        ..Default::default()
+    };
+    if !info.exists {
+        return info;
+    }
+    match sync::open_existing(root, None) {
+        Ok(None) => {}
+        Err(e) => info.error = Some(explain(&e)),
+        Ok(Some(git)) => {
+            info.git_root = Some(root.to_path_buf());
+            info.branch = git
+                .probe(&["symbolic-ref", "--short", "-q", "HEAD"])
+                .ok()
+                .filter(|o| o.success())
+                .map(|o| o.text().trim().to_string())
+                .filter(|b| !b.is_empty());
+            info.remote_url = git.remote_url();
+            if info.remote_url.is_some() {
+                info.remote_name = Some("origin".into());
+            }
+            info.provider = info.remote_url.as_deref().and_then(provider_for_remote);
+        }
+    }
+    info
+}
+
+/// Lässt `origin` des Ordners auf `url` zeigen (die Adresse ist geprüft;
+/// Dateien und Historie bleiben).
+pub fn change_remote(root: &Path, url: &str) -> Result<(), String> {
+    let url = remote::validate_remote_url(url)?;
+    let _gate = gate();
+    let git = sync::open_existing(root, None)
+        .map_err(|e| explain(&e))?
+        .ok_or_else(|| "Der Ordner ist kein Git-Repository.".to_string())?;
+    sync::set_remote_url(&git, &url).map_err(|e| explain(&e))
+}
+
+/// Entfernt `origin` des Ordners; Dateien, `.git` und Historie bleiben.
+pub fn detach_remote(root: &Path) -> Result<(), String> {
+    let _gate = gate();
+    match sync::open_existing(root, None).map_err(|e| explain(&e))? {
+        Some(git) => sync::remove_remote(&git).map_err(|e| explain(&e)),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -1094,5 +1223,76 @@ mod tests {
             "Von B\n"
         );
         assert_eq!(sync_state(&o), SyncState::Saved, "{o:?}");
+    }
+
+    #[test]
+    fn inspect_folder_reports_repo_branch_remote_and_provider() {
+        let d = tempfile::tempdir().unwrap();
+        let missing = inspect_folder(&d.path().join("weg"));
+        assert!(!missing.exists && !missing.is_repo());
+        let plain_dir = inspect_folder(d.path());
+        assert!(plain_dir.exists && !plain_dir.is_repo());
+        git_cli(d.path(), &["init", "-q", "-b", "main"]);
+        git_cli(
+            d.path(),
+            &["remote", "add", "origin", "git@github.com:o/notizen.git"],
+        );
+        let i = inspect_folder(d.path());
+        assert!(i.is_repo());
+        assert_eq!(i.branch.as_deref(), Some("main"));
+        assert_eq!(i.remote_name.as_deref(), Some("origin"));
+        assert_eq!(i.provider, Some(Provider::GitHub));
+    }
+
+    #[test]
+    fn remote_can_be_changed_and_detached_without_touching_files() {
+        let d = tempfile::tempdir().unwrap();
+        git_cli(d.path(), &["init", "-q", "-b", "main"]);
+        std::fs::write(d.path().join("a.md"), "x").unwrap();
+        assert!(change_remote(d.path(), "kein url").is_err());
+        assert!(change_remote(d.path(), "http://github.com/a/b").is_err());
+        change_remote(d.path(), "https://github.com/a/b.git").unwrap();
+        assert_eq!(
+            inspect_folder(d.path()).remote_url.as_deref(),
+            Some("https://github.com/a/b.git")
+        );
+        change_remote(d.path(), "https://github.com/a/c").unwrap();
+        assert_eq!(
+            inspect_folder(d.path()).remote_url.as_deref(),
+            Some("https://github.com/a/c")
+        );
+        detach_remote(d.path()).unwrap();
+        let i = inspect_folder(d.path());
+        assert!(i.is_repo() && i.remote_url.is_none());
+        assert!(d.path().join("a.md").is_file());
+        assert!(d.path().join(".git").is_dir(), ".git bleibt");
+        detach_remote(d.path()).unwrap(); // zweimal ist harmlos
+    }
+
+    #[test]
+    fn connecting_to_a_different_remote_reports_a_conflict_with_both_urls() {
+        let d = tempfile::tempdir().unwrap();
+        git_cli(d.path(), &["init", "-q", "-b", "main"]);
+        git_cli(
+            d.path(),
+            &["remote", "add", "origin", "https://github.com/o/alt.git"],
+        );
+        let err = connect_folder_with(
+            d.path(),
+            Provider::GitHub,
+            &Token::new("t"),
+            "https://github.com/o/neu.git",
+            &gitlab_settings("keep_both"),
+            RemotePolicy::Fail,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ConnectFailure::Conflict {
+                existing: "https://github.com/o/alt.git".into(),
+                wanted: "https://github.com/o/neu.git".into()
+            }
+        );
+        assert!(err.to_string().contains("alt.git") && err.to_string().contains("neu.git"));
     }
 }
