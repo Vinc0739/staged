@@ -3080,7 +3080,7 @@ impl SettingsView {
                 div()
                     .text_size(small)
                     .text_color(theme.fg_muted)
-                    .child("Notizen mit Git-Sicherung."),
+                    .child(crate::views::start::SLOGAN),
             )
             .child(
                 div()

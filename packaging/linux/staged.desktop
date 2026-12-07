@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Staged
-Comment=Notes that commit.
+Comment=Stage your thoughts. Commit your work.
 Exec=staged
 Icon=staged
 Categories=Office;TextEditor;Utility;

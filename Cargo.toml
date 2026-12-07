@@ -2,7 +2,7 @@
 name = "staged"
 version = "0.1.0"
 edition = "2021"
-description = "Staged: Notiz-Desktop-App mit Git-Integration"
+description = "Staged: Stage your thoughts. Commit your work."
 license = "Apache-2.0"
 repository = "https://github.com/Vinc0739/staged"
 

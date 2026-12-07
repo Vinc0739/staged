@@ -37,6 +37,8 @@ pub struct GitSettings {
     pub settings_in_repo: bool,
     /// Der Branch, den die Nutzerin zuletzt gewählt hat (leer: nie gewählt).
     pub branch: String,
+    /// Eigener Kurzname der GitHub App (leer: Standard `staged-notes`).
+    pub app_slug: String,
 }
 
 impl GitSettings {
@@ -51,6 +53,7 @@ impl GitSettings {
             visibility: store.get_str("git.remote_visibility").to_string(),
             settings_in_repo: store.get_bool("git.settings_in_repo"),
             branch: store.get_str("git.branch").to_string(),
+            app_slug: store.get_str("git.github_app_slug").to_string(),
         }
     }
 
@@ -961,6 +964,7 @@ mod tests {
             visibility: "private".into(),
             settings_in_repo: false,
             branch: String::new(),
+            app_slug: String::new(),
         }
     }
 

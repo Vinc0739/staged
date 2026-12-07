@@ -94,6 +94,7 @@ fn settings_now(cx: &App) -> GitSettings {
             visibility: "private".into(),
             settings_in_repo: false,
             branch: String::new(),
+            app_slug: String::new(),
         },
     }
 }
@@ -2424,6 +2425,65 @@ mod tests {
             "gho_device"
         );
         assert!(seen.lock().unwrap()[0].2.contains("client_id=CID"));
+    }
+
+    #[gpui::test]
+    fn onboarding_with_a_github_app_token_lists_installation_repos_or_offers_the_install(
+        cx: &mut TestAppContext,
+    ) {
+        let r = rig(cx, "", None);
+        let (base, seen) = mock(vec![
+            (
+                200,
+                r#"{"device_code":"dc","user_code":"4F7K-92QD","verification_uri":"https://github.com/login/device","expires_in":900,"interval":1}"#,
+            ),
+            (
+                200,
+                r#"{"access_token":"ghu_app","refresh_token":"ghr_app","expires_in":28800,"refresh_token_expires_in":15897600,"token_type":"bearer"}"#,
+            ),
+            (200, r#"{"login":"vinc"}"#),
+            (200, r#"{"total_count":0,"installations":[]}"#),
+        ]);
+        r.w.update(cx, |ws, window, cx| {
+            ws.git.overrides = mock_overrides(&base);
+            ws.open_onboarding(window, cx)
+        })
+        .unwrap();
+        let view =
+            r.w.read_with(cx, |s, _| {
+                s.git.onboarding.clone().unwrap().upgrade().unwrap()
+            })
+            .unwrap();
+        view.update(cx, |v, cx| v.begin_browser_login(Provider::GitHub, cx));
+        cx.run_until_parked();
+        settle(cx, 2);
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.step()), Step::Repo);
+        for _ in 0..4 {
+            settle(cx, 1);
+            if view.read_with(cx, |v, _| v.not_installed()) {
+                break;
+            }
+        }
+        assert!(view.read_with(cx, |v, _| v.not_installed()));
+        let mut vcx = gpui::VisualTestContext::from_window(r.w.into(), cx);
+        assert!(
+            vcx.debug_bounds("install-app").is_some(),
+            "Installieren anbieten"
+        );
+        assert!(vcx.debug_bounds("repos-reload").is_some());
+        let tokens = r.w.read_with(&vcx, |s, _| s.git.tokens.0.clone()).unwrap();
+        let t = tokens.load(Provider::GitHub).unwrap().unwrap();
+        assert_eq!(
+            t.refresh_token(),
+            Some("ghr_app"),
+            "Erneuerungs-Token gespeichert"
+        );
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(line, _, _)| line.starts_with("GET /user/installations")));
     }
 
     #[gpui::test]

@@ -6,7 +6,8 @@
 
 use crate::actions::menu;
 use crate::git::auth::{
-    slug_repo_name, Api, ApiError, DeviceCode, Endpoints, PollOutcome, Provider, RemoteRepo, Token,
+    app_slug_with, install_url, installation_settings_url, new_repo_url, slug_repo_name, Api,
+    ApiError, DeviceCode, Endpoints, Installation, PollOutcome, Provider, RemoteRepo, Token,
     TokenStore,
 };
 use crate::git::sync::SyncReport;
@@ -180,6 +181,14 @@ pub struct OnboardingView {
     /// Dateien, die die erste Sicherung hochladen würde.
     preview: Option<crate::git::sync::Preview>,
     repos: Option<Vec<RemoteRepo>>,
+    /// Kurzname der GitHub App (Installationsadresse).
+    app_slug: String,
+    /// Der Token gehört einer GitHub App: Repos kommen aus den Installationen,
+    /// neue Repos legt die Nutzerin auf GitHub an.
+    app_token: bool,
+    /// Die App ist (noch) nirgends installiert.
+    not_installed: bool,
+    installations: Vec<Installation>,
     listing: bool,
     show_list: bool,
     repo_scroll: gpui::ScrollHandle,
@@ -246,6 +255,7 @@ impl OnboardingView {
                 cx.new(|cx| TextField::new("onboarding-repo-filter", "Repos durchsuchen", cx));
             let filter_sub = cx.subscribe(&repo_filter, |_, _, _: &TextFieldEvent, cx| cx.notify());
             let private = settings.visibility != "public";
+            let app_slug = app_slug_with(&|k| std::env::var(k).ok(), &settings.app_slug);
             OnboardingView {
                 step: Step::Login,
                 provider: Provider::GitHub,
@@ -267,6 +277,10 @@ impl OnboardingView {
                 new_mode: false,
                 preview: None,
                 repos: None,
+                app_slug,
+                app_token: false,
+                not_installed: false,
+                installations: Vec::new(),
                 listing: false,
                 show_list: false,
                 repo_scroll: gpui::ScrollHandle::new(),
@@ -521,6 +535,7 @@ impl OnboardingView {
                     Ok((user, preview)) => {
                         this.user = Some(user);
                         this.preview = Some(preview);
+                        this.app_token = p == Provider::GitHub && token.is_app_token();
                         this.token = Some(token);
                         this.busy = None;
                         this.step = Step::Repo;
@@ -613,18 +628,55 @@ impl OnboardingView {
         cx.notify();
         self.work_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { api.list_repos(&token) })
+                .background_spawn(async move { api.accessible_repos(&token) })
                 .await;
             this.update(cx, |this, cx| {
                 this.listing = false;
                 match result {
-                    Ok(list) => this.repos = Some(list),
+                    Ok(access) => {
+                        this.not_installed = access.not_installed();
+                        this.installations = access.installations;
+                        this.repos = Some(access.repos);
+                    }
                     Err(e) => this.list_error = Some(e.to_string()),
                 }
                 cx.notify();
             })
             .ok();
         }));
+    }
+
+    /// „Neu laden“: die Liste noch einmal holen (nach der Installation der
+    /// App oder nachdem ein Repo auf GitHub angelegt oder freigegeben wurde).
+    pub fn reload_repos(&mut self, cx: &mut Context<Self>) {
+        self.repos = None;
+        self.picked = None;
+        self.use_existing = false;
+        self.new_mode = false;
+        self.show_existing_repos(cx);
+    }
+
+    /// Öffnet die Installationsseite der GitHub App im Browser.
+    fn open_install_page(&mut self, cx: &mut Context<Self>) {
+        cx.open_url(&install_url(&self.app_slug));
+    }
+
+    /// Öffnet „Neues Repo“ auf GitHub mit dem Namensvorschlag, privat.
+    fn open_new_repo_page(&mut self, cx: &mut Context<Self>) {
+        cx.open_url(&new_repo_url(SUGGESTED_NAME, true));
+    }
+
+    /// Die Seite, auf der man der App weitere Repos freigibt.
+    fn manage_url(&self) -> String {
+        match self.installations.as_slice() {
+            [one] => installation_settings_url(Some(one.id)),
+            _ => installation_settings_url(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn not_installed(&self) -> bool {
+        self.not_installed
     }
 
     fn pick_repo(&mut self, repo: RemoteRepo, cx: &mut Context<Self>) {
@@ -887,7 +939,7 @@ impl Render for OnboardingView {
         match self.step {
             Step::Login => {
                 body = body
-                    .child(heading("Notizen, die sich merken, was sich geändert hat."))
+                    .child(heading(crate::views::start::SLOGAN))
                     .child(para(
                         "Melde dich an. Staged legt ein Repository für deine Notizen an und committet jede Version dort. Wie oft das passiert, stellst du ein: automatisch oder von Hand.".into(),
                     ))
@@ -955,7 +1007,7 @@ impl Render for OnboardingView {
                     .child(para(format!(
                         "Erzeuge bei {} einen Personal Access Token mit dem Recht „{}“ und füge ihn hier ein. Er wird geprüft und im Schlüsselbund abgelegt.",
                         provider.name(),
-                        provider.scope()
+                        provider.pat_scope()
                     )))
                     .child(
                         segmented_with_disabled(
@@ -1050,6 +1102,12 @@ impl Render for OnboardingView {
                     );
             }
             Step::Repo | Step::Connecting => {
+                let app_flow = self.app_token;
+                let heading_small = |text: &str| {
+                    div()
+                        .text_color(theme.fg_default)
+                        .child(SharedString::from(text.to_string()))
+                };
                 let slug = self.slug(cx);
                 let user = self.user.clone().unwrap_or_default();
                 let msg = check_message(&self.check, &slug);
@@ -1303,6 +1361,36 @@ impl Render for OnboardingView {
                                     )),
                                 ),
                             );
+                    } else if self.not_installed {
+                        sec = sec
+                            .child(heading_small("Staged ist auf GitHub noch nicht installiert"))
+                            .child(para(
+                                "Staged greift nur auf Repos zu, die du ihm ausdrücklich freigibst. Installiere dazu die GitHub App „Staged“ auf deinem Konto und wähle dort, welche Repos sie sehen darf (am besten nur das für deine Notizen). Danach lädst du die Liste hier neu.".into(),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        button(
+                                            "install-app",
+                                            "Staged auf GitHub installieren",
+                                            ButtonKind::Primary,
+                                            cx,
+                                        )
+                                        .debug_selector(|| "install-app".into())
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.open_install_page(cx)
+                                        })),
+                                    )
+                                    .child(
+                                        button("repos-reload", "Neu laden", ButtonKind::Secondary, cx)
+                                            .debug_selector(|| "repos-reload".into())
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.reload_repos(cx)
+                                            })),
+                                    ),
+                            );
                     } else {
                         sec = sec
                             .child(div().flex().child(self.repo_filter.clone()))
@@ -1335,10 +1423,75 @@ impl Render for OnboardingView {
                                     ),
                                 ),
                             );
+                        if app_flow {
+                            sec = sec
+                                .child(
+                                    div()
+                                        .text_size(small)
+                                        .text_color(theme.fg_muted)
+                                        .child("Du siehst nur Repos, die du Staged bei der Installation freigegeben hast. Fehlt eins, gib es auf GitHub frei und lade die Liste neu."),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_2()
+                                        .child(
+                                            button("repos-reload", "Neu laden", ButtonKind::Secondary, cx)
+                                                .debug_selector(|| "repos-reload".into())
+                                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                    this.reload_repos(cx)
+                                                })),
+                                        )
+                                        .child(
+                                            button("manage-install", "Freigaben auf GitHub ändern", ButtonKind::Ghost, cx)
+                                                .debug_selector(|| "manage-install".into())
+                                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                    cx.open_url(&this.manage_url())
+                                                })),
+                                        ),
+                                );
+                        }
                     }
                     sec.child(link("link-new", "Neues Repo anlegen", true, cx))
                 };
                 let creating = self.new_mode;
+                // Eine GitHub App darf keine Repos anlegen: das macht die Nutzerin auf GitHub.
+                let new_on_github = div()
+                    .id("section-new-repo-github")
+                    .debug_selector(|| "section-new-repo-github".to_string())
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(para(format!(
+                        "Lege das Repo auf GitHub an (Vorschlag: „{SUGGESTED_NAME}“, privat). Gib es danach Staged frei: Auf der Seite der Installation wählst du das neue Repo aus. Komm dann hierher zurück und lade neu."
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                button("open-new-repo", "Neues Repo auf GitHub anlegen", ButtonKind::Primary, cx)
+                                    .debug_selector(|| "open-new-repo".into())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.open_new_repo_page(cx)
+                                    })),
+                            )
+                            .child(
+                                button("manage-install", "Repo freigeben", ButtonKind::Secondary, cx)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        cx.open_url(&this.manage_url())
+                                    })),
+                            )
+                            .child(
+                                button("repos-reload", "Neu laden", ButtonKind::Secondary, cx)
+                                    .debug_selector(|| "repos-reload".into())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.reload_repos(cx)
+                                    })),
+                            ),
+                    )
+                    .child(link("link-existing", "Stattdessen ein vorhandenes Repo wählen", false, cx));
                 body =
                     body.gap_4()
                         .child(steps)
@@ -1364,10 +1517,10 @@ impl Render for OnboardingView {
                                     format!("Angemeldet als {user} bei {}", provider.name()),
                                 ))),
                         )
-                        .child(if creating {
-                            new_section
-                        } else {
-                            existing_section
+                        .child(match (creating, app_flow) {
+                            (true, true) => new_on_github.into_any_element(),
+                            (true, false) => new_section.into_any_element(),
+                            (false, _) => existing_section.into_any_element(),
                         });
             }
             Step::Done => {
@@ -1454,7 +1607,7 @@ impl Render for OnboardingView {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.back(cx))),
             ),
             Step::Repo => {
-                let (label, can) = if self.new_mode {
+                let (label, can) = if self.new_mode && !self.app_token {
                     (
                         self.check.action_label(self.use_existing),
                         self.check.can_submit(self.use_existing),
