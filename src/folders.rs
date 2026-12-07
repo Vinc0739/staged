@@ -413,23 +413,24 @@ mod tests {
     #[test]
     fn default_folder_is_documents_staged_per_platform() {
         let e = env(&[("HOME", "/h"), ("USERPROFILE", r"C:\Users\v")]);
+        let norm = |p: Option<PathBuf>| p.map(|p| p.to_string_lossy().replace('\\', "/"));
         assert_eq!(
-            default_notes_dir(Os::Mac, &e, None),
-            Some(PathBuf::from("/h/Documents/Staged"))
+            norm(default_notes_dir(Os::Mac, &e, None)),
+            Some(String::from("/h/Documents/Staged"))
         );
         assert_eq!(
-            default_notes_dir(Os::Linux, &e, None),
-            Some(PathBuf::from("/h/Documents/Staged"))
+            norm(default_notes_dir(Os::Linux, &e, None)),
+            Some(String::from("/h/Documents/Staged"))
         );
         let dirs = "# c\nXDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\n";
         assert_eq!(
-            default_notes_dir(Os::Linux, &e, Some(dirs)),
-            Some(PathBuf::from("/h/Dokumente/Staged"))
+            norm(default_notes_dir(Os::Linux, &e, Some(dirs))),
+            Some(String::from("/h/Dokumente/Staged"))
         );
         let rel = "XDG_DOCUMENTS_DIR=\"relativ\"\n";
         assert_eq!(
-            default_notes_dir(Os::Linux, &e, Some(rel)),
-            Some(PathBuf::from("/h/Documents/Staged"))
+            norm(default_notes_dir(Os::Linux, &e, Some(rel))),
+            Some(String::from("/h/Documents/Staged"))
         );
         let win = default_notes_dir(Os::Windows, &e, None).unwrap();
         assert!(win.ends_with("Documents/Staged") || win.ends_with(r"Documents\Staged"));

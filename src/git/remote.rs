@@ -96,7 +96,7 @@ pub fn validate_remote_url(input: &str) -> Result<String, String> {
             "Nur https ist erlaubt (http überträgt deine Zugangsdaten ungeschützt).".into(),
         );
     }
-    if lower.starts_with("file://") || std::path::Path::new(u).is_absolute() {
+    if lower.starts_with("file://") || u.starts_with('/') || std::path::Path::new(u).is_absolute() {
         return Ok(u.to_string());
     }
     // git@host:pfad
