@@ -123,6 +123,9 @@ pub struct SelectPopup {
     on_pick: OnPick,
     typed: String,
     typed_at: Option<Instant>,
+    /// Der Cursor stammt vom Zeiger (nicht von der Tastatur): er verschwindet,
+    /// sobald der Zeiger die Liste verlässt.
+    pointer_cursor: bool,
 }
 
 impl Focusable for SelectPopup {
@@ -181,6 +184,7 @@ impl SelectPopup {
             on_pick,
             typed: String::new(),
             typed_at: None,
+            pointer_cursor: false,
         });
         overlay.update(cx, |stack, cx| {
             stack.push_placed_popover(view.clone(), placement, restore_focus, window, cx)
@@ -197,8 +201,25 @@ impl SelectPopup {
     fn move_to(&mut self, to: Option<usize>, cx: &mut Context<Self>) {
         if let Some(i) = to {
             self.cursor = i;
+            self.pointer_cursor = false;
             cx.notify();
         }
+    }
+
+    /// Zeiger hat die Liste verlassen: die Zeiger-Hervorhebung fällt auf den
+    /// gewählten (sonst ersten aktiven) Eintrag zurück.
+    fn pointer_left(&mut self, cx: &mut Context<Self>) {
+        if !self.pointer_cursor {
+            return;
+        }
+        self.pointer_cursor = false;
+        let disabled = self.disabled();
+        self.cursor = self
+            .current
+            .filter(|&c| disabled.get(c) == Some(&false))
+            .or_else(|| first_enabled(&disabled))
+            .unwrap_or(0);
+        cx.notify();
     }
 
     fn pick(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -271,8 +292,9 @@ impl Render for SelectPopup {
                     .when(self.cursor == i, |d| d.bg(theme.bg_hover))
                     .when(!o.disabled, |d| {
                         d.on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
-                            if this.cursor != i {
+                            if this.cursor != i || !this.pointer_cursor {
                                 this.cursor = i;
+                                this.pointer_cursor = true;
                                 cx.notify();
                             }
                         }))
@@ -300,6 +322,11 @@ impl Render for SelectPopup {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered {
+                    this.pointer_left(cx);
+                }
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
             .on_action(cx.listener(|this, _: &menu::SelectNext, _, cx| {
                 let to = step(&this.disabled(), this.cursor, false);
@@ -377,5 +404,107 @@ mod tests {
         let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
         assert!(prod.contains("SelectPopup::open("));
         assert!(!prod.contains("Choice("), "keine Auswahlzeilen im Popover");
+    }
+
+    mod view {
+        use super::*;
+        use gpui::{point, Context, MouseExitEvent, Render};
+
+        struct Host {
+            base: FocusHandle,
+            stack: Entity<OverlayStack>,
+        }
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(div().track_focus(&self.base).w(px(10.)).h(px(10.)))
+                    .child(self.stack.clone())
+            }
+        }
+
+        fn open_popup(
+            cx: &mut gpui::TestAppContext,
+        ) -> (gpui::WindowHandle<Host>, Entity<SelectPopup>) {
+            cx.update(|cx| cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark())));
+            let window = cx.add_window(|window, cx| {
+                let base = cx.focus_handle();
+                window.focus(&base, cx);
+                Host {
+                    base,
+                    stack: cx.new(|_| OverlayStack::new()),
+                }
+            });
+            let (base, stack) = window
+                .read_with(cx, |h, _| (h.base.clone(), h.stack.clone()))
+                .unwrap();
+            let opt = |l: &'static str| SelectOption {
+                label: l.into(),
+                disabled: false,
+            };
+            let popup = window
+                .update(cx, |_, window, cx| {
+                    SelectPopup::open(
+                        &stack,
+                        Bounds::new(point(px(100.), px(100.)), size(px(200.), px(24.))),
+                        vec![opt("Eins"), opt("Zwei"), opt("Drei")],
+                        Some(0),
+                        "t",
+                        base,
+                        Rc::new(|_, _, _| {}),
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap();
+            cx.run_until_parked();
+            (window, popup)
+        }
+
+        #[gpui::test]
+        fn pointer_cursor_is_cleared_when_the_pointer_leaves_the_list(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (window, popup) = open_popup(cx);
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            let row = vcx.debug_bounds("t-opt-2").expect("Zeile gemessen");
+            vcx.simulate_mouse_move(row.center(), None, Default::default());
+            vcx.run_until_parked();
+            assert_eq!(popup.read_with(&vcx, |p, _| p.cursor), 2);
+            vcx.simulate_mouse_move(point(px(900.), px(600.)), None, Default::default());
+            vcx.run_until_parked();
+            assert_eq!(popup.read_with(&vcx, |p, _| p.cursor), 0);
+        }
+
+        #[gpui::test]
+        fn pointer_cursor_is_cleared_when_the_pointer_exits_the_window(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (window, popup) = open_popup(cx);
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            let row = vcx.debug_bounds("t-opt-1").expect("Zeile gemessen");
+            vcx.simulate_mouse_move(row.center(), None, Default::default());
+            vcx.run_until_parked();
+            assert_eq!(popup.read_with(&vcx, |p, _| p.cursor), 1);
+            vcx.simulate_event(MouseExitEvent {
+                position: point(px(100.), px(-1.)),
+                pressed_button: None,
+                modifiers: Default::default(),
+            });
+            vcx.run_until_parked();
+            assert_eq!(popup.read_with(&vcx, |p, _| p.cursor), 0);
+        }
+
+        #[gpui::test]
+        fn keyboard_cursor_survives_the_pointer_leaving(cx: &mut gpui::TestAppContext) {
+            let (window, popup) = open_popup(cx);
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            vcx.dispatch_action(menu::SelectNext);
+            assert_eq!(popup.read_with(&vcx, |p, _| p.cursor), 1);
+            vcx.simulate_mouse_move(point(px(900.), px(600.)), None, Default::default());
+            vcx.run_until_parked();
+            assert_eq!(popup.read_with(&vcx, |p, _| p.cursor), 1);
+        }
     }
 }

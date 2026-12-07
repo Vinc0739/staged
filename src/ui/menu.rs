@@ -8,8 +8,8 @@ use crate::theme::{Fonts, ThemeExt};
 use crate::ui::overlay::{place, place_at_point, HitAreas, OverlayStack, Side};
 use gpui::{
     anchored, canvas, deferred, div, point, prelude::*, px, size, App, Bounds, ClickEvent, Context,
-    Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseMoveEvent, Pixels, Point, Render,
-    ScrollHandle, SharedString, Stateful, WeakEntity, Window,
+    Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseExitEvent, MouseMoveEvent, Pixels,
+    Point, Render, ScrollHandle, SharedString, Stateful, WeakEntity, Window,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -843,6 +843,9 @@ pub struct MenuView {
     /// Gemessene Flächen der offenen Untermenüs samt Steg, Index = Ebene - 1.
     areas: HitAreas,
     hovered: HashSet<usize>,
+    /// Fläche der obersten Ebene samt Rahmen; Zeiger außerhalb dieser Fläche und
+    /// aller Untermenüs heißt „nicht über dem Menü“.
+    root_area: Bounds<Pixels>,
     /// Gemessene Breiten je Ebene (Pfad des Elterneintrags).
     widths: RefCell<HashMap<Vec<usize>, f32>>,
     scroll: Vec<ScrollHandle>,
@@ -910,6 +913,7 @@ impl MenuView {
             rows: Rc::default(),
             areas: areas.clone(),
             hovered: HashSet::new(),
+            root_area: Bounds::new(placement.origin, placement.size),
             widths: RefCell::default(),
             scroll: Vec::new(),
             on_edge: None,
@@ -1308,10 +1312,39 @@ impl Render for MenuView {
             ));
         }
 
+        let outside_guard = {
+            let this = cx.entity();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let on_move =
+                        window.listener_for(&this, |this, ev: &MouseMoveEvent, window, cx| {
+                            this.pointer_at(Some(ev.position), window, cx)
+                        });
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                        if phase == gpui::DispatchPhase::Bubble {
+                            on_move(ev, window, cx)
+                        }
+                    });
+                    let on_exit = window
+                        .listener_for(&this, |this, _: &MouseExitEvent, window, cx| {
+                            this.pointer_at(None, window, cx)
+                        });
+                    window.on_mouse_event(move |ev: &MouseExitEvent, phase, window, cx| {
+                        if phase == gpui::DispatchPhase::Bubble {
+                            on_exit(ev, window, cx)
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+        };
         div()
             .id("menu")
             .track_focus(&self.focus)
             .size_full()
+            .child(outside_guard)
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
                 this.dispatch(MenuEvent::Next, window, cx)
             }))
@@ -1362,6 +1395,28 @@ impl Render for MenuView {
 }
 
 impl MenuView {
+    /// Zeigerposition im Fenster (`None`: Zeiger hat das Fenster verlassen).
+    /// Liegt sie außerhalb von Menü und Untermenüs, verschwindet die
+    /// Zeiger-Hervorhebung auch dann, wenn GPUI kein `on_hover(false)` meldet
+    /// (schneller Austritt, Fensterrand, anderes Overlay darüber).
+    fn pointer_at(
+        &mut self,
+        pos: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let inside = pos.is_some_and(|p| {
+            self.root_area.contains(&p) || self.areas.borrow().iter().any(|a| a.contains(&p))
+        });
+        let pointer_highlight =
+            !self.model.keyboard_active() && !self.model.highlighted_path().is_empty();
+        if inside || !(pointer_highlight || !self.hovered.is_empty()) {
+            return;
+        }
+        self.hovered.clear();
+        self.dispatch(MenuEvent::PointerLeaveMenu, window, cx);
+    }
+
     /// Zeigerfläche betreten oder verlassen; „verlassen“ meldet das Modell erst,
     /// wenn weder Menü noch ein Untermenü unter dem Zeiger liegt.
     fn set_hovered(
@@ -2517,6 +2572,62 @@ mod tests {
                 level_width(&[row(100.2)], false, 10., 440., 2000., 8.),
                 127.
             );
+        }
+
+        fn hover_row(
+            vcx: &mut gpui::VisualTestContext,
+            menu: &Entity<MenuView>,
+            row: &'static str,
+        ) -> Bounds<Pixels> {
+            let b = vcx.debug_bounds(row).expect("Zeile gemessen");
+            vcx.simulate_mouse_move(b.center(), None, Default::default());
+            vcx.run_until_parked();
+            assert!(!menu.read_with(vcx, |m, _| m.model().highlighted_path().is_empty()));
+            b
+        }
+
+        #[gpui::test]
+        fn pointer_moving_far_outside_the_menu_clears_the_highlight(cx: &mut gpui::TestAppContext) {
+            let (window, base, stack, _) = setup(cx);
+            let menu = open(window, cx, &stack, &base, sample());
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            hover_row(&mut vcx, &menu, "menu-row-[1]");
+            // Ein einziger großer Sprung, ohne Zwischenschritte über den Rand.
+            vcx.simulate_mouse_move(point(px(900.), px(600.)), None, Default::default());
+            vcx.run_until_parked();
+            assert!(menu.read_with(&vcx, |m, _| m.model().highlighted_path().is_empty()));
+        }
+
+        #[gpui::test]
+        fn pointer_leaving_the_window_clears_the_highlight(cx: &mut gpui::TestAppContext) {
+            let (window, base, stack, _) = setup(cx);
+            let menu = open(window, cx, &stack, &base, sample());
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            hover_row(&mut vcx, &menu, "menu-row-[1]");
+            vcx.simulate_event(MouseExitEvent {
+                position: point(px(100.), px(-1.)),
+                pressed_button: None,
+                modifiers: Default::default(),
+            });
+            vcx.run_until_parked();
+            assert!(menu.read_with(&vcx, |m, _| m.model().highlighted_path().is_empty()));
+        }
+
+        #[gpui::test]
+        fn pointer_leaving_a_submenu_outside_clears_the_highlight(cx: &mut gpui::TestAppContext) {
+            let (window, base, stack, _) = setup(cx);
+            let menu = open(window, cx, &stack, &base, sample());
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            vcx.dispatch_action(menu::SelectNext);
+            vcx.dispatch_action(menu::Open);
+            vcx.run_until_parked();
+            let sub = menu.read_with(&vcx, |m, _| m.areas.borrow()[0]);
+            vcx.simulate_mouse_move(sub.center(), None, Default::default());
+            vcx.run_until_parked();
+            assert!(!menu.read_with(&vcx, |m, _| m.model().open_path().is_empty()));
+            vcx.simulate_mouse_move(point(px(900.), px(700.)), None, Default::default());
+            vcx.run_until_parked();
+            assert!(menu.read_with(&vcx, |m, _| m.model().highlighted_path().is_empty()));
         }
 
         #[gpui::test]

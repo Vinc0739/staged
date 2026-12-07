@@ -3756,7 +3756,11 @@ impl Render for Workspace {
                 this.commit_cycle(cx);
             }
         }))
+        .child(crate::ui::pointer::exit_guard())
         .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+            if ev.position == crate::ui::pointer::parked() {
+                return;
+            }
             if this.resizing {
                 this.set_sidebar_width(f32::from(ev.position.x), false, cx);
             }
