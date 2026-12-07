@@ -114,6 +114,19 @@ fn slot_key(action: &str, slot: usize) -> Option<&'static str> {
 struct FontList {
     key: &'static str,
     selected: usize,
+    /// Suchfeld oben in der offenen Liste (Type-ahead).
+    query: Entity<TextField>,
+    _sub: Subscription,
+}
+
+/// Wie gut `name` zur Eingabe passt (Fuzzy, ohne Groß/Klein), samt der
+/// getroffenen Zeichen für die Hervorhebung.
+pub(crate) fn font_match(name: &str, query: &str) -> Option<(i64, Vec<usize>)> {
+    use fuzzy_matcher::skim::SkimMatcherV2;
+    use fuzzy_matcher::FuzzyMatcher;
+    SkimMatcherV2::default()
+        .ignore_case()
+        .fuzzy_indices(name, query)
 }
 
 /// Zuletzt gesehene Kategorie und Scrollstand, beim nächsten Öffnen wieder da.
@@ -729,12 +742,27 @@ impl SettingsView {
             .push(cx.on_focus_out(&handle, window, move |this, _, _, cx| {
                 this.commit_field(key, cx)
             }));
-        self._subs.push(
-            cx.subscribe(&field, move |this: &mut Self, _, _: &TextFieldEvent, cx| {
+        self._subs.push(cx.subscribe_in(
+            &field,
+            window,
+            move |this: &mut Self, field, _: &TextFieldEvent, window, cx| {
                 this.field_errors.remove(key);
+                // Tippen im geschlossenen Schriftfeld öffnet die Liste, schon
+                // nach dem Getippten gefiltert; das Feld zeigt wieder den Wert.
+                if font_role(key).is_some() && this.font_list.as_ref().is_none_or(|l| l.key != key)
+                {
+                    let typed = field.read(cx).text().to_string();
+                    let stored = browse::value_text(settings(cx).get(key));
+                    if typed != stored {
+                        // Wurde hinter den Namen getippt, zählt nur das Neue.
+                        let query = typed.strip_prefix(stored.as_str()).unwrap_or(&typed);
+                        this.sync_field(key, cx);
+                        this.open_font_list(key, query.trim(), window, cx);
+                    }
+                }
                 cx.notify();
-            }),
-        );
+            },
+        ));
         self.fields.insert(key, field.clone());
         field
     }
@@ -928,7 +956,11 @@ impl SettingsView {
             cx.notify();
             return true;
         }
-        if self.font_list.take().is_some() {
+        if let Some(list) = self.font_list.take() {
+            // Fokus zurück auf die Zeile der Auswahl.
+            if let Some(row) = self.row_focus.get(list.key).cloned() {
+                window.focus(&row, cx);
+            }
             cx.notify();
             return true;
         }
@@ -1099,18 +1131,65 @@ impl SettingsView {
 
     // ---------------------------------------------------------------- Schriften
 
-    fn toggle_font_list(&mut self, key: &'static str, cx: &mut Context<Self>) {
+    fn toggle_font_list(
+        &mut self,
+        key: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.font_list.as_ref().is_some_and(|l| l.key == key) {
             self.font_list = None;
         } else {
+            self.open_font_list(key, "", window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Öffnet die Liste mit dem Suchfeld (Fokus darin), vorbelegt mit `query`.
+    fn open_font_list(
+        &mut self,
+        key: &'static str,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let field = cx.new(|cx| TextField::new(format!("font-query-{key}"), "Schrift suchen …", cx));
+        field.update(cx, |f, cx| f.set_text(query, cx));
+        let sub = cx.subscribe(&field, |this: &mut Self, _, _: &TextFieldEvent, cx| {
+            // Die Trefferliste ändert sich: die erste Zeile ist gewählt.
+            if let Some(l) = &mut this.font_list {
+                l.selected = 0;
+            }
+            this.font_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            cx.notify();
+        });
+        let focus = field.read(cx).focus_handle(cx);
+        self.font_list = Some(FontList {
+            key,
+            selected: 0,
+            query: field,
+            _sub: sub,
+        });
+        if query.is_empty() {
             let names = self.font_names(key, cx);
             let current = settings(cx).get_str(key).to_string();
             let selected = names.iter().position(|n| *n == current).unwrap_or(0);
-            self.font_list = Some(FontList { key, selected });
+            if let Some(l) = &mut self.font_list {
+                l.selected = selected;
+            }
             self.font_scroll
                 .scroll_to_item(selected, ScrollStrategy::Center);
         }
-        cx.notify();
+        window.focus(&focus, cx);
+    }
+
+    /// Der Text im Suchfeld der offenen Liste.
+    fn font_query(&self, key: &str, cx: &App) -> String {
+        self.font_list
+            .as_ref()
+            .filter(|l| l.key == key)
+            .map(|l| l.query.read(cx).text().trim().to_string())
+            .unwrap_or_default()
     }
 
     /// Einträge der Schriftliste: „Standard“ zuerst, dann jede installierte
@@ -1119,28 +1198,33 @@ impl SettingsView {
         let default = find(key)
             .map(|d| browse::value_text(&d.default))
             .unwrap_or_default();
-        let filter = self
-            .fields
-            .get(key)
-            .map(|f| f.read(cx).text().trim().to_lowercase())
-            .filter(|t| !t.is_empty() && *t != settings(cx).get_str(key).to_lowercase())
-            .unwrap_or_default();
-        let mut out = vec![default];
-        let shown = |n: &str| filter.is_empty() || n.to_lowercase().contains(&filter);
-        // Gelieferte Schriften zuerst, dann der Rest der installierten.
-        out.extend(
-            crate::theme::BUNDLED_FAMILIES
-                .iter()
-                .filter(|n| self.installed.iter().any(|i| i == *n) && shown(n))
-                .map(|n| n.to_string()),
-        );
-        out.extend(
-            self.installed
-                .iter()
-                .filter(|n| !crate::theme::BUNDLED_FAMILIES.contains(&n.as_ref()) && shown(n))
-                .map(|n| n.to_string()),
-        );
-        out
+        let query = self.font_query(key, cx);
+        // Gelieferte Schriften zuerst, dann der Rest der installierten
+        // (die Familien des Textsystems, also auch die des Systems).
+        let all: Vec<String> = crate::theme::BUNDLED_FAMILIES
+            .iter()
+            .filter(|n| self.installed.iter().any(|i| i == *n))
+            .map(|n| n.to_string())
+            .chain(
+                self.installed
+                    .iter()
+                    .filter(|n| !crate::theme::BUNDLED_FAMILIES.contains(&n.as_ref()))
+                    .map(|n| n.to_string()),
+            )
+            .collect();
+        if query.is_empty() {
+            let mut out = vec![default];
+            out.extend(all);
+            return out;
+        }
+        // Mit Eingabe: nur Treffer, beste zuerst (gleich gute in Listenfolge).
+        let mut hits: Vec<(i64, usize, String)> = all
+            .into_iter()
+            .enumerate()
+            .filter_map(|(ix, n)| font_match(&n, &query).map(|(score, _)| (score, ix, n)))
+            .collect();
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        hits.into_iter().map(|(_, _, n)| n).collect()
     }
 
     fn pick_font(
@@ -1151,8 +1235,9 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let names = self.font_names(key, cx);
+        let filtered = !self.font_query(key, cx).is_empty();
         self.font_list = None;
-        if ix == 0 {
+        if ix == 0 && !filtered {
             self.reset_key(key, cx);
         } else if let Some(name) = names.get(ix) {
             self.set_value(key, Value::String(name.clone()), cx);
@@ -1236,8 +1321,9 @@ impl Focusable for SettingsView {
 // ------------------------------------------------------------------ Zeichnen
 
 /// Zeilenhöhe der Schriftliste in Pixeln.
-fn font_list_height() -> f32 {
-    FONT_ROW_H * FONT_LIST_ROWS
+/// Höhe der Schriftliste: so hoch wie ihre Zeilen, höchstens `FONT_LIST_ROWS`.
+fn font_list_height(rows: usize) -> f32 {
+    crate::ui::adaptive::list_height(rows, FONT_ROW_H, FONT_ROW_H * FONT_LIST_ROWS)
 }
 
 impl SettingsView {
@@ -2229,7 +2315,7 @@ impl SettingsView {
                         )
                         .debug_selector(move || format!("fonts-{key}"))
                         .on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| this.toggle_font_list(key, cx),
+                            move |this, _: &ClickEvent, window, cx| this.toggle_font_list(key, window, cx),
                         )),
                     ),
             )
@@ -2248,29 +2334,46 @@ impl SettingsView {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let count = self.font_names(key, cx).len();
+        let query_field = self
+            .font_list
+            .as_ref()
+            .map(|l| l.query.clone())
+            .expect("Liste ist offen");
+        let has_query = !self.font_query(key, cx).is_empty();
         let default_name = default_name.to_string();
         let current = current.to_string();
+        let accent = theme.accent;
         let list = uniform_list(
             SharedString::from(format!("font-list-{key}")),
             count,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 let names = this.font_names(key, cx);
+                let query = this.font_query(key, cx);
                 let selected = this.font_list.as_ref().map_or(0, |l| l.selected);
                 let theme = cx.theme().clone();
                 range
                     .filter_map(|ix| names.get(ix).cloned().map(|n| (ix, n)))
                     .map(|(ix, name)| {
-                        let label = if ix == 0 {
+                        let is_default_row = ix == 0 && query.is_empty();
+                        let label = if is_default_row {
                             format!("Standard ({default_name})")
                         } else {
                             name.clone()
                         };
-                        let mark =
-                            if name == current && ix > 0 || ix == 0 && current == default_name {
-                                "✓"
-                            } else {
-                                ""
-                            };
+                        let hits = if query.is_empty() {
+                            Vec::new()
+                        } else {
+                            font_match(&name, &query).map(|(_, h)| h).unwrap_or_default()
+                        };
+                        let styled = gpui::StyledText::new(label.clone())
+                            .with_highlights(crate::ui::palette::highlights(&label, &hits, accent));
+                        let mark = if is_default_row && current == default_name
+                            || !is_default_row && name == current
+                        {
+                            "✓"
+                        } else {
+                            ""
+                        };
                         div()
                             .id(("font-row", ix))
                             .debug_selector(move || format!("font-row-{ix}"))
@@ -2283,7 +2386,7 @@ impl SettingsView {
                             .when(ix == selected, |d| d.bg(theme.bg_hover))
                             .font_family(SharedString::from(name))
                             .child(div().w(px(16.)).flex_none().child(mark))
-                            .child(div().flex_1().truncate().child(label))
+                            .child(div().flex_1().truncate().child(styled))
                             .child(
                                 div()
                                     .flex_none()
@@ -2303,10 +2406,11 @@ impl SettingsView {
             }),
         )
         .track_scroll(&self.font_scroll)
-        .h(px(font_list_height()));
+        .h(px(font_list_height(count)));
         // Das Mausrad gehört der Liste, solange sie scrollen kann; die
         // Einstellungsseite dahinter bleibt stehen.
         let guard = self.font_scroll.clone();
+        let _ = has_query;
         div()
             .id(SharedString::from(format!("font-list-box-{key}")))
             .debug_selector(move || format!("font-list-{key}"))
@@ -2319,11 +2423,36 @@ impl SettingsView {
                     cx.stop_propagation();
                 }
             })
-            .child(list)
-            .child(crate::ui::scrollbar::list_scrollbar(
-                SharedString::from(format!("font-scrollbar-{key}")),
-                &self.font_scroll,
-            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .h(px(FONT_ROW_H + 8.))
+                    .border_b_1()
+                    .border_color(theme.border_default)
+                    .child(query_field),
+            )
+            .child(if count == 0 {
+                div()
+                    .debug_selector(move || format!("font-empty-{key}"))
+                    .h(px(crate::ui::adaptive::EMPTY_H))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .text_color(theme.fg_muted)
+                    .child("Keine Treffer")
+                    .into_any_element()
+            } else {
+                div()
+                    .relative()
+                    .child(list)
+                    .child(crate::ui::scrollbar::list_scrollbar(
+                        SharedString::from(format!("font-scrollbar-{key}")),
+                        &self.font_scroll,
+                    ))
+                    .into_any_element()
+            })
             .into_any_element()
     }
 
@@ -4234,6 +4363,78 @@ mod tests {
                 "Geist Pixel".into()
             )
         );
+    }
+
+    #[gpui::test]
+    fn font_list_filters_while_typing_picks_with_enter_and_says_no_match(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("appearance.font_editor"));
+        install_fonts(
+            &view,
+            cx,
+            &["Geist Mono", "Fira Code", "JetBrains Mono", "Arial"],
+        );
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        click(&mut vcx, "fonts-appearance.font_editor");
+        // Das Suchfeld oben hat den Fokus: Tippen filtert, Groß/Klein egal, fuzzy.
+        vcx.simulate_input("fira");
+        vcx.run_until_parked();
+        let names = view.read_with(&vcx, |v, cx| v.font_names("appearance.font_editor", cx));
+        assert_eq!(names, ["Fira Code"]);
+        vcx.simulate_input("x");
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("font-empty-appearance.font_editor").is_some());
+        vcx.simulate_keystrokes("backspace");
+        // Eingabe wählt die erste Zeile.
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(
+            store(&mut vcx, |s| s
+                .get_str("appearance.font_editor")
+                .to_string()),
+            "Fira Code"
+        );
+        assert!(view.read_with(&vcx, |v, _| v.font_list.is_none()));
+        // Fuzzy: „jbm“ findet JetBrains Mono; Esc schließt ohne zu wählen.
+        click(&mut vcx, "fonts-appearance.font_editor");
+        vcx.simulate_input("jbm");
+        vcx.run_until_parked();
+        let names = view.read_with(&vcx, |v, cx| v.font_names("appearance.font_editor", cx));
+        assert_eq!(names.first().map(String::as_str), Some("JetBrains Mono"));
+        vcx.simulate_keystrokes("escape");
+        assert!(view.read_with(&vcx, |v, _| v.font_list.is_none()));
+        assert_eq!(
+            store(&mut vcx, |s| s
+                .get_str("appearance.font_editor")
+                .to_string()),
+            "Fira Code"
+        );
+    }
+
+    #[gpui::test]
+    fn typing_in_the_closed_font_field_opens_the_list_prefiltered(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("appearance.font_editor"));
+        install_fonts(&view, cx, &["Geist Mono", "Fira Code", "Arial"]);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        view.update_in(&mut vcx, |v, window, cx| {
+            let f = v.fields["appearance.font_editor"].read(cx).focus_handle(cx);
+            window.focus(&f, cx);
+        });
+        vcx.simulate_input("ari");
+        vcx.run_until_parked();
+        assert!(view.read_with(&vcx, |v, _| v.font_list.is_some()));
+        let names = view.read_with(&vcx, |v, cx| v.font_names("appearance.font_editor", cx));
+        assert_eq!(names, ["Arial"]);
+    }
+
+    #[gpui::test]
+    fn font_list_height_adapts_to_the_match_count() {
+        assert_eq!(font_list_height(2), 2. * FONT_ROW_H);
+        assert_eq!(font_list_height(500), FONT_ROW_H * FONT_LIST_ROWS);
+        assert_eq!(font_list_height(0), crate::ui::adaptive::EMPTY_H);
     }
 
     #[gpui::test]

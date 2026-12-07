@@ -488,7 +488,7 @@ impl Focusable for Palette {
     }
 }
 
-fn highlights(
+pub(crate) fn highlights(
     label: &str,
     positions: &[usize],
     color: Hsla,
