@@ -2255,6 +2255,12 @@ mod tests {
             .unwrap();
         r.w.update(cx, |ws, _, cx| ws.refresh_account(cx)).unwrap();
         cx.run_until_parked();
+        let bar = r.w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        let chip = bar.read_with(cx, |b, _| b.account().cloned());
+        assert!(
+            chip.is_some_and(|(_, _, tip)| tip.contains("GitHub")),
+            "Konto-Chip"
+        );
         let a = cx
             .update(|cx| crate::gitsvc::account_availability(cx, "ConnectGit"))
             .unwrap();

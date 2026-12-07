@@ -1,0 +1,651 @@
+//! Links im Arbeitsbereich: der Index der Notizen im Hintergrund, Folgen von
+//! Links, „Verlinkt von“, Links nachführen beim Umbenennen und Verschieben.
+
+use super::*;
+use crate::editor::linkenv::{LinkEnv, LinkEvent};
+use crate::notes::link_index::{
+    apply_edits, map_moved, plan_link_updates, LinkIndex, MAX_FILES, MAX_FILE_BYTES,
+};
+use crate::notes::link_suggest::{entries, NoteEntry};
+use crate::notes::links::{find_heading, split_anchor, LinkTarget, NoteIndex};
+use crate::views::outline::{BacklinkRow, PanelTab};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+/// Ruhe nach Dateiänderungen, bevor der Index nachzieht.
+const REINDEX_DEBOUNCE: Duration = Duration::from_millis(300);
+
+/// Eine geänderte Datei: Pfad, Text vorher, Text nachher.
+type Changed = (PathBuf, String, String);
+
+pub(super) struct LinkState {
+    pub index: Arc<Mutex<LinkIndex>>,
+    pub rev: u64,
+    pub indexing: bool,
+    pub dirty: HashSet<PathBuf>,
+    pub build: Option<Task<()>>,
+    pub flush: Option<Task<()>>,
+    pub back: Option<Task<()>>,
+    pub moves: Vec<Task<()>>,
+    /// Letzte nachgeführte Dateien, für „Rückgängig“.
+    pub undo: Option<Vec<Changed>>,
+    /// Anzahl der Notizen, die auf die gezeigte verweisen.
+    pub backlinks: usize,
+}
+
+impl Default for LinkState {
+    fn default() -> Self {
+        LinkState {
+            index: Arc::new(Mutex::new(LinkIndex::default())),
+            rev: 0,
+            indexing: false,
+            dirty: HashSet::new(),
+            build: None,
+            flush: None,
+            back: None,
+            moves: Vec::new(),
+            undo: None,
+            backlinks: 0,
+        }
+    }
+}
+
+/// Text einer Notiz für den Index (nicht zu groß).
+fn read_note(path: &Path) -> Option<String> {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.len() <= MAX_FILE_BYTES)?;
+    std::fs::read_to_string(path).ok()
+}
+
+fn is_md(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+}
+
+fn build_full(root: &Path) -> LinkIndex {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let mut index = LinkIndex::new(root);
+    for file in collect_notes(root, None, MAX_FILES + 1, &never) {
+        match read_note(&file) {
+            Some(text) => index.set(&file, &text),
+            None => index.set_unreadable(&file),
+        };
+    }
+    index
+}
+
+fn title_of(path: &Path, root: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let s = rel.display().to_string();
+    s.strip_suffix(".md").map(str::to_string).unwrap_or(s)
+}
+
+impl Workspace {
+    /// Neuer Notizordner: Index leeren und im Hintergrund neu aufbauen.
+    pub(super) fn links_root_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let idx = Arc::new(Mutex::new(LinkIndex::new(&root)));
+        self.links = LinkState {
+            index: idx.clone(),
+            rev: self.links.rev + 1,
+            indexing: true,
+            ..LinkState::default()
+        };
+        self.links_publish_env(cx);
+        self.links.build = Some(cx.spawn(async move |this, cx| {
+            let scan = root.clone();
+            let built = cx
+                .background_executor()
+                .spawn(async move { build_full(&scan) })
+                .await;
+            this.update(cx, |this, cx| {
+                if !Arc::ptr_eq(&this.links.index, &idx) {
+                    return;
+                }
+                if let Ok(mut g) = idx.lock() {
+                    *g = built;
+                }
+                this.links.indexing = false;
+                this.links_publish(cx);
+            })
+            .ok();
+        }));
+    }
+
+    /// Setzt die Notizliste als Global und aktualisiert „Verlinkt von“.
+    fn links_publish(&mut self, cx: &mut Context<Self>) {
+        self.links.rev += 1;
+        self.links_publish_env(cx);
+        self.refresh_backlinks(cx);
+        cx.refresh_windows();
+    }
+
+    fn links_publish_env(&mut self, cx: &mut Context<Self>) {
+        let notes: Arc<NoteIndex> = match self.links.index.lock() {
+            Ok(mut g) => g.note_index(),
+            Err(_) => return,
+        };
+        let list: Arc<Vec<NoteEntry>> = Arc::new(entries(&notes));
+        cx.set_global(LinkEnv {
+            index: notes,
+            entries: list,
+            recent: self.recent.clone(),
+            rev: self.links.rev,
+        });
+    }
+
+    /// Die Liste „zuletzt geöffnet“ für die Vorschläge nachziehen.
+    pub(super) fn links_recent_changed(&mut self, cx: &mut Context<Self>) {
+        if cx.has_global::<LinkEnv>() {
+            let recent = self.recent.clone();
+            cx.update_global::<LinkEnv, _>(|e, _| e.recent = recent);
+        }
+    }
+
+    /// Der Watcher hat Änderungen gemeldet: betroffene Notizen neu einlesen.
+    pub(super) fn links_files_changed(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        self.links.dirty.extend(
+            paths
+                .iter()
+                .filter(|p| p.starts_with(&root) && (is_md(p) || p.extension().is_none()))
+                .cloned(),
+        );
+        if self.links.dirty.is_empty() || self.links.indexing {
+            return;
+        }
+        let idx = self.links.index.clone();
+        self.links.flush = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REINDEX_DEBOUNCE).await;
+            let Ok(batch) = this.update(cx, |this, _| {
+                this.links.dirty.drain().collect::<Vec<PathBuf>>()
+            }) else {
+                return;
+            };
+            let scan_root = root.clone();
+            let target = idx.clone();
+            let changed = cx
+                .background_executor()
+                .spawn(async move {
+                    enum Seen {
+                        Text(String),
+                        Unreadable,
+                        Gone,
+                    }
+                    let mut full = false;
+                    let mut seen = Vec::new();
+                    for p in batch {
+                        if p.is_dir() {
+                            full = true;
+                            break;
+                        }
+                        seen.push(if !p.exists() {
+                            (p, Seen::Gone)
+                        } else if !is_md(&p) {
+                            continue;
+                        } else {
+                            match read_note(&p) {
+                                Some(t) => (p, Seen::Text(t)),
+                                None => (p, Seen::Unreadable),
+                            }
+                        });
+                    }
+                    if full {
+                        let built = build_full(&scan_root);
+                        if let Ok(mut g) = target.lock() {
+                            *g = built;
+                        }
+                        return true;
+                    }
+                    let Ok(mut g) = target.lock() else {
+                        return false;
+                    };
+                    let mut changed = false;
+                    for (p, s) in seen {
+                        changed |= match s {
+                            Seen::Text(t) => g.set(&p, &t),
+                            Seen::Unreadable => g.set_unreadable(&p),
+                            Seen::Gone => g.remove(&p) | g.remove_under(&p),
+                        };
+                    }
+                    changed
+                })
+                .await;
+            if changed {
+                this.update(cx, |this, cx| {
+                    if Arc::ptr_eq(&this.links.index, &idx) {
+                        this.links_publish(cx);
+                    }
+                })
+                .ok();
+            }
+        }));
+    }
+
+    // -------------------------------------------------------- Verlinkt von
+
+    /// Berechnet im Hintergrund, wer auf die gezeigte Notiz verweist.
+    pub(super) fn refresh_backlinks(&mut self, cx: &mut Context<Self>) {
+        let (Some(root), Some(shown)) = (self.root.clone(), self.shown.clone()) else {
+            self.links.backlinks = 0;
+            self.outline
+                .update(cx, |o, cx| o.set_backlinks(Vec::new(), false, cx));
+            return;
+        };
+        let idx = self.links.index.clone();
+        let indexing = self.links.indexing;
+        self.links.back = Some(cx.spawn(async move |this, cx| {
+            let target = shown.clone();
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    idx.lock()
+                        .map(|mut g| g.backlinks(&target))
+                        .unwrap_or_default()
+                })
+                .await;
+            let rows: Vec<BacklinkRow> = found
+                .into_iter()
+                .map(|b| BacklinkRow {
+                    title: title_of(&b.from, &root),
+                    path: b.from,
+                    line: b.line,
+                    snippet: b.snippet,
+                })
+                .collect();
+            this.update(cx, |this, cx| {
+                if this.shown.as_deref() != Some(shown.as_path()) {
+                    return;
+                }
+                this.links.backlinks = rows.len();
+                this.outline
+                    .update(cx, |o, cx| o.set_backlinks(rows, indexing, cx));
+            })
+            .ok();
+        }));
+    }
+
+    /// „Backlinks anzeigen“: Reiter „Verlinkt von“ im Abschnitt der Seitenleiste.
+    pub(super) fn show_backlinks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shown.is_none() {
+            self.say(Notice::info("Es ist keine Notiz geöffnet.", vec![]), cx);
+            return;
+        }
+        self.outline
+            .update(cx, |o, cx| o.set_tab(PanelTab::Backlinks, cx));
+        if !self.outline_visible {
+            self.toggle_outline(window, cx);
+        } else {
+            self.sidebar_visible = true;
+            let focus = self.outline.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+        self.refresh_backlinks(cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_backlink(
+        &mut self,
+        path: &Path,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.jump_to(path, Some(line), OpenMode::Permanent, window, cx);
+    }
+
+    // --------------------------------------------------------- Folgen
+
+    /// Öffnet `path` und springt, wenn `line` gesetzt ist, dorthin; Zurück
+    /// führt wieder an die Stelle davor.
+    fn jump_to(
+        &mut self,
+        path: &Path,
+        line: Option<usize>,
+        mode: OpenMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let jump = line.map(|line| PendingJump {
+            path: path.to_path_buf(),
+            line,
+            start: 0,
+            end: 0,
+        });
+        if self.shown.as_deref() == Some(path) {
+            if let Some(j) = jump {
+                self.remember_cursor(cx);
+                self.history.visit_again(path);
+                self.apply_jump(&j, window, cx);
+            }
+            return;
+        }
+        self.pending_jump = jump;
+        if !self.open_path_as(path, None, mode, cx) {
+            self.pending_jump = None;
+        }
+    }
+
+    /// Das Ziel einer Überschrift in `path` (Zeile).
+    fn anchor_line(&self, path: &Path, anchor: Option<&str>, cx: &App) -> Option<usize> {
+        let anchor = anchor.filter(|a| !a.is_empty())?;
+        let text = if self.shown.as_deref() == Some(path) {
+            self.editor
+                .as_ref()
+                .map(|e| e.read(cx).note().read(cx).buffer().text())
+        } else {
+            read_note(path)
+        }?;
+        find_heading(&text, anchor)
+    }
+
+    /// Folgt dem Link bei `offset` in der gezeigten Notiz.
+    pub(super) fn follow_link_at(
+        &mut self,
+        offset: usize,
+        new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(editor), Some(root), Some(from)) =
+            (self.editor.clone(), self.root.clone(), self.shown.clone())
+        else {
+            return;
+        };
+        let text = editor.read(cx).note().read(cx).buffer().text();
+        let Some(link) = link_at(&text, offset) else {
+            self.say(
+                Notice::info("Unter dem Cursor steht kein Link.", vec![]),
+                cx,
+            );
+            return;
+        };
+        let index: Arc<NoteIndex> = match cx.try_global::<LinkEnv>() {
+            Some(e) => e.index.clone(),
+            None => Arc::new(NoteIndex::new(
+                &root,
+                collect_notes(
+                    &root,
+                    None,
+                    MAX_FILES,
+                    &std::sync::atomic::AtomicBool::new(false),
+                ),
+            )),
+        };
+        let anchor = split_anchor(&link.target).1.map(str::to_string);
+        let mode = if new_tab {
+            OpenMode::Permanent
+        } else {
+            OpenMode::Preview
+        };
+        match index.resolve_link(&link, &from) {
+            LinkTarget::Note(path) => {
+                let line = self.anchor_line(&path, anchor.as_deref(), cx);
+                self.jump_to(&path, line, mode, window, cx);
+            }
+            LinkTarget::External(url) => cx.open_url(&url),
+            LinkTarget::Unsupported(target) => self.say(
+                Notice::info(
+                    format!("„{target}“ wird nicht geöffnet (nur http, https und mailto)."),
+                    vec![],
+                ),
+                cx,
+            ),
+            LinkTarget::Ambiguous(candidates) => {
+                let entries = candidates
+                    .into_iter()
+                    .map(|p| {
+                        let line = self.anchor_line(&p, anchor.as_deref(), cx);
+                        let detail = title_of(&p, &root);
+                        (p, line, detail)
+                    })
+                    .collect();
+                self.pick_notes(entries, window, cx);
+            }
+            LinkTarget::Missing(target) => {
+                let dir = from.parent().unwrap_or(&root).to_path_buf();
+                let file = dir.join(target.split('#').next().unwrap_or_default());
+                if !crate::notes::links::is_note_target(&target) && file.is_file() {
+                    cx.open_with_system(&file);
+                    return;
+                }
+                self.say(
+                    Notice::new(
+                        format!("Notiz nicht gefunden: „{target}“."),
+                        vec![NoticeAction::new(
+                            "Ordner öffnen",
+                            NoticeActionKind::RevealPath(dir),
+                        )],
+                    ),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// F12: dem Link am Cursor folgen.
+    pub(super) fn follow_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.clone() else {
+            return;
+        };
+        let head = editor.read(cx).note().read(cx).buffer().selection().head;
+        self.follow_link_at(head, false, window, cx);
+    }
+
+    pub(super) fn on_link_event(
+        &mut self,
+        ev: &LinkEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            LinkEvent::Follow { offset, new_tab } => {
+                self.follow_link_at(*offset, *new_tab, window, cx)
+            }
+            LinkEvent::CreateNote { name, from } => self.create_linked_note(name, from, cx),
+        }
+    }
+
+    /// Legt `name.md` neben `from` an (für „Neue Notiz anlegen“ im Popup).
+    fn create_linked_note(&mut self, name: &str, from: &Path, cx: &mut Context<Self>) {
+        let Some(dir) = from.parent() else {
+            return;
+        };
+        let clean: String = name
+            .chars()
+            .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+            .collect();
+        let clean = clean.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let path = dir.join(format!("{clean}.md"));
+        if path.exists() {
+            return;
+        }
+        match crate::notes::storage::write_atomic(&path, format!("# {clean}\n").as_bytes()) {
+            Ok(()) => {
+                if let Some(sb) = self.sidebar.clone() {
+                    sb.update(cx, |sb, cx| sb.refresh(cx));
+                }
+                let paths = vec![path];
+                self.links_files_changed(&paths, cx);
+            }
+            Err(e) => self.say(
+                Notice::new(
+                    format!("Die Notiz konnte nicht angelegt werden ({e})."),
+                    vec![],
+                ),
+                cx,
+            ),
+        }
+    }
+
+    // ------------------------------------------------ Umbenennen, Verschieben
+
+    /// Notizen wurden umbenannt oder verschoben: Index nachziehen und, wenn
+    /// eingeschaltet, Links in anderen Notizen anpassen.
+    pub(super) fn links_paths_moved(
+        &mut self,
+        moves: &[(PathBuf, PathBuf)],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let update = cx
+            .try_global::<AppSettings>()
+            .is_none_or(|s| s.0.get_bool("notes.update_links_on_rename"));
+        let moves = moves.to_vec();
+        let idx = self.links.index.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let work = idx.clone();
+            let plan: Vec<(PathBuf, String, String, usize)> = cx
+                .background_executor()
+                .spawn(async move {
+                    let Ok(mut g) = work.lock() else {
+                        return Vec::new();
+                    };
+                    let mut old_files: Vec<PathBuf> = Vec::new();
+                    for (from, _) in &moves {
+                        old_files.extend(g.files_under(from));
+                    }
+                    let targets: HashSet<PathBuf> = old_files.iter().cloned().collect();
+                    let mut cand: HashSet<PathBuf> =
+                        g.sources_linking_to(&targets).into_iter().collect();
+                    cand.extend(old_files);
+                    for (from, to) in &moves {
+                        g.moved(from, to);
+                    }
+                    let notes_now = g.note_index().notes().to_vec();
+                    drop(g);
+                    if !update {
+                        return Vec::new();
+                    }
+                    let files: Vec<PathBuf> = cand.iter().map(|c| map_moved(c, &moves)).collect();
+                    plan_link_updates(&root, &moves, &notes_now, &files, &read_note)
+                        .into_iter()
+                        .filter_map(|u| {
+                            let old = read_note(&u.path)?;
+                            let new = apply_edits(&old, &u.edits);
+                            Some((u.path, old, new, u.edits.len()))
+                        })
+                        .collect()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if Arc::ptr_eq(&this.links.index, &idx) {
+                    this.links_publish(cx);
+                    this.apply_link_updates(plan, cx);
+                }
+            })
+            .ok();
+        });
+        self.links.moves.retain(|_| true);
+        self.links.moves.push(task);
+        if self.links.moves.len() > 8 {
+            drop(self.links.moves.remove(0));
+        }
+    }
+
+    /// Schreibt die Änderungen (offene Notizen über ihren Puffer) und meldet.
+    fn apply_link_updates(
+        &mut self,
+        plan: Vec<(PathBuf, String, String, usize)>,
+        cx: &mut Context<Self>,
+    ) {
+        if plan.is_empty() {
+            return;
+        }
+        let mut total = 0;
+        let mut done: Vec<Changed> = Vec::new();
+        for (path, old, new, count) in plan {
+            if self.write_link_text(&path, &old, &new, cx) {
+                total += count;
+                done.push((path, old, new));
+            }
+        }
+        if done.is_empty() {
+            return;
+        }
+        self.links.undo = Some(done);
+        let text = if total == 1 {
+            "1 Link aktualisiert".to_string()
+        } else {
+            format!("{total} Links aktualisiert")
+        };
+        self.say(
+            Notice::info(
+                text,
+                vec![NoticeAction::new(
+                    "Rückgängig",
+                    NoticeActionKind::UndoLinkUpdate,
+                )],
+            ),
+            cx,
+        );
+    }
+
+    /// Ersetzt den Text einer Notiz `expect` durch `new`; `false`, wenn sie
+    /// sich inzwischen geändert hat.
+    fn write_link_text(
+        &mut self,
+        path: &Path,
+        expect: &str,
+        new: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(view) = self.tab_views.get(path).map(|t| t.view.clone()) {
+            let note = view.read(cx).note().clone();
+            let body = note.read(cx).buffer().text();
+            let Some(prefix) = expect
+                .len()
+                .checked_sub(body.len())
+                .filter(|_| expect.ends_with(&body))
+            else {
+                return false;
+            };
+            let Some(new_body) = new.get(prefix..).filter(|_| new.len() >= prefix) else {
+                return false;
+            };
+            note.update(cx, |n, cx| {
+                n.edit(cx, |b| {
+                    b.replace(0..b.len(), new_body);
+                    b.seal();
+                })
+            });
+            return true;
+        }
+        if std::fs::read_to_string(path).ok().as_deref() != Some(expect) {
+            return false;
+        }
+        crate::notes::storage::write_atomic(path, new.as_bytes()).is_ok()
+    }
+
+    /// „Rückgängig“ an der Meldung „N Links aktualisiert“.
+    pub(super) fn undo_link_update(&mut self, cx: &mut Context<Self>) {
+        let Some(done) = self.links.undo.take() else {
+            return;
+        };
+        let mut restored = 0;
+        for (path, old, new) in &done {
+            if self.write_link_text(path, new, old, cx) {
+                restored += 1;
+            }
+        }
+        let text = if restored == done.len() {
+            "Links zurückgesetzt.".to_string()
+        } else {
+            format!(
+                "Links in {restored} von {} Notizen zurückgesetzt; die übrigen wurden inzwischen geändert.",
+                done.len()
+            )
+        };
+        self.say(Notice::info(text, vec![]), cx);
+    }
+}

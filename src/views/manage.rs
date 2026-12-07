@@ -266,7 +266,7 @@ impl ManageView {
         self.url_field.clone()
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn message(&self) -> Option<&str> {
         self.message.as_deref()
     }

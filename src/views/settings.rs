@@ -4064,8 +4064,8 @@ mod tests {
             "Trennlinien von Modus und Intervall auf einer Höhe"
         );
         assert!(trigger.top() >= mode.bottom() - px(1.), "Auslöser darunter");
-        // Der Auslöser wählt sich per Klick; Zahlen werden auf 5 bis 3600 begrenzt.
-        goto(&view, &mut vcx, "git.auto_trigger");
+        // Der Auslöser wählt sich per Klick (er steht schon im Bild); Zahlen
+        // werden auf 5 bis 3600 begrenzt.
         click(&mut vcx, "seg-git.auto_trigger-2");
         assert_eq!(
             store(&mut vcx, |s| s.get_str("git.auto_trigger").to_string()),

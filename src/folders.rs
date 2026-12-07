@@ -307,7 +307,7 @@ impl Registry {
                 None => out.push(e),
             }
         }
-        out.sort_by(|a, b| b.last_opened.cmp(&a.last_opened));
+        out.sort_by_key(|e| std::cmp::Reverse(e.last_opened));
         out.truncate(MAX_KNOWN);
         self.entries = out;
     }
@@ -351,6 +351,7 @@ impl Registry {
     }
 
     /// Zwischengespeicherte Adresse ändern (nach Trennen oder Wechsel).
+    #[cfg(test)]
     pub fn set_remote(&mut self, path: &Path, remote_url: Option<String>) {
         if let Some(e) = self.entries.iter_mut().find(|e| same_path(&e.path, path)) {
             e.remote_url = remote_url;
@@ -358,6 +359,7 @@ impl Registry {
     }
 
     /// Einträge ohne vorhandenen Ordner (für die Anzeige „fehlt“).
+    #[cfg(test)]
     pub fn missing(&self) -> Vec<&FolderEntry> {
         self.entries.iter().filter(|e| !e.path.is_dir()).collect()
     }

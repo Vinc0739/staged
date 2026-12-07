@@ -130,6 +130,7 @@ pub fn availability(id: &str, state: &Connection) -> Option<Availability> {
 }
 
 /// Ids der Aktionen, die `availability` kennt.
+#[cfg(test)]
 pub const STATE_ACTIONS: &[&str] = &[
     "ConnectGit",
     "ManageGitFolder",

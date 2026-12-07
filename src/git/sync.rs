@@ -1443,6 +1443,7 @@ pub fn parse_symref(out: &str) -> Option<String> {
 /// Ordner ohne Repo wird initialisiert, vorhandene Notizen werden gesichert,
 /// ein vorhandenes Remote (auch mit fremder Historie) wird zusammengeführt.
 /// Ein anderes `origin` wird nie still überschrieben.
+#[cfg(test)]
 pub fn connect(git: &Git, url: &str, opts: &SyncOptions) -> Result<SyncReport> {
     connect_with(git, url, opts, RemotePolicy::Fail)
 }

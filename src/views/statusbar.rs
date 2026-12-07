@@ -140,6 +140,8 @@ pub enum NoticeActionKind {
     UndoMove,
     /// Das letzte Umbenennen rückgängig machen.
     UndoRename,
+    /// Das Nachführen von Links nach Umbenennen oder Verschieben zurücknehmen.
+    UndoLinkUpdate,
     /// Das Löschen dieses Branches noch einmal von vorn (mit Rückfrage).
     DeleteBranch(String),
 }
@@ -392,6 +394,7 @@ impl StatusBar {
         }
     }
 
+    #[cfg(test)]
     pub fn repo_hint(&self) -> Option<&str> {
         self.repo_hint.as_deref()
     }

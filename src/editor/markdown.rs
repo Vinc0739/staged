@@ -9,6 +9,8 @@ pub enum SpanKind {
     Italic,
     Code,
     Link,
+    /// Ein Link, dessen Ziel es nicht gibt (legt die Ansicht über `Link`).
+    LinkBroken,
     ListMarker,
     CodeBlock,
     Quote,

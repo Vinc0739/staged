@@ -104,12 +104,12 @@ impl FirstRunView {
         view
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn chosen(&self) -> Option<&PathBuf> {
         self.chosen.as_ref()
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn step(&self) -> FirstStep {
         self.step
     }

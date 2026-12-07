@@ -135,6 +135,7 @@ const CURSOR_STYLE: &[(&str, &str)] = &[
     ("block", "Block"),
     ("underline", "Unterstrich"),
 ];
+const LINK_CLICK: &[(&str, &str)] = &[("click", "Klick"), ("ctrl_click", "Strg+Klick")];
 const SEPARATOR: &[(&str, &str)] = &[(";", "Semikolon (;)"), (",", "Komma (,)")];
 const MENU_SIZE: &[(&str, &str)] = &[("small", "Klein"), ("normal", "Normal"), ("large", "Groß")];
 const TREE_SORT: &[(&str, &str)] = &[
@@ -238,6 +239,7 @@ fn build_registry() -> Vec<SettingDef> {
         def("editor.adapt_text_colors", EDI, "Textfarben dem Theme anpassen", "Farben aus „Textfarbe“ und „Texthintergrund“ werden im dunklen Theme heller und im hellen dunkler dargestellt, damit sie lesbar bleiben. Aus: genau so, wie sie in der Notiz stehen. Die Notiz selbst ändert sich nie.", Bool, Value::Boolean(false), Syncable, &["farbe", "textfarbe", "hintergrund", "theme", "dunkel", "hell", "lesbar", "anpassen"]),
         def("editor.selection_toolbar", EDI, "Formatleiste bei Auswahl", "Markierter Text zeigt eine schwebende Leiste für Fett, Kursiv, Überschrift, Liste und mehr.", Bool, Value::Boolean(true), Syncable, &["leiste", "toolbar", "auswahl", "format", "markieren"]),
         def("editor.cursor_style", EDI, "Cursor-Form", "Strich, Block oder Unterstrich.", Choice(CURSOR_STYLE), s("bar"), Syncable, &["cursor", "block", "strich", "unterstrich", "caret"]),
+        def("editor.link_click", EDI, "Links öffnen mit", "Strg+Klick (auf dem Mac Cmd+Klick) folgt einem Link immer. Mit „Klick“ öffnet in der Render-Ansicht schon ein einfacher Klick den Link.", Choice(LINK_CLICK), s("click"), Syncable, &["link", "klick", "verweis", "öffnen", "wiki"]),
         def("editor.tab_width", EDI, "Tabulatorbreite", "Anzahl der Leerzeichen pro Einrückung.", Int { min: 2, max: 8 }, Value::Integer(4), Syncable, &["tab", "einrückung", "indent"]),
         def("editor.git_gutter", EDI, "Änderungsmarken am Rand", "Zeigt links neben dem Text, welche Zeilen sich gegenüber dem letzten Commit geändert haben. Dezent ist schmal und blass, Deutlich kräftiger.", Choice(GUTTER), s("subtle"), Syncable, &["git", "gutter", "änderung", "markierung", "rand", "zeilen", "diff"]),
         def("editor.inline_diff", EDI, "Inline-Diff", "Zeigt den alten Text geänderter Zeilen direkt über ihnen (rot) und färbt neue Zeilen grün. „Bei Hover“ zeigt nur die Änderung, über der der Zeiger im Randstreifen steht. Der alte Text ist nicht wählbar und gehört nicht zur Notiz.", Choice(INLINE_DIFF), s("off"), Syncable, &["git", "diff", "inline", "alt", "original", "änderung", "zeilen", "vergleich"]),
@@ -263,6 +265,7 @@ fn build_registry() -> Vec<SettingDef> {
         def("files.root", BAU, "Notizordner", "Ordner auf diesem Gerät, in dem die Notizen liegen.", Path, s(""), DeviceOnly, &["ordner", "pfad", "path", "root", "verzeichnis"]),
         def("files.delete_mode", BAU, "Löschen", "Intern: gelöschte Einträge liegen im Papierkorb von Staged im Notizordner (unter .staged/trash), gleich auf allen Systemen. System: der Papierkorb des Betriebssystems.", Choice(DELETE_MODE), s("internal"), DeviceOnly, &["papierkorb", "trash", "löschen", "delete"]),
         def("files.trash_retention_days", BAU, "Papierkorb behalten", "Tage, nach denen Einträge im internen Papierkorb endgültig gelöscht werden. 0 behält sie für immer.", Int { min: 0, max: 3650 }, Value::Integer(30), DeviceOnly, &["papierkorb", "trash", "aufbewahren", "tage", "leeren"]),
+        def("notes.update_links_on_rename", BAU, "Links beim Umbenennen nachführen", "Wird eine Notiz oder ein Ordner umbenannt oder verschoben, passt Staged die Links in anderen Notizen an. Gelöschte Notizen lassen Links ins Leere zeigen.", Bool, Value::Boolean(true), Syncable, &["link", "umbenennen", "verschieben", "wiki", "verweis"]),
         def("tree.confirm_delete", BAU, "Vor dem Löschen nachfragen", "Löschen von Notizen bestätigen lassen.", Bool, Value::Boolean(true), Syncable, &["löschen", "delete", "bestätigen"]),
         // Git und Sichern
         def("git.mode", GIT, "Sicherungsmodus", "Änderungen automatisch oder von Hand sichern.", Choice(GIT_MODE), s("auto"), Syncable, &["git", "sync", "sichern", "automatisch"]),
