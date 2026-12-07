@@ -3628,4 +3628,21 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn git_base_strips_front_matter_like_the_parser() {
+        for t in [
+            "---\nicon: a\n---\nText\n",
+            "---\r\nicon: a\r\n---\r\nText\r\n",
+            "---\nicon: a\nText\n",
+            "Text\n---\n",
+            "---\n---\n",
+            "\u{feff}---\nicon: a\n---\nText",
+        ] {
+            assert_eq!(
+                crate::git::base::strip_front_matter(t),
+                crate::notes::storage::parse_front_matter(t).1
+            );
+        }
+    }
 }

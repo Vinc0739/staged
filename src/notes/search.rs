@@ -268,7 +268,7 @@ pub fn collect_notes(
                 && path
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-                && !crate::notes::storage::is_staged_readme(&path)
+                && !crate::notes::storage::is_hidden_readme(root, &path)
             {
                 out.push(path);
                 if out.len() >= max {

@@ -63,6 +63,8 @@ pub struct SidebarOptions {
     pub system_trash: bool,
     /// Git-Zustand im Baum zeigen (`git.tree_status`).
     pub git_status: bool,
+    /// README im Wurzelordner zeigen (`notes.show_root_readme`).
+    pub show_root_readme: bool,
 }
 
 impl Default for SidebarOptions {
@@ -73,6 +75,7 @@ impl Default for SidebarOptions {
             sort: SortMode::Name,
             system_trash: false,
             git_status: true,
+            show_root_readme: false,
         }
     }
 }
@@ -85,6 +88,7 @@ impl SidebarOptions {
             sort: SortMode::from_setting(store.get_str("tree.sort")),
             system_trash: store.get_str("files.delete_mode") == "system",
             git_status: store.get_bool("git.tree_status"),
+            show_root_readme: store.get_bool("notes.show_root_readme"),
         }
     }
 }
@@ -422,6 +426,7 @@ impl SidebarView {
         overlay: Entity<OverlayStack>,
         cx: &mut App,
     ) -> anyhow::Result<Entity<Self>> {
+        crate::notes::storage::set_show_root_readme(options.show_root_readme);
         let mut tree = NoteTree::load(root)?;
         tree.set_sort(options.sort)?;
         tree.set_system_trash(options.system_trash);
@@ -653,6 +658,13 @@ impl SidebarView {
             }
         }
         self.tree.set_system_trash(options.system_trash);
+        if options.show_root_readme != self.options.show_root_readme {
+            crate::notes::storage::set_show_root_readme(options.show_root_readme);
+            if let Err(e) = self.tree.refresh() {
+                self.fail(format!("Ordner nicht lesbar: {e}"), None, cx);
+            }
+            self.outline.prune(&self.tree);
+        }
         self.options = options;
         cx.notify();
     }

@@ -64,6 +64,10 @@ pub fn shutdown_and_wait(wait: Duration) -> bool {
 
 /// Laufen gerade Git-Prozesse von Staged?
 pub fn children_running() -> usize {
+    if cfg!(test) {
+        // Tests teilen sich einen Prozess: fremde Git-Aufrufe zählen nicht mit.
+        return 0;
+    }
     CHILDREN.load(Ordering::SeqCst)
 }
 
