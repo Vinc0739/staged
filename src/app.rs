@@ -243,8 +243,8 @@ struct Snapshot {
     sidebar_width: f32,
     files_root: String,
     reduce_motion: String,
-    accent: String,
-    colors: Vec<(String, String)>,
+    colors_dark: Vec<(String, String)>,
+    colors_light: Vec<(String, String)>,
     background: crate::views::background::BackgroundSettings,
     fonts: crate::theme::FontFamilies,
     font_size: f32,
@@ -271,8 +271,8 @@ impl Snapshot {
             sidebar_width: store.get_i64("appearance.sidebar_width") as f32,
             reduce_motion: store.get_str("appearance.reduce_motion").to_string(),
             files_root: store.get_str("files.root").to_string(),
-            accent: store.get_str("appearance.accent").to_string(),
-            colors: crate::theme::color_overrides(store),
+            colors_dark: crate::theme::color_overrides(store, true),
+            colors_light: crate::theme::color_overrides(store, false),
             background: crate::views::background::BackgroundSettings::of(store),
             fonts: crate::theme::FontFamilies::from_store(store),
             font_size: store.get_i64("appearance.font_size") as f32,
@@ -1607,10 +1607,12 @@ impl Workspace {
         let conflicts = install_keymap(&snap.overrides, cx);
         self.say_conflicts(conflicts, cx);
         let dark = system_dark(cx);
-        set_theme(
-            Theme::from_settings(snap.theme, dark, &snap.accent).with_overrides(&snap.colors),
-            cx,
-        );
+        let colors = if Theme::is_dark(snap.theme, dark) {
+            &snap.colors_dark
+        } else {
+            &snap.colors_light
+        };
+        set_theme(Theme::from_settings(snap.theme, dark, colors), cx);
         self.background = snap.background.clone();
         install_fonts(&snap, cx);
         crate::ui::motion::Motion::install_from_setting(&snap.reduce_motion, cx);
@@ -3944,6 +3946,12 @@ pub fn open_main_window(cx: &mut App) {
     let mut store = None;
     match user_settings_path(&env) {
         Some(user) => {
+            // Alte Farbeinstellungen und Akzentwahl ins Schema pro Theme holen.
+            {
+                let (mut old, _) = SettingsStore::load(user.clone(), None);
+                let dark = Theme::is_dark(theme_mode(&old), system_dark(cx));
+                old.migrate_legacy_colors(dark);
+            }
             let (first, mut notices) = SettingsStore::load(user.clone(), None);
             let root = resolve_notes_root(first.get_str("files.root"), &env);
             let loaded = match root {
@@ -3970,17 +3978,11 @@ pub fn open_main_window(cx: &mut App) {
     let dark = system_dark(cx);
     init_fonts(cx);
     let mode = store.as_ref().map_or(ThemeMode::System, theme_mode);
-    let accent = store
-        .as_ref()
-        .map_or("blue", |s| s.get_str("appearance.accent"));
     let colors = store
         .as_ref()
-        .map(crate::theme::color_overrides)
+        .map(|s| crate::theme::color_overrides(s, Theme::is_dark(mode, dark)))
         .unwrap_or_default();
-    set_theme(
-        Theme::from_settings(mode, dark, accent).with_overrides(&colors),
-        cx,
-    );
+    set_theme(Theme::from_settings(mode, dark, &colors), cx);
     if let Some(store) = &store {
         install_fonts(&Snapshot::of(store), cx);
     }
@@ -5194,7 +5196,7 @@ mod tests {
         let w = open_window(cx, d.path());
         let blue = cx.update(|cx| cx.theme().accent);
         cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-k"));
-        cx.simulate_input(w.into(), "Akzentfarbe");
+        cx.simulate_input(w.into(), "Akzent");
         cx.simulate_keystrokes(w.into(), "enter");
         cx.run_until_parked();
         let dialog = w
@@ -5202,11 +5204,15 @@ mod tests {
             .unwrap();
         assert_eq!(
             dialog.read_with(cx, |d, _| (d.category(), d.highlighted())),
-            ("Aussehen", Some("appearance.accent"))
+            ("Aussehen", Some("appearance.colors.dark.accent"))
         );
         // Eine Änderung im Dialog wirkt im selben Augenblick auf die App.
         dialog.update(cx, |d, cx| {
-            d.set_value("appearance.accent", Value::String("green".into()), cx)
+            d.set_value(
+                "appearance.colors.dark.accent",
+                Value::String("#3fb950".into()),
+                cx,
+            )
         });
         cx.run_until_parked();
         assert_ne!(cx.update(|cx| cx.theme().accent), blue);
@@ -5273,8 +5279,11 @@ mod tests {
         let base = cx.update(|cx| cx.theme().clone());
         cx.update(|cx| {
             cx.update_global::<AppSettings, _>(|s, _| {
-                s.0.set("colors.bg_canvas", Value::String("#102030".into()))
-                    .unwrap();
+                s.0.set(
+                    "appearance.colors.dark.bg_canvas",
+                    Value::String("#102030".into()),
+                )
+                .unwrap();
                 s.0.set("background.pattern", Value::String("lines".into()))
                     .unwrap();
             })
@@ -5291,7 +5300,9 @@ mod tests {
             w.read_with(cx, |s, _| s.background.pattern).unwrap(),
             Pattern::Lines
         );
-        cx.update(|cx| cx.update_global::<AppSettings, _>(|s, _| s.0.reset("colors.bg_canvas")));
+        cx.update(|cx| {
+            cx.update_global::<AppSettings, _>(|s, _| s.0.reset("appearance.colors.dark.bg_canvas"))
+        });
         w.update(cx, |s, window, cx| s.reload_settings(window, cx))
             .unwrap();
         assert_eq!(cx.update(|cx| cx.theme().bg_canvas), base.bg_canvas);
@@ -5324,8 +5335,9 @@ mod tests {
         assert_eq!(body, px(15.));
         settings_store(
             cfg.path(),
-            "[appearance]\ntheme = \"dark\"\naccent = \"green\"\nfont_size = 18\n\
-             font_editor = \"monospace\"\nfont_ui = \"Gibt Es Nicht\"\n",
+            "[appearance]\ntheme = \"dark\"\nfont_size = 18\n\
+             font_editor = \"monospace\"\nfont_ui = \"Gibt Es Nicht\"\n\
+             [appearance.colors.dark]\naccent = \"#3fb950\"\n",
         );
         w.update(cx, |s, window, cx| s.reload_settings(window, cx))
             .unwrap();

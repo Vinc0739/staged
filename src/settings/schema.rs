@@ -128,13 +128,6 @@ pub fn validate(def: &SettingDef, value: &Value) -> Result<(Value, bool), SetErr
 }
 
 const THEME: &[(&str, &str)] = &[("system", "System"), ("light", "Hell"), ("dark", "Dunkel")];
-const ACCENT: &[(&str, &str)] = &[
-    ("blue", "Blau"),
-    ("green", "Grün"),
-    ("purple", "Violett"),
-    ("orange", "Orange"),
-    ("red", "Rot"),
-];
 const PATTERN: &[(&str, &str)] = crate::appearance::PATTERN_CHOICES;
 const MOTION: &[(&str, &str)] = &[("system", "System"), ("on", "An"), ("off", "Aus")];
 const CURSOR_STYLE: &[(&str, &str)] = &[
@@ -231,7 +224,6 @@ fn build_registry() -> Vec<SettingDef> {
         def("appearance.editor_zoom", DAR, "Zoom im Editor", "Größe von Text und Überschriften der Notiz in Prozent.", Int { min: 50, max: 250 }, Value::Integer(100), Syncable, &["zoom", "größe", "editor", "schrift"]),
         def("appearance.ui_zoom", DAR, "Zoom der Oberfläche", "Größe von Menüs, Leisten und Dialogen in Prozent.", Int { min: 70, max: 150 }, Value::Integer(100), Syncable, &["zoom", "größe", "oberfläche", "menü"]),
         def("appearance.reduce_motion", DAR, "Weniger Bewegung", "Animationen verringern oder dem System folgen.", Choice(MOTION), s("system"), Syncable, &["animation", "motion", "barrierefreiheit"]),
-        def("appearance.accent", DAR, "Akzentfarbe", "Farbrampe für hervorgehobene Elemente.", Choice(ACCENT), s("blue"), Syncable, &["akzent", "accent", "farbe"]),
         // Hintergrund
         def("background.image", DAR, "Hintergrundbild", "Eigenes Bild (PNG, JPG oder WebP, höchstens 8 MB). Staged kopiert es in den App-Ordner; die Datei bleibt auf diesem Gerät.", Path, s(""), DeviceOnly, &["bild", "hintergrund", "image", "background", "foto"]),
         def("background.opacity", DAR, "Deckkraft des Bildes", "0 zeigt das Bild gar nicht, 100 voll. Der Text bleibt immer lesbar darüber.", Int { min: 0, max: 100 }, Value::Integer(30), Syncable, &["deckkraft", "transparenz", "opacity", "bild", "hintergrund"]),
@@ -291,8 +283,11 @@ fn build_registry() -> Vec<SettingDef> {
         def("window.maximized", FEN, "Fenster maximiert", "Ob das Fenster maximiert startet.", Bool, Value::Boolean(false), DeviceOnly, &["maximiert", "maximized", "vollbild"]),
     ];
     // Jede Farbe des Themes einzeln; leer lässt den Standard.
-    defs.extend(crate::appearance::COLOR_TOKENS.iter().map(|t| {
-        def(t.key, DAR, t.label, "Hex-Farbe, z. B. #1f2328. Leer nimmt die Farbe des gewählten Farbschemas.", Color, s(""), Syncable, &["farbe", "color", "theme", "hex", "farben", "aussehen"])
+    // Pro Theme (Dunkel und Hell) getrennt.
+    defs.extend(crate::appearance::COLOR_TOKENS.iter().flat_map(|t| {
+        [t.key_dark, t.key_light].map(|key| {
+            def(key, DAR, t.label, "Hex-Farbe, z. B. #1f2328. Leer nimmt die Farbe des Standards dieses Themes.", Color, s(""), Syncable, &["farbe", "color", "theme", "hex", "farben", "aussehen", "akzent", "accent"])
+        })
     }));
     // Pro Action ein Tastenkürzel; Schlüssel und Namen sind statisch (action_table).
     defs.extend(ACTIONS.iter().zip(KEYMAP_KEYS).map(|(a, key)| {
@@ -343,7 +338,7 @@ mod tests {
 
     #[test]
     fn colour_settings_normalize_and_reject_garbage() {
-        let def = find("colors.accent").unwrap();
+        let def = find("appearance.colors.dark.accent").unwrap();
         assert_eq!(def.kind, Kind::Color);
         assert_eq!(def.default, s(""));
         assert_eq!(validate(def, &s("#ABC")).unwrap().0, s("#aabbcc"));
@@ -357,9 +352,13 @@ mod tests {
         assert_eq!(
             crate::appearance::COLOR_TOKENS
                 .iter()
-                .filter(|t| find(t.key).is_some())
+                .filter(|t| find(t.key_dark).is_some() && find(t.key_light).is_some())
                 .count(),
             crate::appearance::COLOR_TOKENS.len()
+        );
+        assert!(
+            find("appearance.accent").is_none(),
+            "alter Akzent-Schlüssel entfernt"
         );
     }
 

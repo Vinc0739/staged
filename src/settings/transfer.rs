@@ -180,7 +180,7 @@ mod tests {
         let mut s = store(d.path(), "[appearance]\ntheme = \"dark\"\n");
         let plan = plan_import(
             &s,
-            "[appearance]\ntheme = \"dark\"\nfont_size = 17\naccent = \"nope\"\n\
+            "[appearance]\ntheme = \"dark\"\nfont_size = 17\nline_spacing = \"dicht\"\n\
              [git]\ntoken = \"abc\"\nrepo_name = \"x\"\nmode = \"manual\"\n[foo]\nbar = 1\n",
         )
         .unwrap();
@@ -188,7 +188,7 @@ mod tests {
         let keys: Vec<_> = plan.changes.iter().map(|c| c.key).collect();
         assert_eq!(keys, ["appearance.font_size", "git.mode"]);
         let reason = |k: &str| plan.skipped.iter().find(|(s, _)| s == k).unwrap().1;
-        assert_eq!(reason("appearance.accent"), "ungültiger Wert");
+        assert_eq!(reason("appearance.line_spacing"), "ungültiger Wert");
         assert_eq!(reason("git.repo_name"), "gilt nur für dieses Gerät");
         assert_eq!(reason("foo.bar"), "unbekannte Einstellung");
         assert!(reason("git.token").contains("Zugangsdaten"));

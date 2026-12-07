@@ -27,7 +27,7 @@ use crate::settings::transfer::{self, ImportPlan};
 use crate::settings::{SettingsNotice, SettingsStore, Source};
 use crate::theme::{FontFamilies, FontRole, ThemeExt};
 use crate::ui::controls::{
-    button, segmented_with_disabled, switch, ButtonKind, OnSelect, CONTROL_H,
+    button, segmented, segmented_with_disabled, switch, ButtonKind, OnSelect, CONTROL_H,
 };
 use crate::ui::overlay::{OverlayStack, Placement};
 use crate::ui::text_field::{TextField, TextFieldEvent};
@@ -156,12 +156,19 @@ pub struct SettingsView {
     /// Spur und Ziehen der Schieberegler.
     slider_bounds: HashMap<&'static str, Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>>,
     slider_drag: Option<&'static str>,
+    /// Welches Theme die Farben im Reiter „Aussehen“ bearbeiten: `true` Dunkel.
+    colors_dark: bool,
     overlay: WeakEntity<OverlayStack>,
     _subs: Vec<Subscription>,
 }
 
 fn settings(cx: &App) -> &SettingsStore {
     &cx.global::<AppSettings>().0
+}
+
+/// Ob das gerade wirksame Farbschema ein dunkles ist.
+fn active_dark(cx: &App) -> bool {
+    cx.theme().bg_canvas.l < 0.5
 }
 
 fn font_role(key: &str) -> Option<FontRole> {
@@ -293,6 +300,7 @@ impl SettingsView {
                 key_scroll: UniformListScrollHandle::new(),
                 slider_bounds: HashMap::new(),
                 slider_drag: None,
+                colors_dark: active_dark(cx),
                 overlay: overlay_weak,
                 _subs: subs,
             }
@@ -347,10 +355,29 @@ impl SettingsView {
     /// Die Zeilen, die gerade zu sehen sind: Treffer der Suche über alle
     /// Kategorien, sonst die der gewählten Kategorie.
     pub fn visible(&self) -> Vec<&'static SettingDef> {
-        if self.query.trim().is_empty() {
+        let mut defs = if self.query.trim().is_empty() {
             browse::defs_in(self.category)
         } else {
             browse::search(&self.query)
+        };
+        // Die Farben des anderen Themes bleiben verborgen, bis man umschaltet.
+        defs.retain(|d| {
+            crate::appearance::color_key_theme(d.key).is_none_or(|dark| dark == self.colors_dark)
+        });
+        defs
+    }
+
+    /// Das Theme (`true` Dunkel), dessen Farben der Reiter gerade bearbeitet.
+    #[cfg(test)]
+    pub fn colors_dark(&self) -> bool {
+        self.colors_dark
+    }
+
+    /// Wählt das Theme, dessen Farben bearbeitet werden.
+    fn select_color_theme(&mut self, dark: bool, cx: &mut Context<Self>) {
+        if self.colors_dark != dark {
+            self.colors_dark = dark;
+            cx.notify();
         }
     }
 
@@ -377,6 +404,9 @@ impl SettingsView {
             return;
         };
         self.category = def.category;
+        if let Some(dark) = crate::appearance::color_key_theme(key) {
+            self.colors_dark = dark;
+        }
         self.query.clear();
         self.search.update(cx, |f, cx| f.set_text("", cx));
         if key.starts_with("keymap") {
@@ -1671,7 +1701,17 @@ impl SettingsView {
             .and_then(crate::appearance::parse_color)
             .map(crate::theme::hsla_of);
         own.unwrap_or_else(|| match crate::appearance::color_token(key) {
-            Some(t) => cx.theme().color_of(t.name).unwrap_or(cx.theme().fg_default),
+            // Der Standard des Themes, zu dem der Schlüssel gehört, auch wenn
+            // es gerade nicht das aktive ist.
+            Some(t) => {
+                let dark = crate::appearance::color_key_theme(key).unwrap_or(true);
+                let base = if dark {
+                    crate::theme::Theme::dark()
+                } else {
+                    crate::theme::Theme::light()
+                };
+                base.color_of(t.name).unwrap_or(cx.theme().fg_default)
+            }
             None => cx.theme().fg_muted,
         })
     }
@@ -1901,9 +1941,10 @@ impl SettingsView {
 
     /// Setzt alle eigenen Farben zurück.
     fn reset_colors(&mut self, cx: &mut Context<Self>) {
+        let dark = self.colors_dark;
         let keys: Vec<&'static str> = crate::appearance::COLOR_TOKENS
             .iter()
-            .map(|t| t.key)
+            .map(|t| t.key(dark))
             .filter(|k| settings(cx).source(k) != Source::Default)
             .collect();
         for key in keys {
@@ -1920,10 +1961,19 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
+        let dark = self.colors_dark;
         let changed = crate::appearance::COLOR_TOKENS
             .iter()
-            .filter(|t| settings(cx).source(t.key) != Source::Default)
+            .filter(|t| settings(cx).source(t.key(dark)) != Source::Default)
             .count();
+        let preview = (dark != active_dark(cx)).then(|| self.theme_preview(dark, cx));
+        let on_select: OnSelect = {
+            let me = cx.weak_entity();
+            Rc::new(move |ix, _, cx| {
+                me.update(cx, |this, cx| this.select_color_theme(ix == 0, cx))
+                    .ok();
+            })
+        };
         div()
             .flex()
             .flex_col()
@@ -1937,6 +1987,16 @@ impl SettingsView {
                         .px_3()
                         .mt_3()
                         .child(div().flex_1().child(format!("Farben · {changed} geändert")))
+                        .child(
+                            segmented(
+                                "colors-theme",
+                                &["Dunkel", "Hell"],
+                                usize::from(!dark),
+                                Some(on_select),
+                                cx,
+                            )
+                            .debug_selector(|| "colors-theme".into()),
+                        )
                         .when(changed > 0, |d| {
                             d.child(
                                 button(
@@ -1954,6 +2014,7 @@ impl SettingsView {
                             )
                         }),
                 )
+                .children(preview)
             })
             .child(
                 div()
@@ -1965,6 +2026,74 @@ impl SettingsView {
                     .border_color(theme.border_default)
                     .text_color(theme.fg_muted)
                     .child(title),
+            )
+            .into_any_element()
+    }
+
+    /// Vorschau der Farben eines Themes, das gerade nicht aktiv ist: eine
+    /// kleine Seite mit Seitenleiste, Text, Rahmen und Akzent.
+    fn theme_preview(&self, dark: bool, cx: &mut Context<Self>) -> AnyElement {
+        let mut t = if dark {
+            crate::theme::Theme::dark()
+        } else {
+            crate::theme::Theme::light()
+        };
+        t = t.with_overrides(&crate::theme::color_overrides(settings(cx), dark));
+        div()
+            .debug_selector(|| "theme-preview".into())
+            .mx_3()
+            .mb_2()
+            .h(px(72.))
+            .flex()
+            .border_1()
+            .border_color(t.border_strong)
+            .bg(t.bg_canvas)
+            .child(
+                div()
+                    .w(px(72.))
+                    .flex_none()
+                    .bg(t.bg_sidebar)
+                    .border_r_1()
+                    .border_color(t.border_default)
+                    .p_2()
+                    .text_color(t.fg_muted)
+                    .child("Notizen"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_color(t.fg_default).child("Text der Notiz"))
+                    .child(div().text_color(t.fg_muted).child("Gedämpfter Text"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .bg(t.accent)
+                                    .text_color(t.on_accent)
+                                    .child("Akzent"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .bg(t.bg_active)
+                                    .text_color(t.fg_default)
+                                    .child("Aktiv"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .bg(t.bg_overlay)
+                                    .text_color(t.danger)
+                                    .child("Fehler"),
+                            ),
+                    ),
             )
             .into_any_element()
     }
@@ -4101,88 +4230,195 @@ mod tests {
         let view = open(&fx, cx, None);
         let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
         select(&view, &mut vcx, "Aussehen");
+        view.update(&mut vcx, |v, cx| v.select_color_theme(true, cx));
+        vcx.run_until_parked();
         for group in crate::appearance::COLOR_GROUPS {
             let id: &'static str = Box::leak(format!("section-{group}").into_boxed_str());
             assert!(vcx.debug_bounds(id).is_some(), "{group}");
         }
         assert!(vcx.debug_bounds("section-Hintergrund und Muster").is_some());
         for t in crate::appearance::COLOR_TOKENS {
-            let id: &'static str = Box::leak(format!("color-{}", t.key).into_boxed_str());
-            assert!(vcx.debug_bounds(id).is_some(), "{}", t.key);
+            let id: &'static str = Box::leak(format!("color-{}", t.key_dark).into_boxed_str());
+            assert!(vcx.debug_bounds(id).is_some(), "{}", t.key_dark);
         }
         assert!(
             vcx.debug_bounds("reset-colors").is_none(),
             "ohne eigene Farben nichts zurückzusetzen"
         );
         view.update(&mut vcx, |v, cx| {
-            v.set_value("colors.accent", Value::String("#ABCDEF".into()), cx)
+            v.set_value(
+                "appearance.colors.dark.accent",
+                Value::String("#ABCDEF".into()),
+                cx,
+            )
         });
         assert_eq!(
-            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.dark.accent")
+                .to_string()),
             "#abcdef"
         );
         // Live: das Theme der App folgt dem Dialog nur über den Arbeitsbereich, hier zählt der Speicher.
-        goto(&view, &mut vcx, "colors.accent");
+        goto(&view, &mut vcx, "appearance.colors.dark.accent");
         // Die Farbfläche öffnet den gemeinsamen Farbwähler; eine Voreinstellung
         // und „Übernehmen“ setzen den Wert.
-        click(&mut vcx, "color-colors.accent");
+        click(&mut vcx, "color-appearance.colors.dark.accent");
         assert!(vcx.debug_bounds("color-popover").is_some());
         click(&mut vcx, "settings-color-Voreinstellungen-0");
         assert!(vcx.debug_bounds("color-popover").is_none(), "schließt");
         assert_eq!(
-            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.dark.accent")
+                .to_string()),
             crate::ui::color_picker::PRESETS[0].1.to_lowercase()
         );
-        let before = store(&mut vcx, |s| s.get_str("colors.accent").to_string());
+        let before = store(&mut vcx, |s| {
+            s.get_str("appearance.colors.dark.accent").to_string()
+        });
         // „Keine“ stellt die Farbe des Farbschemas wieder her.
-        click(&mut vcx, "color-colors.accent");
+        click(&mut vcx, "color-appearance.colors.dark.accent");
         click(&mut vcx, "color-none");
         assert_eq!(
-            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.dark.accent")
+                .to_string()),
             ""
         );
         view.update(&mut vcx, |v, cx| {
-            v.set_value("colors.accent", Value::String(before.clone()), cx)
+            v.set_value(
+                "appearance.colors.dark.accent",
+                Value::String(before.clone()),
+                cx,
+            )
         });
         view.update(&mut vcx, |v, cx| {
-            v.set_value("colors.accent", Value::String("rot".into()), cx)
+            v.set_value(
+                "appearance.colors.dark.accent",
+                Value::String("rot".into()),
+                cx,
+            )
         });
         vcx.run_until_parked();
         assert!(
-            vcx.debug_bounds("error-colors.accent").is_some(),
+            vcx.debug_bounds("error-appearance.colors.dark.accent")
+                .is_some(),
             "Fehler sichtbar"
         );
         assert_eq!(
-            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.dark.accent")
+                .to_string()),
             before
         );
         // Zurücksetzen je Farbe.
-        click(&mut vcx, "reset-colors.accent");
+        click(&mut vcx, "reset-appearance.colors.dark.accent");
         assert_eq!(
-            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.dark.accent")
+                .to_string()),
             ""
         );
         // Zurücksetzen aller Farben, nicht der anderen Einstellungen.
         view.update(&mut vcx, |v, cx| {
-            v.set_value("colors.bg_canvas", Value::String("#111111".into()), cx);
-            v.set_value("colors.danger", Value::String("#222222".into()), cx);
+            v.set_value(
+                "appearance.colors.dark.bg_canvas",
+                Value::String("#111111".into()),
+                cx,
+            );
+            v.set_value(
+                "appearance.colors.dark.danger",
+                Value::String("#222222".into()),
+                cx,
+            );
             v.set_value("background.pattern", Value::String("grid".into()), cx);
         });
         vcx.run_until_parked();
         assert!(vcx.debug_bounds("reset-colors").is_some());
         view.update(&mut vcx, |v, cx| v.reset_colors(cx));
         assert_eq!(
-            store(&mut vcx, |s| s.get_str("colors.bg_canvas").to_string()),
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.dark.bg_canvas")
+                .to_string()),
             ""
         );
         assert_eq!(
-            store(&mut vcx, |s| s.get_str("colors.danger").to_string()),
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.dark.danger")
+                .to_string()),
             ""
         );
         assert_eq!(
             store(&mut vcx, |s| s.get_str("background.pattern").to_string()),
             "grid"
         );
+    }
+
+    #[gpui::test]
+    fn colours_are_edited_per_theme_with_a_toggle_and_a_preview_for_the_inactive_one(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = fixture(cx, "[appearance]\ntheme = \"dark\"\n");
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        select(&view, &mut vcx, "Aussehen");
+        assert!(vcx.debug_bounds("colors-theme").is_some(), "Umschalter da");
+        assert!(
+            view.read_with(&vcx, |v, _| v.colors_dark()),
+            "aktives Theme"
+        );
+        assert!(vcx.debug_bounds("theme-preview").is_none(), "aktiv: Live");
+        assert!(vcx
+            .debug_bounds("color-appearance.colors.dark.accent")
+            .is_some());
+        assert!(vcx
+            .debug_bounds("color-appearance.colors.light.accent")
+            .is_none());
+        view.update(&mut vcx, |v, cx| {
+            v.set_value(
+                "appearance.colors.dark.accent",
+                Value::String("#112233".into()),
+                cx,
+            );
+            v.set_value(
+                "appearance.colors.light.accent",
+                Value::String("#445566".into()),
+                cx,
+            );
+        });
+        goto(&view, &mut vcx, "appearance.colors.dark.bg_canvas");
+        click(&mut vcx, "colors-theme-1");
+        vcx.run_until_parked();
+        assert!(!view.read_with(&vcx, |v, _| v.colors_dark()));
+        assert!(vcx
+            .debug_bounds("color-appearance.colors.light.accent")
+            .is_some());
+        assert!(vcx
+            .debug_bounds("color-appearance.colors.dark.accent")
+            .is_none());
+        assert!(
+            vcx.debug_bounds("theme-preview").is_some(),
+            "inaktiv: Vorschau"
+        );
+        // Zurücksetzen gilt nur für das gewählte Theme.
+        assert!(vcx.debug_bounds("reset-colors").is_some());
+        view.update(&mut vcx, |v, cx| v.reset_colors(cx));
+        assert_eq!(
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.light.accent")
+                .to_string()),
+            ""
+        );
+        assert_eq!(
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.dark.accent")
+                .to_string()),
+            "#112233"
+        );
+        // Ein Sprung zu einer Farbe des anderen Themes schaltet um.
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.go_to("appearance.colors.dark.danger", window, cx)
+        });
+        assert!(view.read_with(&vcx, |v, _| v.colors_dark()));
     }
 
     #[gpui::test]
@@ -4298,6 +4534,10 @@ mod tests {
             view.update(&mut vcx, |v, cx| v.select_category(category, cx));
             vcx.run_until_parked();
             for def in browse::defs_in(category) {
+                if let Some(dark) = crate::appearance::color_key_theme(def.key) {
+                    view.update(&mut vcx, |v, cx| v.select_color_theme(dark, cx));
+                    vcx.run_until_parked();
+                }
                 let id: &'static str = Box::leak(format!("row-{}", def.key).into_boxed_str());
                 assert!(
                     vcx.debug_bounds(id).is_some(),

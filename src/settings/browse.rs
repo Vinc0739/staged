@@ -361,7 +361,11 @@ mod tests {
         assert_eq!(&seen[1..], crate::appearance::COLOR_GROUPS);
         // Jedes Token steht im Reiter, mit Zurücksetzen je Farbe.
         for t in crate::appearance::COLOR_TOKENS {
-            assert!(keys.contains(&t.key), "{}", t.key);
+            assert!(
+                keys.contains(&t.key_dark) && keys.contains(&t.key_light),
+                "{}",
+                t.name
+            );
         }
     }
 

@@ -49,11 +49,15 @@ pub fn hsla_of(c: [u8; 4]) -> Hsla {
 }
 
 /// Die gesetzten Farben aus den Einstellungen als (Token-Name, Hex).
-pub fn color_overrides(store: &crate::settings::SettingsStore) -> Vec<(String, String)> {
+/// Die Farben des dunklen (`dark`) oder hellen Themes.
+pub fn color_overrides(
+    store: &crate::settings::SettingsStore,
+    dark: bool,
+) -> Vec<(String, String)> {
     crate::appearance::COLOR_TOKENS
         .iter()
         .filter_map(|t| {
-            let v = store.get_str(t.key);
+            let v = store.get_str(t.key(dark));
             (!v.is_empty()).then(|| (t.name.to_string(), v.to_string()))
         })
         .collect()
@@ -148,27 +152,22 @@ impl Theme {
         }
     }
 
-    /// Wie `from_mode`, mit der gewählten Akzentfarbe (`appearance.accent`).
-    /// Es bleibt genau ein Akzent; „blue“ ist der Standard aus den Tokens.
-    pub fn from_settings(mode: ThemeMode, system_dark: bool, accent: &str) -> Theme {
-        let dark = match mode {
+    /// Ob der Modus mit dem Systemzustand `system_dark` das dunkle Theme meint.
+    pub fn is_dark(mode: ThemeMode, system_dark: bool) -> bool {
+        match mode {
             ThemeMode::Light => false,
             ThemeMode::Dark => true,
             ThemeMode::System => system_dark,
-        };
-        Theme::from_mode(mode, system_dark).with_accent(accent, dark)
+        }
     }
 
-    /// Tauscht den Akzent (samt `accent-subtle` und `on-accent`); unbekannte
-    /// Namen und „blue“ lassen das Theme unverändert.
-    pub fn with_accent(mut self, name: &str, dark: bool) -> Theme {
-        let Some(accent) = accent_color(name, dark) else {
-            return self;
-        };
-        self.accent = accent;
-        self.accent_subtle = Theme::mix(self.bg_canvas, accent, if dark { 0.14 } else { 0.12 });
-        self.on_accent = if dark { c(0x121212) } else { c(0xffffff) };
-        self
+    /// Das Theme für Modus und eigene Farben (Token-Name, Hex) dieses Themes.
+    pub fn from_settings(
+        mode: ThemeMode,
+        system_dark: bool,
+        overrides: &[(String, String)],
+    ) -> Theme {
+        Theme::from_mode(mode, system_dark).with_overrides(overrides)
     }
 
     fn slot_mut(&mut self, name: &str) -> Option<&mut Hsla> {
@@ -253,18 +252,6 @@ impl Theme {
             ("info", self.info),
         ]
     }
-}
-
-/// Akzentfarbe zum Namen aus `appearance.accent`; `blue` kommt aus den Tokens.
-fn accent_color(name: &str, dark: bool) -> Option<Hsla> {
-    let (light, dark_) = match name {
-        "green" => (0x1a7f37, 0x3fb950),
-        "purple" => (0x8250df, 0xa371f7),
-        "orange" => (0xbc4c00, 0xdb6d28),
-        "red" => (0xcf222e, 0xf85149),
-        _ => return None,
-    };
-    Some(c(if dark { dark_ } else { light }))
 }
 
 /// Aktives Theme als Global.
@@ -592,13 +579,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn accent_choice_then_override_keeps_the_override() {
-        let t = Theme::from_settings(ThemeMode::Dark, true, "green")
-            .with_overrides(&[("accent".into(), "#112233".into())]);
-        assert_eq!(t.accent, hsla_of([0x11, 0x22, 0x33, 255]));
-    }
-
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -622,33 +602,30 @@ mod tests {
     }
 
     #[test]
-    fn accent_setting_swaps_only_the_accent_family_and_stays_readable() {
+    fn legacy_accent_names_become_readable_token_overrides() {
         for dark in [true, false] {
             let base = if dark { Theme::dark() } else { Theme::light() };
-            assert_eq!(base.clone().with_accent("blue", dark), base);
-            assert_eq!(base.clone().with_accent("nonsense", dark), base);
+            assert!(crate::appearance::legacy_accent_overrides("blue", dark).is_empty());
+            assert!(crate::appearance::legacy_accent_overrides("nonsense", dark).is_empty());
             for name in ["green", "purple", "orange", "red"] {
-                let t = base.clone().with_accent(name, dark);
+                let ov: Vec<(String, String)> =
+                    crate::appearance::legacy_accent_overrides(name, dark)
+                        .into_iter()
+                        .map(|(n, h)| (n.to_string(), h))
+                        .collect();
+                assert_eq!(ov.len(), 3);
+                let t = base.clone().with_overrides(&ov);
                 assert_ne!(t.accent, base.accent, "{name}");
-                assert_ne!(t.accent_subtle, base.accent_subtle, "{name}");
-                // Alles außer dem Akzent bleibt neutral wie zuvor.
-                let mut back = t.clone();
-                back.accent = base.accent;
-                back.accent_subtle = base.accent_subtle;
-                back.on_accent = base.on_accent;
-                assert_eq!(back, base, "{name}");
                 assert!(contrast(t.accent, t.bg_canvas) >= 3., "{name} dark={dark}");
                 assert!(contrast(t.on_accent, t.accent) >= 3., "{name} dark={dark}");
             }
         }
         assert_eq!(
-            Theme::from_settings(ThemeMode::System, true, "green"),
-            Theme::dark().with_accent("green", true)
+            Theme::from_settings(ThemeMode::System, true, &[]),
+            Theme::dark()
         );
-        assert_eq!(
-            Theme::from_settings(ThemeMode::Light, true, "green"),
-            Theme::light().with_accent("green", false)
-        );
+        assert!(!Theme::is_dark(ThemeMode::Light, true));
+        assert!(Theme::is_dark(ThemeMode::System, true));
     }
 
     fn hex(s: &str) -> Hsla {
