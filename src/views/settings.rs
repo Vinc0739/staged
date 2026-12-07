@@ -60,7 +60,13 @@ pub enum SettingsEvent {
     Reload,
     /// Reiter „Über“: die Lizenzen Dritter zeigen.
     ShowLicenses,
+    /// Ein Schieberegler wird gerade gezogen: nur ein Zwischenwert im
+    /// Arbeitsspeicher, nichts ist geschrieben (das folgt einmal beim Loslassen).
+    Preview { key: &'static str, value: i64 },
 }
+
+/// Wartezeit, nach der ein gezogener Wert ohne Loslassen gespeichert wird.
+pub const SLIDER_COMMIT_DELAY: Duration = Duration::from_millis(150);
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
@@ -156,6 +162,9 @@ pub struct SettingsView {
     /// Spur und Ziehen der Schieberegler.
     slider_bounds: HashMap<&'static str, Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>>,
     slider_drag: Option<&'static str>,
+    /// Zwischenwert des gezogenen Reglers; geschrieben wird erst beim Loslassen.
+    slider_preview: Option<(&'static str, i64)>,
+    _slider_commit: Option<Task<()>>,
     /// Welches Theme die Farben im Reiter „Aussehen“ bearbeiten: `true` Dunkel.
     colors_dark: bool,
     overlay: WeakEntity<OverlayStack>,
@@ -300,6 +309,8 @@ impl SettingsView {
                 key_scroll: UniformListScrollHandle::new(),
                 slider_bounds: HashMap::new(),
                 slider_drag: None,
+                slider_preview: None,
+                _slider_commit: None,
                 colors_dark: active_dark(cx),
                 overlay: overlay_weak,
                 _subs: subs,
@@ -501,6 +512,7 @@ impl SettingsView {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_slider(cx);
         self.remember(cx);
         self.overlay
             .update(cx, |stack, cx| stack.pop(window, cx))
@@ -1603,6 +1615,39 @@ impl SettingsView {
         }
     }
 
+    /// Zwischenwert beim Ziehen: nur im Arbeitsspeicher, ohne Datei, ohne
+    /// Neuladen. Gleiche Werte melden nichts (so folgt die Last der
+    /// Bildrate, nicht der Mausrate); nach `SLIDER_COMMIT_DELAY` ohne weitere
+    /// Bewegung wird gespeichert, falls das Loslassen nie ankommt.
+    pub(crate) fn preview_slider(&mut self, key: &'static str, v: i64, cx: &mut Context<Self>) {
+        if self.slider_preview == Some((key, v)) {
+            return;
+        }
+        self.slider_preview = Some((key, v));
+        cx.emit(SettingsEvent::Preview { key, value: v });
+        self._slider_commit = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SLIDER_COMMIT_DELAY).await;
+            this.update(cx, |this, cx| this.commit_slider(cx)).ok();
+        }));
+        cx.notify();
+    }
+
+    /// Schreibt den Zwischenwert (einmal) und beendet die Vorschau.
+    pub(crate) fn commit_slider(&mut self, cx: &mut Context<Self>) {
+        self._slider_commit = None;
+        if let Some((key, v)) = self.slider_preview.take() {
+            if settings(cx).get_i64(key) != v {
+                self.set_value(key, Value::Integer(v), cx);
+            } else {
+                cx.emit(SettingsEvent::Preview {
+                    key,
+                    value: v,
+                });
+            }
+            cx.notify();
+        }
+    }
+
     /// Schieberegler für ganze Zahlen: ein Klick oder Ziehen setzt den Wert.
     fn slider(
         &mut self,
@@ -1616,7 +1661,11 @@ impl SettingsView {
         let key = def.key;
         let theme = cx.theme().clone();
         let bounds = self.slider_bounds.entry(key).or_default().clone();
-        let current = value.as_integer().unwrap_or(min).clamp(min, max);
+        let current = match self.slider_preview {
+            Some((k, v)) if k == key => v,
+            _ => value.as_integer().unwrap_or(min),
+        }
+        .clamp(min, max);
         let share = (current - min) as f32 / (max - min).max(1) as f32;
         let set = {
             let bounds = bounds.clone();
@@ -1630,7 +1679,7 @@ impl SettingsView {
                     max,
                 );
                 if find(key).is_some() {
-                    this.set_value(key, Value::Integer(v), cx);
+                    this.preview_slider(key, v, cx);
                 }
             }
         };
@@ -1684,11 +1733,17 @@ impl SettingsView {
                 }))
                 .on_mouse_up(
                     gpui::MouseButton::Left,
-                    cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.slider_drag = None),
+                    cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                        this.slider_drag = None;
+                        this.commit_slider(cx);
+                    }),
                 )
                 .on_mouse_up_out(
                     gpui::MouseButton::Left,
-                    cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.slider_drag = None),
+                    cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                        this.slider_drag = None;
+                        this.commit_slider(cx);
+                    }),
                 )
                 .into_any_element(),
         )
@@ -4419,6 +4474,44 @@ mod tests {
             v.go_to("appearance.colors.dark.danger", window, cx)
         });
         assert!(view.read_with(&vcx, |v, _| v.colors_dark()));
+    }
+
+    #[gpui::test]
+    fn dragging_a_slider_previews_in_memory_and_writes_once_on_release(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        select(&view, &mut vcx, "Aussehen");
+        let events = Rc::new(std::cell::RefCell::new((0usize, 0usize)));
+        let seen = events.clone();
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &SettingsEvent, _| match ev {
+                SettingsEvent::Changed { .. } => seen.borrow_mut().0 += 1,
+                SettingsEvent::Preview { .. } => seen.borrow_mut().1 += 1,
+                _ => {}
+            })
+        });
+        let before = std::fs::read_to_string(fx.user_file()).unwrap_or_default();
+        for v in 1..=40 {
+            view.update(&mut vcx, |v_, cx| v_.preview_slider("background.opacity", v, cx));
+        }
+        // Gleicher Wert nochmal: keine weitere Meldung.
+        view.update(&mut vcx, |v_, cx| v_.preview_slider("background.opacity", 40, cx));
+        assert_eq!(*events.borrow(), (0, 40), "Ziehen schreibt nichts");
+        assert_eq!(
+            std::fs::read_to_string(fx.user_file()).unwrap_or_default(),
+            before
+        );
+        assert_eq!(store(&mut vcx, |s| s.get_i64("background.opacity")), 30);
+        view.update(&mut vcx, |v_, cx| v_.commit_slider(cx));
+        assert_eq!(events.borrow().0, 1, "genau ein Schreibvorgang");
+        assert_eq!(store(&mut vcx, |s| s.get_i64("background.opacity")), 40);
+        // Ohne Loslassen speichert die Verzögerung, ebenfalls einmal.
+        view.update(&mut vcx, |v_, cx| v_.preview_slider("background.opacity", 55, cx));
+        vcx.executor().advance_clock(SLIDER_COMMIT_DELAY * 2);
+        vcx.run_until_parked();
+        assert_eq!(events.borrow().0, 2);
+        assert_eq!(store(&mut vcx, |s| s.get_i64("background.opacity")), 55);
     }
 
     #[gpui::test]

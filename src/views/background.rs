@@ -59,6 +59,31 @@ impl BackgroundSettings {
     }
 }
 
+/// Zählt, wie oft das Hintergrundbild neu geladen werden muss: nur wenn sich
+/// der Pfad ändert, nie bei Deckkraft, Muster oder Farben. GPUI hält das
+/// dekodierte Bild zum Pfad im Speicher; die Deckkraft wird erst beim Malen
+/// angewendet.
+#[derive(Debug, Default)]
+pub struct ImageTracker {
+    path: Option<PathBuf>,
+    decodes: usize,
+}
+
+impl ImageTracker {
+    pub fn observe(&mut self, path: &Option<PathBuf>) {
+        if &self.path != path {
+            self.path = path.clone();
+            if path.is_some() {
+                self.decodes += 1;
+            }
+        }
+    }
+
+    pub fn decodes(&self) -> usize {
+        self.decodes
+    }
+}
+
 /// Die Fläche hinter dem Text: füllt den Elternknoten (der `relative` sein muss).
 pub fn layer(settings: &BackgroundSettings, page: Option<&str>, theme: &Theme) -> AnyElement {
     let mut root = div()
@@ -117,6 +142,27 @@ mod tests {
             color: None,
             pattern_opacity: 20,
         }
+    }
+
+    #[test]
+    fn the_image_is_decoded_once_per_path_not_per_opacity_step() {
+        let mut t = ImageTracker::default();
+        let base = BackgroundSettings {
+            image: Some("a.png".into()),
+            ..settings()
+        };
+        for opacity in 0..=100 {
+            t.observe(
+                &BackgroundSettings {
+                    image_opacity: opacity,
+                    ..base.clone()
+                }
+                .image,
+            );
+        }
+        assert_eq!(t.decodes(), 1);
+        t.observe(&Some("b.png".into()));
+        assert_eq!(t.decodes(), 2);
     }
 
     #[test]

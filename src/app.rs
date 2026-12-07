@@ -571,6 +571,7 @@ pub struct Workspace {
     sync_base: SyncState,
     /// Hintergrund (Einstellungen) und das zuletzt gelesene Seitenmuster.
     background: crate::views::background::BackgroundSettings,
+    bg_image: crate::views::background::ImageTracker,
     page_bg: Option<PageBg>,
     last_save_error: Option<String>,
     /// Die Meldung „Tabs nicht gemerkt“ kam schon.
@@ -777,6 +778,13 @@ impl Workspace {
                 .as_ref()
                 .map(|s| s.background.clone())
                 .unwrap_or_default(),
+            bg_image: {
+                let mut t = crate::views::background::ImageTracker::default();
+                if let Some(s) = &snap {
+                    t.observe(&s.background.image);
+                }
+                t
+            },
             page_bg: None,
             last_save_error: None,
             session_warned: false,
@@ -1536,6 +1544,17 @@ impl Workspace {
                 }
                 self.apply_settings(window, cx);
             }
+            SettingsEvent::Preview { key, value } => {
+                // Nur Vorschau: kein Schreiben, kein Theme-Neuaufbau, das Bild
+                // behält seinen Pfad (und damit seinen gepufferten Decode).
+                match *key {
+                    "background.opacity" => self.background.image_opacity = *value,
+                    "background.pattern_opacity" => self.background.pattern_opacity = *value,
+                    "background.pattern_spacing" => self.background.spacing = (*value).max(0) as u32,
+                    _ => {}
+                }
+                cx.notify();
+            }
             SettingsEvent::Reload => self.reload_settings(window, cx),
             SettingsEvent::ShowLicenses => self.open_licenses(window, cx),
         }
@@ -1614,6 +1633,7 @@ impl Workspace {
             &snap.colors_light
         };
         set_theme(Theme::from_settings(snap.theme, dark, colors), cx);
+        self.bg_image.observe(&snap.background.image);
         self.background = snap.background.clone();
         install_fonts(&snap, cx);
         crate::ui::motion::Motion::install_from_setting(&snap.reduce_motion, cx);
