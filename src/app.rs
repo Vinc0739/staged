@@ -33,7 +33,8 @@ use crate::editor::view::{
 use crate::editor::viewmode::ViewMode;
 use crate::gitsvc::GitSettings;
 use crate::notes::headings::{current_heading, outline};
-use crate::notes::links::{backlinks_in, link_at, resolve, LinkTarget};
+use crate::notes::link_index::{LinkIndex, MAX_FILE_BYTES};
+use crate::notes::links::{link_at, resolve, LinkTarget};
 use crate::notes::search::collect_notes;
 use crate::notes::storage::write_atomic;
 use crate::notes::tabs::{
@@ -3195,6 +3196,11 @@ impl Workspace {
                 }
             }
             LinkTarget::External(url) => cx.open_url(&url),
+            LinkTarget::Unsupported(target) => self.say(
+                Notice::info(format!("„{target}“ wird nicht geöffnet."), vec![]),
+                cx,
+            ),
+            LinkTarget::Ambiguous(_) => {}
             LinkTarget::Missing(target) => self.say(
                 Notice::new(
                     format!("Das Ziel „{target}“ gibt es nicht."),
@@ -3222,20 +3228,20 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move {
                     let never = std::sync::atomic::AtomicBool::new(false);
-                    let mut out: Vec<(PathBuf, usize, String)> = Vec::new();
+                    let mut index = LinkIndex::new(&scan_root);
                     for file in collect_notes(&scan_root, None, 20_000, &never) {
-                        let small = std::fs::metadata(&file).is_ok_and(|m| m.len() <= 4 << 20);
-                        let Some(text) =
-                            small.then(|| std::fs::read_to_string(&file).ok()).flatten()
-                        else {
-                            continue;
+                        let small =
+                            std::fs::metadata(&file).is_ok_and(|m| m.len() <= MAX_FILE_BYTES);
+                        match small.then(|| std::fs::read_to_string(&file).ok()).flatten() {
+                            Some(text) => index.set(&file, &text),
+                            None => index.set_unreadable(&file),
                         };
-                        for b in
-                            backlinks_in(&text, &file, &scan_root, &scan_target, &|p| p.is_file())
-                        {
-                            out.push((file.clone(), b.line, b.snippet));
-                        }
                     }
+                    let out: Vec<(PathBuf, usize, String)> = index
+                        .backlinks(&scan_target)
+                        .into_iter()
+                        .map(|b| (b.from, b.line, b.snippet))
+                        .collect();
                     out
                 })
                 .await;
