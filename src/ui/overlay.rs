@@ -611,7 +611,7 @@ mod tests {
         let sources: &[(&str, &str)] = &[
             ("ui/overlay.rs", include_str!("overlay.rs")),
             ("ui/menu.rs", include_str!("menu.rs")),
-            ("ui/controls.rs", include_str!("controls.rs")),
+            ("ui/tooltip.rs", include_str!("tooltip.rs")),
             (
                 "views/slash_menu.rs",
                 include_str!("../views/slash_menu.rs"),

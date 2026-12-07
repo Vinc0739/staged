@@ -40,16 +40,13 @@ impl gpui::Render for Tooltip {
             Some(f) => (Some(f.families.ui.clone()), f.scale.ui_small),
             None => (None, px(12.)),
         };
-        let el = div()
+        let el = crate::ui::overlay::panel_surface(&theme, true)
             .debug_selector(|| "tooltip".into())
             .max_w(px(MAX_W))
             .flex()
             .gap_3()
             .px(px(PAD_X))
             .py(px(PAD_Y))
-            .border_1()
-            .border_color(theme.border_strong)
-            .bg(theme.bg_overlay)
             .text_size(small)
             .text_color(theme.fg_default)
             .when_some(family, |d, f| d.font_family(f))

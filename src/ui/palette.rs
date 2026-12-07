@@ -450,6 +450,9 @@ impl Palette {
         let target = match ev.keystroke.key.as_str() {
             "home" => self.first_enabled(),
             "end" => self.last_enabled(),
+            // Mac: Cmd+Pfeil hoch/runter ist dort „Anfang/Ende“.
+            "up" if m.platform => self.first_enabled(),
+            "down" if m.platform => self.last_enabled(),
             _ => None,
         };
         if let Some(p) = target {
