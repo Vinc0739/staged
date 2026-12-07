@@ -139,6 +139,9 @@ impl Default for MenuOptions {
 /// die Hervorhebung dorthin.
 pub const TRIANGLE_REST: Duration = Duration::from_millis(250);
 
+/// Toleranz des Safe-Triangles über und unter dem Untermenü in Pixeln.
+pub const TRIANGLE_TOLERANCE: f32 = 24.;
+
 pub const TYPE_AHEAD_WINDOW: Duration = Duration::from_millis(800);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -368,6 +371,7 @@ impl MenuModel {
             (true, Some(prev), Some(cur), Some(b)) if !self.open.is_empty() => {
                 in_safe_triangle(prev, cur, b)
                     || self.anchor.is_some_and(|a| in_safe_triangle(a, cur, b))
+                    || heading_to_submenu(prev, cur, b)
             }
             _ => false,
         }
@@ -588,8 +592,14 @@ pub fn in_safe_triangle(
         submenu.right()
     };
     let a = (f32::from(pointer_prev.x), f32::from(pointer_prev.y));
-    let b = (f32::from(near_x), f32::from(submenu.top()));
-    let c = (f32::from(near_x), f32::from(submenu.bottom()));
+    let b = (
+        f32::from(near_x),
+        f32::from(submenu.top()) - TRIANGLE_TOLERANCE,
+    );
+    let c = (
+        f32::from(near_x),
+        f32::from(submenu.bottom()) + TRIANGLE_TOLERANCE,
+    );
     let p = (f32::from(pointer.x), f32::from(pointer.y));
     let side = |u: (f32, f32), v: (f32, f32), w: (f32, f32)| {
         (u.0 - w.0) * (v.1 - w.1) - (v.0 - w.0) * (u.1 - w.1)
@@ -598,6 +608,27 @@ pub fn in_safe_triangle(
     let neg = d1 < 0. || d2 < 0. || d3 < 0.;
     let pos = d1 > 0. || d2 > 0. || d3 > 0.;
     !(neg && pos)
+}
+
+/// Nähert sich der Zeiger der nahen Kante des Untermenüs (sinkender
+/// Abstand in x) und liegt er dabei im Band des Untermenüs samt Toleranz?
+/// Das gilt als „unterwegs dorthin“, auch quer über Nachbarzeilen.
+pub fn heading_to_submenu(
+    pointer_prev: Point<Pixels>,
+    pointer: Point<Pixels>,
+    submenu: Bounds<Pixels>,
+) -> bool {
+    let (px_, cx_) = (f32::from(pointer_prev.x), f32::from(pointer.x));
+    let near_x = if f32::from(submenu.left()) >= px_ {
+        f32::from(submenu.left())
+    } else {
+        f32::from(submenu.right())
+    };
+    let closer = (near_x - cx_).abs() < (near_x - px_).abs();
+    let y = f32::from(pointer.y);
+    let in_band = y >= f32::from(submenu.top()) - TRIANGLE_TOLERANCE
+        && y <= f32::from(submenu.bottom()) + TRIANGLE_TOLERANCE;
+    closer && in_band
 }
 
 impl MenuOptions {
@@ -1616,6 +1647,49 @@ mod tests {
             point(px(100.), px(150.)),
             sub
         ));
+    }
+
+    #[test]
+    fn triangle_tolerates_24px_beyond_the_submenu_top_and_bottom() {
+        // Untermenü beginnt bei y=100; der Zeiger fährt aus der Zeile darüber.
+        let sub = Bounds::new(point(px(200.), px(100.)), size(px(150.), px(100.)));
+        let from = point(px(100.), px(90.));
+        assert!(in_safe_triangle(from, point(px(190.), px(80.)), sub));
+        assert!(!in_safe_triangle(from, point(px(190.), px(40.)), sub));
+        assert!(heading_to_submenu(from, point(px(150.), px(85.)), sub));
+        assert!(!heading_to_submenu(from, point(px(150.), px(40.)), sub));
+        assert!(!heading_to_submenu(from, point(px(60.), px(90.)), sub));
+    }
+
+    #[test]
+    fn flipped_submenu_mirrors_the_geometry() {
+        let right = Bounds::new(point(px(200.), px(100.)), size(px(150.), px(100.)));
+        let left = Bounds::new(point(px(-150.), px(100.)), size(px(150.), px(100.)));
+        let (from_r, to_r) = (point(px(100.), px(90.)), point(px(190.), px(80.)));
+        let (from_l, to_l) = (point(px(100.), px(90.)), point(px(10.), px(80.)));
+        assert!(in_safe_triangle(from_r, to_r, right));
+        assert!(in_safe_triangle(from_l, to_l, left));
+        assert!(heading_to_submenu(from_r, to_r, right));
+        assert!(heading_to_submenu(from_l, to_l, left));
+        assert!(!heading_to_submenu(from_l, point(px(190.), px(80.)), left));
+    }
+
+    #[test]
+    fn crossing_the_next_row_diagonally_keeps_the_submenu_but_a_quick_leave_closes() {
+        let t = Instant::now() + ms(1000);
+        let mut m = model();
+        open_sub_via_pointer(&mut m, t);
+        m.handle(MenuEvent::PointerMove(point(px(100.), px(10.))), t + ms(200));
+        m.handle(MenuEvent::PointerEnter(vec![4]), t + ms(200));
+        // Schritt über die Nachbarzeile, noch weit unter der Kante: unterwegs.
+        m.handle(MenuEvent::PointerMove(point(px(130.), px(60.))), t + ms(210));
+        m.handle(MenuEvent::PointerMove(point(px(160.), px(70.))), t + ms(220));
+        let fx = m.handle(MenuEvent::PointerEnter(vec![5]), t + ms(220));
+        assert!(!fx.contains(&MenuEffect::CloseSub(1)), "{fx:?}");
+        assert_eq!(m.open_path(), &[4]);
+        // Schnell weg vom Untermenü: sofort umgeschaltet.
+        let fx = m.handle(MenuEvent::PointerMove(point(px(20.), px(300.))), t + ms(230));
+        assert!(fx.contains(&MenuEffect::CloseSub(1)), "{fx:?}");
     }
 
     #[test]
