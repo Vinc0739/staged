@@ -200,6 +200,9 @@ pub struct FolderEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Registry {
     pub entries: Vec<FolderEntry>,
+    /// Angezeigter Anmeldename je Anbieter (`github` → `vinc`); nur zur
+    /// Anzeige, kein Geheimnis.
+    pub accounts: Vec<(String, String)>,
 }
 
 /// `folders.toml` neben der Einstellungsdatei.
@@ -232,6 +235,13 @@ impl Registry {
                 });
             }
         }
+        if let Some(t) = doc.get("accounts").and_then(|v| v.as_table()) {
+            for (k, v) in t {
+                if let Some(u) = v.as_str().filter(|u| !u.is_empty()) {
+                    reg.accounts.push((k.clone(), u.to_string()));
+                }
+            }
+        }
         reg.tidy();
         reg
     }
@@ -258,6 +268,13 @@ impl Registry {
             .collect();
         let mut doc = toml::Table::new();
         doc.insert("folder".into(), toml::Value::Array(arr));
+        if !self.accounts.is_empty() {
+            let mut t = toml::Table::new();
+            for (k, v) in &self.accounts {
+                t.insert(k.clone(), toml::Value::String(v.clone()));
+            }
+            doc.insert("accounts".into(), toml::Value::Table(t));
+        }
         toml::to_string(&doc).unwrap_or_default()
     }
 
@@ -309,6 +326,21 @@ impl Registry {
             }),
         }
         self.tidy();
+    }
+
+    pub fn account_user(&self, provider_key: &str) -> Option<&str> {
+        self.accounts
+            .iter()
+            .find(|(k, _)| k == provider_key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn set_account_user(&mut self, provider_key: &str, user: Option<&str>) {
+        self.accounts.retain(|(k, _)| k != provider_key);
+        if let Some(u) = user.filter(|u| !u.is_empty()) {
+            self.accounts
+                .push((provider_key.to_string(), u.to_string()));
+        }
     }
 
     /// „Aus Liste entfernen“: nur der Eintrag, nie Dateien.
@@ -513,6 +545,12 @@ mod tests {
         assert!(a.is_dir(), "Entfernen löscht nie Dateien");
         r.set_remote(&a, None);
         assert_eq!(r.entries[0].remote_url, None);
+        r.set_account_user("github", Some("vinc"));
+        r.set_account_user("gitlab", Some("v2"));
+        r.set_account_user("gitlab", None);
+        let back = Registry::parse(&r.to_toml());
+        assert_eq!(back.account_user("github"), Some("vinc"));
+        assert_eq!(back.account_user("gitlab"), None);
     }
 
     #[test]

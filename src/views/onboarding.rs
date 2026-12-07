@@ -10,8 +10,9 @@ use crate::git::auth::{
     ApiError, DeviceCode, Endpoints, Installation, PollOutcome, Provider, RemoteRepo, Token,
     TokenStore,
 };
+use crate::git::remote::{replace_explanation, RemotePolicy};
 use crate::git::sync::SyncReport;
-use crate::gitsvc::{connect_folder, GitSettings};
+use crate::gitsvc::{connect_folder_with, ConnectFailure, GitSettings};
 use crate::icons::{icon, ICON_SM};
 use crate::theme::{Fonts, ThemeExt};
 use crate::ui::controls::{button, segmented, segmented_with_disabled, ButtonKind, CONTROL_H};
@@ -140,6 +141,19 @@ pub enum Tone {
     Muted,
 }
 
+enum Fail {
+    Msg(String),
+    Conflict(RemoteConflict),
+}
+
+/// Der Ordner zeigt schon auf ein anderes Remote als das gewählte Repo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteConflict {
+    pub existing: String,
+    pub wanted: String,
+    pub repo: RemoteRepo,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OnboardingEvent {
     /// Der Ordner ist verbunden: Einstellungen merken und abgleichen.
@@ -147,6 +161,8 @@ pub enum OnboardingEvent {
         provider: Provider,
         repo_name: String,
         private: bool,
+        /// Anmeldename beim Anbieter (zur Anzeige).
+        user: String,
     },
 }
 
@@ -178,6 +194,8 @@ pub struct OnboardingView {
     use_existing: bool,
     /// Statt der Liste vorhandener Repos: ein neues Repo anlegen.
     new_mode: bool,
+    /// Der Ordner hat schon ein anderes Remote: die Nutzerin entscheidet.
+    conflict: Option<RemoteConflict>,
     /// Dateien, die die erste Sicherung hochladen würde.
     preview: Option<crate::git::sync::Preview>,
     repos: Option<Vec<RemoteRepo>>,
@@ -275,6 +293,7 @@ impl OnboardingView {
                 picked: None,
                 use_existing: false,
                 new_mode: false,
+                conflict: None,
                 preview: None,
                 repos: None,
                 app_slug,
@@ -675,6 +694,18 @@ impl OnboardingView {
     }
 
     #[cfg(test)]
+    pub fn pick_first_repo_for_test(&mut self, cx: &mut Context<Self>) {
+        if let Some(r) = self.repos.as_ref().and_then(|v| v.first().cloned()) {
+            self.pick_repo(r, cx);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn conflict(&self) -> Option<&RemoteConflict> {
+        self.conflict.as_ref()
+    }
+
+    #[cfg(test)]
     pub fn not_installed(&self) -> bool {
         self.not_installed
     }
@@ -691,6 +722,29 @@ impl OnboardingView {
     }
 
     pub fn create_or_connect(&mut self, cx: &mut Context<Self>) {
+        self.connect_with_policy(RemotePolicy::Fail, None, cx)
+    }
+
+    /// Entscheidung bei „Ordner hat schon ein anderes Remote“.
+    pub fn resolve_conflict(&mut self, policy: RemotePolicy, cx: &mut Context<Self>) {
+        let Some(c) = self.conflict.take() else {
+            return;
+        };
+        if policy == RemotePolicy::Fail {
+            // Abbrechen: nichts wird geändert.
+            self.step = Step::Repo;
+            cx.notify();
+            return;
+        }
+        self.connect_with_policy(policy, Some(c.repo), cx)
+    }
+
+    fn connect_with_policy(
+        &mut self,
+        policy: RemotePolicy,
+        forced_repo: Option<RemoteRepo>,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(token), Some(user)) = (self.token.clone(), self.user.clone()) else {
             return;
         };
@@ -712,8 +766,8 @@ impl OnboardingView {
             self.settings.clone(),
         );
         let api = self.api(p);
-        let picked = self.picked.clone();
-        let use_existing = self.use_existing;
+        let picked = forced_repo.or_else(|| self.picked.clone());
+        let use_existing = self.use_existing || picked.is_some();
         self.busy = Some(if use_existing {
             "Verbinde den Ordner mit dem Repo…".into()
         } else {
@@ -729,22 +783,36 @@ impl OnboardingView {
                         None if use_existing => {
                             // Name eingetippt, aber vorhanden: Repo suchen.
                             api.list_repos(&token)
-                                .map_err(|e| e.to_string())?
+                                .map_err(|e| Fail::Msg(e.to_string()))?
                                 .into_iter()
                                 .find(|r| r.name == slug && r.owner == user)
-                                .ok_or_else(|| format!("Das Repo „{slug}“ wurde nicht gefunden."))?
+                                .ok_or_else(|| {
+                                    Fail::Msg(format!("Das Repo „{slug}“ wurde nicht gefunden."))
+                                })?
                         }
                         None => api
                             .create_repo(&token, &slug, private)
-                            .map_err(|e| match e {
-                                ApiError::AlreadyExists => format!(
-                                    "Das Repo „{slug}“ gibt es schon. Wähle „Vorhandenes Repo verwenden“."
-                                ),
-                                other => other.to_string(),
+                            .map_err(|e| {
+                                Fail::Msg(match e {
+                                    ApiError::AlreadyExists => format!(
+                                        "Das Repo „{slug}“ gibt es schon. Wähle „Vorhandenes Repo verwenden“."
+                                    ),
+                                    other => other.to_string(),
+                                })
                             })?,
                     };
-                    let report = connect_folder(&root, p, &token, &repo.clone_url, &settings)?;
-                    Ok::<(RemoteRepo, SyncReport), String>((repo, report))
+                    match connect_folder_with(&root, p, &token, &repo.clone_url, &settings, policy)
+                    {
+                        Ok(report) => Ok((repo, report)),
+                        Err(ConnectFailure::Conflict { existing, wanted }) => {
+                            Err(Fail::Conflict(RemoteConflict {
+                                existing,
+                                wanted,
+                                repo,
+                            }))
+                        }
+                        Err(ConnectFailure::Other(e)) => Err(Fail::Msg(e)),
+                    }
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -759,11 +827,18 @@ impl OnboardingView {
                             provider: this.provider,
                             repo_name: repo.name.clone(),
                             private: repo.private,
+                            user: this.user.clone().unwrap_or_default(),
                         });
                         this.done = Some((repo, report));
                         cx.notify();
                     }
-                    Err(e) => {
+                    Err(Fail::Conflict(c)) => {
+                        // Nichts wird überschrieben: die Nutzerin wählt.
+                        this.step = Step::Repo;
+                        this.conflict = Some(c);
+                        cx.notify();
+                    }
+                    Err(Fail::Msg(e)) => {
                         this.step = Step::Repo;
                         // Der Name wird neu geprüft (ein Konflikt zeigt sich im Feld),
                         // danach bleibt der Grund des Fehlschlags stehen.
@@ -926,6 +1001,79 @@ impl Render for OnboardingView {
                     )
                 }))
         });
+        let conflict_panel =
+            self.conflict.clone().map(|c| {
+                div()
+                    .id("remote-conflict")
+                    .debug_selector(|| "remote-conflict".into())
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .child(
+                        div()
+                            .text_color(theme.fg_default)
+                            .child("Der Ordner ist schon mit einem anderen Remote verbunden."),
+                    )
+                    .child(
+                        div()
+                            .text_size(small)
+                            .text_color(theme.fg_muted)
+                            .child(SharedString::from(format!("Bisher: {}", c.existing))),
+                    )
+                    .child(
+                        div()
+                            .text_size(small)
+                            .text_color(theme.fg_muted)
+                            .child(SharedString::from(format!("Gewählt: {}", c.wanted))),
+                    )
+                    .child(div().text_size(small).text_color(theme.fg_muted).child(
+                        SharedString::from(replace_explanation(&c.existing, &c.wanted)),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                button(
+                                    "conflict-keep",
+                                    "Vorhandenes Remote behalten und verwenden",
+                                    ButtonKind::Secondary,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _, cx| {
+                                        this.resolve_conflict(RemotePolicy::KeepExisting, cx)
+                                    },
+                                )),
+                            )
+                            .child(
+                                button(
+                                    "conflict-replace",
+                                    SharedString::from(format!(
+                                        "Remote ersetzen durch {}",
+                                        c.wanted
+                                    )),
+                                    ButtonKind::Danger,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _, cx| {
+                                        this.resolve_conflict(RemotePolicy::Replace, cx)
+                                    },
+                                )),
+                            )
+                            .child(
+                                button("conflict-cancel", "Abbrechen", ButtonKind::Ghost, cx)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.resolve_conflict(RemotePolicy::Fail, cx)
+                                    })),
+                            ),
+                    )
+            });
         let busy = self
             .busy
             .clone()
@@ -1664,6 +1812,7 @@ impl Render for OnboardingView {
                     .track_scroll(&self.body_scroll)
                     .child(body)
                     .children(busy)
+                    .children(conflict_panel)
                     .children(error),
             ))
             .child(footer)

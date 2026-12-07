@@ -3044,6 +3044,100 @@ impl SettingsView {
     }
 
     /// Reiter „Über“: Version, Link, Lizenz und Roadmap.
+    /// Konto und Ordner im Reiter „Git“: Zustand und die Aktionen dazu.
+    fn git_account_block(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let snap = cx
+            .try_global::<crate::gitsvc::AccountSnapshot>()
+            .cloned()
+            .unwrap_or_default();
+        let status = match (&snap.provider, &snap.user, &snap.token) {
+            (Some(p), user, Some(t)) => format!(
+                "{} bei {} · {} · {}",
+                user.clone().unwrap_or_else(|| "Konto".into()),
+                p.name(),
+                crate::git::account::permissions_summary(*p, snap.app_token),
+                t.text
+            ),
+            _ => "Nicht angemeldet.".to_string(),
+        };
+        let act = |id: &'static str,
+                   label: &'static str,
+                   kind: ButtonKind,
+                   cx: &mut Context<Self>,
+                   make: fn() -> Box<dyn gpui::Action>| {
+            button(id, label, kind, cx)
+                .debug_selector(move || id.to_string())
+                .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                    window.dispatch_action(make(), cx);
+                }))
+        };
+        div()
+            .id("git-account-block")
+            .debug_selector(|| "git-account-block".into())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .child(div().text_color(theme.fg_default).child("Konto und Ordner"))
+            .child(
+                div()
+                    .debug_selector(|| "git-account-status".into())
+                    .text_color(theme.fg_muted)
+                    .child(SharedString::from(status)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(act(
+                        "set-manage",
+                        "Notizen-Ordner verwalten…",
+                        ButtonKind::Secondary,
+                        cx,
+                        || Box::new(crate::actions::ManageGitFolder),
+                    ))
+                    .child(act(
+                        "set-logout",
+                        "Abmelden",
+                        ButtonKind::Secondary,
+                        cx,
+                        || Box::new(crate::actions::GitLogout),
+                    ))
+                    .child(act(
+                        "set-switch-account",
+                        "Konto wechseln",
+                        ButtonKind::Secondary,
+                        cx,
+                        || Box::new(crate::actions::GitSwitchAccount),
+                    ))
+                    .child(act(
+                        "set-detach",
+                        "Repo trennen",
+                        ButtonKind::Danger,
+                        cx,
+                        || Box::new(crate::actions::DisconnectGit),
+                    ))
+                    .child(act(
+                        "set-permissions",
+                        "Berechtigungen auf GitHub verwalten",
+                        ButtonKind::Ghost,
+                        cx,
+                        || Box::new(crate::actions::GitManagePermissions),
+                    ))
+                    .child(act(
+                        "set-repo-github",
+                        "Repo auf GitHub verwalten",
+                        ButtonKind::Ghost,
+                        cx,
+                        || Box::new(crate::actions::GitManageRepoOnGitHub),
+                    )),
+            )
+            .into_any_element()
+    }
+
     fn about_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let small = cx
@@ -3553,6 +3647,7 @@ impl Render for SettingsView {
             }
             children.extend(sync_options_row(group));
             if self.category == "Git" && !self.searching() {
+                children.push(self.git_account_block(cx));
                 children.push(
                     div()
                         .flex()

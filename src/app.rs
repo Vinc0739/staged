@@ -3,6 +3,7 @@
 //! `window.*`, `keymap.*`).
 
 mod git;
+mod manage;
 use self::git::BranchPick;
 use crate::appearance::Pattern;
 
@@ -11,16 +12,17 @@ use crate::actions::{
     CloseAllTabs, CloseOtherTabs, CloseTab, CloseTabsToRight, ConnectGit, CopyBreadcrumb, CopyPath,
     DeleteBranch, DisconnectGit, EditorZoomIn, EditorZoomOut, EditorZoomReset, EmptyTrash,
     FocusEditor, FocusMenuBar, FocusNextRegion, FocusPrevRegion, FocusSidebar, FollowLink,
-    GitCommit, GitFetch, GitPull, GitPush, GlobalSearch, GoBack, GoForward, GotoHeading, GotoLine,
+    GitCommit, GitFetch, GitLogout, GitManagePermissions, GitManageRepoOnGitHub, GitPull, GitPush,
+    GitSwitchAccount, GitSwitchRepo, GlobalSearch, GoBack, GoForward, GotoHeading, GotoLine,
     GotoTab1, GotoTab2, GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7, GotoTab8, GotoTab9,
-    MoveTabLeft, MoveTabRight, NewBranch, NewNote, NewTree, NextTab, OpenFileDiff, OpenPalette,
-    OpenRepoInBrowser, OpenSettings, OpenStart, PageBackgroundCrosses, PageBackgroundDefault,
-    PageBackgroundDots, PageBackgroundGrid, PageBackgroundLines, PageBackgroundNone, PinTab,
-    PrevTab, QuickOpen, RecentNotes, RenameBranch, ReopenClosedTab, RestoreFileVersion,
-    RestoreFromTrash, RevealInTree, RevertCommit, SaveAll, ShowAllTabs, ShowBacklinks, ShowHistory,
-    ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash, SwitchBranch, SyncNow, TabLeft,
-    TabRight, ToggleChanges, ToggleFullscreen, ToggleInlineDiff, ToggleOutline, ToggleSidebar,
-    ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
+    ManageGitFolder, MoveTabLeft, MoveTabRight, NewBranch, NewNote, NewTree, NextTab, OpenFileDiff,
+    OpenPalette, OpenRepoInBrowser, OpenSettings, OpenStart, PageBackgroundCrosses,
+    PageBackgroundDefault, PageBackgroundDots, PageBackgroundGrid, PageBackgroundLines,
+    PageBackgroundNone, PinTab, PrevTab, QuickOpen, RecentNotes, RenameBranch, ReopenClosedTab,
+    RestoreFileVersion, RestoreFromTrash, RevealInTree, RevertCommit, SaveAll, ShowAllTabs,
+    ShowBacklinks, ShowHistory, ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash,
+    SwitchBranch, SyncNow, TabLeft, TabRight, ToggleChanges, ToggleFullscreen, ToggleInlineDiff,
+    ToggleOutline, ToggleSidebar, ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
 };
 use crate::actions::{
     SetSyncInterval, SyncModeAuto, SyncModeManual, SyncTriggerInterval, SyncTriggerOnClose,
@@ -90,20 +92,17 @@ pub struct AppSettings(pub SettingsStore);
 impl Global for AppSettings {}
 
 /// Ordner der Notizen: die Einstellung `files.root` (`configured`, leer =
-/// Standard), sonst `STAGED_NOTES_DIR`, sonst `Notizen` im Home-Verzeichnis.
-/// Der Ordner wird nur bestimmt, nicht angelegt.
+/// Standard), sonst `STAGED_NOTES_DIR`, sonst ein schon vorhandener alter
+/// Ordner `~/Notizen`. Gibt es nichts davon, ist es der erste Start (`None`):
+/// die App fragt zuerst, statt etwas anzulegen. Der Ordner wird nur bestimmt.
 pub fn resolve_notes_root(
     configured: &str,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<PathBuf> {
-    if !configured.trim().is_empty() {
-        return Some(PathBuf::from(configured.trim()));
+    match crate::folders::start_root(configured, env, &|p| p.is_dir()) {
+        crate::folders::StartRoot::Folder(p) => Some(p),
+        crate::folders::StartRoot::FirstRun => None,
     }
-    if let Some(dir) = env("STAGED_NOTES_DIR").filter(|d| !d.trim().is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
-    let home = env("HOME").or_else(|| env("USERPROFILE"))?;
-    Some(Path::new(&home).join("Notizen"))
 }
 
 /// Die Einstellungsdatei des Nutzers im Konfigurationsordner der Plattform.
@@ -823,19 +822,12 @@ impl Workspace {
     pub fn start(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut ws = Self::new(window, cx);
         let configured = ws.files_root_setting.clone();
-        match resolve_notes_root(&configured, &|k| std::env::var(k).ok()) {
-            Some(root) => ws.open_root(&root, window, cx),
-            None => ws.say(
-                Notice::new(
-                    "Es wurde kein Notizordner gefunden.",
-                    vec![NoticeAction::new(
-                        "Einstellung öffnen",
-                        NoticeActionKind::OpenSetting(Some("files.root".into())),
-                    )],
-                ),
-                cx,
-            ),
+        match manage::startup_root(&configured) {
+            crate::folders::StartRoot::Folder(root) => ws.open_root(&root, window, cx),
+            // Erster Start: erst fragen, nichts wird still angelegt.
+            crate::folders::StartRoot::FirstRun => ws.open_first_run(window, cx),
         }
+        ws.refresh_account(cx);
         ws
     }
 
@@ -888,8 +880,10 @@ impl Workspace {
                 self.purge_old_trash(cx);
                 self.restore_tabs(stored, cx);
                 self.open_default_start(cx);
+                self.registry_touch(root, cx);
                 self.git_root_changed(cx);
                 self.git_restart(cx);
+                self.refresh_account(cx);
             }
             Err(err) => self.say(
                 Notice::new(
@@ -1441,6 +1435,7 @@ impl Workspace {
             }
             NoticeActionKind::OpenSetting(key) => self.open_settings_at(key.clone(), window, cx),
             NoticeActionKind::ConnectGit => self.open_onboarding(window, cx),
+            NoticeActionKind::ManageGit => self.open_manage(window, cx),
             NoticeActionKind::ShowChanges => self.show_changes(window, cx),
             NoticeActionKind::SyncAgain => self.git_request(crate::gitsvc::Op::Sync, true, cx),
             NoticeActionKind::SwitchBranchTo(name) => self.git_request(
@@ -2093,6 +2088,14 @@ impl Workspace {
         let restore = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let lookup = Self::key_lookup(cx);
         let mut items = registry_items(&*lookup, cfg!(target_os = "macos"));
+        for item in items.iter_mut().filter(|i| i.kind == PaletteKind::Action) {
+            if let Some(a) = crate::gitsvc::account_availability(cx, &item.id) {
+                if let Some(l) = a.label {
+                    item.label = l;
+                }
+                item.disabled = a.disabled;
+            }
+        }
         let (recent, rest) = self.note_items(cx);
         let at = items
             .iter()
@@ -3605,10 +3608,28 @@ impl Render for Workspace {
                 cx.listener(|this, _, _, cx| this.go_history(false, cx)),
             )
             .on_action(cx.listener(|this, _: &SyncNow, window, cx| this.sync_now(window, cx)))
+            .on_action(cx.listener(|this, _: &ConnectGit, window, cx| this.run_connect(window, cx)))
             .on_action(
-                cx.listener(|this, _: &ConnectGit, window, cx| this.open_onboarding(window, cx)),
+                cx.listener(|this, _: &DisconnectGit, window, cx| this.ask_detach(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &DisconnectGit, _, cx| this.git_disconnect(cx)))
+            .on_action(
+                cx.listener(|this, _: &ManageGitFolder, window, cx| this.open_manage(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &GitSwitchRepo, window, cx| this.open_manage(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &GitLogout, window, cx| this.ask_logout(window, cx)))
+            .on_action(cx.listener(|this, _: &GitSwitchAccount, window, cx| {
+                this.git_switch_account(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &GitManageRepoOnGitHub, _, cx| {
+                this.git_manage_repo_on_github(cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &GitManagePermissions, _, cx| {
+                    this.git_manage_permissions(cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &GitPull, _, cx| {
                 this.git_request(crate::gitsvc::Op::Pull, true, cx)
             }))
@@ -4065,7 +4086,17 @@ mod tests {
         let home = env(&[("STAGED_NOTES_DIR", " "), ("HOME", "/h")]);
         assert_eq!(
             resolve_notes_root("", &home),
-            Some(PathBuf::from("/h/Notizen"))
+            None,
+            "ohne alten Ordner ist es der erste Start: nichts wird still angelegt"
+        );
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("Notizen")).unwrap();
+        let h = d.path().to_string_lossy().into_owned();
+        let real_home = move |k: &str| (k == "HOME").then(|| h.clone());
+        assert_eq!(
+            resolve_notes_root("", &real_home),
+            Some(d.path().join("Notizen")),
+            "ein vorhandener alter Ordner bleibt in Gebrauch"
         );
         assert_eq!(resolve_notes_root("", &env(&[])), None);
         assert_eq!(
@@ -4313,8 +4344,8 @@ mod tests {
         // Fokus per Ring, Pfeiltasten wählen, Eingabe öffnet die letzte Notiz.
         cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         let start = w.read_with(cx, |s, _| s.start.clone()).unwrap();
-        // Start: Neue Notiz, Neuer Ordner, Notiz öffnen, Repo verbinden, dann die Notiz.
-        cx.simulate_keystrokes(w.into(), "down down down down down");
+        // Start: Neue Notiz, Neuer Ordner, Notiz öffnen, Repo verbinden, Ordner verwalten, dann die Notiz.
+        cx.simulate_keystrokes(w.into(), "down down down down down down");
         assert!(matches!(
             start.read_with(cx, |v, _| v.selected_item().cloned()),
             Some(crate::views::start::StartItem::Note(p)) if p.ends_with("Eins.md")
@@ -4598,6 +4629,30 @@ mod tests {
         (
             "DisconnectGit",
             "per Menü Git und Befehlspalette; Tests in app::git_tests",
+        ),
+        (
+            "ManageGitFolder",
+            "per Menü Git, Startansicht, Statusleiste und Befehlspalette; Tests in app::git::tests",
+        ),
+        (
+            "GitLogout",
+            "per Menü Git, Einstellungen und Befehlspalette; Tests in app::git::tests",
+        ),
+        (
+            "GitSwitchAccount",
+            "per Menü Git und Befehlspalette; Tests in app::git::tests",
+        ),
+        (
+            "GitSwitchRepo",
+            "per Menü Git und Befehlspalette; Tests in app::git::tests",
+        ),
+        (
+            "GitManageRepoOnGitHub",
+            "per Menü Git und Befehlspalette (öffnet den Browser)",
+        ),
+        (
+            "GitManagePermissions",
+            "per Menü Git und Befehlspalette (öffnet den Browser)",
         ),
         (
             "GitPull",
@@ -5781,6 +5836,52 @@ mod tests {
         assert!(sidebar.read_with(cx, |s, _| s.tree().children(s.tree().root_id()).is_empty()));
         cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0 ctrl-n p enter"));
         assert!(root.join("p.md").exists());
+    }
+
+    #[gpui::test]
+    fn first_run_asks_before_creating_anything_and_then_opens_the_chosen_folder(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        let (store, _) = SettingsStore::load(d.path().join("cfg").join("settings.toml"), None);
+        cx.update(|cx| cx.set_global(AppSettings(store)));
+        let w = cx.add_window(|window, cx| {
+            let mut ws = Workspace::new(window, cx);
+            ws.open_first_run(window, cx);
+            ws
+        });
+        cx.run_until_parked();
+        let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
+        assert_eq!(
+            overlay.read_with(cx, |o, _| o.len()),
+            1,
+            "Willkommensschritt offen"
+        );
+        assert!(
+            w.read_with(cx, |s, _| s.root.is_none()).unwrap(),
+            "noch kein Ordner"
+        );
+        assert!(!d.path().join("Dokumente").exists());
+        // Gewählt: der Ordner wird angelegt und geöffnet.
+        let chosen = d.path().join("Dokumente").join("Staged");
+        w.update(cx, |ws, window, cx| {
+            std::fs::create_dir_all(&chosen).unwrap();
+            ws.change_notes_folder(&chosen, window, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            w.read_with(cx, |s, _| s.root.clone()).unwrap(),
+            Some(chosen.clone())
+        );
+        let saved = cx.update(|cx| {
+            cx.try_global::<AppSettings>()
+                .map(|s| s.0.get_str("files.root").to_string())
+        });
+        if let Some(saved) = saved {
+            assert_eq!(saved, chosen.to_string_lossy());
+        }
     }
 
     #[gpui::test]

@@ -5,9 +5,10 @@
 use super::auth::{Provider, Token, TokenState, TokenStore};
 
 /// Wie weit Git für den Ordner eingerichtet ist.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Connection {
     /// Kein Konto angemeldet.
+    #[default]
     NoAccount,
     /// Konto da, aber der Ordner hat kein verbundenes Repo.
     AccountOnly {
@@ -85,7 +86,7 @@ pub fn availability(id: &str, state: &Connection) -> Option<Availability> {
     use Connection::*;
     Some(match (id, state) {
         // Verbinden: nur ohne Konto; danach „Repo auswählen“ bzw. „Verbindung verwalten…“.
-        ("ConnectGit", NoAccount) => Availability::on_as("Verbinden…"),
+        ("ConnectGit", NoAccount) => Availability::on_as("GitHub/GitLab verbinden…"),
         ("ConnectGit", AccountOnly { .. }) => Availability::on_as("Repo auswählen…"),
         ("ConnectGit", Connected { .. }) => Availability::off(
             Some("GitHub/GitLab verbinden…"),
@@ -259,7 +260,10 @@ mod tests {
     fn connect_entry_follows_every_state() {
         let [none, account, connected] = states();
         let a = availability("ConnectGit", &none).unwrap();
-        assert_eq!((a.label.as_deref(), a.disabled), (Some("Verbinden…"), None));
+        assert_eq!(
+            (a.label.as_deref(), a.disabled),
+            (Some("GitHub/GitLab verbinden…"), None)
+        );
         let a = availability("ConnectGit", &account).unwrap();
         assert_eq!(
             (a.label.as_deref(), a.disabled),

@@ -126,6 +126,8 @@ pub enum NoticeActionKind {
     OpenSetting(Option<String>),
     /// Die Einrichtung von Git (Anmelden, Repo) öffnen.
     ConnectGit,
+    /// Die Ordner- und Repo-Verwaltung öffnen.
+    ManageGit,
     /// Die Änderungsansicht öffnen.
     ShowChanges,
     /// Den Abgleich noch einmal anstoßen.
@@ -281,6 +283,8 @@ pub struct StatusBar {
     /// Warum es keine Änderungsmarken gibt (kein Repo, Git fehlt, Fehler);
     /// `None`: alles in Ordnung.
     repo_hint: Option<String>,
+    /// Angemeldetes Git-Konto: (Symbol, Kurzname, Tooltip); `None` ohne Konto.
+    account: Option<(&'static str, String, String)>,
     /// Ansicht der gezeigten Notiz (`None`: keine Notiz).
     view_mode: Option<ViewMode>,
     words: Option<usize>,
@@ -326,6 +330,7 @@ impl StatusBar {
             behind: 0,
             branch: None,
             repo_hint: None,
+            account: None,
             view_mode: None,
             words: None,
             chars: None,
@@ -372,6 +377,21 @@ impl StatusBar {
     }
 
     #[cfg(test)]
+    pub fn account(&self) -> Option<&(&'static str, String, String)> {
+        self.account.as_ref()
+    }
+
+    pub fn set_account(
+        &mut self,
+        account: Option<(&'static str, String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.account != account {
+            self.account = account;
+            cx.notify();
+        }
+    }
+
     pub fn repo_hint(&self) -> Option<&str> {
         self.repo_hint.as_deref()
     }
@@ -723,6 +743,27 @@ impl Render for StatusBar {
                 .child(SharedString::from(h))
         });
 
+        let account_chip = self.account.clone().map(|(icon_name, short, tip)| {
+            let hover = theme.bg_hover;
+            div()
+                .id("status-account")
+                .debug_selector(|| "status-account".into())
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(STATUS_H - 8.))
+                .px_2()
+                .text_color(item_style.text)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .tooltip(crate::ui::controls::text_tooltip(tip))
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(crate::actions::ManageGitFolder), cx)
+                })
+                .child(icon(icon_name).size(px(12.)).color(theme.fg_muted))
+                .child(SharedString::from(short))
+        });
+
         let mode_button = self.view_mode.map(|mode| {
             let hover = theme.bg_hover;
             div()
@@ -902,6 +943,7 @@ impl Render for StatusBar {
                     .child(ring(Control::Sync).child(sync_button))
                     .children(branch_button.map(|b| ring(Control::Branch).child(b)))
                     .children(hint)
+                    .children(account_chip)
                     .child(div().flex_1())
                     .children(mode_button.map(|b| ring(Control::Mode).child(b)))
                     .child(div().px_2().text_color(theme.fg_muted).child(words)),

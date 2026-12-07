@@ -728,6 +728,36 @@ fn gate() -> std::sync::MutexGuard<'static, ()> {
     GATE.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Was Menüs, Startansicht, Palette, Einstellungen und Statusleiste über das
+/// Git-Konto wissen. Die Arbeitsfläche hält es aktuell (`refresh_account`).
+#[derive(Clone, Debug, Default)]
+pub struct AccountSnapshot {
+    pub connection: crate::git::account::Connection,
+    pub provider: Option<Provider>,
+    pub user: Option<String>,
+    pub token: Option<crate::git::account::TokenView>,
+    pub app_token: bool,
+    /// Unix-Sekunden der letzten Prüfung.
+    pub checked_at: Option<u64>,
+}
+
+impl gpui::Global for AccountSnapshot {}
+
+impl AccountSnapshot {
+    /// Wählbarkeit einer Verbindungs-Aktion im aktuellen Zustand.
+    pub fn availability(&self, id: &str) -> Option<crate::git::account::Availability> {
+        crate::git::account::availability(id, &self.connection)
+    }
+}
+
+/// Wählbarkeit aus dem Global (ohne Global: nichts angemeldet).
+pub fn account_availability(cx: &gpui::App, id: &str) -> Option<crate::git::account::Availability> {
+    match cx.try_global::<AccountSnapshot>() {
+        Some(a) => a.availability(id),
+        None => crate::git::account::availability(id, &Default::default()),
+    }
+}
+
 /// Warum das Verbinden nicht geklappt hat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectFailure {
@@ -754,27 +784,8 @@ impl std::fmt::Display for ConnectFailure {
 
 /// Verbindet den Notizordner mit dem Repo und gleicht zum ersten Mal ab
 /// (im Hintergrund-Thread aufrufen). Ein anderes vorhandenes Remote wird nie
-/// still überschrieben.
-pub fn connect_folder(
-    root: &Path,
-    provider: Provider,
-    token: &Token,
-    clone_url: &str,
-    settings: &GitSettings,
-) -> Result<SyncReport, String> {
-    connect_folder_with(
-        root,
-        provider,
-        token,
-        clone_url,
-        settings,
-        RemotePolicy::Fail,
-    )
-    .map_err(|e| e.to_string())
-}
-
-/// Wie `connect_folder`, mit der Entscheidung der Nutzerin für den Fall, dass
-/// der Ordner schon ein anderes Remote hat.
+/// still überschrieben; `policy` hält die ausdrückliche Entscheidung der
+/// Nutzerin fest.
 pub fn connect_folder_with(
     root: &Path,
     provider: Provider,

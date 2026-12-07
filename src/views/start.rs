@@ -175,9 +175,9 @@ pub fn items(data: &StartData) -> Vec<StartItem> {
         .iter()
         .map(|(id, _)| StartItem::Action(id))
         .collect();
-    if data.git.is_none() {
-        out.push(StartItem::Action("ConnectGit"));
-    }
+    // Immer da: Verbinden (ausgegraut, wenn schon verbunden) und Verwalten.
+    out.push(StartItem::Action("ConnectGit"));
+    out.push(StartItem::Action("ManageGitFolder"));
     out.extend(data.recent.iter().map(|r| StartItem::Note(r.path.clone())));
     out.extend(data.shortcuts.iter().map(|s| StartItem::Action(s.id)));
     if data.git.is_some() {
@@ -327,6 +327,10 @@ impl StartView {
     fn run(&mut self, item: &StartItem, window: &mut Window, cx: &mut Context<Self>) {
         match item {
             StartItem::Action(id) => {
+                if crate::gitsvc::account_availability(cx, id).is_some_and(|a| a.disabled.is_some())
+                {
+                    return;
+                }
                 if let Some(action) = action_by_id(id) {
                     window.dispatch_action(action, cx);
                 }
@@ -362,7 +366,14 @@ impl StartView {
             StartItem::Action("NewNote" | "SyncNow" | "ConnectGit") => RowVariant::Primary,
             _ => RowVariant::Secondary,
         };
+        let disabled = match &item {
+            StartItem::Action(id) => {
+                crate::gitsvc::account_availability(cx, id).and_then(|a| a.disabled)
+            }
+            StartItem::Note(_) => None,
+        };
         let style = row_style(variant, &theme);
+        let item_for_click = item.clone();
         let mut row = action_row(id.clone(), variant, crate::ui::menu::ROW_H, cx)
             .debug_selector({
                 let id = id.to_string();
@@ -385,9 +396,13 @@ impl StartView {
                     }
                 }
             }))
-            .on_click(
-                cx.listener(move |this, _: &ClickEvent, window, cx| this.run(&item, window, cx)),
-            );
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.run(&item_for_click, window, cx)
+            }))
+            .when_some(disabled, |d, why| {
+                d.opacity(0.5)
+                    .tooltip(crate::ui::controls::text_tooltip(why))
+            });
         if let Some(text) = trailing {
             let t = div()
                 .flex_none()
@@ -494,17 +509,30 @@ impl Render for StartView {
                 cx,
             ));
         }
-        if self.data.git.is_none() {
-            start_rows.push(self.row(
-                next(),
-                "start-ConnectGit",
-                "plug",
-                "Repo verbinden",
-                None,
-                StartItem::Action("ConnectGit"),
-                cx,
-            ));
-        }
+        let connect_label = crate::gitsvc::account_availability(cx, "ConnectGit")
+            .and_then(|a| a.label)
+            .unwrap_or_else(|| "Repo verbinden".to_string());
+        start_rows.push(self.row(
+            next(),
+            "start-ConnectGit",
+            "plug",
+            connect_label,
+            None,
+            StartItem::Action("ConnectGit"),
+            cx,
+        ));
+        let manage_label = crate::gitsvc::account_availability(cx, "ManageGitFolder")
+            .and_then(|a| a.label)
+            .unwrap_or_else(|| "Notizen-Ordner verwalten…".to_string());
+        start_rows.push(self.row(
+            next(),
+            "start-ManageGitFolder",
+            "folder-open",
+            manage_label,
+            None,
+            StartItem::Action("ManageGitFolder"),
+            cx,
+        ));
         let start = self.section("Start", start_rows, None, cx);
 
         // Zuletzt geöffnet: so hoch wie die Liste, höchstens ein Viertel der
@@ -860,7 +888,8 @@ mod tests {
         let no_repo = items(&data);
         assert_eq!(no_repo[0], StartItem::Action("NewNote"));
         assert_eq!(no_repo[3], StartItem::Action("ConnectGit"));
-        assert_eq!(no_repo[4], StartItem::Note("/n/a.md".into()));
+        assert_eq!(no_repo[4], StartItem::Action("ManageGitFolder"));
+        assert_eq!(no_repo[5], StartItem::Note("/n/a.md".into()));
         assert_eq!(*no_repo.last().unwrap(), StartItem::Action("OpenSettings"));
         data.git = Some(GitSummary {
             health: Health::of(crate::views::statusbar::SyncState::Saved, 0),
@@ -868,7 +897,11 @@ mod tests {
             sync_text: "Gesichert".into(),
         });
         let repo = items(&data);
-        assert!(!repo.contains(&StartItem::Action("ConnectGit")));
+        assert!(
+            repo.contains(&StartItem::Action("ConnectGit")),
+            "bleibt sichtbar, ist aber ausgegraut"
+        );
+        assert!(repo.contains(&StartItem::Action("ManageGitFolder")));
         assert_eq!(*repo.last().unwrap(), StartItem::Action("ToggleChanges"));
     }
 

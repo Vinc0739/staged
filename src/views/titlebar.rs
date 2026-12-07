@@ -259,7 +259,15 @@ const GIT: &[Entry] = &[
     A("RevertCommit"),
     Sep,
     A("ConnectGit"),
+    A("ManageGitFolder"),
+    A("GitSwitchRepo"),
+    Sep,
     A("DisconnectGit"),
+    A("GitLogout"),
+    A("GitSwitchAccount"),
+    Sep,
+    A("GitManageRepoOnGitHub"),
+    A("GitManagePermissions"),
 ];
 
 const HELP: &[Entry] = &[
@@ -497,6 +505,30 @@ pub fn decorate_sync(items: &mut [MenuItem], g: &crate::gitsvc::GitSettings) {
                         }
                     }
                     _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Passt die Verbindungs-Einträge (Verbinden, Trennen, Abmelden, …) dem
+/// Zustand an: ausgegraut mit Grund im Tooltip oder mit neuer Beschriftung.
+pub fn decorate_connection(items: &mut [MenuItem], state: &crate::git::account::Connection) {
+    for item in items.iter_mut() {
+        match item {
+            MenuItem::Submenu { items, .. } => decorate_connection(items, state),
+            MenuItem::Action {
+                action,
+                label,
+                disabled,
+                ..
+            } => {
+                if let Some(a) = crate::git::account::availability(action, state) {
+                    if let Some(l) = a.label {
+                        *label = l.into();
+                    }
+                    *disabled = a.disabled.map(Into::into);
                 }
             }
             _ => {}
@@ -1141,6 +1173,11 @@ impl TitleBar {
             if let Some(s) = cx.try_global::<crate::app::AppSettings>() {
                 decorate_sync(&mut items, &crate::gitsvc::GitSettings::of(&s.0));
             }
+            let state = cx
+                .try_global::<crate::gitsvc::AccountSnapshot>()
+                .map(|a| a.connection.clone())
+                .unwrap_or_default();
+            decorate_connection(&mut items, &state);
         }
         let bounds = self.titles.borrow().get(i).copied().unwrap_or_default();
         let restore = match &self.return_focus {
