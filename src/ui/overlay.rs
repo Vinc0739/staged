@@ -462,6 +462,24 @@ pub const CLOSE_SIZE: f32 = 24.;
 /// Platz, den ein Kopfbereich rechts für den Schließen-Knopf freihält.
 pub const CLOSE_RESERVE: f32 = CLOSE_SIZE + 12.;
 
+/// Innenabstand aller Flächen (Menüs, Popover, Dialoge): Zeilen und Knöpfe
+/// berühren nie den Rand. Rollbalken liegen daneben, nicht darin.
+pub const PANEL_PAD: f32 = 12.;
+/// Kleinster erlaubter seitlicher Abstand zum Rand der Fläche.
+pub const PANEL_PAD_MIN: f32 = 8.;
+
+/// Reihe von Knöpfen am unteren Rand: rechtsbündig, mit Abstand zwischen den
+/// Knöpfen. Den Abstand zum Rand liefert der Innenabstand der Fläche
+/// (`PANEL_PAD`), nie ein Knopf, der am Rand klebt.
+pub fn button_row() -> gpui::Div {
+    div().flex().items_center().justify_end().gap_2()
+}
+
+/// Eine Zeile innerhalb einer Fläche: seitlich um `PANEL_PAD` eingerückt.
+pub fn inset_row() -> gpui::Div {
+    div().px(px(PANEL_PAD))
+}
+
 /// X oben rechts in einem Overlay; schließt das Overlay wie `Esc`.
 fn close_button(
     ix: usize,

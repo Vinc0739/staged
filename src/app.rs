@@ -5468,7 +5468,7 @@ mod tests {
             Some(crate::views::trash::Confirm::All)
         );
         assert_eq!(InternalTrash::new(root.clone()).list().len(), 1, "noch da");
-        cx.simulate_keystrokes(w.into(), "enter");
+        cx.simulate_keystrokes(w.into(), "tab enter");
         assert!(InternalTrash::new(root.clone()).list().is_empty());
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 0);

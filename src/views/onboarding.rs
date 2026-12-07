@@ -14,6 +14,7 @@ use crate::gitsvc::{connect_folder, GitSettings};
 use crate::icons::{icon, ICON_SM};
 use crate::theme::{Fonts, ThemeExt};
 use crate::ui::controls::{button, segmented, segmented_with_disabled, ButtonKind, CONTROL_H};
+use crate::ui::overlay::button_row;
 use crate::ui::overlay::{OverlayStack, Placement};
 use crate::ui::text_field::{TextField, TextFieldEvent};
 use gpui::{
@@ -1418,11 +1419,8 @@ impl Render for OnboardingView {
 
         // Fußzeile je Schritt.
         let footer = match self.step {
-            Step::Login => div().flex().justify_end().child(cancel(cx)),
-            Step::Token => div()
-                .flex()
-                .gap_2()
-                .justify_end()
+            Step::Login => button_row().child(cancel(cx)),
+            Step::Token => button_row()
                 .child(
                     button("back", "Zurück", ButtonKind::Ghost, cx)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.back(cx))),
@@ -1431,7 +1429,7 @@ impl Render for OnboardingView {
                     button("token-ok", "Prüfen und weiter", ButtonKind::Primary, cx)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.submit_token(cx))),
                 ),
-            Step::Wait => div().flex().gap_2().justify_end().child(
+            Step::Wait => button_row().child(
                 button("back", "Zurück", ButtonKind::Ghost, cx)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.back(cx))),
             ),
@@ -1453,10 +1451,7 @@ impl Render for OnboardingView {
                 } else {
                     primary = primary.opacity(0.5);
                 }
-                div()
-                    .flex()
-                    .gap_2()
-                    .justify_end()
+                button_row()
                     .child(
                         button("back", "Zurück", ButtonKind::Ghost, cx)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.back(cx))),
@@ -1464,8 +1459,8 @@ impl Render for OnboardingView {
                     .child(cancel(cx))
                     .child(primary)
             }
-            Step::Connecting => div().flex().justify_end().child(cancel(cx)),
-            Step::Done => div().flex().justify_end().child(
+            Step::Connecting => button_row().child(cancel(cx)),
+            Step::Done => button_row().child(
                 button("done", "Erste Notiz schreiben", ButtonKind::Primary, cx).on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| this.close(window, cx)),
                 ),

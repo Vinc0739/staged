@@ -1,6 +1,7 @@
 pub mod action_row;
 pub mod adaptive;
 pub mod color_picker;
+pub mod confirm;
 pub mod colour;
 pub mod context_menu;
 pub mod controls;
