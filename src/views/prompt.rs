@@ -5,12 +5,11 @@
 use crate::actions::menu;
 use crate::git::branches::slug_branch_name;
 use crate::theme::{Fonts, ThemeExt};
-use crate::ui::controls::{button, ButtonKind};
 use crate::ui::overlay::{OverlayStack, Placement};
 use crate::ui::text_field::{TextField, TextFieldEvent};
 use gpui::{
-    div, point, prelude::*, px, size, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, KeyDownEvent, Render, SharedString, Subscription, WeakEntity, Window,
+    div, point, prelude::*, px, size, App, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    Render, SharedString, Subscription, WeakEntity, Window,
 };
 
 /// Kompakt wie die anderen Eingaben (Gehe zu Zeile, Suchen).

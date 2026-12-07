@@ -1550,7 +1550,9 @@ impl Workspace {
                 match *key {
                     "background.opacity" => self.background.image_opacity = *value,
                     "background.pattern_opacity" => self.background.pattern_opacity = *value,
-                    "background.pattern_spacing" => self.background.spacing = (*value).max(0) as u32,
+                    "background.pattern_spacing" => {
+                        self.background.spacing = (*value).max(0) as u32
+                    }
                     _ => {}
                 }
                 cx.notify();
@@ -6974,9 +6976,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_outline_clears_when_the_last_note_closes_and_on_the_start_tab(
-        cx: &mut TestAppContext,
-    ) {
+    fn the_outline_clears_when_the_last_note_closes_and_on_the_start_tab(cx: &mut TestAppContext) {
         init(cx);
         let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("N.md"), "# Eins\ntext\n## Zwei\n").unwrap();
@@ -7379,8 +7379,14 @@ mod tests {
         let title = vcx.debug_bounds("note-header-title").expect("Titel");
         let text = vcx.debug_bounds("note-header-text").expect("Text");
         let icon = vcx.debug_bounds("note-header-icon").expect("Icon");
-        assert_eq!(f32::from(icon.size.width), crate::views::note_header::ICON_BOX);
-        assert_eq!(f32::from(icon.size.height), crate::views::note_header::ICON_BOX);
+        assert_eq!(
+            f32::from(icon.size.width),
+            crate::views::note_header::ICON_BOX
+        );
+        assert_eq!(
+            f32::from(icon.size.height),
+            crate::views::note_header::ICON_BOX
+        );
         assert!((40.0..=44.0).contains(&f32::from(icon.size.height)));
         // Icon und Titel teilen die Mittellinie.
         assert!((icon.center().y - title.center().y).abs() < px(0.5));

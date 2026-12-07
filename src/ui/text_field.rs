@@ -239,12 +239,10 @@ impl LineEdit {
     /// Ersetzt `range` und setzt den Cursor dahinter; Zeilenumbrüche entfallen.
     pub fn replace(&mut self, range: Range<usize>, with: &str) {
         let with = first_line(with);
-        let typed = range.is_empty()
-            && with.chars().count() == 1
-            && !with.chars().any(char::is_whitespace);
+        let typed =
+            range.is_empty() && with.chars().count() == 1 && !with.chars().any(char::is_whitespace);
         if !(typed && self.typing) {
-            self.undo
-                .push((self.text.clone(), self.caret, self.anchor));
+            self.undo.push((self.text.clone(), self.caret, self.anchor));
             if self.undo.len() > UNDO_DEPTH {
                 self.undo.remove(0);
             }
@@ -261,8 +259,11 @@ impl LineEdit {
         let Some((text, caret, anchor)) = self.undo.pop() else {
             return false;
         };
-        self.redo
-            .push((std::mem::replace(&mut self.text, text), self.caret, self.anchor));
+        self.redo.push((
+            std::mem::replace(&mut self.text, text),
+            self.caret,
+            self.anchor,
+        ));
         self.caret = caret;
         self.anchor = anchor;
         self.typing = false;
@@ -274,8 +275,11 @@ impl LineEdit {
         let Some((text, caret, anchor)) = self.redo.pop() else {
             return false;
         };
-        self.undo
-            .push((std::mem::replace(&mut self.text, text), self.caret, self.anchor));
+        self.undo.push((
+            std::mem::replace(&mut self.text, text),
+            self.caret,
+            self.anchor,
+        ));
         self.caret = caret;
         self.anchor = anchor;
         self.typing = false;
@@ -1086,14 +1090,23 @@ mod tests {
         walk(&root.join("src"), &mut files);
         let mut offenders = Vec::new();
         for f in files {
-            let rel = f.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            let rel = f
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
             if NAVIGATION_ONLY.contains(&rel.as_str()) || rel.starts_with("src/editor/") {
                 continue;
             }
             // Nur den Code vor den Tests prüfen.
             let text = std::fs::read_to_string(&f).unwrap();
             let code = text.split("#[cfg(test)]").next().unwrap_or("");
-            let forbidden = ["key_char", "query.push", "query.pop()", "format!(\"{}{}\", self.query"];
+            let forbidden = [
+                "key_char",
+                "query.push",
+                "query.pop()",
+                "format!(\"{}{}\", self.query",
+            ];
             for w in forbidden {
                 if code.contains(w) {
                     offenders.push(format!("{rel}: {w}"));

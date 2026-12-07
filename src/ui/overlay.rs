@@ -475,9 +475,9 @@ pub fn button_row() -> gpui::Div {
     div().flex().items_center().justify_end().gap_2()
 }
 
-/// Eine Zeile innerhalb einer Fläche: seitlich um `PANEL_PAD` eingerückt.
-pub fn inset_row() -> gpui::Div {
-    div().px(px(PANEL_PAD))
+/// Seitlicher Innenabstand einer Fläche: der Token, aber nie unter dem Minimum.
+pub fn panel_pad() -> f32 {
+    PANEL_PAD.max(PANEL_PAD_MIN)
 }
 
 /// X oben rechts in einem Overlay; schließt das Overlay wie `Esc`.
@@ -1193,5 +1193,35 @@ mod tests {
         let (size, family) = seen.borrow().clone().expect("gezeichnet");
         assert_eq!(size, px(13.), "UI-Größe statt der Fenstervorgabe");
         assert_eq!(family, crate::theme::GEIST_MONO, "UI-Schrift");
+    }
+
+    #[test]
+    fn padding_tokens_keep_rows_off_the_edge() {
+        const { assert!(PANEL_PAD >= PANEL_PAD_MIN && PANEL_PAD_MIN >= 8.) };
+    }
+
+    /// Eine Regel für alle Flächen: Knopfreihen laufen über `button_row`
+    /// (Abstand zwischen den Knöpfen, Rand vom Innenabstand der Fläche), keine
+    /// View setzt eigene rechtsbündige Reihen oder nimmt Seitenabstand weg.
+    #[test]
+    fn views_use_the_shared_button_row_and_never_strip_side_padding() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for dir in ["views", "ui"] {
+            for e in std::fs::read_dir(root.join(dir)).unwrap().flatten() {
+                let p = e.path();
+                let name = p.file_name().unwrap().to_string_lossy().to_string();
+                if p.extension().is_none_or(|x| x != "rs")
+                    || name == "overlay.rs"
+                    || name == "controls.rs"
+                {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap();
+                let code = text.split("#[cfg(test)]").next().unwrap();
+                for bad in [".justify_end()", ".pr_0()", ".px_0()"] {
+                    assert!(!code.contains(bad), "{name}: {bad}");
+                }
+            }
+        }
     }
 }

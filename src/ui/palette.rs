@@ -274,10 +274,13 @@ impl Palette {
                 .bare()
             });
             field.update(cx, |f, cx| f.set_text(prefill, cx));
-            let sub = cx.subscribe(&field, |this: &mut Palette, field, _: &TextFieldEvent, cx| {
-                let q = field.read(cx).text().to_string();
-                this.set_query(q, cx);
-            });
+            let sub = cx.subscribe(
+                &field,
+                |this: &mut Palette, field, _: &TextFieldEvent, cx| {
+                    let q = field.read(cx).text().to_string();
+                    this.set_query(q, cx);
+                },
+            );
             let mut p = Palette {
                 items,
                 recent,
@@ -296,13 +299,8 @@ impl Palette {
             p.refresh();
             p
         });
-        let height = adaptive::panel_height(
-            CHROME_H,
-            view.read(cx).results.len(),
-            ROW_H,
-            max_rows,
-        )
-        .min(f32::from(vp.height) - 16.);
+        let height = adaptive::panel_height(CHROME_H, view.read(cx).results.len(), ROW_H, max_rows)
+            .min(f32::from(vp.height) - 16.);
         let placement = adaptive::with_height(base, height);
         overlay.update(cx, |stack, cx| {
             stack.push_placed(view.clone(), placement, restore_focus, window, cx)
@@ -465,7 +463,7 @@ impl Palette {
         // Text, Cursor, Auswahl und Löschen gehören dem Eingabefeld; hier
         // bleiben nur die Listen-Tasten.
         let command = m.platform || (m.control && !m.alt);
-        if m.alt {
+        if command || m.alt {
             return;
         }
         match ev.keystroke.key.as_str() {
@@ -621,9 +619,9 @@ impl Render for Palette {
                 this.close(window, cx);
                 cx.stop_propagation();
             }))
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                this.on_capture_key(ev, cx)
-            }))
+            .capture_key_down(
+                cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_capture_key(ev, cx)),
+            )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
             .child(
                 div()
@@ -1176,7 +1174,10 @@ mod tests {
             vcx.simulate_input("Eintrag 3");
             vcx.run_until_parked();
             let few = vcx.debug_bounds("palette").unwrap();
-            assert!(few.size.height < full.size.height, "wenige Treffer, kleiner");
+            assert!(
+                few.size.height < full.size.height,
+                "wenige Treffer, kleiner"
+            );
             assert_eq!(few.origin, full.origin, "Eingabe bleibt an ihrem Platz");
             vcx.simulate_input("zzz");
             vcx.run_until_parked();

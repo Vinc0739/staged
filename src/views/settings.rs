@@ -88,6 +88,7 @@ struct PlanState {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy)]
 enum Confirm {
     ResetAll,
     ResetKeys,
@@ -583,6 +584,43 @@ impl SettingsView {
         for key in keys {
             self.reset_key(key, cx);
         }
+    }
+
+    /// Fragt vor dem Zurücksetzen mit der gemeinsamen Rückfrage nach.
+    fn ask_reset(&mut self, what: Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::ui::confirm::{ConfirmDialog, ConfirmEvent};
+        let Some(overlay) = self.overlay.upgrade() else {
+            return;
+        };
+        let (title, text, yes) = match what {
+            Confirm::ResetAll => (
+                "Wirklich alles zurücksetzen?",
+                "Jede Einstellung kehrt zum Standard zurück. Notizen bleiben unberührt.",
+                "Alles zurücksetzen",
+            ),
+            Confirm::ResetKeys => (
+                "Alle Tastenkürzel zurücksetzen?",
+                "Eigene Kürzel gehen verloren, die Standardkürzel gelten wieder.",
+                "Zurücksetzen",
+            ),
+            Confirm::DisableRepo => return,
+        };
+        let dialog = ConfirmDialog::open(
+            &overlay,
+            title,
+            text,
+            yes,
+            true,
+            self.focus.clone(),
+            window,
+            cx,
+        );
+        cx.subscribe(&dialog, move |this, _, _: &ConfirmEvent, cx| match what {
+            Confirm::ResetAll => this.reset_everything(cx),
+            Confirm::ResetKeys => this.reset_all_keys(cx),
+            Confirm::DisableRepo => {}
+        })
+        .detach();
     }
 
     fn reset_everything(&mut self, cx: &mut Context<Self>) {
@@ -1131,12 +1169,7 @@ impl SettingsView {
 
     // ---------------------------------------------------------------- Schriften
 
-    fn toggle_font_list(
-        &mut self,
-        key: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn toggle_font_list(&mut self, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         if self.font_list.as_ref().is_some_and(|l| l.key == key) {
             self.font_list = None;
         } else {
@@ -1153,7 +1186,8 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let field = cx.new(|cx| TextField::new(format!("font-query-{key}"), "Schrift suchen …", cx));
+        let field =
+            cx.new(|cx| TextField::new(format!("font-query-{key}"), "Schrift suchen …", cx));
         field.update(cx, |f, cx| f.set_text(query, cx));
         let sub = cx.subscribe(&field, |this: &mut Self, _, _: &TextFieldEvent, cx| {
             // Die Trefferliste ändert sich: die erste Zeile ist gewählt.
@@ -1725,10 +1759,7 @@ impl SettingsView {
             if settings(cx).get_i64(key) != v {
                 self.set_value(key, Value::Integer(v), cx);
             } else {
-                cx.emit(SettingsEvent::Preview {
-                    key,
-                    value: v,
-                });
+                cx.emit(SettingsEvent::Preview { key, value: v });
             }
             cx.notify();
         }
@@ -2315,7 +2346,9 @@ impl SettingsView {
                         )
                         .debug_selector(move || format!("fonts-{key}"))
                         .on_click(cx.listener(
-                            move |this, _: &ClickEvent, window, cx| this.toggle_font_list(key, window, cx),
+                            move |this, _: &ClickEvent, window, cx| {
+                                this.toggle_font_list(key, window, cx)
+                            },
                         )),
                     ),
             )
@@ -2363,7 +2396,9 @@ impl SettingsView {
                         let hits = if query.is_empty() {
                             Vec::new()
                         } else {
-                            font_match(&name, &query).map(|(_, h)| h).unwrap_or_default()
+                            font_match(&name, &query)
+                                .map(|(_, h)| h)
+                                .unwrap_or_default()
                         };
                         let styled = gpui::StyledText::new(label.clone())
                             .with_highlights(crate::ui::palette::highlights(&label, &hits, accent));
@@ -2595,7 +2630,6 @@ impl SettingsView {
     /// zweites Kürzel. Jede Zeile ist ein eigenes Kind der Liste.
     fn key_toolbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let confirm = matches!(self.confirm, Some(Confirm::ResetKeys));
         let any_changed = crate::action_table::KEYMAP_KEYS
             .iter()
             .chain(crate::action_table::KEYMAP2_KEYS)
@@ -2609,29 +2643,7 @@ impl SettingsView {
             .border_b_1()
             .border_color(theme.border_default)
             .child(div().flex_1().flex().child(self.key_filter.clone()))
-            .child(if confirm {
-                div()
-                    .debug_selector(|| "confirm-reset-keys".into())
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child("Alle Tastenkürzel zurücksetzen?")
-                    .child(
-                        button("reset-keys-yes", "Zurücksetzen", ButtonKind::Danger, cx)
-                            .debug_selector(|| "reset-keys-yes".into())
-                            .on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.reset_all_keys(cx)),
-                            ),
-                    )
-                    .child(
-                        button("reset-keys-no", "Abbrechen", ButtonKind::Secondary, cx).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.confirm = None;
-                                cx.notify();
-                            }),
-                        ),
-                    )
-            } else {
+            .child(
                 div().flex().child(
                     button(
                         "reset-keys",
@@ -2641,12 +2653,13 @@ impl SettingsView {
                     )
                     .debug_selector(|| "reset-keys".into())
                     .when(!any_changed, |b| b.opacity(0.5))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.confirm = Some(Confirm::ResetKeys);
-                        cx.notify();
-                    })),
-                )
-            })
+                    .on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| {
+                            this.ask_reset(Confirm::ResetKeys, window, cx);
+                        },
+                    )),
+                ),
+            )
             .into_any_element()
     }
 
@@ -3195,7 +3208,6 @@ impl SettingsView {
         let user = settings(cx).user_path().display().to_string();
         let repo = settings(cx).repo_path().map(|p| p.display().to_string());
         let repo_on = settings(cx).get_bool("git.settings_in_repo");
-        let confirm = matches!(self.confirm, Some(Confirm::ResetAll));
         let mono = cx
             .try_global::<crate::theme::Fonts>()
             .map(|f| f.families.mono.clone());
@@ -3367,37 +3379,15 @@ impl SettingsView {
                         "Setzt jede Einstellung auf Standard. Notizen bleiben unberührt."
                     }),
             )
-            .child(if confirm {
-                div()
-                    .debug_selector(|| "confirm-reset-all".into())
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child("Wirklich alles zurücksetzen?")
-                    .child(
-                        button("reset-all-yes", "Alles zurücksetzen", ButtonKind::Danger, cx)
-                            .debug_selector(|| "reset-all-yes".into())
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.reset_everything(cx)
-                            })),
-                    )
-                    .child(
-                        button("reset-all-no", "Abbrechen", ButtonKind::Secondary, cx)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.confirm = None;
-                                cx.notify();
-                            })),
-                    )
-            } else {
+            .child(
                 div().flex().child(
                     button("reset-all", "Alles zurücksetzen …", ButtonKind::Danger, cx)
                         .debug_selector(|| "reset-all".into())
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.confirm = Some(Confirm::ResetAll);
-                            cx.notify();
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.ask_reset(Confirm::ResetAll, window, cx);
                         })),
-                )
-            })
+                ),
+            )
             .into_any_element()
     }
 }
@@ -4072,7 +4062,7 @@ mod tests {
             Source::Default,
             "erst bestätigen"
         );
-        click(&mut vcx, "reset-keys-yes");
+        click(&mut vcx, "confirm-yes");
         for key in ["keymap.NewTree", "keymap2.OpenPalette"] {
             assert_eq!(store(&mut vcx, |s| s.source(key)), Source::Default, "{key}");
         }
@@ -4366,9 +4356,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn font_list_filters_while_typing_picks_with_enter_and_says_no_match(
-        cx: &mut TestAppContext,
-    ) {
+    fn font_list_filters_while_typing_picks_with_enter_and_says_no_match(cx: &mut TestAppContext) {
         let fx = fixture(cx, "");
         let view = open(&fx, cx, Some("appearance.font_editor"));
         install_fonts(
@@ -4385,7 +4373,9 @@ mod tests {
         assert_eq!(names, ["Fira Code"]);
         vcx.simulate_input("x");
         vcx.run_until_parked();
-        assert!(vcx.debug_bounds("font-empty-appearance.font_editor").is_some());
+        assert!(vcx
+            .debug_bounds("font-empty-appearance.font_editor")
+            .is_some());
         vcx.simulate_keystrokes("backspace");
         // Eingabe wählt die erste Zeile.
         vcx.simulate_keystrokes("enter");
@@ -4694,10 +4684,14 @@ mod tests {
         });
         let before = std::fs::read_to_string(fx.user_file()).unwrap_or_default();
         for v in 1..=40 {
-            view.update(&mut vcx, |v_, cx| v_.preview_slider("background.opacity", v, cx));
+            view.update(&mut vcx, |v_, cx| {
+                v_.preview_slider("background.opacity", v, cx)
+            });
         }
         // Gleicher Wert nochmal: keine weitere Meldung.
-        view.update(&mut vcx, |v_, cx| v_.preview_slider("background.opacity", 40, cx));
+        view.update(&mut vcx, |v_, cx| {
+            v_.preview_slider("background.opacity", 40, cx)
+        });
         assert_eq!(*events.borrow(), (0, 40), "Ziehen schreibt nichts");
         assert_eq!(
             std::fs::read_to_string(fx.user_file()).unwrap_or_default(),
@@ -4708,7 +4702,9 @@ mod tests {
         assert_eq!(events.borrow().0, 1, "genau ein Schreibvorgang");
         assert_eq!(store(&mut vcx, |s| s.get_i64("background.opacity")), 40);
         // Ohne Loslassen speichert die Verzögerung, ebenfalls einmal.
-        view.update(&mut vcx, |v_, cx| v_.preview_slider("background.opacity", 55, cx));
+        view.update(&mut vcx, |v_, cx| {
+            v_.preview_slider("background.opacity", 55, cx)
+        });
         vcx.executor().advance_clock(SLIDER_COMMIT_DELAY * 2);
         vcx.run_until_parked();
         assert_eq!(events.borrow().0, 2);
@@ -4902,7 +4898,7 @@ mod tests {
         );
         vcx.update(|window, _| window.refresh());
         vcx.run_until_parked();
-        click(&mut vcx, "reset-all-yes");
+        click(&mut vcx, "confirm-yes");
         assert!(store(&mut vcx, |s| s.get_bool("editor.wrap")));
         assert_eq!(
             store(&mut vcx, |s| s.get_str("appearance.theme").to_string()),

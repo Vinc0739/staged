@@ -79,6 +79,7 @@ impl ImageTracker {
         }
     }
 
+    #[cfg(test)]
     pub fn decodes(&self) -> usize {
         self.decodes
     }

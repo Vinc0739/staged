@@ -131,11 +131,15 @@ impl HotkeySheet {
         };
         let snapshot = ACTIONS.iter().map(|a| (a.id, overrides(a.id))).collect();
         let view = cx.new(|cx| {
-            let field = cx.new(|cx| TextField::new("hotkey-input", "Aktion oder Kürzel suchen …", cx).bare());
-            let sub = cx.subscribe(&field, |this: &mut HotkeySheet, field, _: &TextFieldEvent, cx| {
-                let q = field.read(cx).text().to_string();
-                this.set_query(q, cx);
-            });
+            let field = cx
+                .new(|cx| TextField::new("hotkey-input", "Aktion oder Kürzel suchen …", cx).bare());
+            let sub = cx.subscribe(
+                &field,
+                |this: &mut HotkeySheet, field, _: &TextFieldEvent, cx| {
+                    let q = field.read(cx).text().to_string();
+                    this.set_query(q, cx);
+                },
+            );
             let mut sheet = HotkeySheet {
                 overrides_snapshot: snapshot,
                 mac,

@@ -10,7 +10,7 @@ use crate::ui::controls::{button, ButtonKind};
 use crate::ui::overlay::{button_row, OverlayStack, Placement, CLOSE_RESERVE, PANEL_PAD};
 use gpui::{
     div, point, prelude::*, px, size, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, KeyDownEvent, Render, Window, WeakEntity,
+    Focusable, KeyDownEvent, Render, WeakEntity, Window,
 };
 
 /// Größte Breite der Rückfrage.
@@ -94,8 +94,7 @@ impl ConfirmDialog {
         let small = cx
             .try_global::<Fonts>()
             .map_or(12., |f| f32::from(f.scale.ui_small));
-        let height = confirm_height(f32::from(width), &text, small)
-            .min(f32::from(vp.height) - 16.);
+        let height = confirm_height(f32::from(width), &text, small).min(f32::from(vp.height) - 16.);
         let placement = Placement {
             origin: point((vp.width - width) / 2., px(72.).min(vp.height / 8.)),
             size: size(width, px(height)),
@@ -175,7 +174,7 @@ impl Render for ConfirmDialog {
             .flex()
             .flex_col()
             .gap_2()
-            .p(px(PANEL_PAD))
+            .p(px(crate::ui::overlay::panel_pad()))
             .child(
                 div()
                     .h(px(TITLE_H))
@@ -193,14 +192,16 @@ impl Render for ConfirmDialog {
             .child(
                 button_row()
                     .debug_selector(|| "confirm-buttons".into())
-                    .child(ring(self.choice == Choice::Cancel).child(
-                        button("confirm-cancel", "Abbrechen", ButtonKind::Secondary, cx)
-                            .debug_selector(|| "confirm-cancel".into())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.choice = Choice::Cancel;
-                                this.decide(window, cx)
-                            })),
-                    ))
+                    .child(
+                        ring(self.choice == Choice::Cancel).child(
+                            button("confirm-cancel", "Abbrechen", ButtonKind::Secondary, cx)
+                                .debug_selector(|| "confirm-cancel".into())
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.choice = Choice::Cancel;
+                                    this.decide(window, cx)
+                                })),
+                        ),
+                    )
                     .child(
                         ring(self.choice == Choice::Yes).child(
                             button(
@@ -214,10 +215,12 @@ impl Render for ConfirmDialog {
                                 cx,
                             )
                             .debug_selector(|| "confirm-yes".into())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.choice = Choice::Yes;
-                                this.decide(window, cx)
-                            })),
+                            .on_click(cx.listener(
+                                |this, _: &ClickEvent, window, cx| {
+                                    this.choice = Choice::Yes;
+                                    this.decide(window, cx)
+                                },
+                            )),
                         ),
                     ),
             )
@@ -230,9 +233,13 @@ mod tests {
 
     #[test]
     fn height_grows_with_wrapped_text_and_width_never_exceeds_360() {
-        assert!(CONFIRM_MAX_W <= 360.);
+        const { assert!(CONFIRM_MAX_W <= 360.) };
         let short = confirm_height(360., "Kurz.", 12.);
-        let long = confirm_height(360., &"Das lässt sich nicht rückgängig machen. ".repeat(6), 12.);
+        let long = confirm_height(
+            360.,
+            &"Das lässt sich nicht rückgängig machen. ".repeat(6),
+            12.,
+        );
         assert!(long > short + 3. * 12. * 1.5, "mehr Zeilen, mehr Höhe");
         assert!(short < 160., "kurze Fragen bleiben kompakt: {short}");
         // Zwei Absätze zählen getrennt.
@@ -281,7 +288,10 @@ mod tests {
         // Bei Gefahr: Eingabe ohne Wahl bricht ab (Abbrechen ist vorgewählt).
         vcx.simulate_keystrokes("enter");
         vcx.run_until_parked();
-        assert!(vcx.debug_bounds("confirm-dialog").is_none(), "Enter bricht ab");
+        assert!(
+            vcx.debug_bounds("confirm-dialog").is_none(),
+            "Enter bricht ab"
+        );
     }
 
     #[test]

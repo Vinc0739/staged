@@ -14,7 +14,6 @@ use crate::ui::motion::{Curve, Motion};
 use crate::ui::overlay::{OverlayStack, Placement};
 
 /// Anteil der Fensterhöhe, den eine Trefferliste samt Eingabe höchstens füllt.
-pub const MAX_FRACTION: f32 = 0.6; // window_h * 3 / 5 (exakt in f32)
 /// Höhe der kompakten Zeile „Keine Treffer“.
 pub const EMPTY_H: f32 = 32.;
 /// Dauer des Höhenwechsels.
@@ -74,10 +73,6 @@ pub struct HeightAnimator {
 }
 
 impl HeightAnimator {
-    pub fn target(&self) -> Option<f32> {
-        self.target
-    }
-
     /// Setzt das Ziel; `place(h)` baut die Platzierung für die Höhe `h`.
     pub fn retarget<V: 'static>(
         &mut self,
@@ -103,7 +98,9 @@ impl HeightAnimator {
         let steps = (ANIMATION.as_millis() / 16).max(1) as u32;
         self.task = Some(window.spawn(cx, async move |cx| {
             for i in 1..=steps {
-                cx.background_executor().timer(Duration::from_millis(16)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
                 let t = Curve::EaseOut.apply(i as f32 / steps as f32);
                 let h = from + (target - from) * t;
                 overlay
@@ -153,7 +150,7 @@ mod tests {
     #[test]
     fn an_empty_result_is_one_compact_line_not_a_big_gap() {
         assert_eq!(list_height(0, 36., 400.), EMPTY_H);
-        assert!(EMPTY_H < 36.);
+        const { assert!(EMPTY_H < 36.) };
     }
 
     #[test]
@@ -177,7 +174,11 @@ mod tests {
         assert_eq!(fit_panel(100., 0., 800.), 100. + EMPTY_H);
         assert_eq!(fit_panel(100., 90., 800.), 190.);
         assert_eq!(fit_panel(100., 5000., 800.), 480.);
-        assert_eq!(fit_panel(500., 10., 400.), 500. + 10., "Rahmen allein darf größer sein");
+        assert_eq!(
+            fit_panel(500., 10., 400.),
+            500. + 10.,
+            "Rahmen allein darf größer sein"
+        );
     }
 
     #[test]

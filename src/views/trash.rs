@@ -205,8 +205,10 @@ impl TrashView {
             window,
             cx,
         );
-        cx.subscribe(&dialog, |this, _, _: &ConfirmEvent, cx| this.confirm_yes(cx))
-            .detach();
+        cx.subscribe(&dialog, |this, _, _: &ConfirmEvent, cx| {
+            this.confirm_yes(cx)
+        })
+        .detach();
         cx.observe_release(&dialog, |this, _, cx| {
             if this.confirm.take().is_some() {
                 cx.notify();
@@ -214,12 +216,6 @@ impl TrashView {
         })
         .detach();
         cx.notify();
-    }
-
-    pub fn cancel(&mut self, cx: &mut Context<Self>) {
-        if self.confirm.take().is_some() {
-            cx.notify();
-        }
     }
 
     /// Führt die offene Rückfrage aus: der einzige nicht umkehrbare Schritt.
@@ -247,9 +243,7 @@ impl TrashView {
         // Haupttaste der Plattform: Strg, auf dem Mac Cmd.
         match (ev.keystroke.key.as_str(), m.control || m.platform) {
             ("enter", false) => self.restore_selected(cx),
-            ("delete" | "backspace", false) if self.confirm.is_none() => {
-                self.ask_purge(window, cx)
-            }
+            ("delete" | "backspace", false) if self.confirm.is_none() => self.ask_purge(window, cx),
             ("delete" | "backspace", true) if self.confirm.is_none() => {
                 self.ask_empty(window, cx);
             }

@@ -1679,16 +1679,28 @@ mod tests {
         let t = Instant::now() + ms(1000);
         let mut m = model();
         open_sub_via_pointer(&mut m, t);
-        m.handle(MenuEvent::PointerMove(point(px(100.), px(10.))), t + ms(200));
+        m.handle(
+            MenuEvent::PointerMove(point(px(100.), px(10.))),
+            t + ms(200),
+        );
         m.handle(MenuEvent::PointerEnter(vec![4]), t + ms(200));
         // Schritt über die Nachbarzeile, noch weit unter der Kante: unterwegs.
-        m.handle(MenuEvent::PointerMove(point(px(130.), px(60.))), t + ms(210));
-        m.handle(MenuEvent::PointerMove(point(px(160.), px(70.))), t + ms(220));
+        m.handle(
+            MenuEvent::PointerMove(point(px(130.), px(60.))),
+            t + ms(210),
+        );
+        m.handle(
+            MenuEvent::PointerMove(point(px(160.), px(70.))),
+            t + ms(220),
+        );
         let fx = m.handle(MenuEvent::PointerEnter(vec![5]), t + ms(220));
         assert!(!fx.contains(&MenuEffect::CloseSub(1)), "{fx:?}");
         assert_eq!(m.open_path(), &[4]);
         // Schnell weg vom Untermenü: sofort umgeschaltet.
-        let fx = m.handle(MenuEvent::PointerMove(point(px(20.), px(300.))), t + ms(230));
+        let fx = m.handle(
+            MenuEvent::PointerMove(point(px(20.), px(300.))),
+            t + ms(230),
+        );
         assert!(fx.contains(&MenuEffect::CloseSub(1)), "{fx:?}");
     }
 

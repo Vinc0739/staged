@@ -190,11 +190,20 @@ impl Render for NoteHeader {
                 Some(IconChoice::Emoji(e)) => div().child(e.clone()).into_any_element(),
                 Some(IconChoice::Phosphor(n)) => {
                     match crate::icon_index::index().get(n).map(|e| e.name) {
-                        Some(name) => icon(name).size(px(ICON_GLYPH)).color(color).into_any_element(),
-                        None => icon("smiley").size(px(ICON_GLYPH)).color(theme.fg_muted).into_any_element(),
+                        Some(name) => icon(name)
+                            .size(px(ICON_GLYPH))
+                            .color(color)
+                            .into_any_element(),
+                        None => icon("smiley")
+                            .size(px(ICON_GLYPH))
+                            .color(theme.fg_muted)
+                            .into_any_element(),
                     }
                 }
-                None => icon("smiley").size(px(ICON_GLYPH)).color(theme.fg_muted).into_any_element(),
+                None => icon("smiley")
+                    .size(px(ICON_GLYPH))
+                    .color(theme.fg_muted)
+                    .into_any_element(),
             });
         let icon_button = div()
             .id("note-header-icon")

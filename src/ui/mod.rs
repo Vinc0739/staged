@@ -1,8 +1,8 @@
 pub mod action_row;
 pub mod adaptive;
 pub mod color_picker;
-pub mod confirm;
 pub mod colour;
+pub mod confirm;
 pub mod context_menu;
 pub mod controls;
 pub mod measure;
