@@ -11,10 +11,18 @@ use gpui::{
 };
 
 use crate::icon_color;
-use crate::icons::{icon, ICON_MD};
+use crate::icons::icon;
 use crate::notes::tree::{EntryId, IconChoice};
 use crate::theme::{Fonts, ThemeExt};
 use crate::ui::text_field::TextField;
+
+/// Kante des Icon-Feldes (Klickfläche) neben dem Titel von 38 px.
+pub const ICON_BOX: f32 = 44.;
+/// Größe des Symbols darin: etwa Versalhöhe des Titels mal 1,2.
+pub const ICON_GLYPH: f32 = 32.;
+/// Innenabstand der Icon-Fläche, so dass Symbol und Rand in `ICON_BOX` passen
+/// (Rand 2 px je Seite).
+const ICON_PAD: f32 = (ICON_BOX - ICON_GLYPH) / 2. - 2.;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum NoteHeaderEvent {
@@ -173,7 +181,8 @@ impl Render for NoteHeader {
             .unwrap_or(theme.fg_muted);
         let measure = self.icon_bounds.clone();
         let glyph = div()
-            .size(ICON_MD)
+            .size(px(ICON_GLYPH))
+            .text_size(px(ICON_GLYPH * 0.8))
             .flex()
             .items_center()
             .justify_center()
@@ -181,18 +190,18 @@ impl Render for NoteHeader {
                 Some(IconChoice::Emoji(e)) => div().child(e.clone()).into_any_element(),
                 Some(IconChoice::Phosphor(n)) => {
                     match crate::icon_index::index().get(n).map(|e| e.name) {
-                        Some(name) => icon(name).color(color).into_any_element(),
-                        None => icon("smiley").color(theme.fg_muted).into_any_element(),
+                        Some(name) => icon(name).size(px(ICON_GLYPH)).color(color).into_any_element(),
+                        None => icon("smiley").size(px(ICON_GLYPH)).color(theme.fg_muted).into_any_element(),
                     }
                 }
-                None => icon("smiley").color(theme.fg_muted).into_any_element(),
+                None => icon("smiley").size(px(ICON_GLYPH)).color(theme.fg_muted).into_any_element(),
             });
         let icon_button = div()
             .id("note-header-icon")
             .debug_selector(|| "note-header-icon".into())
             .relative()
             .flex_none()
-            .p(px(4.))
+            .p(px(ICON_PAD))
             .border_2()
             .border_color(gpui::transparent_black())
             .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
@@ -206,18 +215,30 @@ impl Render for NoteHeader {
                     .size_full(),
             )
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_icon(cx)));
-        let title: gpui::AnyElement = match &self.edit {
+        // Anzeige und Bearbeiten teilen sich dieselbe Hülle (gleiche Höhe,
+        // Mittellinie und Ränder); nur Cursor und Auswahl kommen hinzu.
+        let inner: gpui::AnyElement = match &self.edit {
             Some(field) => field.clone().into_any_element(),
             None => div()
+                .w_full()
                 .truncate()
                 .child(SharedString::from(self.title.clone()))
                 .into_any_element(),
         };
+        let title = div()
+            .id("note-header-text")
+            .debug_selector(|| "note-header-text".into())
+            .h(px(ICON_BOX - 4.))
+            .w_full()
+            .flex()
+            .items_center()
+            .child(inner);
         let editing = self.edit.is_some();
         div()
             .flex()
             .items_center()
             .gap_2()
+            .mt_2()
             .child(icon_button)
             .child(
                 div()
@@ -227,6 +248,7 @@ impl Render for NoteHeader {
                     .tab_stop(true)
                     .flex_1()
                     .min_w_0()
+                    .h(px(ICON_BOX))
                     .border_2()
                     .border_color(if editing {
                         theme.border_strong

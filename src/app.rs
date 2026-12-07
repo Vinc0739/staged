@@ -7315,6 +7315,32 @@ mod tests {
     }
 
     #[gpui::test]
+    fn page_header_has_the_same_bounds_in_display_and_edit_state_and_a_large_icon(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{Modifiers, VisualTestContext};
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Eins", 2);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let title = vcx.debug_bounds("note-header-title").expect("Titel");
+        let text = vcx.debug_bounds("note-header-text").expect("Text");
+        let icon = vcx.debug_bounds("note-header-icon").expect("Icon");
+        assert_eq!(f32::from(icon.size.width), crate::views::note_header::ICON_BOX);
+        assert_eq!(f32::from(icon.size.height), crate::views::note_header::ICON_BOX);
+        assert!((40.0..=44.0).contains(&f32::from(icon.size.height)));
+        // Icon und Titel teilen die Mittellinie.
+        assert!((icon.center().y - title.center().y).abs() < px(0.5));
+        vcx.simulate_click(title.center(), Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(vcx.debug_bounds("note-header-title"), Some(title));
+        assert_eq!(vcx.debug_bounds("note-header-text"), Some(text));
+        assert_eq!(vcx.debug_bounds("note-header-icon"), Some(icon));
+    }
+
+    #[gpui::test]
     fn clicking_away_commits_the_page_title(cx: &mut TestAppContext) {
         use gpui::{Modifiers, VisualTestContext};
         init(cx);
