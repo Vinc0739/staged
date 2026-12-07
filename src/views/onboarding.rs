@@ -163,6 +163,8 @@ pub enum OnboardingEvent {
         private: bool,
         /// Anmeldename beim Anbieter (zur Anzeige).
         user: String,
+        /// Ergebnis des ersten Abgleichs (geholte Dateien, Konfliktkopien …).
+        report: SyncReport,
     },
 }
 
@@ -828,6 +830,7 @@ impl OnboardingView {
                             repo_name: repo.name.clone(),
                             private: repo.private,
                             user: this.user.clone().unwrap_or_default(),
+                            report: report.clone(),
                         });
                         this.done = Some((repo, report));
                         cx.notify();

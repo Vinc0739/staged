@@ -773,6 +773,7 @@ impl Workspace {
                 repo_name,
                 private,
                 user,
+                report,
             } = ev;
             this.remember_account_user(*provider, user, cx);
             this.persist("git.provider", Value::String(provider.key().into()), cx);
@@ -785,6 +786,10 @@ impl Workspace {
             this.git.last_notice = None;
             this.git_restart(cx);
             this.refresh_account(cx);
+            // Das Verbinden hat Dateien aus dem Repo geholt: Baum, offene Notizen und
+            // Statusleiste zeigen den neuen Stand sofort.
+            this.git_files_changed(&report.pulled, cx);
+            this.git_report(&Op::Pull, report, cx);
         })
         .detach();
         self.git.onboarding = Some(view.downgrade());
@@ -2519,6 +2524,67 @@ mod tests {
             plain(&r.notes, &["remote", "get-url", "origin"]).trim(),
             new_url
         );
+    }
+
+    #[gpui::test]
+    fn connecting_to_a_filled_repo_shows_its_notes_in_the_tree_at_once(cx: &mut TestAppContext) {
+        let r = rig(cx, "", None);
+        // Ein zweiter Rechner hat schon eine Notiz ins Repo gelegt.
+        let seed = r._cfg.path().join("seed");
+        plain(
+            r._cfg.path(),
+            &["clone", "-q", &r.remote.to_string_lossy(), "seed"],
+        );
+        plain(&seed, &["checkout", "-q", "-B", "main"]);
+        std::fs::write(seed.join("Fern.md"), "vom anderen Rechner\n").unwrap();
+        plain(&seed, &["add", "-A"]);
+        plain(&seed, &["commit", "-q", "-m", "seed"]);
+        plain(&seed, &["push", "-q", "origin", "main"]);
+        let url: &'static str = Box::leak(r.remote.to_string_lossy().into_owned().into_boxed_str());
+        let repos: &'static str = Box::leak(
+            format!(
+                r#"[{{"name":"notizen","owner":{{"login":"vinc"}},"clone_url":{url:?},"html_url":"https://github.com/vinc/notizen","private":true}}]"#
+            )
+            .into_boxed_str(),
+        );
+        let (base, _seen) = mock(vec![
+            (200, r#"{"login":"vinc"}"#),
+            (200, repos),
+            (404, r#"{"message":"Not Found"}"#),
+        ]);
+        r.w.update(cx, |ws, window, cx| {
+            ws.git.overrides = mock_overrides(&base);
+            ws.open_onboarding(window, cx)
+        })
+        .unwrap();
+        let view =
+            r.w.read_with(cx, |s, _| {
+                s.git.onboarding.clone().unwrap().upgrade().unwrap()
+            })
+            .unwrap();
+        view.update(cx, |v, cx| {
+            v.token_field()
+                .update(cx, |f, cx| f.set_text("ghp_testtoken", cx));
+            v.submit_token(cx)
+        });
+        cx.run_until_parked();
+        settle(cx, 1);
+        view.update(cx, |v, cx| v.pick_first_repo_for_test(cx));
+        view.update(cx, |v, cx| v.create_or_connect(cx));
+        cx.run_until_parked();
+        assert!(r.notes.join("Fern.md").exists(), "Datei wurde geholt");
+        let sb =
+            r.w.read_with(cx, |s, _| s.sidebar.clone().unwrap())
+                .unwrap();
+        let titles: Vec<String> = sb.read_with(cx, |s, _| {
+            let t = s.tree();
+            t.children(t.root_id())
+                .iter()
+                .map(|id| t.get(*id).unwrap().title.clone())
+                .collect()
+        });
+        assert!(titles.contains(&"Fern".to_string()), "{titles:?}");
+        assert!(titles.contains(&"Eins".to_string()), "{titles:?}");
     }
 
     #[gpui::test]
