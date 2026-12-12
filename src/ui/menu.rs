@@ -368,6 +368,25 @@ impl MenuModel {
         step(self.level(path), None, true).is_some()
     }
 
+    /// Zustand der Sicherheitszone für den Debug-Modus.
+    pub fn debug_zone(&self) -> DebugZone {
+        DebugZone {
+            tri_prev: self
+                .pointer_prev
+                .zip(self.sub_bounds)
+                .map(|(p, b)| triangle_points(p, b)),
+            tri_anchor: self
+                .anchor
+                .zip(self.sub_bounds)
+                .map(|(p, b)| triangle_points(p, b)),
+            sub: self.sub_bounds,
+            pointer: self.pointer,
+            active: self.triangle_active(),
+            waiting: self.deferred_enter.is_some(),
+            misses: self.tri_misses,
+        }
+    }
+
     fn triangle_active(&self) -> bool {
         match (
             self.opts.safe_triangle,
@@ -603,6 +622,61 @@ impl MenuModel {
     }
 }
 
+/// Was der Debug-Modus von der Sicherheitszone zeichnet.
+#[derive(Clone, Debug, Default)]
+pub struct DebugZone {
+    pub tri_prev: Option<[(f32, f32); 3]>,
+    pub tri_anchor: Option<[(f32, f32); 3]>,
+    pub sub: Option<Bounds<Pixels>>,
+    pub pointer: Option<Point<Pixels>>,
+    /// Der Zeiger liegt gerade in der Zone: Wechsel der Zeile wird zurückgestellt.
+    pub active: bool,
+    /// Ein Wechsel wartet auf Ruhe des Zeigers.
+    pub waiting: bool,
+    pub misses: u8,
+}
+
+/// Zeichnet die Zone über dem Fenster. Nur im Debug-Modus.
+fn paint_debug_zone(z: &DebugZone, window: &mut Window) {
+    let green = gpui::hsla(0.38, 0.8, 0.5, 1.);
+    let amber = gpui::hsla(0.11, 0.9, 0.55, 1.);
+    let main = if z.active { green } else { amber };
+    let tri = |window: &mut Window, t: &[(f32, f32); 3], color: gpui::Hsla| {
+        let mut b = gpui::PathBuilder::fill();
+        b.move_to(point(px(t[0].0), px(t[0].1)));
+        b.line_to(point(px(t[1].0), px(t[1].1)));
+        b.line_to(point(px(t[2].0), px(t[2].1)));
+        b.close();
+        if let Ok(path) = b.build() {
+            window.paint_path(path, color);
+        }
+    };
+    if let Some(t) = &z.tri_anchor {
+        tri(window, t, gpui::hsla(0.6, 0.8, 0.6, 0.12));
+    }
+    if let Some(t) = &z.tri_prev {
+        tri(window, t, main.opacity(0.22));
+    }
+    if let Some(b) = z.sub {
+        // Band des Untermenüs samt Toleranz (Ziel der Annäherungsregel).
+        let band = Bounds::new(
+            point(b.origin.x, b.origin.y - px(TRIANGLE_TOLERANCE)),
+            size(b.size.width, b.size.height + px(2. * TRIANGLE_TOLERANCE)),
+        );
+        window.paint_quad(gpui::outline(
+            band,
+            main.opacity(0.7),
+            gpui::BorderStyle::Solid,
+        ));
+    }
+    if let Some(p) = z.pointer {
+        window.paint_quad(gpui::fill(
+            Bounds::new(point(p.x - px(3.), p.y - px(3.)), size(px(6.), px(6.))),
+            main,
+        ));
+    }
+}
+
 /// Liegt `pointer` im Dreieck aus `pointer_prev` und den beiden dem Zeiger
 /// zugewandten Ecken des Untermenüs? Dann fährt die Maus auf das Untermenü zu.
 pub fn in_safe_triangle(
@@ -610,20 +684,7 @@ pub fn in_safe_triangle(
     pointer: Point<Pixels>,
     submenu: Bounds<Pixels>,
 ) -> bool {
-    let near_x = if f32::from(submenu.left()) >= f32::from(pointer_prev.x) {
-        submenu.left()
-    } else {
-        submenu.right()
-    };
-    let a = (f32::from(pointer_prev.x), f32::from(pointer_prev.y));
-    let b = (
-        f32::from(near_x),
-        f32::from(submenu.top()) - TRIANGLE_TOLERANCE,
-    );
-    let c = (
-        f32::from(near_x),
-        f32::from(submenu.bottom()) + TRIANGLE_TOLERANCE,
-    );
+    let [a, b, c] = triangle_points(pointer_prev, submenu);
     let p = (f32::from(pointer.x), f32::from(pointer.y));
     let side = |u: (f32, f32), v: (f32, f32), w: (f32, f32)| {
         (u.0 - w.0) * (v.1 - w.1) - (v.0 - w.0) * (u.1 - w.1)
@@ -632,6 +693,27 @@ pub fn in_safe_triangle(
     let neg = d1 < 0. || d2 < 0. || d3 < 0.;
     let pos = d1 > 0. || d2 > 0. || d3 > 0.;
     !(neg && pos)
+}
+
+/// Eckpunkte des Dreiecks: Zeigerpunkt und die beiden dem Zeiger zugewandten
+/// Ecken des Untermenüs (mit Toleranz oben und unten).
+pub fn triangle_points(pointer_prev: Point<Pixels>, submenu: Bounds<Pixels>) -> [(f32, f32); 3] {
+    let near_x = if f32::from(submenu.left()) >= f32::from(pointer_prev.x) {
+        submenu.left()
+    } else {
+        submenu.right()
+    };
+    [
+        (f32::from(pointer_prev.x), f32::from(pointer_prev.y)),
+        (
+            f32::from(near_x),
+            f32::from(submenu.top()) - TRIANGLE_TOLERANCE,
+        ),
+        (
+            f32::from(near_x),
+            f32::from(submenu.bottom()) + TRIANGLE_TOLERANCE,
+        ),
+    ]
 }
 
 /// Nähert sich der Zeiger der nahen Kante des Untermenüs (sinkender
@@ -1364,11 +1446,54 @@ impl Render for MenuView {
             .absolute()
             .size_0()
         };
+        let debug_zone = crate::debug::enabled(cx).then(|| self.model.debug_zone());
         div()
             .id("menu")
             .track_focus(&self.focus)
             .size_full()
             .child(outside_guard)
+            .children(debug_zone.map(|z| {
+                let label = format!(
+                    "Zone: {} · wartet: {} · Fehlschritte: {}/{}",
+                    if z.active { "im Dreieck" } else { "außerhalb" },
+                    if z.waiting { "ja" } else { "nein" },
+                    z.misses,
+                    TRIANGLE_MISSES
+                );
+                deferred(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |_, _, window, _| {
+                                    let mask = gpui::ContentMask {
+                                        bounds: window_bounds,
+                                    };
+                                    window.with_content_mask(Some(mask), |window| {
+                                        paint_debug_zone(&z, window)
+                                    });
+                                },
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom_2()
+                                .left_2()
+                                .px_2()
+                                .bg(gpui::black().opacity(0.8))
+                                .text_color(gpui::white())
+                                .child(label),
+                        ),
+                )
+                .with_priority(100)
+            }))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
                 this.dispatch(MenuEvent::Next, window, cx)
             }))
@@ -2300,6 +2425,22 @@ mod tests {
         }
 
         #[gpui::test]
+        fn debug_mode_draws_the_zone_over_an_open_submenu_without_trouble(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (window, base, stack, _) = setup(cx);
+            cx.update(|cx| crate::debug::toggle(cx));
+            let menu = open(window, cx, &stack, &base, sample());
+            cx.dispatch_action(window.into(), menu::SelectNext);
+            cx.dispatch_action(window.into(), menu::Open);
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            vcx.run_until_parked();
+            vcx.simulate_mouse_move(gpui::point(px(30.), px(40.)), None, Default::default());
+            vcx.run_until_parked();
+            assert!(menu.read_with(&vcx, |m, _| m.model().open_path() == [4]));
+        }
+
+        #[gpui::test]
         fn escape_closes_submenu_first_and_keeps_menu_open(cx: &mut gpui::TestAppContext) {
             let (window, base, stack, _) = setup(cx);
             let menu = open(window, cx, &stack, &base, sample());
@@ -2726,5 +2867,27 @@ mod tests {
             t + ms(230),
         );
         assert!(fx.contains(&MenuEffect::CloseSub(1)), "{fx:?}");
+    }
+
+    #[test]
+    fn debug_zone_reports_the_triangle_and_the_waiting_state() {
+        let t = Instant::now() + ms(1000);
+        let mut m = model();
+        open_sub_via_pointer(&mut m, t);
+        m.handle(
+            MenuEvent::PointerMove(point(px(100.), px(10.))),
+            t + ms(200),
+        );
+        m.handle(
+            MenuEvent::PointerMove(point(px(180.), px(40.))),
+            t + ms(210),
+        );
+        m.handle(MenuEvent::PointerEnter(vec![5]), t + ms(210));
+        let z = m.debug_zone();
+        assert!(z.active && z.waiting, "{z:?}");
+        let tri = z.tri_prev.expect("Dreieck");
+        assert_eq!(tri[0], (100., 10.), "Spitze am vorigen Zeigerpunkt");
+        assert_eq!(tri[1].0, 200., "nahe Kante des Untermenüs");
+        assert_eq!(z.misses, 0);
     }
 }

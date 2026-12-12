@@ -972,6 +972,13 @@ impl Render for StatusBar {
                     .children(account_chip)
                     .child(div().flex_1())
                     .children(mode_button.map(|b| ring(Control::Mode).child(b)))
+                    .children(crate::debug::enabled(cx).then(|| {
+                        div()
+                            .id("status-debug")
+                            .px_2()
+                            .text_color(theme.git_modified)
+                            .child("Debug")
+                    }))
                     .child(div().px_2().text_color(theme.fg_muted).child(words)),
             )
     }
