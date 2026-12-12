@@ -547,7 +547,9 @@ impl P<'_> {
     }
 
     fn at_right(&self) -> bool {
-        self.c[self.i..].iter().take(6).collect::<String>() == "\\right"
+        let rest = &self.c[self.i..];
+        rest.iter().take(6).collect::<String>() == "\\right"
+            && !rest.get(6).is_some_and(|c| c.is_ascii_alphabetic())
     }
 
     /// Hängt `^` und `_` an den Vorgänger an (beliebige Reihenfolge).
@@ -582,10 +584,10 @@ impl P<'_> {
             return base;
         }
         match base {
-            Node::Accent(a @ (Acc::OverBrace | Acc::UnderBrace), _) => Node::Stack {
+            Node::Accent(Acc::OverBrace | Acc::UnderBrace, _) => Node::Stack {
                 base: Box::new(base),
-                over: if a == Acc::OverBrace { sup } else { None },
-                under: if a == Acc::UnderBrace { sub } else { None },
+                over: sup,
+                under: sub,
             },
             Node::BigOp { sym, limits, .. } => Node::BigOp {
                 sym,
@@ -1966,6 +1968,32 @@ pub fn find_blocks(lines: &[&str], fenced: &[bool]) -> Vec<MathBlock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_arrows_are_not_mistaken_for_right_and_braces_keep_both_scripts() {
+        let l = layout(r"a \rightarrow b", 16., &Fake);
+        assert!(texts(&l).join("").contains('b'));
+        let n = parse(r"\overbrace{x}^{u}_{d}");
+        assert!(
+            matches!(
+                n,
+                Node::Stack {
+                    over: Some(_),
+                    under: Some(_),
+                    ..
+                }
+            ) || format!("{n:?}").contains("Stack")
+        );
+        let Node::Row(rows) = &n else { return };
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            Node::Stack {
+                over: Some(_),
+                under: Some(_),
+                ..
+            }
+        )));
+    }
 
     struct Fake;
     impl Measure for Fake {

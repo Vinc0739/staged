@@ -650,7 +650,9 @@ fn parse_ref(s: &str) -> Option<(usize, usize)> {
     let col = letters
         .to_ascii_uppercase()
         .bytes()
-        .fold(0usize, |a, b| a * 26 + (b - b'A') as usize + 1)
+        .try_fold(0usize, |a, b| {
+            a.checked_mul(26)?.checked_add((b - b'A') as usize + 1)
+        })?
         - 1;
     let row: usize = digits.parse().ok()?;
     (row >= 1).then_some((row - 1, col))
@@ -712,10 +714,10 @@ impl Parser<'_> {
     }
 
     fn term(&mut self) -> R<f64> {
-        let mut v = self.power()?;
+        let mut v = self.unary()?;
         while let Some(op @ (b'*' | b'/')) = self.peek() {
             self.i += 1;
-            let r = self.power()?;
+            let r = self.unary()?;
             if op == b'/' && r == 0. {
                 return Err("#DIV/0");
             }
@@ -724,16 +726,7 @@ impl Parser<'_> {
         Ok(v)
     }
 
-    fn power(&mut self) -> R<f64> {
-        let base = self.unary()?;
-        if self.peek() == Some(b'^') {
-            self.i += 1;
-            let e = self.power()?;
-            return Ok(base.powf(e));
-        }
-        Ok(base)
-    }
-
+    /// Potenz bindet stärker als das Vorzeichen: `-2^2` = -4.
     fn unary(&mut self) -> R<f64> {
         match self.peek() {
             Some(b'-') => {
@@ -744,8 +737,17 @@ impl Parser<'_> {
                 self.i += 1;
                 self.unary()
             }
-            _ => self.atom(),
+            _ => self.power(),
         }
+    }
+
+    fn power(&mut self) -> R<f64> {
+        let base = self.atom()?;
+        if self.peek() == Some(b'^') {
+            self.i += 1;
+            return Ok(base.powf(self.unary()?));
+        }
+        Ok(base)
     }
 
     fn atom(&mut self) -> R<f64> {
@@ -871,6 +873,16 @@ fn apply(name: &str, v: &[f64]) -> R<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_binds_tighter_than_minus_and_huge_columns_do_not_overflow() {
+        let t = table("| a |\n| - |\n| =-2^2 |\n| =2^-1 |\n| =ZZZZZZZZZZZZZZZZZZZZZZ1 |");
+        let d = display(&t);
+        assert_eq!(d[1][0], "-4");
+        assert_eq!(d[2][0], "0,5");
+        assert_ne!(d[3][0], "0");
+        assert_eq!(parse_ref("ZZZZZZZZZZZZZZZZZZZZZZ1"), None);
+    }
 
     fn table(md: &str) -> Table {
         let lines: Vec<&str> = md.lines().collect();

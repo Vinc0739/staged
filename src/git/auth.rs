@@ -557,6 +557,18 @@ fn parse_repo(p: Provider, v: &Value) -> Option<RemoteRepo> {
     }
 }
 
+/// Einträge einer Seite vor dem Filtern: ein kaputter Eintrag darf die Seitenzählung nicht beenden.
+fn raw_count(body: &str) -> usize {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return 0;
+    };
+    let arr = v
+        .as_array()
+        .or_else(|| v.get("installations").and_then(Value::as_array))
+        .or_else(|| v.get("repositories").and_then(Value::as_array));
+    arr.map_or(0, Vec::len)
+}
+
 pub fn parse_repo_list(p: Provider, body: &str) -> Result<Vec<RemoteRepo>, ApiError> {
     let v: Value = serde_json::from_str(body).map_err(|e| ApiError::Parse(e.to_string()))?;
     let arr = v
@@ -854,7 +866,7 @@ impl Api {
             };
             let r = Self::checked(self.get(&path, token)?)?;
             let batch = parse_repo_list(self.provider, &r.body)?;
-            let n = batch.len();
+            let n = raw_count(&r.body);
             all.extend(batch);
             if n < PER_PAGE {
                 break;
@@ -870,7 +882,7 @@ impl Api {
             let path = format!("/user/installations?per_page={PER_PAGE}&page={page}");
             let r = Self::checked(self.get(&path, token)?)?;
             let batch = parse_installations(&r.body)?;
-            let n = batch.len();
+            let n = raw_count(&r.body);
             all.extend(batch);
             if n < PER_PAGE {
                 break;
@@ -891,7 +903,7 @@ impl Api {
             );
             let r = Self::checked(self.get(&path, token)?)?;
             let batch = parse_installation_repos(&r.body)?;
-            let n = batch.len();
+            let n = raw_count(&r.body);
             all.extend(batch);
             if n < PER_PAGE {
                 break;
@@ -990,7 +1002,7 @@ impl Api {
         if let Some(mut t) = token_from_json(&v, now_unix()) {
             if t.refresh.is_none() {
                 t.refresh = Some(rt.to_string()); // Anbieter ohne Rotation
-                t.refresh_expires_at = token.refresh_expires_at;
+                t.refresh_expires_at = t.refresh_expires_at.or(token.refresh_expires_at);
             }
             return Ok(t);
         }
@@ -1136,6 +1148,14 @@ pub fn git_credentials(p: Provider, t: &Token) -> super::cli::Credentials {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_count_counts_entries_that_parsing_drops() {
+        assert_eq!(raw_count(r#"[{"x":1},{"y":2}]"#), 2);
+        assert_eq!(raw_count(r#"{"installations":[{},{},{}]}"#), 3);
+        assert_eq!(raw_count(r#"{"repositories":[{}]}"#), 1);
+        assert_eq!(raw_count("kaputt"), 0);
+    }
 
     // ---- Namen
 

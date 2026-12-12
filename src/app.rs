@@ -400,8 +400,6 @@ impl NavHistory {
         }
     }
 
-    /// Eine neu geöffnete Notiz. Dieselbe Notiz zweimal zählt einmal; ein
-    /// neuer Weg verwirft das „Vor“.
     /// Wie `visit`, auch für dieselbe Notiz (Sprung zu einer Überschrift),
     /// damit Zurück an die Stelle davor führt.
     pub fn visit_again(&mut self, path: &Path) {
@@ -418,21 +416,13 @@ impl NavHistory {
         self.pos = self.entries.len() - 1;
     }
 
+    /// Eine neu geöffnete Notiz. Dieselbe Notiz zweimal zählt einmal; ein
+    /// neuer Weg verwirft das „Vor“.
     pub fn visit(&mut self, path: &Path) {
         if self.current().is_some_and(|e| e.path == path) {
             return;
         }
-        if !self.entries.is_empty() {
-            self.entries.truncate(self.pos + 1);
-        }
-        self.entries.push(NavEntry {
-            path: path.to_path_buf(),
-            cursor: 0,
-        });
-        if self.entries.len() > Self::MAX {
-            self.entries.remove(0);
-        }
-        self.pos = self.entries.len() - 1;
+        self.visit_again(path);
     }
 
     pub fn back(&mut self) -> Option<NavEntry> {
@@ -499,13 +489,13 @@ pub fn next_region(current: Option<Region>, available: &[Region], back: bool) ->
 
 /// Zuletzt geöffnete Notizen, die die Palette vorn zeigt.
 const MAX_RECENT: usize = 10;
-/// Entprellzeit, bevor die Fenstergröße gespeichert wird.
-/// Höhe des Gliederungs-Abschnitts in der Seitenleiste.
 /// Breite des Ziehgriffs zwischen Editor und Git-Panel.
 const CHANGES_HANDLE_W: f32 = 5.;
 /// Standardbreite der Seitenleiste (`appearance.sidebar_width`), Ziel des Doppelklicks auf den Griff.
 const DEFAULT_SIDEBAR_W: f32 = 272.;
+/// Höhe des Gliederungs-Abschnitts in der Seitenleiste.
 const OUTLINE_H: f32 = 220.;
+/// Entprellzeit, bevor die Fenstergröße gespeichert wird.
 const WINDOW_SAVE_DELAY: Duration = Duration::from_millis(500);
 /// So lange bleibt die Tab-Liste nach dem letzten Strg Tab, falls das Loslassen
 /// der Taste nicht gemeldet wird.

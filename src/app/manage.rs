@@ -210,7 +210,7 @@ impl Workspace {
                 .await;
             let _ = user_to_store;
             this.update(cx, |this, cx| {
-                if this.git.root_epoch != epoch && this.root.is_none() {
+                if this.git.root_epoch != epoch {
                     return;
                 }
                 this.apply_account(snap, cx);

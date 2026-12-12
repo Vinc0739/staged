@@ -72,7 +72,7 @@ pub fn validate_remote_url(input: &str) -> Result<String, String> {
     if lower.starts_with("https://") || lower.starts_with("ssh://") {
         let rest = u.split_once("://").map_or("", |x| x.1);
         let (auth, tail) = rest.split_once('/').unwrap_or((rest, ""));
-        if auth.contains(':') && auth.contains('@') && lower.starts_with("https://") {
+        if auth.contains(':') && auth.contains('@') {
             // https://benutzer:passwort@host — Passwörter gehören nicht in die Adresse.
             let before_at = auth.rsplit_once('@').map_or("", |x| x.0);
             if before_at.contains(':') {
@@ -186,6 +186,12 @@ pub fn replace_explanation(existing: &str, wanted: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_password_in_an_ssh_url_is_refused() {
+        assert!(validate_remote_url("ssh://git:secret@github.com/a/b.git").is_err());
+        assert!(validate_remote_url("ssh://git@github.com/a/b.git").is_ok());
+    }
 
     #[test]
     fn spellings_of_the_same_repo_compare_equal() {
