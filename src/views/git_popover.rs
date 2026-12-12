@@ -9,9 +9,7 @@
 use crate::actions::{action_by_id, menu};
 use crate::app::AppSettings;
 use crate::git::plan::{GitMode, SyncTrigger};
-use crate::git_status::{
-    parse_interval, recent_commits, CommitRow, Health, SyncChoices, Tint, RECENT,
-};
+use crate::git_status::{parse_interval, Health, SyncChoices, Tint};
 use crate::gitsvc::GitSettings;
 use crate::icons::{icon, ICON_MD};
 use crate::theme::{Fonts, Theme, ThemeExt};
@@ -28,7 +26,6 @@ use gpui::{
     SharedString, Subscription, WeakEntity, Window,
 };
 use std::cell::Cell;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 /// Schmalste und breiteste Breite des Popovers in Pixeln.
@@ -86,18 +83,12 @@ pub fn drawn_rows(can_browser: bool) -> usize {
     1 + 4 + 2 + usize::from(can_browser)
 }
 
-/// Höhe des Abschnittskopfs „Letzte Commits“.
-pub const SECTION_H: f32 = 24.;
-
-/// Höhe des Inhalts: Zeilen, drei Trennlinien, der Commit-Bereich und
-/// optional die Fehlerzeile. Der Commit-Bereich reserviert immer `RECENT`
-/// Zeilen samt Abschnittskopf, egal ob geladen, leer oder noch ladend: so
-/// öffnet das Popover in Endgröße und springt nicht, wenn Commits eintreffen.
+/// Höhe des Inhalts: Zeilen, zwei Trennlinien und optional die Fehlerzeile.
+/// Die History liegt hinter „Verlauf öffnen“, nicht im Menü.
 pub fn content_height(row_h: f32, can_browser: bool, with_error: bool) -> f32 {
     2. * PAD
-        + row_h * (drawn_rows(can_browser) + RECENT) as f32
-        + SECTION_H
-        + 3. * SEPARATOR_H
+        + row_h * drawn_rows(can_browser) as f32
+        + 2. * SEPARATOR_H
         + if with_error { ERROR_H } else { 0. }
 }
 
@@ -149,8 +140,6 @@ pub fn tint_color(tint: Tint, theme: &Theme) -> Hsla {
 pub struct GitPopover {
     health: Health,
     branch: Option<String>,
-    /// `None`, solange die Commits laden.
-    commits: Option<Vec<CommitRow>>,
     can_browser: bool,
     interval: Entity<TextField>,
     interval_error: Option<String>,
@@ -177,12 +166,6 @@ impl Focusable for GitPopover {
 fn git_settings(cx: &App) -> Option<GitSettings> {
     cx.try_global::<AppSettings>()
         .map(|s| GitSettings::of(&s.0))
-}
-
-fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
 }
 
 fn row_height(cx: &App) -> f32 {
@@ -219,7 +202,6 @@ impl GitPopover {
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         overlay: &Entity<OverlayStack>,
-        root: Option<PathBuf>,
         health: Health,
         branch: Option<String>,
         can_browser: bool,
@@ -247,7 +229,6 @@ impl GitPopover {
             GitPopover {
                 health,
                 branch,
-                commits: None,
                 can_browser,
                 interval,
                 interval_error: None,
@@ -279,13 +260,7 @@ impl GitPopover {
         });
         let focus = view.read(cx).focus.clone();
         window.focus(&focus, cx);
-        view.update(cx, |this, cx| this.load_commits(root, cx));
         view
-    }
-
-    #[cfg(test)]
-    pub fn commits(&self) -> Option<&[CommitRow]> {
-        self.commits.as_deref()
     }
 
     #[cfg(test)]
@@ -346,28 +321,6 @@ impl GitPopover {
         let content_w = 2. + 24. + 16. + 8. + widest;
         let content_h = content_height(row_h, self.can_browser, self.interval_error.is_some());
         popover_size(content_w, content_h, viewport)
-    }
-
-    fn load_commits(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
-        let Some(root) = root else {
-            self.commits = Some(Vec::new());
-            return;
-        };
-        cx.spawn(async move |this, cx| {
-            let rows = cx
-                .background_spawn(async move {
-                    let git = crate::git::cli::Git::new(&root, None).ok()?;
-                    let entries = crate::git::history::history(&git, RECENT, None).ok()?;
-                    Some(recent_commits(&entries, now_secs()))
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                this.commits = Some(rows.unwrap_or_default());
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     /// Zeigt ein von außen (Einstellungen, Dialog) geändertes Intervall im Feld.
@@ -781,105 +734,6 @@ impl Render for GitPopover {
             );
         }
         list.push(separator(&theme));
-        // Letzte Commits: Abschnittskopf und ein Block fester Höhe (`RECENT`
-        // Zeilen). Beim Laden stehen Platzhalterzeilen darin, so ändert sich
-        // die Größe nicht, wenn die Commits eintreffen. Commit-Zeilen sind
-        // reine Infozeilen (nicht klickbar).
-        list.push(
-            div()
-                .h(px(SECTION_H))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .text_size(small)
-                .text_color(theme.fg_muted)
-                .child(
-                    div()
-                        .size(ICON_MD)
-                        .flex_none()
-                        .child(icon("git-branch").color(theme.info)),
-                )
-                .child(div().flex_1().child("Letzte Commits"))
-                .when(self.commits.is_none(), |d| {
-                    d.child(crate::ui::spinner::spinner(
-                        "git-popover-loading",
-                        "Lade…",
-                        cx,
-                    ))
-                })
-                .into_any_element(),
-        );
-        let mut block = div()
-            .debug_selector(|| "git-popover-commits".into())
-            .flex()
-            .flex_col()
-            .flex_none()
-            .overflow_hidden()
-            .h(px(row_h * RECENT as f32));
-        match &self.commits {
-            None => {
-                for i in 0..RECENT {
-                    // Verschieden breite Balken, damit es nach Text aussieht.
-                    let w = [0.72, 0.55, 0.64, 0.48, 0.6][i % 5];
-                    block = block.child(
-                        div()
-                            .id(("git-popover-skeleton", i))
-                            .h(px(row_h))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .px_3()
-                            .child(div().h(px(8.)).w(gpui::relative(w)).bg(theme.bg_hover)),
-                    );
-                }
-            }
-            Some(rows) if rows.is_empty() => {
-                block = block.child(
-                    div()
-                        .h(px(row_h))
-                        .flex_none()
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .text_color(theme.fg_muted)
-                        .child("Noch keine Commits."),
-                );
-            }
-            Some(rows) => {
-                for (i, r) in rows.iter().enumerate() {
-                    let tip = format!("{}\n{} · {} · {}", r.message, r.when, r.author, r.marker());
-                    let marker = if r.auto { theme.success } else { theme.accent };
-                    block = block.child(
-                        action_row(("git-popover-commit", i), RowVariant::Info, row_h, cx)
-                            .tooltip(crate::ui::controls::text_tooltip(tip))
-                            .child(
-                                div()
-                                    .size(ICON_MD)
-                                    .flex_none()
-                                    .child(icon("git-commit").color(marker)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(SharedString::from(r.message.clone())),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(small)
-                                    .text_color(marker)
-                                    .child(r.marker()),
-                            ),
-                    );
-                }
-            }
-        }
-        list.push(block.into_any_element());
-        list.push(separator(&theme));
         list.push(self.row_el(
             Some(PopRow::History),
             "git-popover-history",
@@ -1004,12 +858,9 @@ mod tests {
     }
 
     #[test]
-    fn content_height_counts_rows_separators_and_commits() {
+    fn content_height_counts_rows_and_separators() {
         let base = content_height(28., true, false);
-        assert_eq!(
-            base,
-            8. + 28. * (1. + 4. + 2. + 1. + RECENT as f32) + SECTION_H + 27.
-        );
+        assert_eq!(base, 8. + 28. * (1. + 4. + 2. + 1.) + 18.);
         assert_eq!(content_height(28., true, true), base + ERROR_H);
     }
 }
