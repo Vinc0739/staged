@@ -36,7 +36,13 @@ enum State {
 
 pub struct PdfView {
     state: State,
+    /// Vergrößerung (Strg + Mausrad), 1.0 = 96 dpi.
+    zoom: f32,
 }
+
+/// Grenzen der Vergrößerung; darüber würden die Seiten unscharf (Renderfaktor 2).
+const ZOOM_MIN: f32 = 0.4;
+const ZOOM_MAX: f32 = 1.5;
 
 impl PdfView {
     pub fn open(path: &Path, cx: &mut Context<Self>) -> Self {
@@ -55,6 +61,7 @@ impl PdfView {
         .detach();
         PdfView {
             state: State::Loading,
+            zoom: 1.0,
         }
     }
 
@@ -65,6 +72,17 @@ impl PdfView {
             State::Ready { pages, .. } => pages.len(),
             _ => 0,
         }
+    }
+
+    /// Ändert die Vergrößerung um `steps` Zehntel.
+    pub fn zoom_by(&mut self, steps: f32, cx: &mut Context<Self>) {
+        self.zoom = (self.zoom + steps * 0.1).clamp(ZOOM_MIN, ZOOM_MAX);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn zoom(&self) -> f32 {
+        self.zoom
     }
 
     #[cfg(test)]
@@ -116,6 +134,7 @@ impl Render for PdfView {
                 .text_color(theme.fg_muted)
                 .child(SharedString::from(text))
         };
+        let zoom = self.zoom;
         let body = match &self.state {
             State::Loading => return note("PDF wird geladen …".into()).into_any_element(),
             State::Failed(e) => return note(e.clone()).into_any_element(),
@@ -142,7 +161,7 @@ impl Render for PdfView {
                             .max_w_full()
                             .border_1()
                             .border_color(theme.border_default)
-                            .child(img(p.image.clone()).w(px(p.w)).h(px(p.h)))
+                            .child(img(p.image.clone()).w(px(p.w * zoom)).h(px(p.h * zoom)))
                     }))
                     .children(cut)
             }
@@ -151,6 +170,13 @@ impl Render for PdfView {
             .id("pdf-pages")
             .size_full()
             .overflow_y_scroll()
+            .on_scroll_wheel(cx.listener(|this, ev: &gpui::ScrollWheelEvent, _, cx| {
+                if ev.modifiers.control || ev.modifiers.platform {
+                    let dy = f32::from(ev.delta.pixel_delta(px(16.)).y);
+                    this.zoom_by(dy.signum(), cx);
+                    cx.stop_propagation();
+                }
+            }))
             .bg(theme.bg_sidebar)
             .child(body)
             .into_any_element()

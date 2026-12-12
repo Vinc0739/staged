@@ -4756,6 +4756,10 @@ mod tests {
             None
         );
         assert_eq!(pdf.read_with(cx, |p, _| p.page_count()), 1);
+        pdf.update(cx, |p, cx| p.zoom_by(3., cx));
+        assert!((pdf.read_with(cx, |p, _| p.zoom()) - 1.3).abs() < 1e-4);
+        pdf.update(cx, |p, cx| p.zoom_by(100., cx));
+        assert_eq!(pdf.read_with(cx, |p, _| p.zoom()), 1.5, "obere Grenze");
         // Zurück zur Notiz: der Editor ist wieder da.
         open_note(cx, w, "Eins");
         assert!(w.read_with(cx, |s, _| s.editor.is_some()).unwrap());
