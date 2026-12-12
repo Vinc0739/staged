@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn folders_are_opened_directly_everywhere() {
         let dir = Path::new("/x/y");
-        assert_eq!(reveal_command(Os::Windows, dir, true).args, vec!["/x/y"]);
+        assert_eq!(reveal_command(Os::Windows, dir, true).args, vec!["\\x\\y"]);
         assert_eq!(reveal_command(Os::Mac, dir, true).args, vec!["/x/y"]);
         assert_eq!(reveal_command(Os::Linux, dir, true).args, vec!["/x/y"]);
     }

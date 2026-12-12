@@ -26,6 +26,16 @@ pub enum PromptKind {
     RenameBranch { old: String },
     /// Commit-Nachricht für alle ungesicherten Änderungen.
     Commit { files: usize },
+    /// Eigenschaft einer Notiz oder eines Ordners als `Name = Wert`. `old` ist der
+    /// bisherige Wert in dieser Form; eine leere Eingabe entfernt die Eigenschaft.
+    Property { target: String, old: Option<String> },
+}
+
+/// `Name = Wert` (auch `Name: Wert`) in Name und Wert zerlegen.
+pub fn parse_property(input: &str) -> Option<(String, String)> {
+    let (k, v) = input.split_once(['=', ':']).unwrap_or((input, ""));
+    let k = k.trim();
+    (!k.is_empty()).then(|| (k.to_string(), v.trim().to_string()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +82,14 @@ pub fn check_prompt(kind: &PromptKind, input: &str, existing: &[String]) -> Resu
                 Ok(t.to_string())
             }
         }
+        PromptKind::Property { old, .. } => {
+            if input.trim().is_empty() && old.is_some() {
+                return Ok(String::new());
+            }
+            parse_property(input)
+                .map(|(k, v)| format!("{k} = {v}"))
+                .ok_or_else(|| "Schreibe Name = Wert, z. B. Raum = 204.".to_string())
+        }
     }
 }
 
@@ -99,6 +117,10 @@ impl PromptDialog {
             }
             PromptKind::RenameBranch { old } => ("Neuer Name", old.clone()),
             PromptKind::Commit { .. } => ("Was hast du geändert?", String::new()),
+            PromptKind::Property { old, .. } => (
+                "Name = Wert, z. B. Raum = 204",
+                old.clone().unwrap_or_default(),
+            ),
         };
         let view = cx.new(|cx| {
             let field = cx.new(|cx| {
@@ -153,6 +175,10 @@ impl PromptDialog {
                 format!("Neuer Branch (ausgehend von „{current}“)")
             }
             PromptKind::RenameBranch { old } => format!("Branch „{old}“ umbenennen"),
+            PromptKind::Property { target, old } => match old {
+                Some(_) => format!("Eigenschaft von „{target}“ ändern (leer: entfernen)"),
+                None => format!("Neue Eigenschaft für „{target}“"),
+            },
             PromptKind::Commit { files } => format!(
                 "Commit: {} sichern",
                 if *files == 1 {
@@ -176,6 +202,10 @@ impl Render for PromptDialog {
             Ok(v) => match &self.kind {
                 PromptKind::Commit { .. } => (
                     "Eingabe: sichern und hochladen · Esc: abbrechen".to_string(),
+                    theme.fg_muted,
+                ),
+                PromptKind::Property { .. } => (
+                    "Eingabe: speichern · Esc: abbrechen".to_string(),
                     theme.fg_muted,
                 ),
                 _ => (
@@ -257,5 +287,28 @@ mod tests {
             check_prompt(&k, " Klausurplan ", &[]),
             Ok("Klausurplan".into())
         );
+    }
+
+    #[test]
+    fn property_input_needs_a_name_and_an_empty_edit_removes() {
+        let new = PromptKind::Property {
+            target: "Mathe".into(),
+            old: None,
+        };
+        assert_eq!(
+            check_prompt(&new, " Raum=204 ", &[]),
+            Ok("Raum = 204".into())
+        );
+        assert_eq!(
+            check_prompt(&new, "Lehrer: Frau B", &[]),
+            Ok("Lehrer = Frau B".into())
+        );
+        assert!(check_prompt(&new, "", &[]).is_err());
+        assert!(check_prompt(&new, "= 5", &[]).is_err());
+        let edit = PromptKind::Property {
+            target: "Mathe".into(),
+            old: Some("Raum = 1".into()),
+        };
+        assert_eq!(check_prompt(&edit, "  ", &[]), Ok(String::new()));
     }
 }

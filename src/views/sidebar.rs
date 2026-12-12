@@ -1658,16 +1658,88 @@ impl SidebarView {
                     .disabled(),
             );
         }
+        let infos = items.len();
+        let props = e.props.clone();
+        let editable = !crate::notes::storage::is_pdf_name(&e.path.to_string_lossy());
+        for p in &props {
+            let mut it = PickItem::new(p.k.clone()).detail(p.v.clone());
+            if let Some(i) =
+                p.i.as_deref()
+                    .and_then(|n| crate::icon_index::index().get(n).map(|e| e.name))
+            {
+                it = it.icon(i);
+            }
+            items.push(it);
+        }
+        if editable {
+            items.push(PickItem::new("Eigenschaft hinzufügen …").icon("plus"));
+        }
+        let this = cx.entity().downgrade();
         ListPicker::open(
             &self.overlay,
             items,
-            0,
+            infos,
             self.anchor_for(id),
             self.focus.clone(),
             window,
             cx,
-            |_, _, _| {},
+            move |ix, window, cx| {
+                if ix >= infos {
+                    this.update(cx, |this, cx| {
+                        this.edit_property(id, ix - infos, window, cx)
+                    })
+                    .ok();
+                }
+            },
         );
+    }
+
+    /// Fragt Name und Wert einer Eigenschaft ab (`index` hinter der letzten: neu).
+    fn edit_property(
+        &mut self,
+        id: EntryId,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(e) = self.tree.get(id) else { return };
+        let old = e.props.get(index).map(|p| format!("{} = {}", p.k, p.v));
+        let dialog = crate::views::prompt::PromptDialog::open(
+            &self.overlay,
+            crate::views::prompt::PromptKind::Property {
+                target: e.title.clone(),
+                old,
+            },
+            Vec::new(),
+            self.focus.clone(),
+            window,
+            cx,
+        );
+        cx.subscribe(
+            &dialog,
+            move |this, _, ev: &crate::views::prompt::PromptEvent, cx| {
+                let crate::views::prompt::PromptEvent::Submit(text) = ev;
+                let Some(mut props) = this.tree.get(id).map(|e| e.props.clone()) else {
+                    return;
+                };
+                match crate::views::prompt::parse_property(text) {
+                    Some((k, v)) if index < props.len() => {
+                        props[index].k = k;
+                        props[index].v = v;
+                    }
+                    Some((k, v)) => props.push(crate::notes::storage::Prop { k, v, i: None }),
+                    None if index < props.len() => {
+                        props.remove(index);
+                    }
+                    None => {}
+                }
+                if let Err(e) = this.tree.set_props(id, props) {
+                    this.fail(format!("Eigenschaft nicht speicherbar: {e}"), None, cx);
+                }
+                cx.notify();
+            },
+        )
+        .detach();
     }
 
     fn duplicate_selected(&mut self, cx: &mut Context<Self>) {
