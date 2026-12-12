@@ -165,6 +165,7 @@ action_table! {
     ("GlobalSearch", "In allen Notizen suchen…", NAV, &["ctrl-shift-f"], None, true, &["suche","volltext","finden","grep","search"]),
     ("GotoLine", "Gehe zu Zeile…", NAV, &["ctrl-g"], None, true, &["zeile","springen","nummer","goto"]),
     ("GotoHeading", "Gehe zu Überschrift…", NAV, &["ctrl-shift-o"], None, true, &["überschrift","gliederung","springen","outline","heading"]),
+    ("TogglePageWidth", "Seitenbreite umschalten", NAV, &["ctrl-alt-shift-w"], None, true, &["breite","voll","fest","ränder","seite","spalte"]),
     ("ToggleOutline", "Gliederung ein- oder ausblenden", NAV, &["ctrl-alt-o"], None, true, &["gliederung","überschriften","outline","seitenleiste"]),
     ("RecentNotes", "Zuletzt geöffnete Notizen…", NAV, &["ctrl-r"], None, true, &["zuletzt","verlauf","geöffnet","recent"]),
     ("FollowLink", "Zu Verlinkung gehen", NAV, &["f12"], None, true, &["link","verweis","öffnen","folgen","wiki","notiz"]),

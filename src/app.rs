@@ -24,8 +24,8 @@ use crate::actions::{
     RecentNotes, RenameBranch, ReopenClosedTab, RestoreFileVersion, RestoreFromTrash, RevealInTree,
     RevertCommit, SaveAll, ShowAllTabs, ShowBacklinks, ShowHistory, ShowHotkeys, ShowLicenses,
     ShowNoteHistory, ShowTrash, SplitDown, SplitRight, SwitchBranch, SyncNow, TabLeft, TabRight,
-    ToggleChanges, ToggleDebug, ToggleFullscreen, ToggleInlineDiff, ToggleOutline, ToggleSidebar,
-    ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
+    ToggleChanges, ToggleDebug, ToggleFullscreen, ToggleInlineDiff, ToggleOutline, TogglePageWidth,
+    ToggleSidebar, ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
 };
 use crate::actions::{
     SetSyncInterval, SyncModeAuto, SyncModeManual, SyncTriggerInterval, SyncTriggerOnClose,
@@ -3443,6 +3443,19 @@ impl Workspace {
         window.focus(&focus, cx);
     }
 
+    /// Schaltet zwischen fester und voller Textbreite um (`appearance.full_width`).
+    fn toggle_page_width(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let full = !self.editor_options.full_width;
+        self.editor_options.full_width = full;
+        if let Some(editor) = &self.editor {
+            let options = self.editor_options.clone();
+            editor.update(cx, |e, cx| e.set_options(options, cx));
+        }
+        self.persist("appearance.full_width", Value::Boolean(full), cx);
+        let _ = window;
+        cx.notify();
+    }
+
     fn toggle_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.outline_visible = !self.outline_visible;
         if self.outline_visible {
@@ -4047,7 +4060,10 @@ impl Render for Workspace {
             }))
             .on_action(
                 cx.listener(|this, _: &ToggleOutline, window, cx| this.toggle_outline(window, cx)),
-            );
+            )
+            .on_action(cx.listener(|this, _: &TogglePageWidth, window, cx| {
+                this.toggle_page_width(window, cx)
+            }));
         let root = root
             .on_action(
                 cx.listener(|this, _: &RecentNotes, window, cx| this.show_recent(window, cx)),
@@ -4253,7 +4269,7 @@ impl Render for Workspace {
                             let vertical = self.split.as_ref().is_some_and(|s| s.vertical);
                             let main_first = self.split.as_ref().is_none_or(|s| s.main_first);
                             let has_split = self.split.is_some();
-                            let page_width = self.editor_options.page_width;
+                            let page_width = self.editor_options.text_width();
                             let close_hint = theme.fg_muted;
                             // Eine Seite: Kopf (Titel) über dem Editor, bei Teilung mit Schließen-Knopf.
                             let pane =
@@ -5325,6 +5341,7 @@ mod tests {
         "GotoLine",
         "GotoHeading",
         "ToggleOutline",
+        "TogglePageWidth",
         "RecentNotes",
         "FollowLink",
         "ShowBacklinks",
@@ -7552,6 +7569,12 @@ mod tests {
                     cx.simulate_keystrokes(w.into(), "enter");
                     cx.run_until_parked();
                     assert_eq!(caret_line(cx, w), 5);
+                }
+                "TogglePageWidth" => {
+                    press(cx);
+                    assert!(w.read_with(cx, |s, _| s.editor_options.full_width).unwrap());
+                    press(cx);
+                    assert!(!w.read_with(cx, |s, _| s.editor_options.full_width).unwrap());
                 }
                 "ToggleOutline" => {
                     press(cx);

@@ -808,6 +808,40 @@ impl Render for StatusBar {
                 )
         });
 
+        // Seitenbreite: fest oder bis zu den Rändern.
+        let full = cx
+            .try_global::<crate::app::AppSettings>()
+            .is_some_and(|s| s.0.get_bool("appearance.full_width"));
+        let width_button = self.view_mode.map(|_| {
+            let hover = theme.bg_hover;
+            div()
+                .id("status-page-width")
+                .debug_selector(|| "status-page-width".into())
+                .flex()
+                .items_center()
+                .h(px(STATUS_H - 8.))
+                .px_2()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .tooltip(crate::ui::controls::text_tooltip(if full {
+                    "Volle Breite (klicken: feste Breite)"
+                } else {
+                    "Feste Breite (klicken: volle Breite)"
+                }))
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(crate::actions::TogglePageWidth), cx)
+                })
+                .child(
+                    icon(if full {
+                        "arrows-out-line-horizontal"
+                    } else {
+                        "arrows-in-line-horizontal"
+                    })
+                    .size(px(14.))
+                    .color(theme.fg_muted),
+                )
+        });
+
         let motion = Motion::of(cx);
         let serials = self.serials.clone();
         let toast_rows = self.notices.iter().enumerate().map(|(n, notice)| {
@@ -971,6 +1005,7 @@ impl Render for StatusBar {
                     .children(hint)
                     .children(account_chip)
                     .child(div().flex_1())
+                    .children(width_button)
                     .children(mode_button.map(|b| ring(Control::Mode).child(b)))
                     .children(crate::debug::enabled(cx).then(|| {
                         div()

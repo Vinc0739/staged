@@ -79,6 +79,8 @@ pub const UNDO_PAUSE: Duration = Duration::from_millis(1000);
 pub struct EditorOptions {
     pub autosave: Duration,
     pub page_width: f32,
+    /// Der Text füllt die Fläche, statt in `page_width` zu stehen.
+    pub full_width: bool,
     pub line_spacing: f32,
     pub list_continue: bool,
     /// Tabellen zeigen Spaltenbuchstaben und Zeilennummern (`editor.table_refs`).
@@ -114,6 +116,7 @@ impl Default for EditorOptions {
         EditorOptions {
             autosave: Duration::from_millis(800),
             page_width: 720.,
+            full_width: false,
             line_spacing: 1.6,
             list_continue: true,
             table_refs: false,
@@ -132,10 +135,20 @@ impl Default for EditorOptions {
 }
 
 impl EditorOptions {
+    /// Breite der Textspalte: die feste Seitenbreite oder (volle Breite) so viel wie möglich.
+    pub fn text_width(&self) -> f32 {
+        if self.full_width {
+            100_000.
+        } else {
+            self.page_width
+        }
+    }
+
     pub fn from_settings(store: &SettingsStore) -> Self {
         EditorOptions {
             autosave: Duration::from_millis(store.get_i64("editor.autosave_ms").max(0) as u64),
             page_width: store.get_i64("appearance.page_width") as f32,
+            full_width: store.get_bool("appearance.full_width"),
             line_spacing: store.get_f64("appearance.line_spacing") as f32,
             list_continue: store.get_bool("editor.list_continue"),
             table_refs: store.get_bool("editor.table_refs"),
@@ -6187,7 +6200,7 @@ impl Render for EditorView {
             style.tinted = gutter::tinted_lines(&self.gutter.changes, mode, hover);
         }
         let style = Rc::new(style);
-        let page = px(self.options.page_width);
+        let page = px(self.options.text_width());
         let (highlights, current_highlight) = match &self.find {
             Some(f) => {
                 let f = f.read(cx);

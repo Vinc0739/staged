@@ -219,6 +219,7 @@ fn build_registry() -> Vec<SettingDef> {
         font("appearance.font_mono", "Festbreitenschrift", "Schrift für Code und Tabellen.", "Geist Mono"),
         def("appearance.font_size", DAR, "Schriftgröße", "Grundgröße des Textes in Punkt.", Int { min: 12, max: 18 }, Value::Integer(15), Syncable, &["größe", "size", "zoom"]),
         def("appearance.line_spacing", DAR, "Zeilenabstand", "Abstand zwischen den Zeilen als Vielfaches der Schriftgröße.", Float { min: 1.0, max: 2.4 }, Value::Float(1.6), Syncable, &["zeilenhöhe", "line height", "abstand"]),
+        def("appearance.full_width", DAR, "Volle Breite", "Der Text füllt die ganze Fläche bis zu den Rändern, statt in der festen Seitenbreite zu stehen.", Bool, Value::Boolean(false), Syncable, &["breite", "voll", "ränder", "fläche", "seitenbreite", "width", "full"]),
         def("appearance.page_width", DAR, "Seitenbreite", "Maximale Breite des Textes in Pixeln.", Int { min: 480, max: 1200 }, Value::Integer(720), Syncable, &["breite", "width", "spalte"]),
         def("appearance.sidebar_width", DAR, "Breite der Seitenleiste", "Breite des Notizbaums in Pixeln.", Int { min: 200, max: 480 }, Value::Integer(272), Syncable, &["sidebar", "seitenleiste", "baum"]),
         def("appearance.show_outline", DAR, "Gliederung zeigen", "Die Überschriften der Notiz als Abschnitt unter dem Notizbaum.", Bool, Value::Boolean(false), Syncable, &["gliederung", "outline", "überschriften"]),

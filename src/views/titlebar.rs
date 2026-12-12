@@ -238,6 +238,7 @@ const PAGE_BG: &[Entry] = &[
 const VIEW: &[Entry] = &[
     A("ToggleSidebar"),
     A("ToggleOutline"),
+    A("TogglePageWidth"),
     A("ToggleViewMode"),
     Sub("Seitenhintergrund", PAGE_BG),
     Sep,
