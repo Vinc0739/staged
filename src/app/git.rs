@@ -1929,8 +1929,16 @@ mod tests {
         open_eins(cx, r.w);
         cx.simulate_keystrokes(r.w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(r.w.into(), "neu ");
-        // Autosave, Entprellung, Abgleich im Hintergrund.
-        settle(cx, 5);
+        // Autosave, Entprellung, Abgleich im Hintergrund (echter Git-Prozess: warten, bis er fertig ist).
+        for _ in 0..60 {
+            settle(cx, 1);
+            let pushed = plain(&r.remote, &["log", "-n", "1", "--format=%B"])
+                .starts_with("Staged: 1 Notizen");
+            if pushed && sync_state(cx, r.w) == SyncState::Saved {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         assert_eq!(
             std::fs::read_to_string(r.notes.join("Eins.md")).unwrap(),
             "neu Hallo"
