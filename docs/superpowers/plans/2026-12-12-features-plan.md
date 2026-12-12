@@ -55,6 +55,30 @@ Mehrere Repositories und weitere Anbieter, GitLab-Anmeldung (bleibt ausgegraut m
 - GitHub-Anmeldung mit Rückleitung in die App (Spike zu PKCE ohne Client-Secret zuerst, siehe Plan Task 12).
 - Fehler beim Verbinden eines zweiten Rechners: Meldung von Vinc fehlt noch, Reproduktion als Integrationstest.
 
+## 11. Wünsche und Fehler von Vinc (gesammelt)
+
+**Echte Blöcke (Notion-Art)** — vier Arten: Markdown, Tabelle, Mathe, Code. Darüber und darunter steht normales Markdown.
+- Mathe und Code zeigen kein `$$` und keine Zäune, auch nicht beim Bearbeiten. Sie haben eine Titelleiste.
+- Code-Titelleiste: Sprache (Auswahlliste), Zeilennummern, Tabulatorbreite, Umbruch, Kopieren. Einstellungen je Block, gespeichert in der Infozeile des Zauns (` ```rust ln tab=4 `), damit die Datei normales Markdown bleibt.
+- Mathe-Titelleiste: Hilfe (Befehlsliste), Anzeige-/Inline-Größe, Kopieren des LaTeX-Quelltexts.
+- Tabelle: Ausrichtung links, Mitte, rechts nicht nur je Spalte, sondern auch **je Zeile** (und je Zelle). Markdown kennt nur Spaltenausrichtung; Zeilen- und Zellenausrichtung braucht eine Zusatzangabe, z. B. ein Kommentar hinter der Zeile oder ein Präfix in der Zelle (`:--`/`--:`). Entscheidung vor dem Bau.
+- Der Cursor überspringt ausgeblendete Zeilen (Zäune, `$$`).
+
+**Tabelle**
+- Erledigt: Enter in der letzten Zeile verlässt die Tabelle nach unten (löscht nichts, hängt nichts an); Formelzellen sehen aus wie andere Zellen, nur Fehler leuchten rot; Pfeile im Rechtsklick-Menü (Zeile oben/unten, Spalte links/rechts, Löschen).
+- Offen: Schalter für A1-Beschriftung direkt an der Tabelle, Formelfehler mit Hinweis (Tooltip) statt nur `#NAME`.
+
+**Menüs und Palette**
+- Erledigt: F1 zeigt jede Einstellung einmal; Safe Triangle prüft jede Mausbewegung.
+- Offen: in allen Kontextmenüs Icons (Editor-Menü hat nun Ausschneiden, Kopieren, Einfügen und die Tabellenbefehle), Fehlerbild der Untermenüs mit Debug-Modus nachprüfen.
+
+**PDF**
+- Erledigt: PDFs erscheinen im Baum, öffnen als Tab und werden mit `hayro` (reines Rust, keine DLL) gerendert; umbenennen, verschieben, duplizieren behalten die Endung.
+- Offen: Seiten erst beim Scrollen rendern, Zoom, Text auswählen und kopieren (Aktionen `CopyPageText`/`CopyAllText`), Suche im PDF, Verlinken von Seiten, Papierkorb/Importbericht prüfen, PowerPoint.
+
+**Bedienkomfort** (Maßstab: „für den Nutzer sehr angenehm“)
+- Jede Aktion hat Menü, Kürzel und Palette; Menüs mit Icons; Hover und Fokus überall sichtbar; Fehlertexte nennen die nächste Handlung; nichts springt beim Laden.
+
 ## Reihenfolge
 
 2 → 1 → 3 → 4 → 5 → 6 → 7 → 8 → 10 → 9.

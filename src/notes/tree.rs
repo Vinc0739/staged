@@ -490,12 +490,12 @@ impl NoteTree {
             let others: Vec<String> = existing_names(dir)
                 .into_iter()
                 .filter(|n| *n != own)
-                .map(|n| n.strip_suffix(".md").map(String::from).unwrap_or(n))
+                .map(|n| storage::strip_note_ext(&n))
                 .collect();
             let others: Vec<&str> = others.iter().map(String::as_str).collect();
             unique_name(&wanted, &others)
         };
-        let new_path = join_safe(dir, &file_name_for(&name, e.kind))?;
+        let new_path = join_safe(dir, &file_name_for(&name, e.kind, &e.path))?;
         if new_path != e.path {
             rename_no_clobber(&e.path, &new_path)?;
             self.fix_order_name(dir, &file_name_of(&e.path), Some(file_name_of(&new_path)))?;
@@ -581,7 +581,7 @@ impl NoteTree {
             let stems: Vec<&str> = stems.iter().map(String::as_str).collect();
             let cur_stem = stem_of(&e.path, e.kind);
             let name = unique_name(&cur_stem, &stems);
-            final_path = join_safe(&target_dir, &file_name_for(&name, e.kind))?;
+            final_path = join_safe(&target_dir, &file_name_for(&name, e.kind, &e.path))?;
             rename_no_clobber(&e.path, &final_path)?;
             if name != cur_stem {
                 write_title(&final_path, e.kind, &name, &e.title)?;
@@ -679,8 +679,11 @@ impl NoteTree {
         let stems = existing_stems(dir);
         let stems: Vec<&str> = stems.iter().map(String::as_str).collect();
         let name = unique_name(&sanitize_file_name(&title), &stems);
-        let dest = join_safe(dir, &file_name_for(&name, e.kind))?;
+        let dest = join_safe(dir, &file_name_for(&name, e.kind, &e.path))?;
         match e.kind {
+            NodeKind::Node if storage::is_pdf_name(&file_name_of(&e.path)) => {
+                std::fs::copy(&e.path, &dest)?;
+            }
             NodeKind::Node => {
                 let text = read_text(&e.path)?;
                 let (mut fm, _) = storage::parse_front_matter(&text);
@@ -811,13 +814,14 @@ fn file_name_of(p: &Path) -> String {
 fn stem_of(p: &Path, kind: NodeKind) -> String {
     let n = file_name_of(p);
     match kind {
-        NodeKind::Node => n.strip_suffix(".md").map(String::from).unwrap_or(n),
+        NodeKind::Node => storage::strip_note_ext(&n),
         NodeKind::Tree => n,
     }
 }
 
-fn file_name_for(stem: &str, kind: NodeKind) -> String {
+fn file_name_for(stem: &str, kind: NodeKind, like: &Path) -> String {
     match kind {
+        NodeKind::Node if storage::is_pdf_name(&file_name_of(like)) => format!("{stem}.pdf"),
         NodeKind::Node => format!("{stem}.md"),
         NodeKind::Tree => stem.to_string(),
     }
@@ -831,6 +835,9 @@ fn read_text(path: &Path) -> Result<String> {
 /// Front-Matter bzw. in `.tree.toml`; sonst wird der Eintrag entfernt.
 fn write_title(path: &Path, kind: NodeKind, stem: &str, title: &str) -> Result<()> {
     let explicit = (title != stem).then(|| title.to_string());
+    if storage::is_pdf_name(&file_name_of(path)) {
+        return Ok(()); // PDF: der Titel ist der Dateiname
+    }
     match kind {
         NodeKind::Node => {
             let text = read_text(path)?;
@@ -1324,5 +1331,29 @@ mod tests {
         };
         fs::write(t.root().join("Neu.md"), "x").unwrap();
         assert!(t.apply_changes(&[new]).unwrap());
+    }
+
+    #[test]
+    fn pdfs_are_listed_and_keep_their_extension_when_renamed_or_copied() {
+        let (_d, mut t) = setup();
+        fs::write(t.root().join("Skript.pdf"), b"%PDF-1.4").unwrap();
+        t.rescan(&[]).unwrap();
+        let id = t.find(&t.root().join("Skript.pdf")).expect("PDF im Baum");
+        assert_eq!(t.get(id).unwrap().title, "Skript");
+        t.rename(id, "Vorlesung").unwrap();
+        assert!(t.root().join("Vorlesung.pdf").is_file());
+        assert_eq!(
+            fs::read(t.root().join("Vorlesung.pdf")).unwrap(),
+            b"%PDF-1.4"
+        );
+        let copy = t
+            .duplicate(t.find(&t.root().join("Vorlesung.pdf")).unwrap())
+            .unwrap();
+        assert!(t
+            .get(copy)
+            .unwrap()
+            .path
+            .extension()
+            .is_some_and(|e| e == "pdf"));
     }
 }

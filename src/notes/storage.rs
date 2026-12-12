@@ -416,6 +416,15 @@ pub fn read_dir_entries(dir: &Path, root: &Path) -> Result<Vec<DiskEntry>> {
                 kind: DiskKind::Dir,
                 modified,
             });
+        } else if ft.is_file() && is_pdf_name(&file_name) {
+            out.push(DiskEntry {
+                title: file_name[..file_name.len() - 4].to_string(),
+                icon: None,
+                icon_color: None,
+                file_name,
+                kind: DiskKind::File,
+                modified,
+            });
         } else if ft.is_file() && file_name.ends_with(".md") && file_name.len() > 3 {
             if is_hidden_readme(root, &path) {
                 continue;
@@ -450,10 +459,26 @@ pub fn existing_stems(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir)
         .map(|rd| {
             rd.filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .map(|n| n.strip_suffix(".md").map(String::from).unwrap_or(n))
+                .map(|n| strip_note_ext(&n))
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Ob der Dateiname ein PDF ist (`x.pdf`, Groß-/Kleinschreibung egal).
+pub fn is_pdf_name(name: &str) -> bool {
+    name.len() > 4
+        && name.is_char_boundary(name.len() - 4)
+        && name[name.len() - 4..].eq_ignore_ascii_case(".pdf")
+}
+
+/// Name ohne `.md` oder `.pdf`.
+pub fn strip_note_ext(name: &str) -> String {
+    if is_pdf_name(name) {
+        name[..name.len() - 4].to_string()
+    } else {
+        name.strip_suffix(".md").unwrap_or(name).to_string()
+    }
 }
 
 /// Alle Namen im Ordner (auch versteckte), unverändert.

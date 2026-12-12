@@ -342,18 +342,9 @@ impl Ctx<'_> {
     }
 
     /// Cursor hinter die Tabelle; ohne Zeile dahinter entsteht eine leere.
-    fn exit_below(&self, drop_last_row: bool) -> NavResult {
+    fn exit_below(&self) -> NavResult {
         let last = self.t.lines.end - 1;
         let end = self.starts[last] + self.raws[last].len();
-        if drop_last_row {
-            // Die leere Zeile samt Zeilenumbruch davor weg, dafür eine freie Zeile danach.
-            let from = self.starts[last] - 1;
-            return NavResult {
-                anchor: from + 1,
-                head: from + 1,
-                edit: Some((from..end, "\n".into())),
-            };
-        }
         if last + 1 < self.raws.len() {
             let at = self.starts[last + 1];
             NavResult {
@@ -468,7 +459,7 @@ pub fn navigate(text: &str, caret: usize, nav: Nav) -> Option<NavResult> {
             if r + 1 < rows {
                 return Some(x.sel(x.content(r + 1, c), false));
             }
-            Some(x.exit_below(false))
+            Some(x.exit_below())
         }
         Nav::Prev => {
             let (pr, pc) = if c > 0 {
@@ -503,10 +494,9 @@ pub fn navigate(text: &str, caret: usize, nav: Nav) -> Option<NavResult> {
             if r + 1 < rows {
                 return Some(x.sel(x.content(r + 1, c), false));
             }
-            if r > 0 && x.row_is_empty(r) {
-                return Some(x.exit_below(true));
-            }
-            edit_table(text, caret, Op::RowBelow)
+            // Enter in der letzten Zeile verlässt die Tabelle nach unten; Zeilen
+            // kommen über Tab, die Knöpfe und das Menü.
+            Some(x.exit_below())
         }
         Nav::Backspace => {
             if r == 0 || !x.row_is_empty(r) {
@@ -1016,15 +1006,22 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_an_empty_last_row_leaves_the_table_and_drops_the_row() {
-        let (t, head) = run(DOC, &navigate(DOC, off("4 |"), Nav::Down).unwrap());
-        // Enter in der letzten gefüllten Zeile hängt eine leere an.
-        let (t2, head2) = (t.clone(), head);
-        let r = navigate(&t2, head2, Nav::Down).unwrap();
-        let (t3, head3) = run(&t2, &r);
-        assert!(!t3.contains("|  |  |"), "leere Zeile entfernt: {t3:?}");
-        assert!(t3.contains("| 3 | 4 |\n\nEnde"), "{t3:?}");
-        assert_eq!(&t3[head3..head3 + 1], "\n", "Cursor in der freien Zeile");
+    fn enter_in_the_last_row_leaves_the_table_downwards_and_keeps_every_row() {
+        let r = navigate(DOC, off("4 |"), Nav::Down).unwrap();
+        let (t, head) = run(DOC, &r);
+        assert!(
+            t.contains("| 3 | 4 |\nEnde") || t.contains("| 3 | 4 |\n\nEnde"),
+            "{t:?}"
+        );
+        assert!(
+            head >= t.find("Ende").unwrap().saturating_sub(1),
+            "Cursor unter der Tabelle"
+        );
+        // Auch in einer leeren letzten Zeile: sie bleibt stehen.
+        let doc = "| A |\n| - |\n| 1 |\n|  |\n";
+        let r = navigate(doc, doc.find("|  |").unwrap() + 2, Nav::Down).unwrap();
+        let (t, _) = run(doc, &r);
+        assert!(t.contains("|  |"), "leere Zeile bleibt: {t:?}");
     }
 
     #[test]

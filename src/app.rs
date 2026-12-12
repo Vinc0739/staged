@@ -62,6 +62,7 @@ use crate::views::goto::{GotoEvent, GotoLine as GotoLineView};
 use crate::views::hotkeys::{HotkeyEvent, HotkeySheet};
 use crate::views::note_header::{NoteHeader, NoteHeaderEvent};
 use crate::views::outline::{OutlineEvent, OutlineView};
+use crate::views::pdf::PdfView;
 use crate::views::search::{SearchEvent, SearchView};
 use crate::views::settings::{SettingsEvent, SettingsView};
 use crate::views::sidebar::{breadcrumb, SidebarEvent, SidebarOptions, SidebarView, ToastUndo};
@@ -561,6 +562,8 @@ pub struct Workspace {
     /// Die als Seite geöffnete Notiz.
     page: Option<EntryId>,
     editor: Option<Entity<EditorView>>,
+    /// Geöffnete PDFs (Tabs ohne Editor).
+    pdfs: HashMap<PathBuf, Entity<PdfView>>,
     /// Pfad des Tabs, den `editor` gerade zeigt.
     shown: Option<PathBuf>,
     tabs: TabModel,
@@ -796,6 +799,7 @@ impl Workspace {
             root: None,
             page: None,
             editor: None,
+            pdfs: HashMap::new(),
             shown: None,
             tabs: TabModel::default(),
             tab_views: HashMap::new(),
@@ -1073,6 +1077,10 @@ impl Workspace {
             self.set_split_note(path, window, cx);
             return;
         }
+        if crate::notes::storage::is_pdf_name(&path.to_string_lossy()) {
+            self.open_pdf(id, path, mode, cx);
+            return;
+        }
         // Eine Notiz, die schon in der zweiten Seite steht, holt diese Seite nach vorn.
         if self
             .split
@@ -1146,6 +1154,30 @@ impl Workspace {
                 self.apply_jump(&j, window, cx);
             }
         }
+    }
+
+    /// Zeigt ein PDF als Tab; es gibt keinen Editor dafür.
+    fn open_pdf(&mut self, id: EntryId, path: &Path, mode: OpenMode, cx: &mut Context<Self>) {
+        self.remember_cursor(cx);
+        self.history.visit(path);
+        if let Some(old) = self.tabs.open(path, mode).replaced {
+            self.drop_view(&old, cx);
+        }
+        if !self.pdfs.contains_key(path) {
+            let view = cx.new(|cx| PdfView::open(path, cx));
+            self.pdfs.insert(path.to_path_buf(), view);
+        }
+        self.editor = None;
+        self.page = Some(id);
+        self.shown = Some(path.to_path_buf());
+        self.tabs_changed(cx);
+        self.refresh_status(cx);
+        self.refresh_outline(cx);
+    }
+
+    /// Die PDF-Ansicht des gezeigten Tabs.
+    fn shown_pdf(&self) -> Option<Entity<PdfView>> {
+        self.shown.as_ref().and_then(|p| self.pdfs.get(p)).cloned()
     }
 
     fn remember_cursor(&mut self, cx: &App) {
@@ -2595,6 +2627,7 @@ impl Workspace {
     /// geschrieben; geht das nicht (Konflikt, gelöschte Datei), sichert das
     /// Freigeben des Puffers eine Kopie daneben.
     fn drop_view(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.pdfs.remove(path);
         if let Some(tab) = self.tab_views.remove(path) {
             let note = tab.view.read(cx).note().clone();
             note.update(cx, |n, cx| {
@@ -4112,7 +4145,14 @@ impl Render for Workspace {
                             show_start.then(|| div().flex_1().min_h_0().child(self.start.clone())),
                         )
                         .children(
-                            (!show_start && self.editor.is_none())
+                            self.editor
+                                .is_none()
+                                .then(|| self.shown_pdf())
+                                .flatten()
+                                .map(|pdf| div().flex_1().min_h_0().child(pdf)),
+                        )
+                        .children(
+                            (!show_start && self.editor.is_none() && self.shown_pdf().is_none())
                                 .then(|| self.empty_state(&theme, cx)),
                         ),
                 )
@@ -4509,6 +4549,36 @@ mod tests {
         assert!(!w.read_with(cx, |s, _| s.sidebar_visible()).unwrap());
         cx.simulate_keystrokes(w.into(), "f6");
         assert_eq!(focused_region(cx, w), Some(Region::Editor));
+    }
+
+    /// Kleinstes gültiges PDF: eine leere A6-Seite.
+    const TINY_PDF: &str = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 105 148]>>endobj\ntrailer<</Root 1 0 R/Size 4>>\n%%EOF\n";
+
+    #[gpui::test]
+    fn a_pdf_opens_as_a_tab_without_an_editor_and_renders_its_page(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
+        std::fs::write(d.path().join("Skript.pdf"), TINY_PDF).unwrap();
+        let w = open_window(cx, d.path());
+        cx.run_until_parked();
+        open_note(cx, w, "Skript");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+        cx.run_until_parked();
+        let (no_editor, pdf) = w
+            .read_with(cx, |s, _| (s.editor.is_none(), s.shown_pdf()))
+            .unwrap();
+        assert!(no_editor, "ein PDF hat keinen Editor");
+        let pdf = pdf.expect("PDF-Ansicht");
+        assert_eq!(
+            pdf.read_with(cx, |p, _| p.failure().map(String::from)),
+            None
+        );
+        assert_eq!(pdf.read_with(cx, |p, _| p.page_count()), 1);
+        // Zurück zur Notiz: der Editor ist wieder da.
+        open_note(cx, w, "Eins");
+        assert!(w.read_with(cx, |s, _| s.editor.is_some()).unwrap());
     }
 
     fn start_is_drawn(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> bool {

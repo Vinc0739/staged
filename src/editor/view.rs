@@ -550,6 +550,7 @@ struct FlowStyle {
     fg: Hsla,
     muted: Hsla,
     accent: Hsla,
+    danger: Hsla,
     code_bg: Hsla,
     /// Markdown-Ansicht: Quelltext in einer Schrift und Größe, nur Farben.
     raw: bool,
@@ -657,8 +658,6 @@ struct GridRow {
     caret_cell: Option<usize>,
     /// Zelle zeigt genau ihren Quelltext (Klick kann auf das Zeichen genau landen).
     exact: Vec<bool>,
-    /// Zelle ist eine Formel.
-    formula: Vec<bool>,
     /// Höhe des gesetzten Textes (Cursor- und Auswahlhöhe).
     text_h: Pixels,
     /// Streifen über der Zeile (Spaltenbuchstaben) und unter ihr (Knopf „+“).
@@ -859,7 +858,7 @@ fn paint_grid_row(
         n.paint(at, st.body * 0.72 * 1.2, TextAlign::Left, None, window, cx)
             .ok();
     }
-    // Kopfzeilenfläche, Außenlinien, Formelzellen.
+    // Kopfzeilenfläche und Außenlinien.
     if g.header {
         window.paint_quad(fill(
             Bounds::new(point(origin.x + left, top), size(width, row_h)),
@@ -869,17 +868,6 @@ fn paint_grid_row(
             Bounds::new(point(origin.x + left, top), size(width, px(1.))),
             rule,
         ));
-    }
-    for (c, is_formula) in g.formula.iter().enumerate() {
-        if *is_formula && !g.header {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(origin.x + g.edges[c], top),
-                    size(g.edges[c + 1] - g.edges[c], row_h),
-                ),
-                st.accent.opacity(0.09),
-            ));
-        }
     }
     window.paint_quad(fill(
         Bounds::new(
@@ -1048,10 +1036,11 @@ fn build_grids(
                 row.iter()
                     .enumerate()
                     .map(|(c, (txt, _, formula))| {
-                        // Formeln: Quelltext in Festschrift, Ergebnis in Akzentfarbe.
+                        // Formelzellen sehen aus wie andere; nur ein Fehler leuchtet rot.
                         let editing = carets[r] == Some(c);
-                        let color = if *formula { st.accent } else { st.fg };
-                        shape_as(txt, st.body, r == 0, *formula && editing, color)
+                        let failed = *formula && !editing && txt.starts_with('#');
+                        let color = if failed { st.danger } else { st.fg };
+                        shape_as(txt, st.body, r == 0, false, color)
                     })
                     .collect()
             })
@@ -1084,7 +1073,6 @@ fn build_grids(
         let plus = shape_as("+", st.body, false, false, st.muted);
         for (r, row) in shaped.into_iter().enumerate() {
             let exact: Vec<bool> = texts[r].iter().map(|(_, e, _)| *e).collect();
-            let formula: Vec<bool> = texts[r].iter().map(|(_, _, f)| *f).collect();
             let last = r + 1 == shown.len();
             let cells = row
                 .into_iter()
@@ -1114,7 +1102,6 @@ fn build_grids(
                     spans: spans[r].clone(),
                     caret_cell: carets[r],
                     exact,
-                    formula,
                     text_h,
                     top: if r == 0 && st.table_refs {
                         small * 1.6
@@ -1145,7 +1132,6 @@ fn build_grids(
                 spans: Vec::new(),
                 caret_cell: None,
                 exact: Vec::new(),
-                formula: Vec::new(),
                 text_h,
                 top: px(0.),
                 bottom: px(0.),
@@ -5050,19 +5036,19 @@ impl ContextMenuProvider for EditorView {
         let mut menu = self.link_menu_items(&*overrides, mac, cx);
         if self.in_table_cell(cx) {
             menu.extend(vec![
-                item("editor::TableRowAbove"),
-                item("editor::TableRowBelow"),
-                item("editor::TableColLeft"),
-                item("editor::TableColRight"),
-                item("editor::TableDeleteRow"),
-                item("editor::TableDeleteCol"),
+                item("editor::TableRowAbove").with_icon("arrow-line-up"),
+                item("editor::TableRowBelow").with_icon("arrow-line-down"),
+                item("editor::TableColLeft").with_icon("arrow-line-left"),
+                item("editor::TableColRight").with_icon("arrow-line-right"),
+                item("editor::TableDeleteRow").with_icon("arrows-in-line-vertical"),
+                item("editor::TableDeleteCol").with_icon("arrows-in-line-horizontal"),
                 MenuItem::Separator,
             ]);
         }
         menu.extend(vec![
-            item("editor::Cut"),
-            item("editor::Copy"),
-            item("editor::Paste"),
+            item("editor::Cut").with_icon("scissors"),
+            item("editor::Copy").with_icon("copy"),
+            item("editor::Paste").with_icon("clipboard"),
             item("editor::PasteAsPlainText"),
             item("editor::SelectAll"),
             MenuItem::Separator,
@@ -5341,6 +5327,7 @@ fn style_for(
         fg: theme.fg_default,
         muted: theme.fg_muted,
         accent: theme.accent,
+        danger: theme.danger,
         code_bg: theme.bg_overlay,
         raw: mode.is_raw(),
         hide_syntax: mode.hides_syntax(),
@@ -6319,6 +6306,7 @@ mod tests {
             fg: gpui::hsla(0., 0., 1., 1.),
             muted: gpui::hsla(0., 0., 0.5, 1.),
             accent: gpui::hsla(0.6, 1., 0.5, 1.),
+            danger: gpui::hsla(0., 1., 0.5, 1.),
             code_bg: gpui::hsla(0., 0., 0.1, 1.),
             raw: true,
             hide_syntax: false,
@@ -6514,9 +6502,21 @@ mod tests {
             text(&w, &mut vcx),
             "| A | B |\n| --- | --- |\n| x\\| | 2 |\n"
         );
-        // Enter in der letzten Zeile hängt eine neue Zeile an.
+        // Enter in der letzten Zeile verlässt die Tabelle und ändert sie nicht.
+        let before_enter = text(&w, &mut vcx);
         w.update(&mut vcx, |v, window, cx| {
             v.table_nav(table::Nav::Down, window, cx);
+        })
+        .unwrap();
+        assert_eq!(text(&w, &mut vcx), before_enter);
+        // Tab in der letzten Zelle hängt eine neue Zeile an.
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(
+                Selection::caret(before_enter.find("2 |").unwrap()),
+                window,
+                cx,
+            );
+            v.table_nav(table::Nav::Next, window, cx);
         })
         .unwrap();
         let t = text(&w, &mut vcx);
