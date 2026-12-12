@@ -137,7 +137,7 @@ impl Default for MenuOptions {
 /// Zeitfenster, in dem getippte Buchstaben zu einem Suchbegriff werden.
 /// Ruht der Zeiger so lange im Safe-Triangle über einer anderen Zeile, wechselt
 /// die Hervorhebung dorthin.
-pub const TRIANGLE_REST: Duration = Duration::from_millis(250);
+pub const TRIANGLE_REST: Duration = Duration::from_millis(350);
 
 /// Toleranz des Safe-Triangles über und unter dem Untermenü in Pixeln.
 pub const TRIANGLE_TOLERANCE: f32 = 24.;
@@ -730,7 +730,8 @@ pub fn heading_to_submenu(
     } else {
         f32::from(submenu.right())
     };
-    let closer = (near_x - cx_).abs() < (near_x - px_).abs();
+    // Auch senkrechte Schritte im Band gelten als unterwegs (langsames Absenken zum Untermenü).
+    let closer = (near_x - cx_).abs() <= (near_x - px_).abs();
     let y = f32::from(pointer.y);
     let in_band = y >= f32::from(submenu.top()) - TRIANGLE_TOLERANCE
         && y <= f32::from(submenu.bottom()) + TRIANGLE_TOLERANCE;
@@ -1554,6 +1555,14 @@ impl MenuView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Jede Zeigerbewegung im Fenster geht ins Modell, auch zwischen den Zeilen und in den
+        // Lücken: sonst bleibt der Zeigerweg der Sicherheitszone veraltet.
+        if let Some(p) = pos {
+            self.dispatch(MenuEvent::PointerMove(p), window, cx);
+            if crate::debug::enabled(cx) {
+                cx.notify();
+            }
+        }
         let inside = pos.is_some_and(|p| {
             self.root_area.contains(&p) || self.areas.borrow().iter().any(|a| a.contains(&p))
         });
@@ -2438,6 +2447,21 @@ mod tests {
             vcx.simulate_mouse_move(gpui::point(px(30.), px(40.)), None, Default::default());
             vcx.run_until_parked();
             assert!(menu.read_with(&vcx, |m, _| m.model().open_path() == [4]));
+        }
+
+        #[gpui::test]
+        fn every_pointer_move_updates_the_safe_zone_state_even_between_rows(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (window, base, stack, _) = setup(cx);
+            let menu = open(window, cx, &stack, &base, sample());
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            vcx.run_until_parked();
+            for p in [gpui::point(px(3.), px(3.)), gpui::point(px(7.), px(9.))] {
+                vcx.simulate_mouse_move(p, None, Default::default());
+                let seen = menu.read_with(&vcx, |m, _| m.model().debug_zone().pointer);
+                assert_eq!(seen, Some(p), "Zeigerweg folgt jeder Bewegung");
+            }
         }
 
         #[gpui::test]

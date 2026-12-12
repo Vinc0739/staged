@@ -188,14 +188,37 @@ pub fn registry_items(overrides: &Overrides, mac: bool) -> Vec<PaletteItem> {
             disabled: None,
         })
         .collect();
-    items.extend(crate::settings::REGISTRY.iter().map(|d| PaletteItem {
-        id: d.key.to_string(),
-        kind: PaletteKind::Setting,
-        label: d.label.to_string(),
-        detail: format!("{} {}", d.category, d.keywords.join(" ")),
-        keys: None,
-        disabled: None,
-    }));
+    // Das zweite Kürzel (`keymap2.*`) trägt dieselbe Beschriftung wie das erste: ein Eintrag
+    // genügt. Kürzel-Einträge sagen es im Namen, damit sie nicht wie der Befehl selbst aussehen.
+    items.extend(
+        crate::settings::REGISTRY
+            .iter()
+            .filter(|d| !d.key.starts_with("keymap2."))
+            .map(|d| PaletteItem {
+                id: d.key.to_string(),
+                kind: PaletteKind::Setting,
+                label: if let Some(id) = d.key.strip_prefix("keymap.") {
+                    // Gleiche Namen in verschiedenen Bereichen (Baum, Editor): Bereich nennen.
+                    match crate::action_table::find(id).and_then(|a| a.context) {
+                        Some(ctx) => format!("Tastenkürzel: {} ({ctx})", d.label),
+                        None => format!("Tastenkürzel: {}", d.label),
+                    }
+                } else if d.key.contains(".dark.") || d.key.contains(".light.") {
+                    // Farben gibt es je Theme mit gleichem Namen: das Theme in den Namen.
+                    let theme = if d.key.contains(".dark.") {
+                        "dunkel"
+                    } else {
+                        "hell"
+                    };
+                    format!("{} ({theme})", d.label)
+                } else {
+                    d.label.to_string()
+                },
+                detail: format!("{} {}", d.category, d.keywords.join(" ")),
+                keys: None,
+                disabled: None,
+            }),
+    );
     items
 }
 
@@ -951,6 +974,24 @@ mod tests {
         for p in &r[0].1 {
             assert!(chars[*p].eq_ignore_ascii_case(&'n'));
         }
+    }
+
+    #[test]
+    fn registry_items_list_each_setting_once_and_keybindings_are_named_as_such() {
+        let items = registry_items(&|_: &str| None, false);
+        let settings: Vec<&PaletteItem> = items
+            .iter()
+            .filter(|i| i.kind == PaletteKind::Setting)
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for i in &settings {
+            assert!(seen.insert(i.label.clone()), "doppelt: {}", i.label);
+        }
+        assert!(settings.iter().all(|i| !i.id.starts_with("keymap2.")));
+        assert!(settings
+            .iter()
+            .filter(|i| i.id.starts_with("keymap."))
+            .all(|i| i.label.starts_with("Tastenkürzel: ")));
     }
 
     #[test]

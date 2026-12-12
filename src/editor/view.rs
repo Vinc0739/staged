@@ -631,6 +631,10 @@ struct MathRow {
     texts: Vec<(ShapedLine, Pixels, Pixels, Pixels)>,
     rules: Vec<Bounds<Pixels>>,
     lines: Vec<(Vec<Point<Pixels>>, Pixels)>,
+    /// Vorschau unter dem Quelltext (Block wird bearbeitet) statt anstelle davon.
+    below: bool,
+    /// Höhe des Bereichs, den die Formel einnimmt.
+    area_h: Pixels,
 }
 
 /// Eine Zeile einer gezeigten Tabelle: gesetzte Zellen und die Spaltengrenzen.
@@ -759,7 +763,13 @@ fn paint_math_row(
     cx: &mut App,
 ) {
     let x0 = origin.x + ((width - m.w) / 2.).max(px(0.));
-    let base = origin.y + line.y + (line.height - (m.ascent + st.body * 0.4)) / 2. + m.ascent;
+    // Unter dem Quelltext: die Formel sitzt im unteren Streifen der Zeile.
+    let area_top = if m.below {
+        line.y + line.height - m.area_h
+    } else {
+        line.y + (line.height - m.area_h) / 2.
+    };
+    let base = origin.y + area_top + (m.area_h - (m.ascent + st.body * 0.4)) / 2. + m.ascent;
     for r in &m.rules {
         window.paint_quad(fill(
             Bounds::new(point(x0 + r.origin.x, base + r.origin.y), r.size),
@@ -1179,61 +1189,84 @@ impl math::Measure for WinMeasure<'_> {
     }
 }
 
-/// Gesetzte Formeln der Blöcke, in denen der Cursor nicht steht: erste Zeile -> Formel,
-/// übrige Zeilen des Blocks -> `None` (ausgeblendet).
+/// Plan für Formelblöcke: gesetzte Formeln, Vorschauen und bearbeitete Blöcke.
+#[derive(Default)]
+struct MathPlan {
+    /// Cursor außerhalb: erste Zeile -> Formel, übrige Zeilen -> `None` (ausgeblendet).
+    rows: HashMap<usize, Option<MathRow>>,
+    /// Cursor im Block: Vorschau unter der letzten Blockzeile.
+    previews: HashMap<usize, MathRow>,
+    /// Zeilen bearbeiteter Blöcke (Festschrift im Kasten) und ihre ersten Zeilen.
+    editing: std::collections::HashSet<usize>,
+    first: std::collections::HashSet<usize>,
+}
+
+fn math_row(src: &str, st: &FlowStyle, m: &WinMeasure) -> MathRow {
+    let l = math::layout(src, f32::from(st.body) * 1.15, m);
+    let pad = st.body * 0.5;
+    let mut row = MathRow {
+        w: px(l.w),
+        ascent: px(l.ascent),
+        texts: Vec::new(),
+        rules: Vec::new(),
+        lines: Vec::new(),
+        below: false,
+        area_h: (px(l.ascent) + px(f32::from(st.body) * 0.4) + pad * 2.)
+            .max(st.body * st.line_spacing),
+    };
+    for it in &l.items {
+        match it {
+            math::Item::Text {
+                text,
+                x,
+                y,
+                size,
+                italic,
+            } => {
+                row.texts
+                    .push((m.shape(text, *size, *italic), px(*x), px(*y), px(*size)));
+            }
+            math::Item::Rule { x, y, w, h } => {
+                row.rules
+                    .push(Bounds::new(point(px(*x), px(*y)), size(px(*w), px(*h))));
+            }
+            math::Item::Line { points, thickness } => {
+                row.lines.push((
+                    points.iter().map(|(x, y)| point(px(*x), px(*y))).collect(),
+                    px(*thickness),
+                ));
+            }
+        }
+    }
+    row
+}
+
 fn build_math(
     raws: &[&str],
     starts: &[usize],
     fenced: &[bool],
     st: &FlowStyle,
     window: &Window,
-) -> HashMap<usize, Option<MathRow>> {
-    let mut out = HashMap::new();
+) -> MathPlan {
+    let mut plan = MathPlan::default();
     let m = WinMeasure { window, st };
     for b in math::find_blocks(raws, fenced) {
         let end_byte = starts[b.lines.end - 1] + raws[b.lines.end - 1].len();
-        if st.caret.start <= end_byte && st.caret.end >= starts[b.lines.start] {
-            continue;
-        }
-        let l = math::layout(&b.src, f32::from(st.body) * 1.15, &m);
-        let mut row = MathRow {
-            w: px(l.w),
-            ascent: px(l.ascent),
-            texts: Vec::new(),
-            rules: Vec::new(),
-            lines: Vec::new(),
-        };
-        for it in &l.items {
-            match it {
-                math::Item::Text {
-                    text,
-                    x,
-                    y,
-                    size,
-                    italic,
-                } => {
-                    row.texts
-                        .push((m.shape(text, *size, *italic), px(*x), px(*y), px(*size)));
-                }
-                math::Item::Rule { x, y, w, h } => {
-                    row.rules
-                        .push(Bounds::new(point(px(*x), px(*y)), size(px(*w), px(*h))));
-                }
-                math::Item::Line { points, thickness } => {
-                    row.lines.push((
-                        points.iter().map(|(x, y)| point(px(*x), px(*y))).collect(),
-                        px(*thickness),
-                    ));
-                }
+        let inside = st.caret.start <= end_byte && st.caret.end >= starts[b.lines.start];
+        let mut row = math_row(&b.src, st, &m);
+        if inside {
+            row.below = true;
+            plan.editing.extend(b.lines.clone());
+            plan.first.insert(b.lines.start);
+            plan.previews.insert(b.lines.end - 1, row);
+        } else {
+            plan.rows.insert(b.lines.start, Some(row));
+            for i in b.lines.start + 1..b.lines.end {
+                plan.rows.insert(i, None);
             }
         }
-        // Höhe der Zeile: Formelhöhe samt Luft; nie kleiner als eine Textzeile.
-        out.insert(b.lines.start, Some(row));
-        for i in b.lines.start + 1..b.lines.end {
-            out.insert(i, None);
-        }
     }
-    out
+    plan
 }
 
 fn build_flow(
@@ -1259,7 +1292,7 @@ fn build_flow(
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect();
     let mut maths = if st.raw {
-        HashMap::new()
+        MathPlan::default()
     } else {
         let mut pos = 0;
         let starts: Vec<usize> = text
@@ -1339,14 +1372,9 @@ fn build_flow(
             start += raw.len() + 1;
             continue;
         }
-        if let Some(entry) = maths.remove(&line_ix) {
-            let pad = st.body * 0.5;
+        if let Some(entry) = maths.rows.remove(&line_ix) {
             let (height, math) = match entry {
-                Some(row) => (
-                    (row.ascent + px(f32::from(st.body) * 0.4) + pad * 2.)
-                        .max(st.body * st.line_spacing),
-                    Some(row),
-                ),
+                Some(row) => (row.area_h, Some(row)),
                 None => (px(0.), None),
             };
             if let Some(r) = &math {
@@ -1374,6 +1402,7 @@ fn build_flow(
             start += raw.len() + 1;
             continue;
         }
+        let editing_math = maths.editing.contains(&line_ix);
         let (_, block, heading) = {
             // Zeilenstil: was die ganze Zeile deckt (Überschrift, Block).
             let whole: Vec<&StyledSpan> = covering
@@ -1503,7 +1532,7 @@ fn build_flow(
                         .filter(|s| s.range.start <= a && s.range.end >= b)
                         .collect();
                     let (f, blk, h) = flags_for(&on);
-                    let mono = st.raw || f.code || blk == Block::Code;
+                    let mono = st.raw || f.code || blk == Block::Code || editing_math;
                     // Markdown-Ansicht: weder fett noch kursiv, nur Farbe.
                     let styled = !st.raw;
                     let font = Font {
@@ -1579,6 +1608,32 @@ fn build_flow(
                 .ok()
                 .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)))
         };
+        // Formelblock in Bearbeitung: Quelltext in Festschrift im Kasten, Vorschau darunter.
+        let block = if editing_math { Block::Code } else { block };
+        if maths.first.contains(&line_ix) {
+            let text = SharedString::from("LaTeX · \\ für Befehle");
+            let run = TextRun {
+                len: text.len(),
+                font: Font {
+                    family: st.mono.clone(),
+                    features: FontFeatures::default(),
+                    fallbacks: None,
+                    weight: FontWeight::NORMAL,
+                    style: FontStyle::Normal,
+                },
+                color: st.muted,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            pending_label = Some(window.text_system().shape_line(
+                text,
+                st.body * 0.75,
+                &[run],
+                None,
+            ));
+        }
+        let preview = maths.previews.remove(&line_ix);
         let (rows, height) = match &wrapped {
             Some(w) => {
                 let n = w.wrap_boundaries().len() + 1;
@@ -1602,6 +1657,10 @@ fn build_flow(
             }
             None => (vec![0], line_height),
         };
+        let height = height + preview.as_ref().map_or(px(0.), |p| p.area_h);
+        if let Some(p) = &preview {
+            widest = widest.max(p.w);
+        }
         lines.push(FlowLine {
             start,
             end,
@@ -1618,7 +1677,7 @@ fn build_flow(
             grid: None,
             fence: false,
             label: pending_label.take(),
-            math: None,
+            math: preview,
         });
         y += height;
         start = start + raw.len() + 1;
@@ -6612,7 +6671,14 @@ mod tests {
         .unwrap();
         draw(&w, cx);
         let s = rows(&w, cx);
-        assert!(s[1..4].iter().all(|(m, h)| !m && *h), "{s:?}");
+        // Quelltext sichtbar, die Vorschau hängt an der letzten Blockzeile.
+        assert!(s[1..4].iter().all(|(_, h)| *h), "{s:?}");
+        assert_eq!(
+            s[1..4].iter().filter(|(m, _)| *m).count(),
+            1,
+            "genau eine Vorschau: {s:?}"
+        );
+        assert!(s[3].0, "Vorschau unter dem Quelltext");
         // Markdown-Ansicht: nie gesetzt.
         w.update(cx, |v, window, cx| {
             v.set_selection(Selection::caret(0), window, cx);
