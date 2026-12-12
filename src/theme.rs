@@ -271,6 +271,7 @@ impl ThemeExt for App {
 
 /// Setzt das aktive Theme und löst ein Neuzeichnen aus.
 pub fn set_theme(theme: Theme, cx: &mut App) {
+    crate::ui::kit_theme::apply(&theme, cx);
     cx.set_global(ActiveTheme(theme));
     cx.refresh_windows();
 }

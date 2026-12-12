@@ -401,7 +401,7 @@ impl Render for ChangesPanel {
                     .h(px(24.))
                     .min_w_0()
                     .max_w(px(160.))
-                    .tooltip(crate::ui::controls::text_tooltip(branch_name.clone()))
+                    .tooltip(branch_name.clone())
                     .child(div().flex_none().child(icon("git-branch").size(px(12.))))
                     .child(
                         div()
@@ -1053,7 +1053,7 @@ mod tests {
         &mut VisualTestContext,
     ) {
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
             crate::theme::init_fonts(cx);
         });
         let w = cx.add_window(|_, cx| ChangesPanel::new(cx));

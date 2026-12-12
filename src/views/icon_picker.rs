@@ -1085,7 +1085,7 @@ mod tests {
     ) -> (gpui::WindowHandle<Host>, Picks) {
         let recent: Vec<String> = recent.iter().map(|s| s.to_string()).collect();
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
             cx.set_global(RecentIcons(recent));
             let (b, _) = crate::keymap::build_keymap(&|_| None, cx);
             cx.bind_keys(b);
@@ -1261,7 +1261,7 @@ mod tests {
 
     fn setup_with_color(cx: &mut TestAppContext) -> (gpui::WindowHandle<Host>, Colors) {
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
             cx.set_global(RecentIcons(Vec::new()));
             let (b, _) = crate::keymap::build_keymap(&|_| None, cx);
             cx.bind_keys(b);

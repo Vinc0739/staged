@@ -1826,7 +1826,7 @@ mod tests {
 
     fn init(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(Theme::dark()));
+            crate::theme::set_theme(Theme::dark(), cx);
             init_fonts(cx);
             // Kein Git-Prozess im Hintergrund der Startansicht: fester, leerer Verlauf.
             cx.set_global(crate::views::start::StartHistory(std::sync::Arc::new(

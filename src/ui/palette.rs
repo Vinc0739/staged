@@ -804,7 +804,7 @@ pub mod test_support {
 
     pub fn setup(cx: &mut gpui::TestAppContext) -> (HostWindow, Entity<Host>) {
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
             let (bindings, _) = crate::keymap::build_keymap(&|_| None, cx);
             cx.bind_keys(bindings);
         });

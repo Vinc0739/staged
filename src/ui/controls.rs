@@ -3,6 +3,7 @@
 //! eigenen Zustand; der Aufrufer hängt Handler und Werte an.
 
 use crate::theme::{Theme, ThemeExt};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui::{div, prelude::*, px, App, Div, ElementId, FocusHandle, SharedString, Stateful};
 
 /// `control-h` aus den Design-Tokens.
@@ -32,40 +33,15 @@ pub fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     kind: ButtonKind,
-    cx: &App,
-) -> Stateful<Div> {
-    let theme = cx.theme();
-    let (bg, fg, border) = match kind {
-        ButtonKind::Primary => (theme.accent, theme.on_accent, theme.accent),
-        ButtonKind::Secondary => (theme.bg_overlay, theme.fg_default, theme.border_strong),
-        ButtonKind::Danger => (theme.bg_overlay, theme.danger, theme.danger),
-        ButtonKind::Ghost => (
-            gpui::transparent_black(),
-            theme.fg_muted,
-            gpui::transparent_black(),
-        ),
-    };
-    let hover = theme.bg_hover;
-    ring(
-        div()
-            .id(id)
-            .tab_stop(true)
-            .flex()
-            .items_center()
-            .justify_center()
-            .h(px(CONTROL_H))
-            .px_3()
-            .border_1()
-            .border_color(border)
-            .bg(bg)
-            .text_color(fg)
-            .cursor_pointer()
-            .when(kind != ButtonKind::Primary, |d| {
-                d.hover(move |s| s.bg(hover))
-            })
-            .child(label.into()),
-        theme,
-    )
+    _cx: &App,
+) -> Button {
+    let b = Button::new(id).label(label).h(px(CONTROL_H));
+    match kind {
+        ButtonKind::Primary => b.primary(),
+        ButtonKind::Secondary => b.outline(),
+        ButtonKind::Danger => b.danger().outline(),
+        ButtonKind::Ghost => b.ghost(),
+    }
 }
 
 /// Einzeiliges Feld (Rahmen); der Inhalt kommt als Kind. `focus` folgt dem
@@ -290,7 +266,7 @@ mod tests {
 
     #[gpui::test]
     fn controls_render_with_design_system_height(cx: &mut TestAppContext) {
-        cx.update(|cx| cx.set_global(crate::theme::ActiveTheme(Theme::dark())));
+        cx.update(|cx| crate::theme::set_theme(Theme::dark(), cx));
         let window = cx.add_window(|_, cx| Demo {
             focus: cx.focus_handle(),
         });

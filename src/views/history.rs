@@ -852,7 +852,7 @@ mod tests {
         &'a mut VisualTestContext,
     ) {
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
             crate::theme::init_fonts(cx);
         });
         let note = note.map(PathBuf::from);

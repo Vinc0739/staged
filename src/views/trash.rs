@@ -449,7 +449,7 @@ mod tests {
         files: &[&str],
     ) -> (tempfile::TempDir, PathBuf, gpui::WindowHandle<Host>) {
         cx.update(|cx| {
-            cx.set_global(ActiveTheme(Theme::dark()));
+            crate::theme::set_theme(Theme::dark(), cx);
             init_fonts(cx);
             let (b, _) = crate::keymap::build_keymap(&|_| None, cx);
             cx.bind_keys(b);

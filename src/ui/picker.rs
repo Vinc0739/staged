@@ -341,7 +341,7 @@ mod tests {
 
     fn setup(cx: &mut TestAppContext) -> (gpui::WindowHandle<Host>, Rc<RefCell<Vec<usize>>>) {
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
             let (b, _) = crate::keymap::build_keymap(&|_| None, cx);
             cx.bind_keys(b);
         });

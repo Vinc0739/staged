@@ -998,7 +998,7 @@ mod tests {
 
     fn setup(cx: &mut gpui::TestAppContext) -> gpui::WindowHandle<StatusBar> {
         cx.update(|cx| {
-            cx.set_global(ActiveTheme(Theme::dark()));
+            crate::theme::set_theme(Theme::dark(), cx);
             init_fonts(cx);
         });
         cx.add_window(|_, cx| StatusBar::new(cx))

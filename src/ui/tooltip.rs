@@ -105,7 +105,7 @@ mod tests {
     #[gpui::test]
     fn tooltip_is_compact_wraps_at_320_and_shows_keys(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
             crate::theme::register_fonts(cx).unwrap();
             crate::theme::init_fonts(cx);
         });

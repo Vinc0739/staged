@@ -648,7 +648,7 @@ mod tests {
 
     #[gpui::test]
     fn tabs_fade_in_and_out_only_with_motion(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark())));
+        cx.update(|cx| crate::theme::set_theme(crate::theme::Theme::dark(), cx));
         let window = cx.add_window(|_, _| TabBar::new());
         let bar = window.root(cx).unwrap();
         let state = |cx: &mut gpui::TestAppContext| {
@@ -679,7 +679,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
             crate::theme::register_fonts(cx).unwrap();
             crate::theme::init_fonts(cx);
         });

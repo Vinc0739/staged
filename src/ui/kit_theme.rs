@@ -8,9 +8,11 @@ use gpui_kit::component::theme::{Theme as KitTheme, ThemeMode};
 use crate::theme::Theme;
 
 /// Schreibt die App-Token ins globale Kit-Theme. Kein Radius, kein Schatten (Design System).
-// Wird mit der Button-Migration (Task 9) aufgerufen.
-#[allow(dead_code)]
-pub fn apply(theme: &Theme, dark: bool, cx: &mut App) {
+pub fn apply(theme: &Theme, cx: &mut App) {
+    if !cx.has_global::<KitTheme>() {
+        gpui_kit::component::init(cx);
+    }
+    let dark = theme.bg_canvas.l < 0.5;
     KitTheme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
     KitTheme::update(cx, |k| {
         k.radius = px(0.);
@@ -101,9 +103,9 @@ mod tests {
     #[gpui::test]
     fn kit_button_uses_app_tokens_in_light_and_dark(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            gpui_kit::component::init(cx);
             for (app, dark) in [(Theme::light(), false), (Theme::dark(), true)] {
-                apply(&app, dark, cx);
+                apply(&app, cx);
+                assert_eq!(KitTheme::global(cx).mode.is_dark(), dark);
                 let k = KitTheme::global(cx);
                 assert_eq!(k.colors.primary, app.accent);
                 assert_eq!(k.colors.primary_foreground, app.on_accent);

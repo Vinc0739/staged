@@ -2210,7 +2210,7 @@ mod tests {
         fn setup(
             cx: &mut gpui::TestAppContext,
         ) -> (HostWindow, FocusHandle, Entity<OverlayStack>, Rc<Cell<u32>>) {
-            cx.update(|cx| cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark())));
+            cx.update(|cx| crate::theme::set_theme(crate::theme::Theme::dark(), cx));
             let ran = Rc::new(Cell::new(0));
             let r = ran.clone();
             let window = cx.add_window(move |window, cx| {

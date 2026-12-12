@@ -3869,7 +3869,7 @@ mod tests {
         let repo = dir.path().join("notes/.staged/settings.toml");
         std::fs::create_dir_all(repo.parent().unwrap()).unwrap();
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
             crate::theme::register_fonts(cx).unwrap();
             crate::theme::init_fonts(cx);
             let (bindings, _) = crate::keymap::build_keymap(&|_| None, cx);

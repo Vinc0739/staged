@@ -427,7 +427,7 @@ mod tests {
         fn open_popup(
             cx: &mut gpui::TestAppContext,
         ) -> (gpui::WindowHandle<Host>, Entity<SelectPopup>) {
-            cx.update(|cx| cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark())));
+            cx.update(|cx| crate::theme::set_theme(crate::theme::Theme::dark(), cx));
             let window = cx.add_window(|window, cx| {
                 let base = cx.focus_handle();
                 window.focus(&base, cx);

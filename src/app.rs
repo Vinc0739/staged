@@ -4192,7 +4192,7 @@ mod tests {
 
     fn init(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(Theme::dark()));
+            crate::theme::set_theme(Theme::dark(), cx);
             init_fonts(cx);
             // Kein Git-Prozess im Hintergrund der Startansicht: fester, leerer Verlauf.
             cx.set_global(crate::views::start::StartHistory(std::sync::Arc::new(
@@ -4505,7 +4505,7 @@ mod tests {
     #[gpui::test]
     fn hotkey_sheet_lists_every_action_with_override_applied(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(Theme::dark()));
+            crate::theme::set_theme(Theme::dark(), cx);
             init_fonts(cx);
         });
         let cfg = crate::test_keys::tempdir();
@@ -5054,7 +5054,7 @@ mod tests {
     #[gpui::test]
     fn dismissed_key_conflicts_stay_dismissed_across_reloads(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(Theme::dark()));
+            crate::theme::set_theme(Theme::dark(), cx);
             init_fonts(cx);
         });
         let cfg = crate::test_keys::tempdir();
@@ -5843,7 +5843,7 @@ mod tests {
     #[gpui::test]
     fn root_view_renders_sidebar_and_page(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(Theme::dark()));
+            crate::theme::set_theme(Theme::dark(), cx);
             init_fonts(cx);
         });
         let window = cx.add_window(Workspace::new);

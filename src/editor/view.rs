@@ -4325,7 +4325,7 @@ mod tests {
 
     fn setup(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            cx.set_global(ActiveTheme(Theme::dark()));
+            crate::theme::set_theme(Theme::dark(), cx);
             init_fonts(cx);
             let (bindings, conflicts) = crate::keymap::build_keymap(&|_| None, cx);
             assert!(conflicts.is_empty(), "{conflicts:?}");

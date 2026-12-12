@@ -945,7 +945,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
             crate::theme::init_fonts(cx);
             cx.set_global(StartHistory(Arc::new(move |root: &Path| {
                 c.fetch_add(1, Ordering::SeqCst);
@@ -991,7 +991,7 @@ mod tests {
     #[gpui::test]
     fn git_section_keeps_its_height_when_commits_arrive(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
             crate::theme::init_fonts(cx);
             cx.set_global(StartHistory(Arc::new(|_: &Path| {
                 Some(vec![row("Eins"), row("Zwei")])
