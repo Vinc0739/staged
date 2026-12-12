@@ -185,7 +185,9 @@ pub fn fit_placement(p: Placement, viewport: Size<Pixels>, margin: Pixels) -> Pl
 }
 
 /// Höhe des Griffs zum Verschieben am oberen Rand eines Panels.
-const DRAG_GRIP: f32 = 8.;
+const DRAG_GRIP: f32 = 12.;
+/// Breite der Griffe zum Ändern der Größe (Ecke; die Ränder sind halb so breit).
+const RESIZE_GRIP: f32 = 12.;
 /// Rand zum Fenster, den Overlays einhalten.
 const FIT_MARGIN: f32 = 8.;
 
@@ -205,9 +207,31 @@ struct Entry {
     closable: bool,
     /// Verschiebung durch Ziehen am oberen Rand (nur Panels mit Schließen-Knopf).
     offset: Point<Pixels>,
-    /// Ziehen läuft: Mausposition und Verschiebung bei Beginn.
-    drag: Option<(Point<Pixels>, Point<Pixels>)>,
+    /// Größenänderung durch Ziehen an Rand und Ecke, zusätzlich zur berechneten Größe.
+    grow: Size<Pixels>,
+    drag: Option<Drag>,
 }
+
+/// Was beim Ziehen eines Panels geschieht.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DragMode {
+    Move,
+    ResizeX,
+    ResizeY,
+    ResizeBoth,
+}
+
+/// Ein laufendes Ziehen: Maus, Verschiebung und Zuwachs bei Beginn.
+#[derive(Clone, Copy)]
+struct Drag {
+    mode: DragMode,
+    from: Point<Pixels>,
+    offset: Point<Pixels>,
+    grow: Size<Pixels>,
+}
+
+/// Kleinste Größe eines in der Größe geänderten Panels.
+const MIN_PANEL: (f32, f32) = (280., 180.);
 
 /// Vom Overlay-Inhalt gepflegte Flächen, die zum Overlay gehören, obwohl sie
 /// außerhalb des Rahmens liegen. Ein Klick darauf schließt das Overlay nicht.
@@ -357,25 +381,41 @@ impl OverlayStack {
             areas,
             closable,
             offset: point(px(0.), px(0.)),
+            grow: Size::default(),
             drag: None,
         });
         cx.notify();
     }
 
-    /// Beginnt das Verschieben des Panels `ix` (Maus bei `at`).
-    fn begin_drag(&mut self, ix: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+    /// Beginnt das Ziehen des Panels `ix` (Maus bei `at`).
+    fn begin_drag(&mut self, ix: usize, mode: DragMode, at: Point<Pixels>, cx: &mut Context<Self>) {
         if let Some(e) = self.entries.get_mut(ix) {
-            e.drag = Some((at, e.offset));
+            e.drag = Some(Drag {
+                mode,
+                from: at,
+                offset: e.offset,
+                grow: e.grow,
+            });
             cx.notify();
         }
     }
 
     fn drag_to(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         for e in &mut self.entries {
-            if let Some((from, start)) = e.drag {
-                e.offset = start + (at - from);
-                cx.notify();
+            let Some(d) = e.drag else { continue };
+            let delta = at - d.from;
+            match d.mode {
+                DragMode::Move => e.offset = d.offset + delta,
+                DragMode::ResizeX => e.grow.width = d.grow.width + delta.x,
+                DragMode::ResizeY => e.grow.height = d.grow.height + delta.y,
+                DragMode::ResizeBoth => {
+                    e.grow = Size {
+                        width: d.grow.width + delta.x,
+                        height: d.grow.height + delta.y,
+                    }
+                }
             }
+            cx.notify();
         }
     }
 
@@ -588,29 +628,82 @@ impl Render for OverlayStack {
                 if entry.closable {
                     panel = panel.relative().child(close_button(ix, &theme, cx));
                     if entry.placement.is_some() {
-                        // Schmaler Griff am oberen Rand: Ziehen verschiebt das Panel.
-                        panel = panel.child(
-                            div()
-                                .id(("overlay-drag", ix))
-                                .absolute()
-                                .top_0()
+                        let handle = |id: &'static str, mode: DragMode, cursor: CursorStyle| {
+                            div().id((id, ix)).absolute().cursor(cursor).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    this.begin_drag(ix, mode, ev.position, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                        };
+                        // Griff zum Verschieben am oberen Rand mit sichtbarem Strich in der Mitte.
+                        panel = panel
+                            .child(
+                                handle("overlay-drag", DragMode::Move, CursorStyle::OpenHand)
+                                    .top_0()
+                                    .left_0()
+                                    .right(px(CLOSE_RESERVE))
+                                    .h(px(DRAG_GRIP))
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .mt(px(3.))
+                                            .w(px(28.))
+                                            .h(px(2.))
+                                            .bg(theme.border_default),
+                                    ),
+                            )
+                            .child(
+                                handle(
+                                    "overlay-size-x",
+                                    DragMode::ResizeX,
+                                    CursorStyle::ResizeLeftRight,
+                                )
+                                .top(px(DRAG_GRIP))
+                                .bottom(px(RESIZE_GRIP))
+                                .right_0()
+                                .w(px(RESIZE_GRIP / 2.)),
+                            )
+                            .child(
+                                handle(
+                                    "overlay-size-y",
+                                    DragMode::ResizeY,
+                                    CursorStyle::ResizeUpDown,
+                                )
                                 .left_0()
-                                .right(px(CLOSE_RESERVE))
-                                .h(px(DRAG_GRIP))
-                                .cursor(CursorStyle::OpenHand)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                        this.begin_drag(ix, ev.position, cx);
-                                        cx.stop_propagation();
-                                    }),
-                                ),
-                        );
+                                .right(px(RESIZE_GRIP))
+                                .bottom_0()
+                                .h(px(RESIZE_GRIP / 2.)),
+                            )
+                            .child(
+                                handle(
+                                    "overlay-size-xy",
+                                    DragMode::ResizeBoth,
+                                    CursorStyle::ResizeUpLeftDownRight,
+                                )
+                                .right_0()
+                                .bottom_0()
+                                .size(px(RESIZE_GRIP)),
+                            );
                     }
                 }
                 let mut layer = anchored();
                 if let Some(p) = fit(entry.placement) {
-                    panel = panel.w(p.size.width).h(p.size.height);
+                    let max = gpui::size(
+                        (viewport.width - px(FIT_MARGIN) * 2.).max(px(0.)),
+                        (viewport.height - px(FIT_MARGIN) * 2.).max(px(0.)),
+                    );
+                    let min = gpui::size(
+                        px(MIN_PANEL.0).min(p.size.width),
+                        px(MIN_PANEL.1).min(p.size.height),
+                    );
+                    let w = (p.size.width + entry.grow.width)
+                        .clamp(min.width, max.width.max(min.width));
+                    let h = (p.size.height + entry.grow.height)
+                        .clamp(min.height, max.height.max(min.height));
+                    panel = panel.w(w).h(h);
                     if p.scrolls {
                         panel = panel.overflow_y_scroll();
                     }
@@ -1182,7 +1275,7 @@ mod tests {
                 let (view, _) = content(cx);
                 stack.update(cx, |s, cx| {
                     s.push_placed(view, placement_at(300., 300.), base.clone(), window, cx);
-                    s.begin_drag(0, point(px(310.), px(302.)), cx);
+                    s.begin_drag(0, DragMode::Move, point(px(310.), px(302.)), cx);
                     s.drag_to(point(px(330.), px(312.)), cx);
                     s.end_drag(cx);
                 });
@@ -1191,6 +1284,24 @@ mod tests {
         let off = stack.read_with(cx, |s, _| s.entries[0].offset);
         assert_eq!(off, point(px(20.), px(10.)));
         assert!(stack.read_with(cx, |s, _| s.entries[0].drag.is_none()));
+    }
+
+    #[gpui::test]
+    fn dragging_the_corner_grows_the_panel(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        window
+            .update(cx, |_, window, cx| {
+                let (view, _) = content(cx);
+                stack.update(cx, |s, cx| {
+                    s.push_placed(view, placement_at(300., 300.), base.clone(), window, cx);
+                    s.begin_drag(0, DragMode::ResizeBoth, point(px(500.), px(500.)), cx);
+                    s.drag_to(point(px(540.), px(520.)), cx);
+                    s.end_drag(cx);
+                });
+            })
+            .unwrap();
+        let grow = stack.read_with(cx, |s, _| s.entries[0].grow);
+        assert_eq!(grow, gpui::size(px(40.), px(20.)));
     }
 
     #[gpui::test]

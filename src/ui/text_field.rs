@@ -711,6 +711,7 @@ impl Render for TextField {
             .flex()
             .items_center()
             .flex_1()
+            .min_w_0()
             .overflow_hidden()
             .child(
                 canvas(
@@ -749,8 +750,14 @@ impl Render for TextField {
                 .size_full(),
             );
         if text.is_empty() && !focused {
+            // Der Hinweis wird abgeschnitten, statt über Nachbarn (Knöpfe) zu ragen.
             row = row.child(
                 div()
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_color(theme.fg_muted)
                     .child(self.placeholder.clone()),
             );
@@ -801,6 +808,7 @@ impl Render for TextField {
             field(self.id.clone(), &focus, cx)
         };
         base.flex_1()
+            .min_w_0()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| this.mouse_down(ev, cx)),
