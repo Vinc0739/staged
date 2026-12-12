@@ -1152,6 +1152,6 @@ mod tests {
         let tables = find_tables(&lines, &vec![false; lines.len()]);
         assert_eq!(tables[0].aligns, [Align::Right, Align::Left]);
         let (t, _) = run(&t, &edit_table(&t, at, Op::Align(Align::Center)).unwrap());
-        assert!(t.contains(":-:"), "{t:?}");
+        assert!(t.contains(":---:"), "{t:?}");
     }
 }

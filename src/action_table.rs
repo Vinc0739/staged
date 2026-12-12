@@ -255,7 +255,7 @@ action_table! {
     ("editor::TableAlignLeft", "Spalte linksbündig", INSERT, &[], Some("Editor"), true, &["spalte","ausrichtung","links","tabelle"]),
     ("editor::TableAlignCenter", "Spalte zentriert", INSERT, &[], Some("Editor"), true, &["spalte","ausrichtung","mitte","tabelle"]),
     ("editor::TableAlignRight", "Spalte rechtsbündig", INSERT, &[], Some("Editor"), true, &["spalte","ausrichtung","rechts","tabelle"]),
-    ("editor::TableToggleRefs", "Zeilen- und Spaltennamen zeigen", INSERT, &[], Some("Editor"), true, &["a1","spalte","zeile","beschriftung","tabelle"]),
+    ("editor::TableToggleRefs", "A1-Namen zeigen", INSERT, &[], Some("Editor"), true, &["a1","spalte","zeile","beschriftung","tabelle"]),
     ("editor::InsertMath", "Formel einfügen", INSERT, &[], Some("Editor"), true, &["formel","latex","mathe","gleichung"]),
     ("editor::InsertTable", "Tabelle einfügen", INSERT, &[], Some("Editor"), true, &["tabelle","table","raster"]),
     ("editor::InsertImage", "Bild oder Datei einfügen", INSERT, &[], Some("Editor"), true, &["bild","datei","foto","image"]),
