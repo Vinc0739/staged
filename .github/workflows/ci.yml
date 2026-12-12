@@ -33,7 +33,7 @@ jobs:
   # Docs-only changes skip the heavy jobs. The gate job below always reports.
   changes:
     name: changes
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -178,7 +178,7 @@ jobs:
     name: ci-ok
     if: always()
     needs: [changes, fmt, test, deny, audit]
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 5
     steps:
       - name: Check results
