@@ -574,6 +574,8 @@ struct FlowStyle {
     caret: Range<usize>,
     /// Tabellen mit Spaltenbuchstaben und Zeilennummern.
     table_refs: bool,
+    /// Einrückbreite für die Führungslinien in Code-Blöcken.
+    tab_width: usize,
     emphasis: Hsla,
     code: Hsla,
     /// Geschriebene Text- und Hintergrundfarben dem Theme anpassen
@@ -2310,6 +2312,48 @@ impl FlowElement {
         }
     }
 
+    /// Senkrechte Linien an jeder Tabstufe der Einrückung im Code-Block.
+    fn paint_indent_guides(
+        &self,
+        flow: &Flow,
+        run: Range<usize>,
+        origin: Point<Pixels>,
+        window: &mut Window,
+    ) {
+        let lines = &flow.lines[run];
+        let tab = lines
+            .iter()
+            .find(|l| l.fence)
+            .and_then(|l| crate::editor::markdown::fence_info(&self.text[l.start..l.end]))
+            .and_then(|i| crate::editor::markdown::info_value(i, "tab"))
+            .unwrap_or(self.style.tab_width)
+            .clamp(1, 16);
+        let visible = window.content_mask().bounds;
+        let color = self.style.muted.opacity(0.22);
+        let mut lead = 0;
+        for l in lines.iter().filter(|l| !l.fence) {
+            let text = &self.text[l.start..l.end];
+            // Leere Zeilen setzen die Linien der Zeile davor fort.
+            if !text.trim().is_empty() {
+                lead = text.bytes().take_while(|b| *b == b' ').count();
+            }
+            let (top, bottom) = (origin.y + l.y, origin.y + l.y + l.height);
+            if bottom < visible.top() || top > visible.bottom() {
+                continue;
+            }
+            for col in (0..lead).step_by(tab) {
+                let x = flow
+                    .caret_rect(l.start + col, l.start + col, self.shape)
+                    .origin
+                    .x;
+                window.paint_quad(fill(
+                    Bounds::new(point(origin.x + x, top), size(px(1.), l.height)),
+                    color,
+                ));
+            }
+        }
+    }
+
     fn flow_for(&self, width: Option<Pixels>, window: &Window) -> Rc<Flow> {
         if let Some(f) = &*self.cache.borrow() {
             if width.is_none_or(|w| f.width == w) {
@@ -2456,6 +2500,9 @@ impl gpui::Element for FlowElement {
                     {
                         self.paint_line_numbers(flow, i..j, origin, window, cx);
                     }
+                    if !self.style.raw {
+                        self.paint_indent_guides(flow, i..j, origin, window);
+                    }
                     i = j;
                     continue;
                 }
@@ -2497,6 +2544,23 @@ impl gpui::Element for FlowElement {
                     Bounds::new(origin + r.origin, r.size),
                     self.selection_color,
                 ));
+            }
+        }
+        if self.selection.is_empty() {
+            if let Some((a, b)) = crate::editor::brackets::matching(&self.text, self.selection.head)
+            {
+                for at in [a, b] {
+                    let end = at + 1;
+                    for r in flow.selection_rects(at..end) {
+                        let bounds = Bounds::new(origin + r.origin, r.size);
+                        window.paint_quad(fill(bounds, self.style.accent.opacity(0.25)));
+                        window.paint_quad(gpui::outline(
+                            bounds,
+                            self.style.accent.opacity(0.7),
+                            gpui::BorderStyle::Solid,
+                        ));
+                    }
+                }
             }
         }
         let caret = flow.caret_rect(self.selection.head, self.caret_end, self.shape);
@@ -6094,6 +6158,7 @@ fn style_for(
         reveal,
         caret: 0..0,
         table_refs: options.table_refs,
+        tab_width: options.tab_width,
         emphasis: theme.git_modified,
         code: theme.git_added,
         adapt_tints: (options.adapt_text_colors).then_some(theme.bg_canvas.l < 0.5),
@@ -6231,6 +6296,12 @@ impl Render for EditorView {
                     }
                 }
                 if let Some(r) = this.with_buffer(cx, ops::backspace_pair) {
+                    this.replace_range(r, "", w, cx);
+                    return;
+                }
+                // In der Einrückung verschwindet eine ganze Tabstufe.
+                let width = this.tab_width_at(this.selection(cx).head, cx);
+                if let Some(r) = this.with_buffer(cx, |b, s| ops::backspace_indent(b, s, width)) {
                     this.replace_range(r, "", w, cx);
                     return;
                 }
@@ -7157,6 +7228,7 @@ mod tests {
             reveal: None,
             caret: 0..0,
             table_refs: false,
+            tab_width: 4,
             emphasis: gpui::hsla(0.1, 1., 0.5, 1.),
             code: gpui::hsla(0.3, 1., 0.5, 1.),
             adapt_tints: None,
@@ -7840,6 +7912,26 @@ mod tests {
             Selection::caret(15),
             "Cursor bleibt im Code"
         );
+    }
+
+    #[gpui::test]
+    fn backspace_in_the_indent_removes_a_whole_tab_stop(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("```rust\n        x\n```\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        draw(&w, cx);
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(16), window, cx)
+        })
+        .unwrap();
+        cx.simulate_keystrokes(w.into(), "backspace");
+        assert_eq!(
+            text(&w, cx),
+            "```rust\n    x\n```\n",
+            "vier Leerzeichen weg"
+        );
+        cx.simulate_keystrokes(w.into(), "backspace");
+        assert_eq!(text(&w, cx), "```rust\nx\n```\n");
     }
 
     #[gpui::test]

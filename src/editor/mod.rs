@@ -2,6 +2,7 @@
 //! kennen GPUI nicht.
 
 pub mod blocks;
+pub mod brackets;
 pub mod buffer;
 pub mod colorspan;
 pub mod complete;

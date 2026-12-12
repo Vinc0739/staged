@@ -285,6 +285,29 @@ pub fn backspace_pair(b: &Buffer, sel: Selection) -> Option<Range<usize>> {
         .then(|| at - p.len_utf8()..at + n.len_utf8())
 }
 
+/// Rücktaste in der Einrückung: steht links vom Cursor nur noch Leerraum aus Leerzeichen, geht
+/// es bis zur vorigen Tabstufe (bei `width` 4 und 6 Leerzeichen: 2, danach 4).
+pub fn backspace_indent(b: &Buffer, sel: Selection, width: usize) -> Option<Range<usize>> {
+    if !sel.is_empty() || width < 2 {
+        return None;
+    }
+    let line = b.line_of(sel.head);
+    let col = sel.head - b.line_start(line);
+    let text = b.line_text(line);
+    if col < 2
+        || !text.as_bytes()[..col.min(text.len())]
+            .iter()
+            .all(|c| *c == b' ')
+    {
+        return None;
+    }
+    let n = match col % width {
+        0 => width,
+        r => r,
+    };
+    Some(sel.head - n..sel.head)
+}
+
 /// Ob der Text eine einzelne Adresse ist, die als Link taugt.
 pub fn is_url(text: &str) -> bool {
     let t = text.trim();
@@ -560,6 +583,28 @@ mod tests {
 
     fn sel(a: usize, h: usize) -> Selection {
         Selection { anchor: a, head: h }
+    }
+
+    #[test]
+    fn backspace_in_the_indent_removes_one_tab_stop() {
+        let b = buf("      x");
+        assert_eq!(backspace_indent(&b, Selection::caret(6), 4), Some(4..6));
+        let b = buf("        x");
+        assert_eq!(backspace_indent(&b, Selection::caret(8), 4), Some(4..8));
+        assert_eq!(backspace_indent(&b, Selection::caret(8), 1), None);
+        let b = buf("a    x");
+        assert_eq!(
+            backspace_indent(&b, Selection::caret(5), 4),
+            None,
+            "Text davor"
+        );
+        let b = buf(" x");
+        assert_eq!(
+            backspace_indent(&b, Selection::caret(1), 4),
+            None,
+            "ein Leerzeichen: normal"
+        );
+        assert_eq!(backspace_indent(&b, sel(0, 1), 4), None, "Auswahl");
     }
 
     #[test]

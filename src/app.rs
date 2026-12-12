@@ -4984,7 +4984,10 @@ mod tests {
         let w = open_window(cx, d.path());
         cx.run_until_parked();
         assert!(start_is_drawn(cx, w));
-        assert!(tab_state(cx, w).is_empty(), "keine Tab-Fläche für die Startseite");
+        assert!(
+            tab_state(cx, w).is_empty(),
+            "keine Tab-Fläche für die Startseite"
+        );
         click_note(cx, w, "Eins", 2);
         assert!(!start_is_drawn(cx, w));
         cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
