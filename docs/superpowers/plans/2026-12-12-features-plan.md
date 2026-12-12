@@ -153,6 +153,19 @@ Aus allen bisherigen Nachrichten von Vinc, soweit nicht schon in Abschnitt 12. �
 **Später (Roadmap)**
 - Mehrere Repositories und weitere Anbieter, GitLab (ausgegraut), anpassbare Werkzeugleiste (⬜ Abschnitt 12 C), Merge von Branches, Canvas, Rechtschreibprüfung, Vim-Bewegungen.
 
+## 14. Zusammenfassung der Anweisungen von Vinc
+
+1. **Arbeitsweise:** Infrastruktur zuerst, dann Styling und Features; alles in einem Zug, melden erst wenn fertig; immer weiterpushen; Antworten auf Deutsch.
+2. **Blöcke wie Notion:** vier Arten (Markdown, Tabelle, Mathe, Code), mit normalem Markdown darüber und darunter. Mathe ohne `$$`, Code ohne Zäune. Beide mit Titelleiste: Code (Sprache, Zeilennummern, Tab-Breite …), Mathe (Hilfe, Vorschläge).
+3. **Tabelle:** wie Notion bedienen (Pfeile, Enter unten verlässt die Tabelle, Backspace löscht leere Zeile, Knöpfe rechts/unten, Spaltenbreite ziehen, Menü mit Pfeil-Icons); Formelzellen wie normale Zellen, Fehler rot; Zellen in Formeln per Klick und Ziehen wählen wie in Excel; Ausrichtung je Zeile; A1-Beschriftung umschaltbar.
+4. **Werkzeugleiste:** anpassbar und abhängig vom Block (Code: Sprache …; Tabelle: Zeilennamen …). Suche mit Kit-Bausteinen.
+5. **Splitview:** zwei verschiedene Notizen, verschiebbare Trennlinie, Tabs an den Rand ziehen (links/rechts/oben/unten) wie in VS Code, mehrere Editoren.
+6. **Eigenschaften:** eigene Tags und Eigenschaften mit optionalem Icon für Notizen und Ordner (z. B. Kurs: Raum, Lehrer).
+7. **Fehler:** „Im Dateimanager anzeigen“, Titel-Bearbeitung im Notizkopf (kein Rahmen, normaler Cursor), Safe Triangle, F1 ohne Doppelte, Hover.
+8. **Oberfläche:** Icons nicht bunt; mehr Icons in Menüs; Modus-Umschalter unten; Debug-Modus; Kit bleibt, aber Icon- und Farbwähler bleiben eigen; Layout mit VS Code vergleichen; Bedienung muss für Nutzer angenehm sein.
+9. **Weitere Funktionen:** PDF-Anzeige (da), PowerPoint, LaTeX, GitHub-Anmeldung mit Rückleitung, zweiter Rechner, Windows/macOS-Builds.
+10. **Regeln:** Zugangsdaten nur als Secrets, keine PRs ohne Auftrag, nur `claude/…`-Branches, Crates von crates.io, UI Deutsch / Code Englisch.
+
 ## Reihenfolge
 
 2 → 1 → 3 → 4 → 5 → 6 → 7 → 8 → 10 → 9.
