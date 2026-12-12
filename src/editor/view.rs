@@ -637,8 +637,6 @@ struct FlowLine {
     fence: bool,
     /// Erste Zeile eines Code- oder Formelblocks: hier beginnt ein neuer Kasten.
     opens: bool,
-    /// Sprache des Code-Blocks, oben rechts im Kasten.
-    label: Option<ShapedLine>,
 }
 
 /// Eine gesetzte Formel samt Maßen.
@@ -711,18 +709,9 @@ struct CodeBox {
     top: Pixels,
     /// Öffnende Zaunzeile (Byte-Bereich); nur bei echtem Code.
     fence: Option<Range<usize>>,
-    lang_w: Pixels,
     ln_on: bool,
 }
 
-/// Was in der Titelleiste eines Code-Blocks zu greifen ist.
-#[derive(Clone, Debug, PartialEq)]
-enum CodeHit {
-    Language(Range<usize>),
-}
-
-/// Höhe und Abstand des Knopfes „Kopieren“ im Kasten.
-const CODE_BTN_H: f32 = 18.;
 /// Abstand über dem Kasten in der Öffnungszeile eines Blocks (sonst 0).
 fn top_margin(line: &FlowLine) -> Pixels {
     if line.fence && line.height == px(CODE_TITLE_H + CODE_TOP_M) {
@@ -742,7 +731,7 @@ fn bottom_margin(line: &FlowLine) -> Pixels {
 }
 
 /// Höhe der Titelleiste eines Code-Blocks (die ausgeblendete Öffnungszeile).
-const CODE_TITLE_H: f32 = 24.;
+const CODE_TITLE_H: f32 = 6.;
 /// Abstand über der Titelleiste und unter dem Block (außerhalb des Kastens) und Polster darunter (innen):
 /// so überlappen Blöcke einander nie.
 const CODE_TOP_M: f32 = 6.;
@@ -1401,7 +1390,6 @@ fn build_flow(
     let mut fence = crate::editor::markdown::FenceTracker::default();
     let mut ghosts: Vec<(Pixels, usize)> = Vec::new();
     let mut next_ghost = 0;
-    let mut pending_label: Option<ShapedLine> = None;
     let mut code_lang = String::new();
     let mut hl_state = crate::editor::highlight::State::default();
     let raws: Vec<&str> = text
@@ -1483,7 +1471,6 @@ fn build_flow(
                 grid: Some(grid),
                 fence: false,
                 opens: false,
-                label: None,
                 math: None,
             });
             y += height;
@@ -1514,7 +1501,6 @@ fn build_flow(
                 grid: None,
                 fence: math.is_none(),
                 opens: false,
-                label: None,
                 math,
             });
             y += height;
@@ -1531,9 +1517,6 @@ fn build_flow(
             } else {
                 px(CODE_TAIL + CODE_MARGIN)
             };
-            if opening {
-                pending_label = Some(title_label("LaTeX · \\ für Befehle", st, window));
-            }
             lines.push(FlowLine {
                 start,
                 end,
@@ -1550,7 +1533,6 @@ fn build_flow(
                 grid: None,
                 fence: true,
                 opens: opening,
-                label: None,
                 math: None,
             });
             y += title_h;
@@ -1594,7 +1576,7 @@ fn build_flow(
         };
         // Zaunzeilen verschwinden (der Block ist ein Kasten), außer der Cursor steht darin.
         if in_fence && !st.raw {
-            if let Some(info) = crate::editor::markdown::fence_info(content) {
+            if crate::editor::markdown::fence_info(content).is_some() {
                 let on_it = st.caret.start <= end && st.caret.end >= start;
                 if !on_it {
                     let title_h = if was_open {
@@ -1602,33 +1584,6 @@ fn build_flow(
                     } else {
                         px(CODE_TITLE_H + CODE_TOP_M)
                     };
-                    if !was_open {
-                        let text = SharedString::from(if info.is_empty() {
-                            "Code".to_string()
-                        } else {
-                            info.to_string()
-                        });
-                        let run = TextRun {
-                            len: text.len(),
-                            font: Font {
-                                family: st.mono.clone(),
-                                features: FontFeatures::default(),
-                                fallbacks: None,
-                                weight: FontWeight::NORMAL,
-                                style: FontStyle::Normal,
-                            },
-                            color: st.muted,
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        };
-                        pending_label = Some(window.text_system().shape_line(
-                            text,
-                            st.body * 0.75,
-                            &[run],
-                            None,
-                        ));
-                    }
                     lines.push(FlowLine {
                         start,
                         end,
@@ -1645,7 +1600,6 @@ fn build_flow(
                         grid: None,
                         fence: true,
                         opens: !was_open,
-                        label: None,
                         math: None,
                     });
                     y += title_h;
@@ -1797,29 +1751,6 @@ fn build_flow(
         };
         // Formelblock in Bearbeitung: Quelltext in Festschrift im Kasten, Vorschau darunter.
         let block = if editing_math { Block::Code } else { block };
-        if maths.first.contains(&line_ix) {
-            let text = SharedString::from("LaTeX · \\ für Befehle");
-            let run = TextRun {
-                len: text.len(),
-                font: Font {
-                    family: st.mono.clone(),
-                    features: FontFeatures::default(),
-                    fallbacks: None,
-                    weight: FontWeight::NORMAL,
-                    style: FontStyle::Normal,
-                },
-                color: st.muted,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            pending_label = Some(window.text_system().shape_line(
-                text,
-                st.body * 0.75,
-                &[run],
-                None,
-            ));
-        }
         let preview = maths.previews.remove(&line_ix);
         let (rows, height) = match &wrapped {
             Some(w) => {
@@ -1864,7 +1795,6 @@ fn build_flow(
             grid: None,
             fence: false,
             opens: (in_fence && !was_open) || maths.first.contains(&line_ix),
-            label: pending_label.take(),
             math: preview,
         });
         y += height;
@@ -1894,14 +1824,9 @@ fn build_flow(
             let fence_line = &text_src[lines[i].start..lines[i].end];
             let info = crate::editor::markdown::fence_info(fence_line);
             let ln_on = info.is_some_and(|inf| crate::editor::markdown::info_has(inf, "ln"));
-            let lang_w = lines[i..j]
-                .iter()
-                .find_map(|l| l.label.as_ref())
-                .map_or(px(0.), |l| l.width());
             code_boxes.push(CodeBox {
                 top: lines[i].y + top_margin(&lines[i]),
                 fence: info.map(|_| lines[i].start..lines[i].end),
-                lang_w,
                 ln_on,
             });
         }
@@ -1974,18 +1899,6 @@ impl FlowLine {
 }
 
 impl Flow {
-    /// Schalter in der Titelleiste eines Code-Blocks an `p`: Kopieren, Zeilen, Sprache.
-    fn code_hit(&self, p: Point<Pixels>) -> Option<CodeHit> {
-        self.code_boxes.iter().find_map(|b| {
-            let y0 = b.top + px((CODE_TITLE_H - CODE_BTN_H) / 2.);
-            if p.y < y0 || p.y > y0 + px(CODE_BTN_H) {
-                return None;
-            }
-            let fence = b.fence.clone()?;
-            (p.x >= px(0.) && p.x <= b.lang_w + px(8.)).then_some(CodeHit::Language(fence))
-        })
-    }
-
     /// Tabelle (Anfang einer ihrer Zeilen), über der `p` liegt, samt der Streifen für `+` rechts und unten.
     fn table_over(&self, p: Point<Pixels>) -> Option<usize> {
         let ix = self.lines.partition_point(|l| l.y + l.height <= p.y);
@@ -2500,14 +2413,6 @@ impl gpui::Element for FlowElement {
                         ),
                         self.style.code_bg,
                     ));
-                    // Titelleiste: links die Sprache; Zeilen, Kopieren und Tabbreite sitzen in der Werkzeugleiste.
-                    let bar_y = origin.y + top + px((CODE_TITLE_H - CODE_BTN_H) / 2. + 2.);
-                    if let Some(label) = flow.lines[i..j].iter().find_map(|l| l.label.as_ref()) {
-                        let at = point(origin.x + px(2.), bar_y);
-                        label
-                            .paint(at, self.style.body, TextAlign::Left, None, window, cx)
-                            .ok();
-                    }
                     if flow
                         .code_boxes
                         .iter()
@@ -4086,28 +3991,8 @@ impl EditorView {
         true
     }
 
-    /// Sprachschild in der Titelleiste eines Code-Blocks unter dem Zeiger.
-    fn code_title_at(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
-        if self.mode.is_raw() {
-            return false;
-        }
-        let Some(hit) = self
-            .flow
-            .as_ref()
-            .and_then(|f| f.code_hit(position - self.text_bounds.origin))
-        else {
-            return false;
-        };
-        let CodeHit::Language(fence) = hit;
-        self.open_language_list(fence, cx);
-        true
-    }
-
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
-        if ev.click_count <= 1 && !ev.modifiers.shift && self.code_title_at(ev.position, cx) {
-            return;
-        }
         if ev.click_count <= 1 && !ev.modifiers.shift {
             match self.table_hit_at(ev.position) {
                 Some(TableHit::AddRow { offset }) => {
@@ -7727,7 +7612,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_line_number_action_toggles_and_the_title_bar_language_opens_a_list(
+    fn the_line_number_action_toggles_and_the_language_action_opens_a_list(
         cx: &mut TestAppContext,
     ) {
         use gpui::VisualTestContext;
@@ -7745,15 +7630,8 @@ mod tests {
         assert_eq!(text(&w, &mut vcx), "a\n```rust ln\nlet x = 1;\n```\nb\n");
         vcx.dispatch_action(CodeToggleLines);
         assert_eq!(text(&w, &mut vcx), "a\n```rust\nlet x = 1;\n```\nb\n");
-        // Das Sprachschild setzt den Cursor ans Wort und öffnet die Liste.
-        vcx.update(|window, cx| window.draw(cx).clear(cx));
-        let lang = w
-            .read_with(&vcx, |v, _| {
-                let b = &v.flow.as_ref().unwrap().code_boxes[0];
-                v.text_bounds.origin + point(b.lang_w / 2., b.top + px(CODE_TITLE_H / 2.))
-            })
-            .unwrap();
-        vcx.simulate_click(lang, gpui::Modifiers::none());
+        // Die Sprachliste öffnet die Werkzeugleiste (Aktion), ohne den Cursor zu bewegen.
+        vcx.dispatch_action(CodeLanguage);
         assert!(w.read_with(&vcx, |v, _| v.completion.is_some()).unwrap());
         // Eine Sprache wählen ersetzt das Sprachwort im Zaun.
         w.update(&mut vcx, |v, window, cx| {
@@ -7830,23 +7708,15 @@ mod tests {
                     .unwrap()
                     .lines
                     .iter()
-                    .map(|l| (l.fence, l.height > px(0.), l.label.is_some()))
+                    .map(|l| (l.fence, l.height > px(0.)))
                     .collect::<Vec<_>>()
             })
             .unwrap()
         };
         let s = state(&w, cx);
-        assert_eq!(
-            s[1],
-            (true, true, false),
-            "öffnender Zaun ist die Titelleiste"
-        );
-        assert_eq!(s[2], (false, true, true), "Code mit Sprachschild");
-        assert_eq!(
-            s[3],
-            (true, true, false),
-            "schließender Zaun trägt nur Polster und Abstand"
-        );
+        assert_eq!(s[1], (true, true), "öffnender Zaun trägt nur Polster");
+        assert_eq!(s[2], (false, true), "Code");
+        assert_eq!(s[3], (true, true), "schließender Zaun trägt nur Polster");
         // Der Cursor kann nicht auf den Zaun: er springt in die erste Codezeile, der Zaun bleibt Titelleiste.
         w.update(cx, |v, window, cx| {
             v.set_selection(Selection::caret(3), window, cx)
@@ -7864,7 +7734,7 @@ mod tests {
         })
         .unwrap();
         draw(&w, cx);
-        assert!(state(&w, cx).iter().all(|(fence, _, _)| !fence));
+        assert!(state(&w, cx).iter().all(|(fence, _)| !fence));
     }
 
     #[gpui::test]
