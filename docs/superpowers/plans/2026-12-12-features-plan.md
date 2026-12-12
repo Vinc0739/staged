@@ -87,6 +87,36 @@ Mehrere Repositories und weitere Anbieter, GitLab-Anmeldung (bleibt ausgegraut m
 **Bedienkomfort** (Maßstab: „für den Nutzer sehr angenehm“)
 - Jede Aktion hat Menü, Kürzel und Palette; Menüs mit Icons; Hover und Fokus überall sichtbar; Fehlertexte nennen die nächste Handlung; nichts springt beim Laden.
 
+## 12. Plan nach Vincs Anweisungen (Stand 2026-12-12, Reihenfolge)
+
+Legende: ✅ fertig · 🔶 Teil fertig · ⬜ offen. Nichts davon wurde im Fenster gesehen; Vinc prüft mit `cargo run`.
+
+**A. Fundament zuerst (Infrastruktur)**
+1. ✅ Debug-Modus, Safe Triangle (jede Mausbewegung im Modell), F1 ohne Doppelte.
+2. 🔶 Splitview: ✅ zwei verschiedene Notizen, ✅ ziehbare Trennlinie (Doppelklick: 50/50). ⬜ Tabs ziehen, um links/rechts/oben/unten zu teilen (Ziel-Zonen beim Ziehen, wie VS Code), ⬜ mehr als zwei Seiten (Baum aus Teilungen), ⬜ je Seite eigene Tab-Leiste, ⬜ Layout speichern.
+3. ⬜ **Echte Blöcke** (Notion): Markdown, Tabelle, Mathe, Code. Mathe und Code ohne `$$`/Zäune, mit Titelleiste. Die Datei bleibt Markdown; Block-Einstellungen stehen in der Infozeile des Zauns.
+4. ⬜ Cursor überspringt ausgeblendete Zeilen (Voraussetzung für 3).
+
+**B. Blöcke und Tabellen**
+5. ⬜ Code-Titelleiste: Sprache (Auswahl), Zeilennummern, Tab-Breite, Umbruch, Kopieren; später Syntaxfarben (`gpui-component` hat `highlighter`).
+6. ⬜ Mathe-Titelleiste: Hilfe, Quelltext kopieren, Größe.
+7. 🔶 Tabelle: ✅ Notion-Tasten, Knöpfe, Ziehen der Breite, Menü mit Pfeil-Icons, Formelzellen wie normale Zellen (Fehler rot), ✅ Enter in der letzten Zeile verlässt die Tabelle, ✅ Klick auf Zelle in Formel fügt Bezug ein. ⬜ Ziehen über Zellen gibt Bereich `A2:B4` (Logik fertig, Test fehlt), ⬜ Ausrichtung je Zeile/Zelle (Speicherform entscheiden), ⬜ Schalter A1-Beschriftung an der Tabelle.
+
+**C. Kontext-Werkzeugleiste und Suche**
+8. ⬜ Suche mit Kit-Bausteinen.
+9. ⬜ Anpassbare Werkzeugleiste, die zum Block unter dem Cursor passt (Code: Sprache, Zeilen, Tab; Tabelle: A1, Ausrichtung, Zeile/Spalte; Mathe: Hilfe). Nutzer wählt sichtbare Einträge.
+
+**D. Organisation**
+10. 🔶 Eigene Eigenschaften (Raum, Lehrer, …) für Notizen und Ordner: ✅ Speicherung (Front-Matter `props:` bzw. `.tree.toml`), ✅ Liste und Bearbeiten über „Eigenschaften“. ⬜ Icon je Eigenschaft (Icon-Auswahl), ⬜ Anzeige als Chips im Notizkopf und am Ordner, ⬜ Typen (Text, Zahl, Datum, Auswahl), ⬜ Filtern und Sortieren nach Eigenschaft in Suche/Baum, ⬜ Vorlagen je Ordner („Kurs“ mit Raum, Lehrer).
+11. 🔶 PDF: ✅ Baum, Öffnen, Rendern (`hayro`, ohne DLL). ⬜ Seiten beim Scrollen laden, Zoom, Text kopieren, Suche, Seitenlinks. PowerPoint offen.
+12. ✅ „Im Dateimanager anzeigen“ nutzt jetzt Explorer mit Rückstrichen.
+
+**E. Qualität**
+13. 🔶 Titel im Notizkopf: Rahmen weg, Cursor so hoch wie der Text (prüfen). ⬜ Tastatur-Rundgang je Ansicht, Menüs mit Icons überall, Kit-Rest (Eingabefelder, Listen, Dialoge).
+14. ⬜ Windows- und macOS-Build mit `gpui-pre`, CI auf PR wieder mit Tests (`PR_TESTS`), R2-Cache messen.
+
+**Kit-Bausteine in Gebrauch:** `Button`, `ButtonGroup`, `Switch`, `Tag` (plus Theme). Weitere nutzbare Bausteine im Kit: `Input`, `Select`/`Combobox`, `Checkbox`, `Radio`, `Slider`, `Tab`, `Tree`, `List`, `VirtualList`, `Table`, `Dialog`, `Sheet`, `Popover`, `Menu`, `Tooltip`, `Kbd`, `Breadcrumb`, `Resizable` (Teilungen!), `Dock`, `Highlighter`, `Command` (Palette), `Notification`, `Progress`, `Skeleton`. Eigene bleiben: Menüs mit Safe Triangle, Icon-Auswahl, Farbwähler.
+
 ## Reihenfolge
 
 2 → 1 → 3 → 4 → 5 → 6 → 7 → 8 → 10 → 9.
