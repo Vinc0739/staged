@@ -37,7 +37,7 @@ It takes only the light jobs: `changes`, `fmt`, `cargo-deny`, `cargo-audit`, `ci
 - Runner offline: delete or empty the variable, the jobs run on GitHub again.
 - The jobs add `/opt/rust/cargo/bin` to `PATH` themselves, because the runner's job shell does not inherit the image's `PATH`.
 
-Compiling GPUI needs several GB of RAM per rustc and a cold arm64 cache would take hours, so `test` (clippy and tests) stays on GitHub runners. On pull requests only Linux runs; Windows (2x minutes) and macOS (10x) run on `main` and on manual runs.
+Compiling GPUI needs several GB of RAM per rustc and a cold arm64 cache would take hours, so `test` (clippy and tests) stays on GitHub runners. On pull requests the build is skipped unless the repository variable `PR_TESTS` is `true` (then only Linux runs); Windows (2x minutes) and macOS (10x) run on `main` and on manual runs.
 Security: register the runner for this repository only, require approval for outside collaborators, run it without root.
 
 ## Targets (measure after the first warm runs)

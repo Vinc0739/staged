@@ -78,7 +78,8 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    # Pull requests skip the build while Actions minutes are short; set repo variable PR_TESTS=true to run Linux again.
+    if: needs.changes.outputs.code == 'true' && (github.event_name != 'pull_request' || vars.PR_TESTS == 'true')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
