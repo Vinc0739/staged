@@ -8,8 +8,8 @@ repository = "https://github.com/Vinc0739/staged"
 
 [dependencies]
 # GPUI kommt aus dem Zed-Repository, auf festen Commit gepinnt.
-gpui = { git = "https://github.com/zed-industries/zed", rev = "9ad6cc90cd3f943561d02b7221e1ccd1321a97a6" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "9ad6cc90cd3f943561d02b7221e1ccd1321a97a6" }
+gpui = "0.3"
+gpui_platform = "0.3"
 rust-embed = { version = "8", features = ["include-exclude"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
@@ -44,7 +44,7 @@ embed-resource = "3"
 
 [dev-dependencies]
 ttf-parser = "0.25"
-gpui = { git = "https://github.com/zed-industries/zed", rev = "9ad6cc90cd3f943561d02b7221e1ccd1321a97a6", features = ["test-support"] }
+gpui = { version = "0.3", features = ["test-support"] }
 tempfile = "3"
 
 # CI only (`--profile ci`): same as dev, but with minimal debug info so compiling and
