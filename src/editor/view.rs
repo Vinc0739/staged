@@ -6864,7 +6864,7 @@ mod tests {
                 v.text_bounds.origin
                     + point(
                         f.width - b.label_w / 2. - px(8.),
-                        b.top - px(CODE_PAD) + px(10.),
+                        b.top + px(CODE_TITLE_H / 2.),
                     )
             })
             .unwrap();
