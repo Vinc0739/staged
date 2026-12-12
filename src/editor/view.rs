@@ -603,7 +603,8 @@ struct FlowLine {
     rows: Vec<usize>,
     /// Zeile einer als Gitter gezeigten Tabelle (statt gesetztem Text).
     grid: Option<GridRow>,
-    /// Ausgeblendete Zaunzeile eines Code-Blocks (Höhe 0).
+    /// Ausgeblendete Zaunzeile eines Code-Blocks (Höhe 0); die Tests lesen es.
+    #[allow(dead_code)]
     fence: bool,
     /// Sprache des Code-Blocks, oben rechts im Kasten.
     label: Option<ShapedLine>,
