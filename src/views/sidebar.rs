@@ -1703,7 +1703,10 @@ impl SidebarView {
         cx: &mut Context<Self>,
     ) {
         let Some(e) = self.tree.get(id) else { return };
-        let old = e.props.get(index).map(|p| format!("{} = {}", p.k, p.v));
+        let old = e.props.get(index).map(|p| match &p.i {
+            Some(i) => format!("{} = {} @{i}", p.k, p.v),
+            None => format!("{} = {}", p.k, p.v),
+        });
         let dialog = crate::views::prompt::PromptDialog::open(
             &self.overlay,
             crate::views::prompt::PromptKind::Property {
@@ -1723,11 +1726,10 @@ impl SidebarView {
                     return;
                 };
                 match crate::views::prompt::parse_property(text) {
-                    Some((k, v)) if index < props.len() => {
-                        props[index].k = k;
-                        props[index].v = v;
+                    Some((k, v, i)) if index < props.len() => {
+                        props[index] = crate::notes::storage::Prop { k, v, i };
                     }
-                    Some((k, v)) => props.push(crate::notes::storage::Prop { k, v, i: None }),
+                    Some((k, v, i)) => props.push(crate::notes::storage::Prop { k, v, i }),
                     None if index < props.len() => {
                         props.remove(index);
                     }

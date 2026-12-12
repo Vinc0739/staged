@@ -31,11 +31,19 @@ pub enum PromptKind {
     Property { target: String, old: Option<String> },
 }
 
-/// `Name = Wert` (auch `Name: Wert`) in Name und Wert zerlegen.
-pub fn parse_property(input: &str) -> Option<(String, String)> {
+/// `Name = Wert @icon` (auch `Name: Wert`) in Name, Wert und optionales Icon zerlegen.
+pub fn parse_property(input: &str) -> Option<(String, String, Option<String>)> {
     let (k, v) = input.split_once(['=', ':']).unwrap_or((input, ""));
     let k = k.trim();
-    (!k.is_empty()).then(|| (k.to_string(), v.trim().to_string()))
+    let mut v = v.trim().to_string();
+    let mut icon = None;
+    if let Some((rest, name)) = v.rsplit_once('@') {
+        if crate::icon_index::index().get(name.trim()).is_some() {
+            icon = Some(name.trim().to_string());
+            v = rest.trim().to_string();
+        }
+    }
+    (!k.is_empty()).then(|| (k.to_string(), v, icon))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,7 +95,10 @@ pub fn check_prompt(kind: &PromptKind, input: &str, existing: &[String]) -> Resu
                 return Ok(String::new());
             }
             parse_property(input)
-                .map(|(k, v)| format!("{k} = {v}"))
+                .map(|(k, v, i)| match i {
+                    Some(i) => format!("{k} = {v} @{i}"),
+                    None => format!("{k} = {v}"),
+                })
                 .ok_or_else(|| "Schreibe Name = Wert, z. B. Raum = 204.".to_string())
         }
     }
@@ -118,7 +129,7 @@ impl PromptDialog {
             PromptKind::RenameBranch { old } => ("Neuer Name", old.clone()),
             PromptKind::Commit { .. } => ("Was hast du geändert?", String::new()),
             PromptKind::Property { old, .. } => (
-                "Name = Wert, z. B. Raum = 204",
+                "Name = Wert @icon, z. B. Raum = 204 @door",
                 old.clone().unwrap_or_default(),
             ),
         };
@@ -305,6 +316,15 @@ mod tests {
         );
         assert!(check_prompt(&new, "", &[]).is_err());
         assert!(check_prompt(&new, "= 5", &[]).is_err());
+        assert_eq!(
+            check_prompt(&new, "Raum = 204 @door", &[]),
+            Ok("Raum = 204 @door".into())
+        );
+        assert_eq!(
+            check_prompt(&new, "Mail = a@b.de", &[]),
+            Ok("Mail = a@b.de".into()),
+            "kein Icon, nur ein Klammeraffe"
+        );
         let edit = PromptKind::Property {
             target: "Mathe".into(),
             old: Some("Raum = 1".into()),

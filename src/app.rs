@@ -682,6 +682,27 @@ fn drop_zone(a: Bounds<gpui::Pixels>, p: gpui::Point<gpui::Pixels>) -> Option<Dr
     }
 }
 
+/// Eigenschaften des Eintrags und seiner Ordner: die nähere gewinnt, die Ordner stehen vorn.
+fn inherited_props(
+    tree: &crate::notes::tree::NoteTree,
+    id: EntryId,
+) -> Vec<crate::notes::storage::Prop> {
+    let mut chain = vec![id];
+    while let Some(p) = tree.parent(*chain.last().unwrap_or(&id)) {
+        chain.push(p);
+    }
+    let mut out: Vec<crate::notes::storage::Prop> = Vec::new();
+    for e in chain.iter().rev().filter_map(|i| tree.get(*i)) {
+        for p in &e.props {
+            match out.iter_mut().find(|o| o.k == p.k) {
+                Some(o) => *o = p.clone(),
+                None => out.push(p.clone()),
+            }
+        }
+    }
+    out
+}
+
 /// Kleinster Anteil einer Seite.
 const SPLIT_MIN: f32 = 0.15;
 /// Breite der Trennlinie zum Ziehen.
@@ -3748,12 +3769,14 @@ impl Render for Workspace {
                     .unwrap_or_default();
                 self.note_header
                     .update(cx, |h, _| h.set_page(Some(id), &title, icon, color));
+                let props = inherited_props(sb.read(cx).tree(), id);
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .child(breadcrumb(&sb, id, cx))
                     .child(self.note_header.clone())
+                    .children(crate::views::note_header::prop_chips(&props, &theme))
                     .into_any_element()
             }
             None => div()
@@ -7230,6 +7253,32 @@ mod tests {
         vcx.run_until_parked();
         assert_eq!(tab_state(&mut vcx, w), ["C", "A"]);
         assert!(!bar.read_with(&vcx, |b, _| b.is_dragging()));
+    }
+
+    #[test]
+    fn notes_show_the_properties_of_their_folders_and_the_nearer_one_wins() {
+        use crate::notes::storage::Prop;
+        use crate::notes::tree::{NodeKind, NoteTree};
+        let d = tempfile::tempdir().unwrap();
+        let mut t = NoteTree::load(d.path()).unwrap();
+        let p = |k: &str, v: &str| Prop {
+            k: k.into(),
+            v: v.into(),
+            i: None,
+        };
+        let f = t.create(t.root_id(), NodeKind::Tree, "Mathe").unwrap();
+        let n = t.create(f, NodeKind::Node, "Woche").unwrap();
+        t.set_props(f, vec![p("Raum", "204"), p("Lehrer", "B")])
+            .unwrap();
+        t.set_props(n, vec![p("Raum", "305")]).unwrap();
+        assert_eq!(
+            inherited_props(&t, n),
+            vec![p("Raum", "305"), p("Lehrer", "B")]
+        );
+        assert_eq!(
+            inherited_props(&t, f),
+            vec![p("Raum", "204"), p("Lehrer", "B")]
+        );
     }
 
     #[test]
