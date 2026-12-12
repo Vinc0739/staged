@@ -6,6 +6,7 @@ mod actions;
 mod app;
 mod appearance;
 mod assets;
+mod debug;
 mod editor;
 mod folders;
 mod git;

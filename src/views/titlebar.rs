@@ -220,6 +220,7 @@ const VIEW: &[Entry] = &[
     Sub("Zoom", ZOOM),
     Sep,
     A("ToggleZen"),
+    A("ToggleDebug"),
     A("ToggleFullscreen"),
 ];
 

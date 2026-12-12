@@ -24,7 +24,7 @@ use crate::actions::{
     RecentNotes, RenameBranch, ReopenClosedTab, RestoreFileVersion, RestoreFromTrash, RevealInTree,
     RevertCommit, SaveAll, ShowAllTabs, ShowBacklinks, ShowHistory, ShowHotkeys, ShowLicenses,
     ShowNoteHistory, ShowTrash, SplitDown, SplitRight, SwitchBranch, SyncNow, TabLeft, TabRight,
-    ToggleChanges, ToggleFullscreen, ToggleInlineDiff, ToggleOutline, ToggleSidebar,
+    ToggleChanges, ToggleDebug, ToggleFullscreen, ToggleInlineDiff, ToggleOutline, ToggleSidebar,
     ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
 };
 use crate::actions::{
@@ -3809,6 +3809,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &SaveAll, _, cx| this.save_all_notes(cx)))
             .on_action(cx.listener(|_, _: &ToggleFullscreen, window, _| window.toggle_fullscreen()))
             .on_action(cx.listener(|this, _: &ToggleZen, window, cx| this.toggle_zen(window, cx)))
+            .on_action(cx.listener(|_, _: &ToggleDebug, _, cx| {
+                crate::debug::toggle(cx);
+            }))
             .on_action(cx.listener(|this, _: &EditorZoomIn, _, cx| this.zoom(false, 1, cx)))
             .on_action(cx.listener(|this, _: &EditorZoomOut, _, cx| this.zoom(false, -1, cx)))
             .on_action(cx.listener(|this, _: &EditorZoomReset, _, cx| this.zoom(false, 0, cx)))
@@ -4887,6 +4890,7 @@ mod tests {
         "SaveAll",
         "ToggleFullscreen",
         "ToggleZen",
+        "ToggleDebug",
         "EditorZoomIn",
         "EditorZoomOut",
         "EditorZoomReset",
@@ -7042,6 +7046,12 @@ mod tests {
                     assert!(w.update(cx, |_, window, _| window.is_fullscreen()).unwrap());
                     press(cx);
                     assert!(!w.update(cx, |_, window, _| window.is_fullscreen()).unwrap());
+                }
+                "ToggleDebug" => {
+                    press(cx);
+                    assert!(cx.update(|cx| crate::debug::enabled(cx)));
+                    press(cx);
+                    assert!(!cx.update(|cx| crate::debug::enabled(cx)));
                 }
                 "ToggleZen" => {
                     press(cx);
