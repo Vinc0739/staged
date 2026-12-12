@@ -6378,7 +6378,7 @@ impl Render for EditorView {
                     }
                 }
             }))
-            .on_action(cx.listener(|t, _: &CodeLanguage, w, cx| {
+            .on_action(cx.listener(|t, _: &CodeLanguage, _w, cx| {
                 let text = t.note.read(cx).buffer().text();
                 let head = t.selection(cx).head;
                 if let Some((fence, _)) = code_block_at(&text, head) {
