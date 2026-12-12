@@ -7648,7 +7648,7 @@ mod tests {
             "öffnender Zaun ist die Titelleiste"
         );
         assert_eq!(s[2], (false, true, true), "Code mit Sprachschild");
-        assert_eq!(s[3], (true, false, false), "schließender Zaun ohne Höhe");
+        assert_eq!(s[3], (true, true, false), "schließender Zaun trägt nur Polster und Abstand");
         // Der Cursor kann nicht auf den Zaun: er springt in die erste Codezeile, der Zaun bleibt Titelleiste.
         w.update(cx, |v, window, cx| {
             v.set_selection(Selection::caret(3), window, cx)
@@ -7702,7 +7702,7 @@ mod tests {
         // Titelleiste statt `$$`, Quelltext sichtbar, Vorschau an der Quelltextzeile.
         assert_eq!(s[1], (false, true), "Titelleiste: {s:?}");
         assert_eq!(s[2], (true, true), "Quelltext mit Vorschau: {s:?}");
-        assert_eq!(s[3], (false, false), "schließendes `$$` ausgeblendet");
+        assert_eq!(s[3], (false, true), "schließendes `$$` ohne Text, nur Polster");
         // Markdown-Ansicht: nie gesetzt.
         w.update(cx, |v, window, cx| {
             v.set_selection(Selection::caret(0), window, cx);
