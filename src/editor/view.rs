@@ -560,6 +560,8 @@ struct FlowStyle {
     caret: Range<usize>,
     /// Tabellen mit Spaltenbuchstaben und Zeilennummern.
     table_refs: bool,
+    /// Code-Block, dessen Inhalt gerade kopiert wurde (Beginn des Textes).
+    copied: Option<usize>,
     emphasis: Hsla,
     code: Hsla,
     /// Geschriebene Text- und Hintergrundfarben dem Theme anpassen
@@ -684,7 +686,22 @@ struct Flow {
     ghosts: Vec<(Pixels, usize)>,
     width: Pixels,
     height: Pixels,
+    /// Code-Blöcke mit Knopf „Kopieren“.
+    code_boxes: Vec<CodeBox>,
 }
+
+/// Ein Code-Block als Kasten: Oberkante, Text zum Kopieren und der Knopf.
+struct CodeBox {
+    top: Pixels,
+    text: Range<usize>,
+    label: ShapedLine,
+    /// Knopfbreite.
+    label_w: Pixels,
+}
+
+/// Höhe und Abstand des Knopfes „Kopieren“ im Kasten.
+const CODE_BTN_H: f32 = 18.;
+const CODE_PAD: f32 = 6.;
 
 #[derive(Clone, Copy, Default)]
 struct Flags {
@@ -1688,11 +1705,55 @@ fn build_flow(
         y += st.ghost_row() * st.ghosts[next_ghost].lines.len() as f32;
         next_ghost += 1;
     }
+    // Kästen der Code-Blöcke mit ausgeblendeten Zäunen: Knopf „Kopieren“.
+    let mut code_boxes = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].block != Block::Code {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < lines.len() && lines[j].block == Block::Code {
+            j += 1;
+        }
+        let body: Vec<&FlowLine> = lines[i..j].iter().filter(|l| !l.fence).collect();
+        if lines[i..j].iter().any(|l| l.fence) && !body.is_empty() {
+            let text = body[0].start..body[body.len() - 1].end;
+            let done = st.copied == Some(text.start);
+            let label_text = SharedString::from(if done { "Kopiert" } else { "Kopieren" });
+            let run = TextRun {
+                len: label_text.len(),
+                font: Font {
+                    family: st.editor.clone(),
+                    features: FontFeatures::default(),
+                    fallbacks: None,
+                    weight: FontWeight::NORMAL,
+                    style: FontStyle::Normal,
+                },
+                color: if done { st.accent } else { st.muted },
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let label = window
+                .text_system()
+                .shape_line(label_text, st.body * 0.75, &[run], None);
+            code_boxes.push(CodeBox {
+                top: lines[i].y,
+                text,
+                label_w: label.width(),
+                label,
+            });
+        }
+        i = j;
+    }
     Flow {
         lines,
         ghosts,
         width: width.unwrap_or(widest),
         height: y,
+        code_boxes,
     }
 }
 
@@ -1754,6 +1815,17 @@ impl FlowLine {
 }
 
 impl Flow {
+    /// Text des Code-Blocks, dessen Knopf „Kopieren“ an `p` liegt.
+    fn code_copy_hit(&self, p: Point<Pixels>) -> Option<Range<usize>> {
+        self.code_boxes.iter().find_map(|b| {
+            let x1 = self.width - px(4.);
+            let x0 = x1 - b.label_w - px(8.);
+            let y0 = b.top - px(CODE_PAD) + px(2.);
+            (p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y0 + px(CODE_BTN_H))
+                .then(|| b.text.clone())
+        })
+    }
+
     /// Knopf oder Griff einer Tabelle an Flussposition `p`.
     fn table_hit(&self, p: Point<Pixels>) -> Option<TableHit> {
         let ix = self.lines.partition_point(|l| l.y + l.height <= p.y);
@@ -2153,12 +2225,27 @@ impl gpui::Element for FlowElement {
                         ),
                         self.style.code_bg,
                     ));
+                    // Rechts oben im Kasten: „Kopieren“, links daneben die Sprache.
+                    let copy_w = flow
+                        .code_boxes
+                        .iter()
+                        .find(|c| c.top == top)
+                        .map_or(px(0.), |c| c.label_w + px(14.));
                     if let Some(label) = flow.lines[i..j].iter().find_map(|l| l.label.as_ref()) {
                         let at = point(
-                            origin.x + bounds.size.width - label.width() - px(4.),
+                            origin.x + bounds.size.width - label.width() - px(4.) - copy_w,
                             origin.y + top - pad + px(2.),
                         );
                         label
+                            .paint(at, self.style.body, TextAlign::Left, None, window, cx)
+                            .ok();
+                    }
+                    if let Some(c) = flow.code_boxes.iter().find(|c| c.top == top) {
+                        let at = point(
+                            origin.x + bounds.size.width - c.label_w - px(4.),
+                            origin.y + top - pad + px(2.),
+                        );
+                        c.label
                             .paint(at, self.style.body, TextAlign::Left, None, window, cx)
                             .ok();
                     }
@@ -2455,6 +2542,8 @@ pub struct EditorView {
     drag_text: Option<DragText>,
     table_drag: Option<TableDrag>,
     table_hover: Option<TableHit>,
+    /// Code-Block (Beginn des Textes), der eben kopiert wurde; verschwindet nach kurzer Zeit.
+    copied_code: Option<usize>,
     drop_at: Option<usize>,
     autoscroll: Option<Task<()>>,
     find: Option<Entity<FindBar>>,
@@ -2612,6 +2701,7 @@ impl EditorView {
             drag_text: None,
             table_drag: None,
             table_hover: None,
+            copied_code: None,
             drop_at: None,
             autoscroll: None,
             find: None,
@@ -3297,8 +3387,41 @@ impl EditorView {
         true
     }
 
+    /// Knopf „Kopieren“ eines Code-Blocks unter dem Zeiger: der Text liegt dann auf der Ablage.
+    fn code_copy_at(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        if self.mode.is_raw() {
+            return false;
+        }
+        let Some(range) = self
+            .flow
+            .as_ref()
+            .and_then(|f| f.code_copy_hit(position - self.text_bounds.origin))
+        else {
+            return false;
+        };
+        let text = self.note.read(cx).buffer().slice(range.clone());
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied_code = Some(range.start);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            this.update(cx, |v, cx| {
+                v.copied_code = None;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
+        if ev.click_count <= 1 && !ev.modifiers.shift && self.code_copy_at(ev.position, cx) {
+            return;
+        }
         if ev.click_count <= 1 && !ev.modifiers.shift {
             match self.table_hit_at(ev.position) {
                 Some(TableHit::AddRow { offset }) => {
@@ -5224,6 +5347,7 @@ fn style_for(
         reveal,
         caret: 0..0,
         table_refs: options.table_refs,
+        copied: None,
         emphasis: theme.git_modified,
         code: theme.git_added,
         adapt_tints: (options.adapt_text_colors).then_some(theme.bg_canvas.l < 0.5),
@@ -5253,6 +5377,7 @@ impl Render for EditorView {
             reveal,
         );
         style.caret = selection.range();
+        style.copied = self.copied_code;
         if self.gutter_active() && self.options.gutter.inline != gutter::InlineDiff::Off {
             let (mode, hover) = (self.options.gutter.inline, self.gutter.hover);
             style.ghosts = gutter::visible_blocks(&self.gutter.ghosts, mode, hover);
@@ -6200,6 +6325,7 @@ mod tests {
             reveal: None,
             caret: 0..0,
             table_refs: false,
+            copied: None,
             emphasis: gpui::hsla(0.1, 1., 0.5, 1.),
             code: gpui::hsla(0.3, 1., 0.5, 1.),
             adapt_tints: None,
@@ -6597,6 +6723,33 @@ mod tests {
             "{}",
             "Cursor in der ersten Klammer"
         );
+    }
+
+    #[gpui::test]
+    fn the_copy_button_of_a_code_block_puts_its_text_on_the_clipboard(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("a\n```rust\nlet x = 1;\nlet y = 2;\n```\nb\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = w
+            .read_with(&vcx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                let b = &f.code_boxes[0];
+                v.text_bounds.origin
+                    + point(
+                        f.width - b.label_w / 2. - px(8.),
+                        b.top - px(CODE_PAD) + px(10.),
+                    )
+            })
+            .unwrap();
+        vcx.simulate_click(at, gpui::Modifiers::none());
+        let copied = vcx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied.as_deref(), Some("let x = 1;\nlet y = 2;"));
+        assert!(w.read_with(&vcx, |v, _| v.copied_code.is_some()).unwrap());
+        // Das Klicken zählt nicht als Textcursor: der Cursor steht noch am Anfang.
+        assert_eq!(selection(&w, &mut vcx).head, 0);
     }
 
     #[gpui::test]
