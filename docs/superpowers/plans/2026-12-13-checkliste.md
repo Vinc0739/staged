@@ -36,6 +36,12 @@ Von oben nach unten abarbeiten. `[ ]` offen, `[x]` fertig. Nichts davon wurde bi
 - [ ] Abbildung der Positionen zwischen Block und Notiz, Test mit mehreren Blöcken
 - [ ] Spätere Option: laufende Sitzung, Variablen bleiben zwischen Blöcken
 
+## B0. LaTeX aus Dokumenten
+- [x] `\begin{equation}`, `equation*`, `align`, `gather` … und `\[ … \]` als Formelblock; `%`-Kommentare in Formeln werden ignoriert
+- [ ] Inline-Formeln `$ … $` im Fließtext setzen (heute nur `$$`-Blöcke)
+- [ ] Dokument-Befehle in Notizen: `\newtheorem`, `\begin{satz}`, `\begin{proof}` als Satz- und Beweisblöcke; `\documentclass` und `\usepackage` bewusst ignorieren
+- [ ] Formelnummern für `equation` und `align` (Zähler, `\label`/`\ref`)
+
 ## B. Blöcke und Editor
 - [ ] Echte Tab-Zeichen im Code auf die gewählte Tabbreite ziehen
 - [ ] Tabelle: Ausrichtung je Zeile und Zelle (Speicherform festlegen, Markdown kennt nur Spalten)

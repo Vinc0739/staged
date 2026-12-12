@@ -7885,6 +7885,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_link_typed_in_this_session_shows_up_as_a_backlink_and_resolves(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        std::fs::write(d.path().join("Ziel.md"), "# Ziel").unwrap();
+        std::fs::write(d.path().join("A.md"), "").unwrap();
+        let w = open_window(cx, d.path());
+        cx.run_until_parked();
+        click_note(cx, w, "A", 2);
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
+        cx.simulate_input(w.into(), "Siehe ");
+        cx.simulate_input(w.into(), "[[Ziel]]");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-s"));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        assert!(std::fs::read_to_string(d.path().join("A.md"))
+            .unwrap()
+            .contains("[[Ziel]]"));
+        click_note(cx, w, "Ziel", 2);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        w.update(cx, |s, window, cx| s.show_backlinks(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let outline = w.read_with(cx, |s, _| s.outline.clone()).unwrap();
+        let rows = outline.read_with(cx, |o, _| o.backlink_rows().len());
+        assert_eq!(rows, 1, "der in dieser Sitzung getippte Link zählt");
+    }
+
+    #[gpui::test]
     fn renaming_a_note_updates_links_and_can_be_undone(cx: &mut TestAppContext) {
         init(cx);
         let d = crate::test_keys::tempdir();
@@ -7958,6 +7989,67 @@ mod tests {
             (st.open(), st.keyboard())
         })
         .unwrap()
+    }
+
+    #[gpui::test]
+    fn clicking_a_note_link_in_render_and_preview_opens_the_note(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, VisualTestContext};
+        for mode in [ViewMode::Render, ViewMode::Preview] {
+            init(cx);
+            let d = crate::test_keys::tempdir();
+            std::fs::write(d.path().join("Eins.md"), "Vor [[Zwei]] nach").unwrap();
+            std::fs::write(d.path().join("Zwei.md"), "Ziel").unwrap();
+            let w = open_window(cx, d.path());
+            click_note(cx, w, "Eins", 2);
+            w.update(cx, |s, _, cx| s.set_view_mode(mode, cx)).unwrap();
+            let mut vcx = VisualTestContext::from_window(w.into(), cx);
+            vcx.run_until_parked();
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+            let editor = w.read_with(&vcx, |s, _| s.editor.clone()).unwrap().unwrap();
+            // Mitten im Linktext, hinter den (ausgeblendeten) Klammern.
+            let at = editor
+                .read_with(&vcx, |e, _| e.window_point_of(9))
+                .expect("Position");
+            vcx.simulate_click(at, Modifiers::none());
+            vcx.run_until_parked();
+            assert_eq!(
+                shown_note(&mut vcx, w).as_deref(),
+                Some("Zwei"),
+                "Klick im Modus {mode:?} öffnet die Notiz"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn clicking_note_links_with_folders_aliases_and_case_opens_the_note(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, VisualTestContext};
+        for (link, want) in [
+            ("[[Github/ende]]", "ende"),
+            ("[[Github/ende|Das Ende]]", "ende"),
+            ("[[ende]]", "ende"),
+            ("[[Ende]]", "ende"),
+            ("[[Github/ende#Kopf]]", "ende"),
+        ] {
+            init(cx);
+            let d = crate::test_keys::tempdir();
+            std::fs::create_dir(d.path().join("Github")).unwrap();
+            std::fs::write(d.path().join("Github/ende.md"), "# Kopf\nZiel").unwrap();
+            std::fs::write(d.path().join("Start.md"), format!("Vor {link} nach")).unwrap();
+            let w = open_window(cx, d.path());
+            click_note(cx, w, "Start", 2);
+            w.update(cx, |s, _, cx| s.set_view_mode(ViewMode::Render, cx))
+                .unwrap();
+            let mut vcx = VisualTestContext::from_window(w.into(), cx);
+            vcx.run_until_parked();
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+            let editor = w.read_with(&vcx, |s, _| s.editor.clone()).unwrap().unwrap();
+            let at = editor
+                .read_with(&vcx, |e, _| e.window_point_of(9))
+                .expect("Position");
+            vcx.simulate_click(at, Modifiers::none());
+            vcx.run_until_parked();
+            assert_eq!(shown_note(&mut vcx, w).as_deref(), Some(want), "{link}");
+        }
     }
 
     #[gpui::test]

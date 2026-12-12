@@ -99,7 +99,7 @@ pub fn scan(lines: &[&str]) -> Vec<Fenced> {
     }
     for b in math::find_blocks(lines, &fenced) {
         let (a, z) = (b.lines.start, b.lines.end - 1);
-        if z > a && math::open_marker(lines[a]).is_some() && lines[z].trim() == "$$" {
+        if z > a && math::open_marker(lines[a]).is_some() && math::close_marker(lines[z]) {
             out.push(Fenced {
                 open: a,
                 close: z,

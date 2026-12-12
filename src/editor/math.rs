@@ -1813,9 +1813,66 @@ impl MathAlign {
     }
 }
 
-/// Öffnende Zeile eines Formelblocks (`$$`, `$$ left`, `$$ right`): die Ausrichtung, sonst `None`.
+/// Umgebungen, die ein Formelblock sein können (wie in einem LaTeX-Dokument).
+const MATH_ENVS: &[&str] = &[
+    "equation",
+    "equation*",
+    "displaymath",
+    "align",
+    "align*",
+    "alignat",
+    "alignat*",
+    "flalign",
+    "flalign*",
+    "gather",
+    "gather*",
+    "multline",
+    "multline*",
+    "eqnarray",
+    "eqnarray*",
+];
+
+/// Name der Umgebung, wenn die Zeile allein `\begin{name}` ist (Kommentar dahinter erlaubt).
+fn env_open(line: &str) -> Option<&str> {
+    let t = strip_comment(line);
+    let name = t.trim().strip_prefix("\\begin{")?.strip_suffix('}')?;
+    MATH_ENVS.contains(&name).then_some(name)
+}
+
+/// Ob die Zeile allein `\end{name}` ist.
+fn env_close(line: &str, name: &str) -> bool {
+    strip_comment(line).trim() == format!("\\end{{{name}}}")
+}
+
+/// Zeile ohne `%`-Kommentar (ein `\%` gehört zur Formel).
+pub fn strip_comment(line: &str) -> &str {
+    let b = line.as_bytes();
+    for (i, c) in b.iter().enumerate() {
+        if *c == b'%' && (i == 0 || b[i - 1] != b'\\') {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+/// Öffnende Zeile eines Formelblocks (`$$`, `$$ left`, `$$ right`, `\[`, `\begin{equation}` …): die
+/// Ausrichtung, sonst `None`.
 pub fn open_marker(line: &str) -> Option<MathAlign> {
-    MathAlign::from_word(line.trim().strip_prefix("$$")?.trim())
+    let t = line.trim();
+    if t == "\\[" || env_open(line).is_some() {
+        return Some(MathAlign::Center);
+    }
+    MathAlign::from_word(t.strip_prefix("$$")?.trim())
+}
+
+/// Schließende Zeile eines Formelblocks (`$$`, `\]`, `\end{…}`).
+pub fn close_marker(line: &str) -> bool {
+    let t = strip_comment(line).trim();
+    t == "$$"
+        || t == "\\]"
+        || t.strip_prefix("\\end{")
+            .and_then(|r| r.strip_suffix('}'))
+            .is_some_and(|n| MATH_ENVS.contains(&n))
 }
 
 pub fn find_blocks(lines: &[&str], fenced: &[bool]) -> Vec<MathBlock> {
@@ -1823,6 +1880,40 @@ pub fn find_blocks(lines: &[&str], fenced: &[bool]) -> Vec<MathBlock> {
     let mut i = 0;
     while i < lines.len() {
         let t = lines[i].trim();
+        // `\begin{equation} … \end{equation}`, `\begin{align}` …, `\[ … \]` wie im LaTeX-Dokument.
+        if !fenced.get(i).copied().unwrap_or(false) {
+            let env = env_open(lines[i]);
+            if env.is_some() || t == "\\[" {
+                let end = (i + 1..lines.len()).find(|&j| {
+                    !fenced.get(j).copied().unwrap_or(false)
+                        && match env {
+                            Some(n) => env_close(lines[j], n),
+                            None => lines[j].trim() == "\\]",
+                        }
+                });
+                if let Some(j) = end {
+                    let body: Vec<&str> = lines[i + 1..j]
+                        .iter()
+                        .map(|l| strip_comment(l).trim())
+                        .collect();
+                    // Nur `equation` und `\[` sind schon Formelmodus; die übrigen Umgebungen
+                    // (align, gather …) setzt der Parser selbst, also bleibt die Hülle im Text.
+                    let wrap = env.filter(|n| !n.starts_with("equation") && *n != "displaymath");
+                    let inner = body.join(" ");
+                    let src = match wrap {
+                        Some(n) => format!("\\begin{{{n}}} {inner} \\end{{{n}}}"),
+                        None => inner,
+                    };
+                    out.push(MathBlock {
+                        lines: i..j + 1,
+                        src: src.trim().to_string(),
+                        align: MathAlign::Center,
+                    });
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
         if fenced.get(i).copied().unwrap_or(false) || !t.starts_with("$$") {
             i += 1;
             continue;
@@ -1848,7 +1939,7 @@ pub fn find_blocks(lines: &[&str], fenced: &[bool]) -> Vec<MathBlock> {
         let mut j = i + 1;
         let mut closed = false;
         while j < lines.len() && !fenced.get(j).copied().unwrap_or(false) {
-            let l = lines[j].trim();
+            let l = strip_comment(lines[j]).trim();
             if let Some(before) = l.strip_suffix("$$") {
                 body.push(before.trim().to_string());
                 closed = true;
@@ -2091,5 +2182,64 @@ mod tests {
         assert_eq!(b[1].align, MathAlign::Center);
         assert_eq!(open_marker("$$ left"), Some(MathAlign::Left));
         assert_eq!(open_marker("$$ x"), None);
+    }
+
+    #[test]
+    fn the_sample_formulas_from_a_latex_document_set_without_unknown_commands() {
+        let samples = [
+            r"x_{1,2} = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}",
+            r"\lim_{n \to \infty} \sum_{k=1}^{n} \frac{1}{k^2} = \int_{0}^{1} \frac{\ln(1-x)}{-x} \, \mathrm{d}x = \frac{\pi^2}{6}",
+            r"\begin{align} (a + b)^2 &= (a + b)(a + b) \\ &= a^2 + 2ab + b^2 \end{align}",
+            r"A = \begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}, \quad \forall x \in \mathbb{R}: x^2 \ge 0",
+            r"|x| = \begin{cases} x & \text{falls } x \ge 0 \\ -x & \text{falls } x < 0 \end{cases}",
+            r"p_1, \dots, p_n \; \neq \; \emptyset \; \Rightarrow \; \exists! x",
+            r"\operatorname{rank}(A) \le \min\{m,n\} \;\; \binom{n}{k} \; \overline{z} \; \hat{x} \; \vec{v} \; \underbrace{a+b}_{c}",
+            r"\sin^2 x + \cos^2 x = 1,\ \dfrac{a}{b},\ \mathbf{x}^\top \mathbf{y},\ \left\| v \right\|,\ \langle a, b \rangle",
+            r"\sum_{i \in I} \prod_{j} x_{ij} \bigcup_{k} A_k \quad \mathcal{O}(n \log n) \quad \mathrm{e}^{i\pi}+1=0",
+        ];
+        for s in samples {
+            let l = layout(s, 20., &Fake);
+            let bad: Vec<String> = texts(&l)
+                .into_iter()
+                .filter(|t| t.starts_with('\\'))
+                .collect();
+            assert!(bad.is_empty(), "unbekannte Befehle {bad:?} in {s}");
+        }
+    }
+
+    #[test]
+    fn latex_environments_and_comments_make_formula_blocks() {
+        let lines = [
+            "% 1. Brüche",
+            "\\begin{equation}",
+            "  x_{1,2} = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a} % Lösung",
+            "\\end{equation}",
+            "\\begin{align}",
+            "  (a + b)^2 &= (a + b)(a + b) \\\\",
+            "            &= a^2 + 2ab + b^2",
+            "\\end{align}",
+            "\\[ ",
+            "x^2",
+            "\\]",
+            "\\begin{satz}",
+            "text",
+            "\\end{satz}",
+        ];
+        let b = find_blocks(&lines, &[false; 14]);
+        assert_eq!(b.len(), 3, "{b:?}");
+        assert_eq!(b[0].lines, 1..4);
+        assert_eq!(b[0].src, "x_{1,2} = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}");
+        assert!(b[1].src.starts_with("\\begin{align}") && b[1].src.ends_with("\\end{align}"));
+        assert_eq!(b[2].src, "x^2");
+        assert!(open_marker("\\begin{equation*}").is_some());
+        assert!(open_marker("\\begin{satz}").is_none());
+        assert!(close_marker("\\end{align*}") && close_marker("$$") && close_marker("\\]"));
+        let l = layout(&b[1].src, 20., &Fake);
+        assert_eq!(
+            texts(&l).iter().filter(|t| *t == "=").count(),
+            2,
+            "zwei Zeilen"
+        );
+        assert_eq!(strip_comment(r"50\% mehr % Kommentar"), r"50\% mehr ");
     }
 }

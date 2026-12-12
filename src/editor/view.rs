@@ -1385,7 +1385,7 @@ fn build_math(
             let mut last = b.lines.end - 1;
             if b.lines.len() >= 3
                 && math::open_marker(raws[b.lines.start]).is_some()
-                && raws[b.lines.end - 1].trim() == "$$"
+                && math::close_marker(raws[b.lines.end - 1])
             {
                 plan.open.insert(b.lines.start);
                 plan.close.insert(b.lines.end - 1);
@@ -3871,6 +3871,13 @@ impl EditorView {
             }
         }
         false
+    }
+
+    /// Fensterposition des Textstücks bei `offset` (für Tests, die dorthin klicken).
+    #[cfg(test)]
+    pub(crate) fn window_point_of(&self, offset: usize) -> Option<Point<Pixels>> {
+        let (p, lh) = self.flow.as_ref()?.point_for_offset(offset);
+        Some(self.text_bounds.origin + p + point(px(2.), lh / 2.))
     }
 
     /// Setzt die Ausrichtung des Formelblocks unter dem Cursor (`$$`, `$$ left`, `$$ right`).
