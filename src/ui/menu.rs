@@ -2429,7 +2429,7 @@ mod tests {
             cx: &mut gpui::TestAppContext,
         ) {
             let (window, base, stack, _) = setup(cx);
-            cx.update(|cx| crate::debug::toggle(cx));
+            cx.update(crate::debug::toggle);
             let menu = open(window, cx, &stack, &base, sample());
             cx.dispatch_action(window.into(), menu::SelectNext);
             cx.dispatch_action(window.into(), menu::Open);
