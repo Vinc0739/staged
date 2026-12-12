@@ -64,6 +64,11 @@ jobs:
         run: |
           # The Pi runner keeps rustup in /opt/rust; its job PATH may not include it.
           if [ -d /opt/rust/cargo/bin ]; then echo /opt/rust/cargo/bin >> "$GITHUB_PATH"; export PATH=/opt/rust/cargo/bin:$PATH; fi
+          if ! command -v rustup >/dev/null; then
+            # Runner image without rustup: install it once into the runner user's home.
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"
+          fi
           rustup show active-toolchain || rustup toolchain install
       - run: cargo fmt --all --check
 
@@ -149,6 +154,11 @@ jobs:
         run: |
           # The Pi runner keeps rustup in /opt/rust; its job PATH may not include it.
           if [ -d /opt/rust/cargo/bin ]; then echo /opt/rust/cargo/bin >> "$GITHUB_PATH"; export PATH=/opt/rust/cargo/bin:$PATH; fi
+          if ! command -v rustup >/dev/null; then
+            # Runner image without rustup: install it once into the runner user's home.
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"
+          fi
           rustup show active-toolchain || rustup toolchain install
       - uses: taiki-e/install-action@v2
         with:
