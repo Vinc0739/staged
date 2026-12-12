@@ -71,7 +71,7 @@
 **Files:** Create: `docs/ci.md` (Einrichtung, ohne Geheimnisse).
 
 - [ ] **Step 1:** Vinc legt in Cloudflare einen privaten Bucket an. **Offene Frage 1: Bucket-Name** (Vorschlag `staged-sccache`).
-- [ ] **Step 2:** Zwei R2-API-Token (Objekt-Lesen, Objekt-Lesen+Schreiben, jeweils nur auf diesen Bucket). Als GitHub-Secrets: `R2_READ_KEY_ID`, `R2_READ_SECRET`, `R2_WRITE_KEY_ID`, `R2_WRITE_SECRET`; als Repository-Variablen: `R2_ACCOUNT_ID`, `R2_BUCKET`. **Offene Frage 2: Zugangsdaten** (nur über Secrets-Maske, ich sehe sie nie; für Prune zusätzlich ein Token mit Löschrecht als `R2_PRUNE_KEY_ID`/`R2_PRUNE_SECRET`).
+- [ ] **Step 2:** Zwei R2-API-Token, jeweils nur auf diesen Bucket: „Object Read only“ und „Object Read & Write“. GitHub → Settings → Secrets and variables → Actions. **Secrets:** `R2_READ_KEY_ID`, `R2_READ_SECRET`, `R2_WRITE_KEY_ID`, `R2_WRITE_SECRET`. **Variables:** `R2_ACCOUNT_ID`, `R2_BUCKET` (=`staged-sccache`), später `LINUX_RUNNER`. Der Prune-Job nutzt das Schreib-Token (Löschen gehört zu „Read & Write“; der Trockenlauf in Task 5 bestätigt das). Dependabot bekommt absichtlich keine R2-Secrets (eigener Secrets-Bereich).
 - [ ] **Step 3:** Lifecycle-Regel „Löschen nach 14 Tagen“ im Bucket setzen.
 - [ ] **Step 4:** `docs/ci.md` dokumentiert Variablennamen, Rotation und das Notfallverfahren (`SCCACHE_RECACHE`).
 
@@ -122,12 +122,13 @@
 
 **Entscheidung von Vinc (2026-12-12):** Statt eigener Bausteine, die immer wieder Probleme machen, wird die Bibliothek **GPUI Kit** benutzt und von uns im App-Theme gestylt. Eigene Bausteine in `src/ui/` bleiben nur, wo das Kit nichts bietet (z. B. Baum, Editor, Notizkopf).
 
-**Rahmen, der vorher geprüft werden muss (Task 7):** GPUI Kit hängt an einem eigenen Zed-/GPUI-Stand; die App ist auf Zed-Commit `9ad6cc9…` gepinnt. Zwei GPUI-Versionen im selben Build gehen nicht. Task 7 klärt, welchen Commit das Kit voraussetzt (siehe `gpui-kit-showcase/Cargo.toml` und `Cargo.lock`) und ob ein gemeinsamer Pin möglich ist. Außerdem verlangt unser Design System: kein Radius, nur `shadow-popover`, ein Akzent. Das Kit muss sich darauf stylen lassen (Theme-Schicht), sonst wird der betroffene Baustein umhüllt statt übernommen.
+**GPUI ist seit 2026-12-09 ein eigenes Repo (`zed-industries/gpui`) und auf crates.io** (`gpui` 0.3.0, dazu `gpui_platform` 0.3.0; geprüft über die crates.io-API). Das Kit (`longbridge/gpui-kit`, crates.io 0.13.0) löst im Showcase-Lockfile bereits `gpui 0.3.0` aus der Registry auf. Damit entfällt der Zed-Git-Pin der App (Zed-Commit `9ad6cc9…`), und ein gemeinsamer Stand mit dem Kit ist sehr wahrscheinlich. Zusätzlicher Gewinn für die CI: kein Klonen des riesigen Zed-Repos mehr, kleinerer Cache, `deny.toml` braucht keine Git-Ausnahme mehr. Außerdem verlangt unser Design System: kein Radius, nur `shadow-popover`, ein Akzent. Das Kit muss sich darauf stylen lassen (Theme-Schicht), sonst wird der betroffene Baustein umhüllt statt übernommen.
 
 ### Task 7: Machbarkeit und Theme-Brücke (read-only plus Spike)
+- [ ] **Zuerst:** `Cargo.toml` von Git-Pin auf `gpui = "0.3"` und `gpui_platform = "0.3"` umstellen (auch `[dev-dependencies]`, Feature `test-support`), Kompilierfehler durch API-Änderungen beheben, alle Tests grün auf allen drei Betriebssystemen. Eigener Task, eigener Commit, vor jeder Kit-Arbeit. Nach dem Wechsel `deny.toml` bereinigen.
 - [ ] `docs/ui-kit.md`: Kit-Version, GPUI-Pin, Lizenz, Liste der 82 Bausteine gegen `src/ui/*` (ersetzen / behalten / fehlt). Ergebnis ist die Migrationsreihenfolge.
 - [ ] Spike auf einem Branch: ein Baustein (Button) aus dem Kit, über `Theme` gestylt. Test `kit_button_uses_app_tokens_in_light_and_dark` (liest nur `Theme`, keine festen Farben).
-- [ ] Entscheidung dokumentieren: gemeinsamer Pin ja/nein. Ohne Pin-Einigung wird Vinc gefragt, bevor es weitergeht.
+- [ ] Entscheidung dokumentieren: Kit 0.13 aus crates.io oder Git `main`, jeweils mit `gpui 0.3`. Bei Versionskonflikt wird Vinc gefragt.
 
 ### Task 8: Theme-Schicht
 - **Files:** Create `src/ui/kit_theme.rs`
@@ -205,7 +206,7 @@ Beantwortet: Bucket-Name `staged-sccache` (ja), R2-Secrets trägt Vinc ein (ja),
 Noch offen:
 1. Runner `coolify-runner`: Vinc registriert ihn mit den Labels `self-hosted, linux, x64, coolify-runner`; sind die Build-Pakete im Image?
 2. Fehlermeldung beim Verbinden des zweiten Rechners.
-3. Gemeinsamer GPUI-Pin mit GPUI Kit (Task 7 klärt das technisch, Vinc entscheidet bei Konflikt).
+3. Kit-Version (crates.io oder Git `main`), siehe Task 7.
 
 ## Selbstprüfung
 
