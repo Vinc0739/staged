@@ -24,6 +24,8 @@ pub enum Align {
 pub struct Table {
     pub lines: Range<usize>,
     pub aligns: Vec<Align>,
+    /// Breite je Spalte in Strichen der Trennzeile (`---` = 3 = automatisch, mehr = fest).
+    pub widths: Vec<usize>,
     /// Kopfzeile, danach die Datenzeilen (die Trennzeile ist nicht dabei).
     pub rows: Vec<Vec<String>>,
 }
@@ -105,8 +107,8 @@ pub fn cell_spans(line: &str) -> Vec<CellSpan> {
     out
 }
 
-/// Ist die Zeile eine Trennzeile? Dann die Ausrichtung je Spalte.
-pub fn separator_aligns(line: &str) -> Option<Vec<Align>> {
+/// Ist die Zeile eine Trennzeile? Dann Ausrichtung und Strichzahl je Spalte.
+pub fn separator_info(line: &str) -> Option<Vec<(Align, usize)>> {
     if !line.contains('-') || !line.contains('|') && !line.trim_start().starts_with(['-', ':']) {
         return None;
     }
@@ -118,13 +120,21 @@ pub fn separator_aligns(line: &str) -> Option<Vec<Align>> {
         if core.is_empty() || !core.chars().all(|ch| ch == '-') {
             return None;
         }
-        out.push(match (l, r) {
-            (true, true) => Align::Center,
-            (false, true) => Align::Right,
-            _ => Align::Left,
-        });
+        out.push((
+            match (l, r) {
+                (true, true) => Align::Center,
+                (false, true) => Align::Right,
+                _ => Align::Left,
+            },
+            core.len(),
+        ));
     }
     Some(out)
+}
+
+/// Nur die Ausrichtung je Spalte.
+pub fn separator_aligns(line: &str) -> Option<Vec<Align>> {
+    separator_info(line).map(|v| v.into_iter().map(|(a, _)| a).collect())
 }
 
 fn is_row(line: &str) -> bool {
@@ -139,13 +149,15 @@ pub fn find_tables(lines: &[&str], fenced: &[bool]) -> Vec<Table> {
     while i + 1 < lines.len() {
         let free = !fenced.get(i).copied().unwrap_or(false)
             && !fenced.get(i + 1).copied().unwrap_or(false);
-        let aligns = (free && is_row(lines[i]))
-            .then(|| separator_aligns(lines[i + 1]))
+        let info = (free && is_row(lines[i]))
+            .then(|| separator_info(lines[i + 1]))
             .flatten();
-        let Some(mut aligns) = aligns else {
+        let Some(info) = info else {
             i += 1;
             continue;
         };
+        let mut aligns: Vec<Align> = info.iter().map(|(a, _)| *a).collect();
+        let mut widths: Vec<usize> = info.iter().map(|(_, w)| *w).collect();
         let mut rows = vec![parse_row(lines[i])];
         if rows[0].len() != aligns.len() {
             i += 1;
@@ -161,9 +173,11 @@ pub fn find_tables(lines: &[&str], fenced: &[bool]) -> Vec<Table> {
             r.resize(cols, String::new());
         }
         aligns.resize(cols, Align::Left);
+        widths.resize(cols, 3);
         out.push(Table {
             lines: i..j,
             aligns,
+            widths,
             rows,
         });
         i = j;
@@ -179,27 +193,57 @@ pub enum Nav {
     Left,
     /// Pfeil rechts am Ende des Zelltextes.
     Right,
+    /// Pfeil hoch: dieselbe Spalte eine Zeile höher; oben aus der Tabelle heraus.
+    ArrowUp,
+    /// Pfeil runter: dieselbe Spalte eine Zeile tiefer; unten aus der Tabelle heraus.
+    ArrowDown,
     /// Tab: nächste Zelle, in der letzten eine neue Zeile.
     Next,
     /// Umschalt+Tab: vorige Zelle.
     Prev,
-    /// Enter: dieselbe Zelle eine Zeile tiefer, unten eine neue Zeile.
+    /// Enter: dieselbe Zelle eine Zeile tiefer. Unten: neue Zeile; ist die letzte Zeile leer,
+    /// verlässt Enter die Tabelle (wie in Notion).
     Down,
+    /// Rücktaste in einer leeren Datenzeile löscht die Zeile.
+    Backspace,
 }
 
-/// Wohin der Cursor springt und was dafür einzufügen ist.
+/// Befehle am Tabellenaufbau (Menü, Palette, Plus-Knöpfe).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    RowAbove,
+    RowBelow,
+    ColLeft,
+    ColRight,
+    DeleteRow,
+    DeleteCol,
+    /// Breite der Spalte in Strichen (mindestens 3).
+    Width { col: usize, dashes: usize },
+}
+
+/// Wohin der Cursor springt und was dafür im Text zu ändern ist.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavResult {
-    /// Auswahl danach (`anchor == head`: Cursor).
+    /// Auswahl danach (`anchor == head`: Cursor), in Stellen nach der Änderung.
     pub anchor: usize,
     pub head: usize,
-    /// Text, der vor dem Springen an der Stelle eingefügt wird (neue Tabellenzeile).
-    pub insert: Option<(usize, String)>,
+    /// Zu ersetzender Bereich und neuer Text.
+    pub edit: Option<(Range<usize>, String)>,
 }
 
-/// Cursorbewegung innerhalb einer Tabelle. `None`: Cursor steht in keiner Tabelle oder die
-/// Bewegung bleibt im Zelltext (dann gilt die gewöhnliche Bearbeitung).
-pub fn navigate(text: &str, caret: usize, nav: Nav) -> Option<NavResult> {
+struct Ctx<'a> {
+    starts: Vec<usize>,
+    raws: Vec<&'a str>,
+    t: Table,
+    /// Zeile (im Text) des Cursors.
+    line: usize,
+    /// Zeile und Spalte der Zelle im Tabellenmodell (0 = Kopf).
+    r: usize,
+    c: usize,
+    local: usize,
+}
+
+fn locate(text: &str, caret: usize) -> Option<Ctx<'_>> {
     let mut starts = Vec::new();
     let mut raws: Vec<&str> = Vec::new();
     let mut pos = 0;
@@ -214,20 +258,7 @@ pub fn navigate(text: &str, caret: usize, nav: Nav) -> Option<NavResult> {
     let t = find_tables(&raws, &fenced)
         .into_iter()
         .find(|t| t.lines.contains(&line) && line != t.lines.start + 1)?;
-    let cols = t.aligns.len();
-    let rows = t.rows.len();
-    let line_of = |r: usize| {
-        if r == 0 {
-            t.lines.start
-        } else {
-            t.lines.start + 1 + r
-        }
-    };
-    let r = if line == t.lines.start {
-        0
-    } else {
-        line - t.lines.start - 1
-    };
+    let r = if line == t.lines.start { 0 } else { line - t.lines.start - 1 };
     let local = caret - starts[line];
     let spans = cell_spans(raws[line]);
     let c = spans
@@ -235,25 +266,115 @@ pub fn navigate(text: &str, caret: usize, nav: Nav) -> Option<NavResult> {
         .position(|c| c.seg.start <= local && local <= c.seg.end)
         .or_else(|| spans.iter().rposition(|c| c.seg.start <= local))
         .unwrap_or(0)
-        .min(cols - 1);
-    let content = |r: usize, c: usize| -> Range<usize> {
-        let sp = cell_spans(raws[line_of(r)]);
-        let sp = sp
-            .get(c)
-            .map_or(raws[line_of(r)].len()..raws[line_of(r)].len(), |s| {
-                s.content.clone()
-            });
-        starts[line_of(r)] + sp.start..starts[line_of(r)] + sp.end
-    };
-    let at = |range: Range<usize>, select: bool| NavResult {
-        anchor: if select { range.start } else { range.end },
-        head: range.end,
-        insert: None,
-    };
-    let here = content(r, c);
+        .min(t.aligns.len() - 1);
+    Some(Ctx { starts, raws, t, line, r, c, local })
+}
+
+impl Ctx<'_> {
+    fn line_of(&self, r: usize) -> usize {
+        if r == 0 { self.t.lines.start } else { self.t.lines.start + 1 + r }
+    }
+
+    /// Inhalt der Zelle als Bereich im Text.
+    fn content(&self, r: usize, c: usize) -> Range<usize> {
+        let l = self.line_of(r);
+        let len = self.raws[l].len();
+        let sp = cell_spans(self.raws[l]);
+        let sp = sp.get(c).map_or(len..len, |s| s.content.clone());
+        self.starts[l] + sp.start..self.starts[l] + sp.end
+    }
+
+    fn sel(&self, range: Range<usize>, select: bool) -> NavResult {
+        NavResult {
+            anchor: if select { range.start } else { range.end },
+            head: range.end,
+            edit: None,
+        }
+    }
+
+    fn row_is_empty(&self, r: usize) -> bool {
+        self.t.rows[r].iter().all(|c| c.trim().is_empty())
+    }
+
+    fn table_range(&self) -> Range<usize> {
+        let last = self.t.lines.end - 1;
+        self.starts[self.t.lines.start]..self.starts[last] + self.raws[last].len()
+    }
+
+    /// Ersetzt die ganze Tabelle durch `t`; der Cursor kommt in Zelle `(r, c)`.
+    fn replace_table(&self, t: &Table, r: usize, c: usize) -> NavResult {
+        let (text, cells) = render(t);
+        let range = self.table_range();
+        let at = range.start + cells[r][c].end;
+        NavResult { anchor: at, head: at, edit: Some((range, text)) }
+    }
+
+    /// Cursor hinter die Tabelle; ohne Zeile dahinter entsteht eine leere.
+    fn exit_below(&self, drop_last_row: bool) -> NavResult {
+        let last = self.t.lines.end - 1;
+        let end = self.starts[last] + self.raws[last].len();
+        if drop_last_row {
+            // Die leere Zeile samt Zeilenumbruch davor weg, dafür eine freie Zeile danach.
+            let from = self.starts[last] - 1;
+            return NavResult { anchor: from + 1, head: from + 1, edit: Some((from..end, "\n".into())) };
+        }
+        if last + 1 < self.raws.len() {
+            let at = self.starts[last + 1];
+            NavResult { anchor: at, head: at, edit: None }
+        } else {
+            NavResult { anchor: end + 1, head: end + 1, edit: Some((end..end, "\n".into())) }
+        }
+    }
+}
+
+/// Setzt eine Tabelle als Markdown; liefert auch die Inhaltsbereiche aller Zellen (relativ zum
+/// Anfang des Textes).
+fn render(t: &Table) -> (String, Vec<Vec<Range<usize>>>) {
+    let esc = |s: &str| s.replace('|', "\\|");
+    let mut out = String::new();
+    let mut cells: Vec<Vec<Range<usize>>> = Vec::new();
+    for (r, row) in t.rows.iter().enumerate() {
+        if r > 0 {
+            out.push('\n');
+        }
+        let mut spans = Vec::new();
+        out.push('|');
+        for c in 0..t.aligns.len() {
+            out.push(' ');
+            let text = esc(row.get(c).map_or("", String::as_str));
+            let a = out.len();
+            out.push_str(&text);
+            spans.push(a..out.len());
+            out.push_str(" |");
+        }
+        cells.push(spans);
+        if r == 0 {
+            out.push_str("\n|");
+            for (c, a) in t.aligns.iter().enumerate() {
+                let n = t.widths.get(c).copied().unwrap_or(3).max(3);
+                let dashes = "-".repeat(n);
+                out.push_str(&match a {
+                    Align::Left => format!(" {dashes} |"),
+                    Align::Center => format!(" :{dashes}: |"),
+                    Align::Right => format!(" {dashes}: |"),
+                });
+            }
+        }
+    }
+    (out, cells)
+}
+
+/// Cursorbewegung innerhalb einer Tabelle. `None`: Cursor steht in keiner Tabelle oder die
+/// Bewegung bleibt im Zelltext (dann gilt die gewöhnliche Bearbeitung).
+pub fn navigate(text: &str, caret: usize, nav: Nav) -> Option<NavResult> {
+    let x = locate(text, caret)?;
+    let (r, c) = (x.r, x.c);
+    let (cols, rows) = (x.t.aligns.len(), x.t.rows.len());
+    let here = x.content(r, c);
+    let caret_in_text = x.starts[x.line] + x.local;
     match nav {
         Nav::Left => {
-            if starts[line] + local > here.start {
+            if caret_in_text > here.start {
                 return None;
             }
             let (pr, pc) = if c > 0 {
@@ -261,12 +382,12 @@ pub fn navigate(text: &str, caret: usize, nav: Nav) -> Option<NavResult> {
             } else if r > 0 {
                 (r - 1, cols - 1)
             } else {
-                return Some(at(here, false));
+                return Some(x.sel(here, false));
             };
-            Some(at(content(pr, pc), false))
+            Some(x.sel(x.content(pr, pc), false))
         }
         Nav::Right => {
-            if starts[line] + local < here.end {
+            if caret_in_text < here.end {
                 return None;
             }
             let (nr, nc) = if c + 1 < cols {
@@ -274,14 +395,28 @@ pub fn navigate(text: &str, caret: usize, nav: Nav) -> Option<NavResult> {
             } else if r + 1 < rows {
                 (r + 1, 0)
             } else {
-                return Some(at(here, false));
+                return Some(x.sel(here, false));
             };
-            let to = content(nr, nc);
-            Some(NavResult {
-                anchor: to.start,
-                head: to.start,
-                insert: None,
-            })
+            let to = x.content(nr, nc);
+            Some(NavResult { anchor: to.start, head: to.start, edit: None })
+        }
+        Nav::ArrowUp => {
+            if r > 0 {
+                return Some(x.sel(x.content(r - 1, c), false));
+            }
+            // Aus der Tabelle heraus: Ende der Zeile darüber, am Dokumentanfang bleibt es.
+            let first = x.t.lines.start;
+            if first == 0 {
+                return Some(x.sel(here, false));
+            }
+            let at = x.starts[first] - 1;
+            Some(NavResult { anchor: at, head: at, edit: None })
+        }
+        Nav::ArrowDown => {
+            if r + 1 < rows {
+                return Some(x.sel(x.content(r + 1, c), false));
+            }
+            Some(x.exit_below(false))
         }
         Nav::Prev => {
             let (pr, pc) = if c > 0 {
@@ -289,32 +424,95 @@ pub fn navigate(text: &str, caret: usize, nav: Nav) -> Option<NavResult> {
             } else if r > 0 {
                 (r - 1, cols - 1)
             } else {
-                return Some(at(here, true));
+                return Some(x.sel(here, true));
             };
-            Some(at(content(pr, pc), true))
+            Some(x.sel(x.content(pr, pc), true))
         }
-        Nav::Next | Nav::Down => {
-            let (nr, nc) = match nav {
-                Nav::Next if c + 1 < cols => (r, c + 1),
-                Nav::Next => (r + 1, 0),
-                _ => (r + 1, c),
-            };
+        Nav::Next => {
+            let (nr, nc) = if c + 1 < cols { (r, c + 1) } else { (r + 1, 0) };
             if nr < rows {
-                return Some(at(content(nr, nc), nav == Nav::Next));
+                return Some(x.sel(x.content(nr, nc), true));
             }
-            // Unter der letzten Zeile: neue leere Zeile anhängen.
-            let last = t.lines.end - 1;
-            let at_end = starts[last] + raws[last].len();
-            let row_text = format!("\n|{}", "   |".repeat(cols));
-            let new_start = at_end + 1;
-            let first = new_start + 2; // hinter `|` und einem Leerzeichen
-            let col_off = if nav == Nav::Down { nc } else { 0 };
-            let head = first + col_off * 4;
-            Some(NavResult {
-                anchor: head,
-                head,
-                insert: Some((at_end, row_text)),
+            edit_table(text, caret, Op::RowBelow).map(|mut n| {
+                // Neue Zeile: Cursor in die erste Zelle (apply setzt ihn in die Spalte des Cursors).
+                let (rebuilt, cells) = render(&{
+                    let mut t = x.t.clone();
+                    t.rows.push(vec![String::new(); cols]);
+                    t
+                });
+                let _ = rebuilt;
+                let at = x.table_range().start + cells[rows][0].end;
+                n.anchor = at;
+                n.head = at;
+                n
             })
+        }
+        Nav::Down => {
+            if r + 1 < rows {
+                return Some(x.sel(x.content(r + 1, c), false));
+            }
+            if r > 0 && x.row_is_empty(r) {
+                return Some(x.exit_below(true));
+            }
+            edit_table(text, caret, Op::RowBelow)
+        }
+        Nav::Backspace => {
+            if r == 0 || !x.row_is_empty(r) {
+                return None;
+            }
+            edit_table(text, caret, Op::DeleteRow)
+        }
+    }
+}
+
+/// Befehle am Tabellenaufbau; der Cursor bleibt in der Spalte (oder wandert in die neue Zelle).
+pub fn edit_table(text: &str, caret: usize, op: Op) -> Option<NavResult> {
+    let x = locate(text, caret)?;
+    let mut t = x.t.clone();
+    let (r, c) = (x.r, x.c);
+    let cols = t.aligns.len();
+    let blank = || vec![String::new(); cols];
+    match op {
+        Op::RowAbove | Op::RowBelow => {
+            // Über der Kopfzeile gibt es keine Zeile: dann direkt darunter.
+            let at = match op {
+                Op::RowAbove if r > 0 => r,
+                _ => r + 1,
+            };
+            t.rows.insert(at, blank());
+            Some(x.replace_table(&t, at, c))
+        }
+        Op::ColLeft | Op::ColRight => {
+            let at = if op == Op::ColLeft { c } else { c + 1 };
+            for row in &mut t.rows {
+                row.insert(at, String::new());
+            }
+            t.aligns.insert(at, Align::Left);
+            t.widths.insert(at, 3);
+            Some(x.replace_table(&t, r, at))
+        }
+        Op::DeleteRow => {
+            if r == 0 {
+                return None;
+            }
+            t.rows.remove(r);
+            // Cursor in die Zeile davor (bei der ersten Datenzeile: in den Kopf).
+            Some(x.replace_table(&t, r - 1, c))
+        }
+        Op::DeleteCol => {
+            if cols <= 1 {
+                return None;
+            }
+            for row in &mut t.rows {
+                row.remove(c);
+            }
+            t.aligns.remove(c);
+            t.widths.remove(c);
+            Some(x.replace_table(&t, r, c.min(cols - 2)))
+        }
+        Op::Width { col, dashes } => {
+            *t.widths.get_mut(col)? = dashes.max(3);
+            Some(x.replace_table(&t, r, c))
         }
     }
 }
@@ -716,23 +914,93 @@ mod tests {
         assert_eq!(&two_words[r.head..r.head + 1], "c");
     }
 
+    /// Wendet ein Ergebnis auf den Text an (Änderung, dann Cursor).
+    fn run(text: &str, r: &NavResult) -> (String, usize) {
+        let mut t = text.to_string();
+        if let Some((range, ins)) = &r.edit {
+            t.replace_range(range.clone(), ins);
+        }
+        (t, r.head)
+    }
+
     #[test]
-    fn enter_goes_down_and_tab_in_the_last_cell_appends_a_row() {
+    fn enter_goes_down_and_tab_in_the_last_cell_appends_a_row_with_the_caret_in_it() {
         let r = navigate(DOC, off("1 |"), Nav::Down).unwrap();
-        assert_eq!(
-            &DOC[r.head - 1..r.head],
-            "3",
-            "Cursor am Ende der Zelle darunter"
-        );
-        // Letzte Zelle, Tab: neue Zeile am Ende der Tabelle.
+        assert_eq!(&DOC[r.head - 1..r.head], "3", "Cursor am Ende der Zelle darunter");
         let r = navigate(DOC, off("4 |"), Nav::Next).unwrap();
-        let (at, text) = r.insert.clone().expect("neue Zeile");
-        assert_eq!(&DOC[at - 5..at], "| 4 |");
-        assert_eq!(text, "\n|   |   |");
-        let mut edited = DOC.to_string();
-        edited.insert_str(at, &text);
-        assert_eq!(r.head, at + 3, "erste Zelle der neuen Zeile");
-        assert_eq!(&edited[at..r.head], "\n| ");
+        let (t, head) = run(DOC, &r);
+        assert!(t.contains("| 3 | 4 |\n|  |  |\nEnde"), "{t:?}");
+        // Cursor in der ersten Zelle der neuen Zeile (hinter `| `).
+        assert_eq!(&t[head - 2..head], "| ");
+        assert!(t[..head].ends_with("\n| "), "{:?}", &t[..head]);
+    }
+
+    #[test]
+    fn up_and_down_keep_the_column_and_leave_the_table_at_its_edges() {
+        let r = navigate(DOC, off("2 |"), Nav::ArrowDown).unwrap();
+        assert_eq!(&DOC[r.head - 1..r.head], "4", "eine Zeile tiefer, gleiche Spalte");
+        let r = navigate(DOC, off("4 |"), Nav::ArrowUp).unwrap();
+        assert_eq!(&DOC[r.head - 1..r.head], "2");
+        // Oben heraus: Ende der Zeile über der Tabelle (die leere Zeile).
+        let r = navigate(DOC, off("A |"), Nav::ArrowUp).unwrap();
+        assert_eq!(r.head, off("| A") - 1);
+        // Unten heraus: die Zeile hinter der Tabelle.
+        let r = navigate(DOC, off("4 |"), Nav::ArrowDown).unwrap();
+        assert_eq!(r.head, off("Ende"));
+        // Ohne Zeile dahinter entsteht eine.
+        let end_doc = "| A |\n| - |\n| x |";
+        let r = navigate(end_doc, end_doc.len() - 3, Nav::ArrowDown).unwrap();
+        let (t, head) = run(end_doc, &r);
+        assert_eq!(t, format!("{end_doc}\n"));
+        assert_eq!(head, t.len());
+    }
+
+    #[test]
+    fn enter_on_an_empty_last_row_leaves_the_table_and_drops_the_row() {
+        let (t, head) = run(DOC, &navigate(DOC, off("4 |"), Nav::Down).unwrap());
+        // Enter in der letzten gefüllten Zeile hängt eine leere an.
+        let (t2, head2) = (t.clone(), head);
+        let r = navigate(&t2, head2, Nav::Down).unwrap();
+        let (t3, head3) = run(&t2, &r);
+        assert!(!t3.contains("|  |  |"), "leere Zeile entfernt: {t3:?}");
+        assert!(t3.contains("| 3 | 4 |\n\nEnde"), "{t3:?}");
+        assert_eq!(&t3[head3..head3 + 1], "\n", "Cursor in der freien Zeile");
+    }
+
+    #[test]
+    fn backspace_deletes_an_empty_data_row_but_never_the_header_or_a_filled_row() {
+        let doc = "| A | B |\n| - | - |\n| 1 | 2 |\n|  |  |\n";
+        let empty = doc.find("|  |").unwrap() + 2;
+        let r = navigate(doc, empty, Nav::Backspace).unwrap();
+        let (t, head) = run(doc, &r);
+        assert!(!t.contains("|  |"), "{t:?}");
+        assert!(t.contains("| 1 | 2 |"), "{t:?}");
+        assert_eq!(&t[head - 1..head], "1", "Cursor in der Zelle darüber, gleiche Spalte");
+        assert!(navigate(doc, doc.find("1 |").unwrap(), Nav::Backspace).is_none());
+        assert!(navigate(doc, 2, Nav::Backspace).is_none(), "Kopfzeile bleibt");
+    }
+
+    #[test]
+    fn rows_and_columns_can_be_inserted_and_deleted_and_widths_set() {
+        let at = off("1 |");
+        let (t, _) = run(DOC, &edit_table(DOC, at, Op::RowAbove).unwrap());
+        assert!(t.contains("| A | B |\n| --- | --- |\n|  |  |\n| 1 | 2 |"), "{t:?}");
+        let (t, _) = run(DOC, &edit_table(DOC, at, Op::ColRight).unwrap());
+        assert!(t.contains("| A |  | B |") || t.contains("| A |  |  B"), "{t:?}");
+        let (t, head) = run(DOC, &edit_table(DOC, at, Op::ColLeft).unwrap());
+        assert!(t.contains("|  | 1 | 2 |"), "{t:?}");
+        assert_eq!(&t[head - 1..head], " ", "Cursor in der neuen Zelle");
+        let (t, _) = run(DOC, &edit_table(DOC, at, Op::DeleteCol).unwrap());
+        assert!(t.contains("| B |\n| --- |\n| 2 |\n| 4 |"), "{t:?}");
+        let (t, _) = run(DOC, &edit_table(DOC, at, Op::DeleteRow).unwrap());
+        assert!(!t.contains("| 1 | 2 |") && t.contains("| 3 | 4 |"), "{t:?}");
+        assert!(edit_table(DOC, off("A |"), Op::DeleteRow).is_none(), "Kopf nicht löschbar");
+        let (t, _) = run(DOC, &edit_table(DOC, at, Op::Width { col: 1, dashes: 9 }).unwrap());
+        assert!(t.contains("| --- | --------- |"), "{t:?}");
+        // Die Breite überlebt das Lesen.
+        let lines: Vec<&str> = t.lines().collect();
+        let tables = find_tables(&lines, &vec![false; lines.len()]);
+        assert_eq!(tables[0].widths, [3, 9]);
     }
 
     #[test]

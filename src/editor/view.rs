@@ -2556,8 +2556,8 @@ impl EditorView {
         let Some(r) = self.table_nav_target(nav, cx) else {
             return false;
         };
-        if let Some((at, ins)) = r.insert {
-            self.replace_range(at..at, &ins, window, cx);
+        if let Some((range, text)) = r.edit {
+            self.replace_range(range, &text, window, cx);
         }
         self.end_composition(cx);
         self.set_selection(
@@ -4750,11 +4750,15 @@ impl Render for EditorView {
                 CursorStyle::IBeam
             })
             .on_action(cx.listener(|this, _: &Backspace, w, cx| {
-                // Am Anfang einer Tabellenzelle nichts löschen: der Trennstrich bleibt.
-                if this.selection(cx).is_empty()
-                    && this.table_nav_target(table::Nav::Left, cx).is_some()
-                {
-                    return;
+                if this.selection(cx).is_empty() {
+                    // Leere Tabellenzeile: Rücktaste löscht die Zeile.
+                    if this.table_nav(table::Nav::Backspace, w, cx) {
+                        return;
+                    }
+                    // Am Anfang einer Tabellenzelle nichts löschen: der Trennstrich bleibt.
+                    if this.table_nav_target(table::Nav::Left, cx).is_some() {
+                        return;
+                    }
                 }
                 if let Some(r) = this.with_buffer(cx, ops::backspace_pair) {
                     this.replace_range(r, "", w, cx);
@@ -4787,12 +4791,12 @@ impl Render for EditorView {
                 }
             }))
             .on_action(cx.listener(|t, _: &MoveUp, w, cx| {
-                if !t.slash_step(-1, cx) {
+                if !t.slash_step(-1, cx) && !t.table_nav(table::Nav::ArrowUp, w, cx) {
                     t.motion(Motion::Up, false, w, cx)
                 }
             }))
             .on_action(cx.listener(|t, _: &MoveDown, w, cx| {
-                if !t.slash_step(1, cx) {
+                if !t.slash_step(1, cx) && !t.table_nav(table::Nav::ArrowDown, w, cx) {
                     t.motion(Motion::Down, false, w, cx)
                 }
             }))
@@ -5761,12 +5765,19 @@ mod tests {
         })
         .unwrap();
         let t = text(&w, &mut vcx);
-        assert!(
-            t.ends_with("|   |   |\n") || t.ends_with("|   |   |"),
-            "{t:?}"
+        assert!(t.ends_with("|  |  |\n") || t.ends_with("|  |  |"), "{t:?}");
+        // Rücktaste in der leeren Zeile löscht sie (der Kopf und gefüllte Zeilen bleiben).
+        vcx.simulate_keystrokes("backspace");
+        assert_eq!(
+            text(&w, &mut vcx),
+            "| A | B |\n| --- | --- |\n| x\\| | 2 |\n"
         );
-        // Backspace am Zellanfang löscht den Trennstrich nicht.
+        // Am Anfang einer gefüllten Zelle löscht die Rücktaste nichts.
         let before = text(&w, &mut vcx);
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(Selection::caret(before.find("x\\|").unwrap()), window, cx)
+        })
+        .unwrap();
         vcx.simulate_keystrokes("backspace");
         assert_eq!(text(&w, &mut vcx), before);
     }
