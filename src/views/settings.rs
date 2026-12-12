@@ -165,8 +165,6 @@ pub struct SettingsView {
     note: Option<String>,
     /// Rückmeldung zu Theme-Import und -Export im Reiter „Aussehen“.
     theme_note: Option<String>,
-    /// Gewählter Eintrag der Theme-Liste (0 = Standard).
-    theme_choice: usize,
     key_filter: Entity<TextField>,
     key_query: String,
     /// Geplanter Import, bis der Nutzer ihn bestätigt oder verwirft.
@@ -326,7 +324,6 @@ impl SettingsView {
                 installed: Rc::new(installed),
                 note: None,
                 theme_note: None,
-                theme_choice: 0,
                 key_filter,
                 key_query: String::new(),
                 import: None,
@@ -2138,7 +2135,6 @@ impl SettingsView {
 
     /// Wählt einen Eintrag der Theme-Liste: 0 = Standard, sonst ein Beispiel-Theme.
     fn choose_theme(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.theme_choice = ix;
         if ix == 0 {
             for tok in crate::appearance::COLOR_TOKENS {
                 self.reset_key(tok.key(true), cx);
@@ -2284,7 +2280,7 @@ impl SettingsView {
         // Ein Beispiel-Theme gibt es nur in einer Variante: der andere Reiter ist ausgegraut und
         // der Dialog zeigt die Farben dieser Variante.
         let only = self
-            .theme_choice
+            .detect_theme(cx)
             .checked_sub(1)
             .and_then(|i| crate::themes::presets().into_iter().nth(i))
             .map(|p| p.dark);
@@ -2366,6 +2362,9 @@ impl SettingsView {
         // Standard und die Beispiele als Auswahlliste; Standard setzt die Farben beider Modi zurück.
         let mut labels: Vec<&'static str> = vec!["Standard"];
         labels.extend(crate::themes::PRESET_NAMES);
+        if self.detect_theme(cx) > crate::themes::PRESET_NAMES.len() {
+            labels.push("Eigene Farben");
+        }
         let me = cx.weak_entity();
         let on_select: OnSelect = Rc::new(move |ix, _, cx| {
             me.update(cx, |this, cx| this.choose_theme(ix, cx)).ok();
@@ -2501,14 +2500,42 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// Auswahlliste der Themes (zeigt `theme_choice`).
+    /// Welcher Listeneintrag zu den geltenden Farben passt: 0 = Standard (keine eigenen Farben),
+    /// 1 bis n = Beispiel-Theme, n + 1 = eigene Farben (passen zu keinem Beispiel).
+    fn detect_theme(&self, cx: &App) -> usize {
+        use crate::appearance::COLOR_TOKENS;
+        let store = settings(cx);
+        let any = COLOR_TOKENS.iter().any(|t| {
+            store.source(t.key(true)) != Source::Default
+                || store.source(t.key(false)) != Source::Default
+        });
+        if !any {
+            return 0;
+        }
+        let presets = crate::themes::presets();
+        let matching = presets.iter().position(|p| {
+            p.dark == active_dark(cx)
+                && p.colors.iter().all(|(name, hex)| {
+                    COLOR_TOKENS
+                        .iter()
+                        .find(|t| t.name == name)
+                        .is_some_and(|t| {
+                            crate::appearance::normalize_color(store.get_str(t.key(p.dark)))
+                                .is_some_and(|v| v == *hex)
+                        })
+                })
+        });
+        matching.map_or(presets.len() + 1, |i| i + 1)
+    }
+
+    /// Auswahlliste der Themes (zeigt das Theme, das gerade gilt).
     fn select_control_ro(
         &mut self,
         labels: &[&'static str],
         on_select: OnSelect,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let selected = self.theme_choice.min(labels.len().saturating_sub(1));
+        let selected = self.detect_theme(cx).min(labels.len().saturating_sub(1));
         self.select_control("theme-select", labels, selected, &[], on_select, cx)
     }
 

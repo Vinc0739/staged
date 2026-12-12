@@ -170,7 +170,7 @@ impl Render for PdfView {
             .id("pdf-pages")
             .size_full()
             .overflow_y_scroll()
-            .on_scroll_wheel(cx.listener(|this, ev: &gpui::ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
                 if ev.modifiers.control || ev.modifiers.platform {
                     let dy = f32::from(ev.delta.pixel_delta(px(16.)).y);
                     this.zoom_by(dy.signum(), cx);

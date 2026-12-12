@@ -39,7 +39,15 @@ Notes are text, and text belongs in version control. Staged stores every note as
 - **Git sync.** Sign in with GitHub or GitLab (or paste a token), pick a repository name, done. Local use works without any account.
 - **Automatic commits.** "Automatic" mode commits, pulls (merge, never rebase) and pushes in the background; "Manual" mode collects changes in a review view.
 - **Branches, history and diff.** Per-note status, history, comparison of versions, conflict handling that never loses text.
-- **Editor.** One continuous text: tables edited as a grid with spreadsheet formulas (`=SUMME(B2:B9)`), LaTeX formula blocks (`$$ … $$`), code blocks as boxes, outline, find in all notes, tabs and split view.
+- **Editor.** One continuous text with real blocks, like Notion:
+  - **Tables** edited as a grid with spreadsheet formulas (`=SUMME(B2:B9)`), alignment per column, A1 labels on demand.
+  - **Formulas** in LaTeX (`$$ … $$`, `\begin{equation}`, `align`, `\[ … \]`): fractions, roots, matrices, `cases`, accents, arrows, `\mathbb`; aligned left, centre or right.
+  - **Code** as boxes with syntax colours, language icons, line numbers, tab width, indent guides and matching brackets.
+  - A toolbar under the block offers the tools for that block; the "+" below the last block adds one.
+  - Outline, find in all notes, tabs, and split view (drag a tab to an edge like in VS Code, a title and close button per pane).
+- **Links and icons.** `[[Note]]` links look different from web links and open on click; `:` autocompletes Phosphor icons and emoji.
+- **Properties.** Your own properties (room, teacher …) with optional icons for notes and folders, inherited from folders.
+- **Themes.** Import and export themes as files; Night Owl, Catppuccin, Dracula and Nord are included, plus your own colours for code and formula blocks.
 - **Text colours.** Colour and background of selected text (colour picker with HEX, RGB and HSL). Stored as plain inline HTML in the Markdown: `<span style="color:#RRGGBB">text</span>`, `<span style="background:#RRGGBB">text</span>` or both in one `style`. Only these two properties are recognised; every other tag stays plain text.
 - **Command palette.** Every action is searchable (`Ctrl K`).
 - **Keyboard first.** Everything is reachable without a mouse; context menu on every object.

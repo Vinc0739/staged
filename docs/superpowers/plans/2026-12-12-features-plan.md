@@ -223,6 +223,14 @@ Die Aufgaben dazu stehen in der Checkliste `2026-12-13-checkliste.md`.
 - **LSP-Anbindung (Entwurf):** Der Block ist ein Ausschnitt einer Markdown-Datei; Server bekommen ein virtuelles Dokument je Block (oder je Notiz die Python-Blöcke hintereinander) mit Zeilenabbildung zurück in die Notiz. Zuerst Diagnose (Unterstreichen, Meldung beim Zeiger), dann Vervollständigung und Hover. Aufgaben: JSON-RPC über stdio, `textDocument/didOpen|didChange`, Abbildung der Positionen, Einstellung für den Pfad der Server, Fehlermeldung wenn nicht installiert.
 - **Spike zuerst:** Prozess starten und Ausgabe in einem Block anzeigen (ohne LSP); danach Ruff-Diagnose.
 
+## 20. Stand beim Mergen von PR #12 (2026-12-14)
+
+Alle Wünsche aus den Abschnitten 11 bis 18 sind umgesetzt, soweit dort nicht „offen“ steht: Blöcke (Tabelle, Formel, Code) mit Werkzeugleiste und Tooltips, Splitview mit Titeln und Schließen je Seite, schlanke Startseite ohne Tab, Themes mit Import und Export, Farben für Code und Formeln, Notiz-Links mit eigenem Stil, Autocomplete für Icons und Emojis, verschiebbare und in der Größe änderbare Panels, Seitenbreite fest oder voll, LaTeX-Umgebungen aus Dokumenten.
+
+Vor dem Merge geprüft: `cargo fmt`, `cargo test` (1300+ Tests) und `cargo clippy --all-targets` laufen lokal grün; `serde_json` auf 1.0.157 angehoben (RUSTSEC-2026-0649, 0650, 0659). Nichts davon wurde im Fenster angesehen, nur unter Linux getestet; Windows-Pfade (Notiz-Links und „Verlinkt von“ auf Vincs Rechner) sind offen.
+
+Weiter geht es mit `2026-12-14-python-und-terminal-block.md` und der Checkliste `2026-12-13-checkliste.md`.
+
 ## Reihenfolge
 
 2 → 1 → 3 → 4 → 5 → 6 → 7 → 8 → 10 → 9.

@@ -4961,12 +4961,6 @@ mod tests {
         .unwrap()
     }
 
-    fn empty_state_drawn(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> bool {
-        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
-        vcx.run_until_parked();
-        vcx.debug_bounds("empty-state").is_some()
-    }
-
     #[gpui::test]
     fn start_is_a_tab_by_default_single_instance_and_replaced_by_a_clicked_note(
         cx: &mut TestAppContext,
@@ -8050,6 +8044,42 @@ mod tests {
             vcx.run_until_parked();
             assert_eq!(shown_note(&mut vcx, w).as_deref(), Some(want), "{link}");
         }
+    }
+
+    #[gpui::test]
+    fn an_ambiguous_note_link_opens_the_picker_and_the_choice_opens_the_note(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{Modifiers, VisualTestContext};
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        std::fs::create_dir(d.path().join("A")).unwrap();
+        std::fs::create_dir(d.path().join("B")).unwrap();
+        std::fs::write(d.path().join("A/Plan.md"), "a").unwrap();
+        std::fs::write(d.path().join("B/Plan.md"), "b").unwrap();
+        std::fs::write(d.path().join("Start.md"), "Vor [[Plan]] nach").unwrap();
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Start", 2);
+        w.update(cx, |s, _, cx| s.set_view_mode(ViewMode::Render, cx))
+            .unwrap();
+        let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let editor = w.read_with(&vcx, |s, _| s.editor.clone()).unwrap().unwrap();
+        let at = editor
+            .read_with(&vcx, |e, _| e.window_point_of(8))
+            .expect("Position");
+        vcx.simulate_click(at, Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(
+            overlay.read_with(&vcx, |o, _| o.len()),
+            1,
+            "Auswahl öffnet sich"
+        );
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(shown_note(&mut vcx, w).as_deref(), Some("Plan"));
     }
 
     #[gpui::test]

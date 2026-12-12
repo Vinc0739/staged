@@ -1609,6 +1609,7 @@ fn build_flow(
             Vec::new()
         };
         // Zaunzeilen verschwinden (der Block ist ein Kasten), außer der Cursor steht darin.
+        #[allow(clippy::collapsible_if)]
         if in_fence && !st.raw {
             if crate::editor::markdown::fence_info(content).is_some() {
                 let on_it = touches(&st.caret, start, end);
