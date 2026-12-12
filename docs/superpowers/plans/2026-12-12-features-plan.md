@@ -168,9 +168,9 @@ Aus allen bisherigen Nachrichten von Vinc, soweit nicht schon in Abschnitt 12. �
 
 ## 15. Stand nach der Umsetzung (2026-12-12)
 
-✅ Code-Titelleiste (Sprache per Liste, Zeilennummern, Kopieren), ✅ Mathe-Titelleiste statt `$$`, ✅ Tabs an den Rand ziehen teilt (Zonen wie VS Code), ✅ ziehbare Trennlinie, ✅ Blockleiste je Block (Tabelle, Code, Formel; Einstellung `editor.block_toolbar`), ✅ Suche mit Icon-Knöpfen, ✅ Tabelle: Bereich ziehen, Spaltenausrichtung, A1-Schalter, ✅ Eigenschaften mit Icon (`Name = Wert @icon`) und Marken unter dem Titel (Ordnerwerte vererbt), ✅ PDF-Zoom (Strg + Mausrad).
+✅ Syntaxfarben im Code (Wortlisten für Rust, C-Familie, Python, Shell, SQL, JSON), ✅ Code-Titelleiste (Sprache per Liste, Zeilennummern, Kopieren), ✅ Mathe-Titelleiste statt `$$`, ✅ Tabs an den Rand ziehen teilt (Zonen wie VS Code), ✅ ziehbare Trennlinie, ✅ Blockleiste je Block (Tabelle, Code, Formel; Einstellung `editor.block_toolbar`), ✅ Suche mit Icon-Knöpfen, ✅ Tabelle: Bereich ziehen, Spaltenausrichtung, A1-Schalter, ✅ Eigenschaften mit Icon (`Name = Wert @icon`) und Marken unter dem Titel (Ordnerwerte vererbt), ✅ PDF-Zoom (Strg + Mausrad).
 
-Bewusst offen: Tab-Breite im Code, Syntaxfarben, Ausrichtung je Zeile/Zelle (Markdown kennt nur Spalten), mehr als zwei Seiten in der Teilung, Blockleiste frei konfigurierbar (nur ein/aus), PDF-Text kopieren und Suche im PDF, Eigenschaften-Typen und Filter, Windows/macOS-Build, GitHub-Anmeldung.
+Bewusst offen: Tab-Breite im Code, Ausrichtung je Zeile/Zelle (Markdown kennt nur Spalten), mehr als zwei Seiten in der Teilung, Blockleiste frei konfigurierbar (nur ein/aus), PDF-Text kopieren und Suche im PDF, Eigenschaften-Typen und Filter, Windows/macOS-Build, GitHub-Anmeldung.
 
 ## Reihenfolge
 

@@ -7,6 +7,7 @@ pub mod colorspan;
 pub mod complete;
 pub mod find;
 pub mod gutter;
+pub mod highlight;
 pub mod linkenv;
 pub mod markdown;
 pub mod math;

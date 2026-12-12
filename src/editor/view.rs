@@ -557,6 +557,8 @@ struct FlowStyle {
     muted: Hsla,
     accent: Hsla,
     danger: Hsla,
+    /// Syntaxfarben im Code: Schlüsselwort, Zeichenkette, Kommentar, Zahl.
+    tok: [Hsla; 4],
     code_bg: Hsla,
     /// Markdown-Ansicht: Quelltext in einer Schrift und Größe, nur Farben.
     raw: bool,
@@ -1349,6 +1351,8 @@ fn build_flow(
     let mut ghosts: Vec<(Pixels, usize)> = Vec::new();
     let mut next_ghost = 0;
     let mut pending_label: Option<ShapedLine> = None;
+    let mut code_lang = String::new();
+    let mut hl_state = crate::editor::highlight::State::default();
     let raws: Vec<&str> = text
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
@@ -1515,6 +1519,21 @@ fn build_flow(
         // Im Code-Block bleibt `:ph-name:` Text (dieselbe Regel wie im Puffer).
         let was_open = fence.is_open();
         let in_fence = fence.feed(content);
+        if in_fence && !was_open {
+            code_lang = crate::editor::markdown::language_range(content)
+                .map(|r| content[r].to_string())
+                .unwrap_or_default();
+            hl_state = Default::default();
+        }
+        let code_tokens = if in_fence
+            && was_open
+            && !st.raw
+            && crate::editor::markdown::fence_info(content).is_none()
+        {
+            crate::editor::highlight::line(&code_lang, content, &mut hl_state)
+        } else {
+            Vec::new()
+        };
         // Zaunzeilen verschwinden (der Block ist ein Kasten), außer der Cursor steht darin.
         if in_fence && !st.raw {
             if let Some(info) = crate::editor::markdown::fence_info(content) {
@@ -1601,6 +1620,9 @@ fn build_flow(
             if let Some(m) = marked {
                 cuts.extend([m.start.clamp(start, end), m.end.clamp(start, end)]);
             }
+            for (r, _) in &code_tokens {
+                cuts.extend([start + r.start, start + r.end]);
+            }
             // Icons werden nie geteilt: Schnitte nur davor und dahinter.
             cuts.retain(|c| {
                 let local = c - start;
@@ -1664,6 +1686,10 @@ fn build_flow(
                     } else {
                         st.fg
                     };
+                    let color = code_tokens
+                        .iter()
+                        .find(|(r, _)| start + r.start <= a && b <= start + r.end)
+                        .map_or(color, |(_, t)| st.tok[*t as usize]);
                     // Markdown-Ansicht: Quelltext, ohne Farbe aus den Spans.
                     let background = f
                         .tint
@@ -5764,6 +5790,7 @@ fn style_for(
         muted: theme.fg_muted,
         accent: theme.accent,
         danger: theme.danger,
+        tok: [theme.accent, theme.success, theme.fg_muted, theme.info],
         code_bg: theme.bg_overlay,
         raw: mode.is_raw(),
         hide_syntax: mode.hides_syntax(),
@@ -6795,6 +6822,7 @@ mod tests {
             muted: gpui::hsla(0., 0., 0.5, 1.),
             accent: gpui::hsla(0.6, 1., 0.5, 1.),
             danger: gpui::hsla(0., 1., 0.5, 1.),
+            tok: [gpui::hsla(0.6, 1., 0.5, 1.); 4],
             code_bg: gpui::hsla(0., 0., 0.1, 1.),
             raw: true,
             hide_syntax: false,
