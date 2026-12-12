@@ -647,7 +647,18 @@ struct Split {
     vertical: bool,
     /// Die aktive Seite (`Workspace::editor`) steht links beziehungsweise oben.
     main_first: bool,
+    /// Anteil der ersten Seite (links/oben) an der Fläche.
+    ratio: f32,
+    /// Die Trennlinie wird gerade gezogen.
+    dragging: bool,
+    /// Fläche beider Seiten (für die Mausposition).
+    area: Rc<std::cell::Cell<Bounds<gpui::Pixels>>>,
 }
+
+/// Kleinster Anteil einer Seite.
+const SPLIT_MIN: f32 = 0.15;
+/// Breite der Trennlinie zum Ziehen.
+const SPLIT_HANDLE: f32 = 5.;
 
 struct OpenTab {
     view: Entity<EditorView>,
@@ -3199,6 +3210,9 @@ impl Workspace {
             path: None,
             vertical,
             main_first: true,
+            ratio: 0.5,
+            dragging: false,
+            area: Rc::default(),
         });
         let other = self
             .recent
@@ -3994,6 +4008,19 @@ impl Render for Workspace {
             if this.resizing {
                 this.set_sidebar_width(f32::from(ev.position.x), false, cx);
             }
+            if let Some(sp) = this.split.as_mut().filter(|s| s.dragging) {
+                let a = sp.area.get();
+                let (pos, start, len) = if sp.vertical {
+                    (ev.position.y, a.origin.y, a.size.height)
+                } else {
+                    (ev.position.x, a.origin.x, a.size.width)
+                };
+                if len > px(1.) {
+                    sp.ratio =
+                        (f32::from(pos - start) / f32::from(len)).clamp(SPLIT_MIN, 1. - SPLIT_MIN);
+                    cx.notify();
+                }
+            }
             if this.changes_resizing {
                 let win = f32::from(window.viewport_size().width);
                 let w = panel_width_for_pointer(f32::from(ev.position.x), win);
@@ -4007,6 +4034,10 @@ impl Render for Workspace {
                     this.resizing = false;
                     let w = this.sidebar_width;
                     this.set_sidebar_width(w, true, cx);
+                }
+                if let Some(sp) = this.split.as_mut().filter(|s| s.dragging) {
+                    sp.dragging = false;
+                    cx.notify();
                 }
                 if this.changes_resizing {
                     this.changes_resizing = false;
@@ -4127,19 +4158,70 @@ impl Render for Workspace {
                             } else {
                                 (other, Some(main))
                             };
+                            let (ratio, area, dragging) = self
+                                .split
+                                .as_ref()
+                                .map_or((0.5, Rc::default(), false), |s| {
+                                    (s.ratio, s.area.clone(), s.dragging)
+                                });
+                            let has_two = second.is_some();
+                            // Die erste Seite hat feste Größe, die zweite füllt den Rest.
+                            let first = first.map(|d| {
+                                if !has_two {
+                                    d
+                                } else if vertical {
+                                    d.flex_none().h(gpui::relative(ratio))
+                                } else {
+                                    d.flex_none().w(gpui::relative(ratio))
+                                }
+                            });
+                            let handle = has_two.then(|| {
+                                let h = div()
+                                    .id("split-handle")
+                                    .flex_none()
+                                    .bg(if dragging {
+                                        theme.accent
+                                    } else {
+                                        theme.border_default
+                                    })
+                                    .hover(|s| s.bg(theme.accent))
+                                    .when(vertical, |d| {
+                                        d.h(px(SPLIT_HANDLE)).w_full().cursor_row_resize()
+                                    })
+                                    .when(!vertical, |d| {
+                                        d.w(px(SPLIT_HANDLE)).h_full().cursor_col_resize()
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                            if let Some(s) = &mut this.split {
+                                                if ev.click_count >= 2 {
+                                                    s.ratio = 0.5;
+                                                } else {
+                                                    s.dragging = true;
+                                                }
+                                            }
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }),
+                                    );
+                                h
+                            });
+                            let measure = area.clone();
                             div()
+                                .relative()
                                 .flex_1()
                                 .min_h_0()
                                 .flex()
                                 .when(vertical, |d| d.flex_col())
+                                .child(
+                                    gpui::canvas(move |b, _, _| measure.set(b), |_, _, _, _| {})
+                                        .absolute()
+                                        .size_full(),
+                                )
                                 .children(first)
-                                .children(second.map(|d| {
-                                    if vertical {
-                                        d.border_t_1()
-                                    } else {
-                                        d.border_l_1()
-                                    }
-                                }))
+                                .children(handle)
+                                .children(second)
                         }))
                         .children(
                             show_start.then(|| div().flex_1().min_h_0().child(self.start.clone())),

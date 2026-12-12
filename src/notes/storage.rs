@@ -101,6 +101,8 @@ pub struct FrontMatter {
     pub icon_color: Option<String>,
     /// Muster dieser Seite (`none`, `dots`, `grid`, `lines`, `crosses`); überstimmt die Einstellung.
     pub background: Option<String>,
+    /// Eigene Eigenschaften der Notiz.
+    pub props: Vec<Prop>,
 }
 
 /// Zerlegt Text in (Zeilen des Front-Matters, Rest). `None`, wenn kein
@@ -176,6 +178,7 @@ pub fn parse_front_matter(text: &str) -> (FrontMatter, &str) {
             Some(("icon_color", v)) => {
                 fm.icon_color = crate::icon_color::normalize(&parse_value(v))
             }
+            Some(("props", v)) => fm.props = decode_props(v),
             Some(("background", v)) => {
                 fm.background =
                     crate::appearance::Pattern::parse(&parse_value(v)).map(|p| p.id().to_string())
@@ -212,6 +215,18 @@ pub fn with_front_matter(text: &str, fm: &FrontMatter) -> String {
             (None, None) => {}
         }
     }
+    let props = (!fm.props.is_empty()).then(|| format!("props: {}", encode_props(&fm.props)));
+    let pos = lines
+        .iter()
+        .position(|l| key_of(l).is_some_and(|(k, _)| k == "props"));
+    match (pos, props) {
+        (Some(p), Some(n)) => lines[p] = n,
+        (Some(p), None) => {
+            lines.remove(p);
+        }
+        (None, Some(n)) => lines.push(n),
+        (None, None) => {}
+    }
     if lines.is_empty() {
         return body.to_string();
     }
@@ -242,6 +257,46 @@ pub fn read_page_background(path: &Path) -> Option<String> {
 
 // ------------------------------------------------------------------ Metadatei
 
+/// Eigene Eigenschaft einer Notiz oder eines Ordners (z. B. Raum = 204), optional mit Icon.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Prop {
+    pub k: String,
+    pub v: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i: Option<String>,
+}
+
+/// Eigenschaften einer Notiz stehen in einer Zeile des Front-Matters:
+/// `props: [{ k = "Raum", v = "204", i = "door" }]`.
+pub fn encode_props(props: &[Prop]) -> String {
+    let items: Vec<String> = props
+        .iter()
+        .map(|p| {
+            let icon =
+                p.i.as_ref()
+                    .map(|i| format!(", i = {}", quote_value(i)))
+                    .unwrap_or_default();
+            format!(
+                "{{ k = {}, v = {}{icon} }}",
+                quote_value(&p.k),
+                quote_value(&p.v)
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
+/// Gegenstück zu `encode_props`; kaputte Zeilen ergeben keine Eigenschaften.
+pub fn decode_props(raw: &str) -> Vec<Prop> {
+    #[derive(serde::Deserialize)]
+    struct W {
+        p: Vec<Prop>,
+    }
+    toml::from_str::<W>(&format!("p = {}", raw.trim()))
+        .map(|w| w.p)
+        .unwrap_or_default()
+}
+
 /// Inhalt von `.tree.toml` eines Ordners.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TreeMeta {
@@ -255,6 +310,9 @@ pub struct TreeMeta {
     /// Manuelle Reihenfolge als Dateinamen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<String>,
+    /// Eigene Eigenschaften des Ordners.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub props: Vec<Prop>,
 }
 
 /// Liest die Metadatei; fehlt sie oder ist sie kaputt, gilt der Standard.
@@ -310,6 +368,7 @@ pub struct DiskEntry {
     pub title: String,
     pub icon: Option<String>,
     pub icon_color: Option<String>,
+    pub props: Vec<Prop>,
     pub modified: SystemTime,
 }
 
@@ -412,6 +471,7 @@ pub fn read_dir_entries(dir: &Path, root: &Path) -> Result<Vec<DiskEntry>> {
                     .icon_color
                     .as_deref()
                     .and_then(crate::icon_color::normalize),
+                props: m.props,
                 file_name,
                 kind: DiskKind::Dir,
                 modified,
@@ -421,6 +481,7 @@ pub fn read_dir_entries(dir: &Path, root: &Path) -> Result<Vec<DiskEntry>> {
                 title: file_name[..file_name.len() - 4].to_string(),
                 icon: None,
                 icon_color: None,
+                props: Vec::new(),
                 file_name,
                 kind: DiskKind::File,
                 modified,
@@ -445,6 +506,7 @@ pub fn read_dir_entries(dir: &Path, root: &Path) -> Result<Vec<DiskEntry>> {
                 title: fm.title.unwrap_or(stem),
                 icon: fm.icon,
                 icon_color: fm.icon_color,
+                props: fm.props,
                 file_name,
                 kind: DiskKind::File,
                 modified,
@@ -1049,6 +1111,7 @@ mod tests {
                 icon: Some("star".into()),
                 icon_color: Some("#ff8800".into()),
                 background: None,
+                props: Vec::new(),
             },
         );
         assert!(out.starts_with(
@@ -1093,6 +1156,11 @@ mod tests {
             icon: None,
             icon_color: Some("#4493f8".into()),
             order: vec!["x.md".into()],
+            props: vec![Prop {
+                k: "Raum".into(),
+                v: "204".into(),
+                i: None,
+            }],
         };
         write_meta(d.path(), &m).unwrap();
         assert_eq!(read_meta(d.path()), m);
@@ -1321,5 +1389,30 @@ mod tests {
         assert_eq!(back, d.path().join("a 2.md"));
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "neu");
         assert_eq!(std::fs::read_to_string(back).unwrap(), "alt");
+    }
+
+    #[test]
+    fn props_round_trip_through_front_matter_and_keep_other_keys() {
+        let props = vec![
+            Prop {
+                k: "Raum".into(),
+                v: "204".into(),
+                i: Some("door".into()),
+            },
+            Prop {
+                k: "Lehrer \"in\"".into(),
+                v: "Frau B".into(),
+                i: None,
+            },
+        ];
+        let text = "---\ntitle: \"Mathe\"\nfremd: 1\n---\nText";
+        let (mut fm, _) = parse_front_matter(text);
+        fm.props = props.clone();
+        let out = with_front_matter(text, &fm);
+        assert!(out.contains("fremd: 1") && out.ends_with("Text"), "{out:?}");
+        assert_eq!(parse_front_matter(&out).0.props, props);
+        fm.props.clear();
+        assert!(!with_front_matter(&out, &fm).contains("props"));
+        assert!(decode_props("kaputt").is_empty());
     }
 }

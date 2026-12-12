@@ -1694,7 +1694,9 @@ impl SidebarView {
 
     fn reveal_in_files(&mut self, cx: &mut Context<Self>) {
         if let Some(e) = self.selected().and_then(|s| self.tree.get(s)) {
-            cx.reveal_path(&e.path);
+            if crate::reveal::reveal(&e.path).is_err() {
+                cx.reveal_path(&e.path);
+            }
         }
     }
 

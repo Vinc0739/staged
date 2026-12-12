@@ -69,6 +69,8 @@ pub struct Entry {
     pub icon: Option<IconChoice>,
     /// Eigene Farbe des Icons als `#rrggbb`; `None` heißt Standardfarbe.
     pub icon_color: Option<String>,
+    /// Eigene Eigenschaften (Raum, Lehrer, …).
+    pub props: Vec<storage::Prop>,
     pub children: Vec<EntryId>,
     pub path: PathBuf,
 }
@@ -347,6 +349,7 @@ impl NoteTree {
                     .icon_color
                     .as_deref()
                     .and_then(crate::icon_color::normalize),
+                props: meta.props.clone(),
                 children: Vec::new(),
                 path: self.root.clone(),
             },
@@ -502,6 +505,33 @@ impl NoteTree {
         }
         write_title(&new_path, e.kind, &name, title)?;
         self.rescan(&[(&e.path, &new_path)])?;
+        Ok(())
+    }
+
+    /// Ersetzt die Eigenschaften (leer entfernt sie). Eine PDF-Datei hat keine.
+    pub fn set_props(&mut self, id: EntryId, props: Vec<storage::Prop>) -> Result<()> {
+        let e = self.entries.get(&id).ok_or_else(|| anyhow!("weg"))?.clone();
+        let props: Vec<_> = props
+            .into_iter()
+            .filter(|p| !p.k.trim().is_empty())
+            .collect();
+        match e.kind {
+            NodeKind::Tree => {
+                let mut meta = read_meta(&e.path);
+                meta.props = props;
+                write_meta(&e.path, &meta)?;
+            }
+            NodeKind::Node if storage::is_pdf_name(&file_name_of(&e.path)) => {
+                bail!("PDF-Dateien haben keine Eigenschaften")
+            }
+            NodeKind::Node => {
+                let text = read_text(&e.path)?;
+                let (mut fm, _) = storage::parse_front_matter(&text);
+                fm.props = props;
+                write_atomic(&e.path, with_front_matter(&text, &fm).as_bytes())?;
+            }
+        }
+        self.rescan(&[])?;
         Ok(())
     }
 
@@ -787,6 +817,7 @@ impl Fresh {
                     title: it.title,
                     icon: it.icon.as_deref().and_then(IconChoice::decode),
                     icon_color: it.icon_color,
+                    props: it.props,
                     children: Vec::new(),
                     path: path.clone(),
                 },
@@ -1355,5 +1386,34 @@ mod tests {
             .path
             .extension()
             .is_some_and(|e| e == "pdf"));
+    }
+
+    #[test]
+    fn folders_and_notes_keep_custom_properties() {
+        let (_d, mut t) = setup();
+        let f = t.create(t.root_id(), NodeKind::Tree, "Mathe").unwrap();
+        let n = t.create(f, NodeKind::Node, "Woche 1").unwrap();
+        let p = |k: &str, v: &str| storage::Prop {
+            k: k.into(),
+            v: v.into(),
+            i: None,
+        };
+        t.set_props(
+            f,
+            vec![p("Raum", "204"), p("Lehrer", "Frau B"), p(" ", "x")],
+        )
+        .unwrap();
+        t.set_props(n, vec![p("Abgabe", "Fr")]).unwrap();
+        assert_eq!(
+            t.get(f).unwrap().props,
+            vec![p("Raum", "204"), p("Lehrer", "Frau B")]
+        );
+        assert_eq!(t.get(n).unwrap().props, vec![p("Abgabe", "Fr")]);
+        t.set_props(n, Vec::new()).unwrap();
+        assert!(t.get(n).unwrap().props.is_empty());
+        fs::write(t.root().join("a.pdf"), b"%PDF").unwrap();
+        t.rescan(&[]).unwrap();
+        let pdf = t.find(&t.root().join("a.pdf")).unwrap();
+        assert!(t.set_props(pdf, vec![p("x", "y")]).is_err());
     }
 }

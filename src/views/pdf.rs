@@ -59,6 +59,7 @@ impl PdfView {
     }
 
     /// Anzahl der gezeigten Seiten (0 solange es lädt).
+    #[cfg(test)]
     pub fn page_count(&self) -> usize {
         match &self.state {
             State::Ready { pages, .. } => pages.len(),
@@ -66,6 +67,7 @@ impl PdfView {
         }
     }
 
+    #[cfg(test)]
     pub fn failure(&self) -> Option<&str> {
         match &self.state {
             State::Failed(e) => Some(e),

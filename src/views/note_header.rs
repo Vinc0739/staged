@@ -259,11 +259,7 @@ impl Render for NoteHeader {
                     .min_w_0()
                     .h(px(ICON_BOX))
                     .border_2()
-                    .border_color(if editing {
-                        theme.border_strong
-                    } else {
-                        gpui::transparent_black()
-                    })
+                    .border_color(gpui::transparent_black())
                     .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
                     .when(focused && !editing, |d| {
                         d.bg(focus_bg).border_color(focus_border)

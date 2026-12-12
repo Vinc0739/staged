@@ -760,8 +760,14 @@ impl Render for TextField {
             } else {
                 gpui::transparent_black()
             };
-            let caret_h = window.line_height();
-            let caret_bar = || div().w(px(2.)).h(caret_h).bg(caret_color);
+            // So hoch wie die Textzeile daneben, nicht wie die Fensterschrift.
+            let caret_bar = || {
+                div()
+                    .w(px(2.))
+                    .self_stretch()
+                    .min_h(px(12.))
+                    .bg(caret_color)
+            };
             let (a, b) = (&text[..sel.start], &text[sel.end..]);
             row = row.child(underlined(piece(a), in_mark(0, sel.start)));
             if sel.is_empty() {

@@ -507,6 +507,34 @@ pub fn navigate(text: &str, caret: usize, nav: Nav) -> Option<NavResult> {
     }
 }
 
+/// Zelle an einer Textstelle: (erste Zeile der Tabelle, Zeile, Spalte); Zeile 0 ist der Kopf.
+pub fn cell_at(text: &str, offset: usize) -> Option<(usize, usize, usize)> {
+    let x = locate(text, offset)?;
+    Some((x.t.lines.start, x.r, x.c))
+}
+
+/// Steht der Cursor in einer Formelzelle dort, wo ein Zellbezug hingehört (nach `=`,
+/// `(`, `,`, `;`, Operator oder `:`), so ist das ihre Zelle (wie bei `cell_at`).
+pub fn pick_context(text: &str, caret: usize) -> Option<(usize, usize, usize)> {
+    let x = locate(text, caret)?;
+    let content = cell_spans(x.raws[x.line]).get(x.c)?.content.clone();
+    let before = x.raws[x.line].get(content.start..x.local)?.trim_end();
+    (before.starts_with('=')
+        && before.ends_with(['=', '(', ',', ';', '+', '-', '*', '/', '^', ':']))
+    .then_some((x.t.lines.start, x.r, x.c))
+}
+
+/// Bezug auf eine Zelle (`B2`) oder einen Bereich (`B2:C5`) aus zwei Ecken (Zeile, Spalte).
+pub fn ref_text(a: (usize, usize), b: (usize, usize)) -> String {
+    let cell = |(r, c): (usize, usize)| format!("{}{}", col_letters(c), r + 1);
+    if a == b {
+        return cell(a);
+    }
+    let lo = (a.0.min(b.0), a.1.min(b.1));
+    let hi = (a.0.max(b.0), a.1.max(b.1));
+    format!("{}:{}", cell(lo), cell(hi))
+}
+
 /// Befehle am Tabellenaufbau; der Cursor bleibt in der Spalte (oder wandert in die neue Zelle).
 pub fn edit_table(text: &str, caret: usize, op: Op) -> Option<NavResult> {
     let x = locate(text, caret)?;
@@ -1093,5 +1121,20 @@ mod tests {
         assert_eq!(col_letters(27), "AB");
         assert_eq!(col_letters(51), "AZ");
         assert_eq!(col_letters(52), "BA");
+    }
+
+    #[test]
+    fn a_formula_accepts_picked_cells_only_where_a_reference_belongs() {
+        let doc = "| A | B |\n| - | - |\n| 1 | 2 |\n| 3 | =SUMME() |\n";
+        let inside = doc.find("()").unwrap() + 1;
+        let (t, r, c) = pick_context(doc, inside).expect("Bezug erlaubt in der Klammer");
+        assert_eq!((r, c), (2, 1));
+        assert_eq!(cell_at(doc, doc.find("3 |").unwrap()), Some((t, 2, 0)));
+        // Nach einem Bezug ohne Operator nicht; in Zellen ohne Formel nie.
+        let done = "| A |\n| - |\n| =B1 |\n";
+        assert!(pick_context(done, done.find("B1").unwrap() + 2).is_none());
+        assert!(pick_context(doc, doc.find("2 |").unwrap()).is_none());
+        assert_eq!(ref_text((1, 0), (1, 0)), "A2");
+        assert_eq!(ref_text((3, 1), (1, 0)), "A2:B4");
     }
 }

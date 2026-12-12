@@ -68,6 +68,14 @@ Mehrere Repositories und weitere Anbieter, GitLab-Anmeldung (bleibt ausgegraut m
 - Erledigt: Enter in der letzten Zeile verlässt die Tabelle nach unten (löscht nichts, hängt nichts an); Formelzellen sehen aus wie andere Zellen, nur Fehler leuchten rot; Pfeile im Rechtsklick-Menü (Zeile oben/unten, Spalte links/rechts, Löschen).
 - Offen: Schalter für A1-Beschriftung direkt an der Tabelle, Formelfehler mit Hinweis (Tooltip) statt nur `#NAME`.
 
+**Formeln wie in Excel**
+- Erledigt: Klick auf eine Zelle, solange der Cursor in einer Formel an einer Bezugsstelle steht (nach `=`, `(`, `,`, Operator), fügt `A2` ein.
+- Offen: Ziehen über Zellen macht daraus den Bereich `A2:B4` (Logik steht, Test fehlt), farbige Rahmen um die gewählten Zellen, Pfeiltasten wählen Zellen.
+
+**Werkzeugleiste und Suche**
+- Suche (Strg+F) auf Kit-Bausteine umbauen (Eingabe, Umschalter, Knöpfe).
+- Anpassbare, kontextabhängige Werkzeugleiste: sie wechselt mit dem Block unter dem Cursor. Code: Sprache, Zeilennummern, Tabulatorbreite, Umbruch, Kopieren. Tabelle: Zeilen-/Spaltenbeschriftung (A1), Ausrichtung, Zeile/Spalte einfügen und löschen. Mathe: Befehlshilfe. Text: Formatieren. Nutzer wählt, welche Einträge sichtbar sind (Einstellung). Erst nach den echten Blöcken (siehe oben), weil sie dieselben Block-Einstellungen nutzt.
+
 **Menüs und Palette**
 - Erledigt: F1 zeigt jede Einstellung einmal; Safe Triangle prüft jede Mausbewegung.
 - Offen: in allen Kontextmenüs Icons (Editor-Menü hat nun Ausschneiden, Kopieren, Einfügen und die Tabellenbefehle), Fehlerbild der Untermenüs mit Debug-Modus nachprüfen.

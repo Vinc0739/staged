@@ -2527,6 +2527,8 @@ pub struct EditorView {
     last_mouse: Point<Pixels>,
     drag_text: Option<DragText>,
     table_drag: Option<TableDrag>,
+    /// Zellen für eine Formel per Maus gewählt (wie in Excel).
+    ref_pick: Option<RefPick>,
     table_hover: Option<TableHit>,
     /// Code-Block (Beginn des Textes), der eben kopiert wurde; verschwindet nach kurzer Zeit.
     copied_code: Option<usize>,
@@ -2610,6 +2612,15 @@ enum TableHit {
     },
 }
 
+/// Laufende Zellwahl: Tabelle, erste Ecke und der eingefügte Bezug im Text.
+#[derive(Clone, Copy)]
+struct RefPick {
+    table: usize,
+    anchor: (usize, usize),
+    start: usize,
+    len: usize,
+}
+
 /// Laufendes Ziehen einer Spaltengrenze.
 struct TableDrag {
     col: usize,
@@ -2686,6 +2697,7 @@ impl EditorView {
             last_mouse: Point::default(),
             drag_text: None,
             table_drag: None,
+            ref_pick: None,
             table_hover: None,
             copied_code: None,
             drop_at: None,
@@ -3437,6 +3449,12 @@ impl EditorView {
                 None => {}
             }
         }
+        if ev.click_count <= 1
+            && !ev.modifiers.shift
+            && self.start_ref_pick(ev.position, window, cx)
+        {
+            return;
+        }
         // Ein Klick in den Text beendet das Menü, auch wenn der Cursor am Befehl bleibt.
         self.slash = None;
         self.link_popup = None;
@@ -3569,7 +3587,76 @@ impl EditorView {
 
     /// Mausbewegung im ganzen Fenster: Auswahl ziehen, Text ziehen, Griff der
     /// Scrollleiste.
+    /// Klick auf eine Zelle, während der Cursor in einer Formel an einer Bezugsstelle steht:
+    /// der Bezug (`B2`) wird eingefügt, Ziehen macht daraus einen Bereich (`B2:C5`).
+    fn start_ref_pick(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let sel = self.selection(cx);
+        if self.mode.is_raw() || !sel.is_empty() {
+            return false;
+        }
+        let text = self.note.read(cx).buffer().text();
+        let Some((table, r0, c0)) = table::pick_context(&text, sel.head) else {
+            return false;
+        };
+        let offset = self.offset_at(position, cx);
+        let Some((t, r, c)) = table::cell_at(&text, offset) else {
+            return false;
+        };
+        if t != table || (r, c) == (r0, c0) {
+            return false;
+        }
+        let s = table::ref_text((r, c), (r, c));
+        self.end_composition(cx);
+        self.replace_range(sel.head..sel.head, &s, window, cx);
+        self.set_selection(Selection::caret(sel.head + s.len()), window, cx);
+        self.ref_pick = Some(RefPick {
+            table,
+            anchor: (r, c),
+            start: sel.head,
+            len: s.len(),
+        });
+        true
+    }
+
+    fn drag_ref_pick(
+        &mut self,
+        mut p: RefPick,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.note.read(cx).buffer().text();
+        let offset = self.offset_at(ev.position, cx);
+        let Some((t, r, c)) = table::cell_at(&text, offset) else {
+            return;
+        };
+        if t != p.table {
+            return;
+        }
+        let s = table::ref_text(p.anchor, (r, c));
+        if s.len() == p.len && text.get(p.start..p.start + p.len) == Some(s.as_str()) {
+            return;
+        }
+        self.replace_range(p.start..p.start + p.len, &s, window, cx);
+        p.len = s.len();
+        self.set_selection(Selection::caret(p.start + p.len), window, cx);
+        self.ref_pick = Some(p);
+    }
+
     fn drag_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.ref_pick {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                self.drag_ref_pick(p, ev, window, cx);
+            } else {
+                self.ref_pick = None;
+            }
+            return;
+        }
         if let Some(d) = &mut self.table_drag {
             if ev.pressed_button != Some(MouseButton::Left) {
                 self.table_drag = None;
@@ -3618,6 +3705,9 @@ impl EditorView {
     }
 
     fn drag_end(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ref_pick.take().is_some() {
+            return;
+        }
         if let Some(d) = self.table_drag.take() {
             let dashes = (f32::from(d.x - d.left) / TABLE_DASH_PX).round().max(3.) as usize;
             self.table_op_at(
@@ -6535,6 +6625,43 @@ mod tests {
         .unwrap();
         vcx.simulate_keystrokes("backspace");
         assert_eq!(text(&w, &mut vcx), before);
+    }
+
+    #[gpui::test]
+    fn clicking_and_dragging_cells_inside_a_formula_inserts_a_reference_or_range(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | =SUMME() |\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = text(&w, &mut vcx).find("()").unwrap() + 1;
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(Selection::caret(at), window, cx)
+        })
+        .unwrap();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        // Mitte der Zellen aus dem Fluss: Zeile 2 (`1 | 2`).
+        let cell =
+            |w: &WindowHandle<EditorView>, vcx: &mut VisualTestContext, line: usize, col: usize| {
+                w.read_with(vcx, |v, _| {
+                    let f = v.flow.as_ref().unwrap();
+                    let l = &f.lines[line];
+                    let g = l.grid.as_ref().unwrap();
+                    v.text_bounds.origin
+                        + point((g.edges[col] + g.edges[col + 1]) / 2., l.y + l.height / 2.)
+                })
+                .unwrap()
+            };
+        let a = cell(&w, &mut vcx, 2, 0);
+        vcx.simulate_click(a, gpui::Modifiers::none());
+        assert!(
+            text(&w, &mut vcx).contains("=SUMME(A2)"),
+            "{:?}",
+            text(&w, &mut vcx)
+        );
     }
 
     #[gpui::test]
