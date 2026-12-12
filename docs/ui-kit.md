@@ -38,6 +38,8 @@ Spike: `src/ui/kit_theme.rs` setzt Kit-Theme aus dem App-`Theme`. Test `kit_butt
 
 Reihenfolge der Migration: Button/Schalter, Eingabefeld, Auswahl, Menü, Dialog, Tooltip, Palette, Rest.
 
-## Nächster Schritt (Spike)
+## Stand der Migration
 
-Button aus dem Kit, gestylt über `Theme`, mit Test `kit_button_uses_app_tokens_in_light_and_dark`. Das kostet einen zusätzlichen Build von rund 800 Crates, daher getrennt von diesem Dokument.
+Umgestellt: Button, Schalter, Tag, segmentierte Auswahl, Theme-Schicht (`src/ui/kit_theme.rs`).
+Bewusst eigen geblieben: Menüs (Safe Triangle, Tippsuche), Spinner und Tooltip (Design System), Icon-Auswahl und Farbwähler (Entscheidung von Vinc: gefallen im Kit nicht).
+Offen: Eingabefeld, Scrollbalken, Auswahllisten, Palette, Dialoge (brauchen `Root` im Fenster).

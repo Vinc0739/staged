@@ -6,7 +6,7 @@ Stand 2026-12-12, geprüft gegen den Code (nicht nur die Roadmap). Reihenfolge n
 
 `docs/roadmap.md` führt „Tabs, Splitview, Befehlspalette und Volltextsuche“ unter **Fertig**. Der Code sagt etwas anderes: `SplitRight`, `SplitDown`, `FocusNextPane` und `ClosePane` stehen in `src/app.rs` (`NOT_IN_WORKSPACE`) mit dem Grund „Splitview kommt mit Task 15“. `NoteBuffer` (`src/editor/view.rs`) ist für mehrere Ansichten schon vorbereitet. Auch `ImportDocument` ist „mit Task 16“ offen. Die Roadmap muss mit dem ersten Splitview-Commit korrigiert werden.
 
-## 1. Splitview (wichtigste Lücke)
+## 1. Splitview (wichtigste Lücke) — zum Teil umgesetzt: eine Teilung, Fokuswechsel, Schließen; offen: Tab-Leiste je Seite, Layout speichern, Notiz neben Dokument
 
 Ziel: Zwei Seiten nebeneinander oder untereinander, auch Notiz neben Dokument.
 
@@ -17,11 +17,11 @@ Ziel: Zwei Seiten nebeneinander oder untereinander, auch Notiz neben Dokument.
 - **Tests:** reines Baummodell (Teilen, Schließen, Wiederherstellen), `#[gpui::test]` mit `simulate_keystrokes` für Fokuswechsel, Test, dass zwei Seiten auf derselben Notiz Text teilen.
 - **Risiko:** Die Tab-Leiste, die Statusleiste und das Outline-Panel gehen heute von **einer** aktiven Ansicht aus. Das ist die eigentliche Arbeit.
 
-## 2. Ansichtsmodi je Notiz (Vorschau/Markdown), „In Arbeit“
+## 2. Ansichtsmodi je Notiz — erledigt (Umschalter in der Statusleiste, Render blendet Syntax überall aus)
 
 Abschließen, bevor Splitview fertig wird, weil jede Seite ihren eigenen Modus braucht. Modus je Ansicht, nicht je Notiz speichern.
 
-## 3. Dokument-Import (`ImportDocument`, Task 16)
+## 3. Dokument-Import (`ImportDocument`) — umgesetzt (Strg+Umschalt+I)
 
 Aktion ist angelegt, aber ohne Tastaturweg. Aufgabe: Dateiwahl, Kopie in den Notizordner, Knoten einfügen. Das Kopieren von Text aus PDF unter Windows prüfen (Vinc).
 
@@ -37,9 +37,10 @@ Einstellungen mit Kürzel-Tabelle, Import/Export und Konfliktanzeige sind „In 
 
 Durchgang je Ansicht (Tab-Reihenfolge, Esc, Enter) als Test. Nach der Kit-Migration neu bewerten, weil Kit-Bausteine eigene Tab-Stopps mitbringen.
 
-## 7. Tabellen und Formeln
+## 7. Tabellen und Formeln — Gitter und Formeln umgesetzt
 
-Als „Fertig“ geführt. Aufgabe: Funktionsliste gegen Excel abgleichen und fehlende Funktionen mit Tests ergänzen.
+Formeln: `+ - * / ^`, Klammern, Zellbezüge, Bereiche, SUMME, MITTELWERT, MIN, MAX, ANZAHL (auch englisch). Offen: WENN, RUNDEN, Zellen im Gitter direkt bearbeiten, Spalten per Maus.
+LaTeX-Formeln stehen in README und Roadmap, sind aber nicht gebaut (jetzt unter „Geplant“).
 
 ## 8. Seitenleiste ein/aus
 
