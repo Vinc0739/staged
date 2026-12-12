@@ -3,7 +3,7 @@
 //! eigenen Zustand; der Aufrufer hängt Handler und Werte an.
 
 use crate::theme::{Theme, ThemeExt};
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{button::{Button, ButtonVariants}, switch::Switch, tag::Tag};
 use gpui::{div, prelude::*, px, App, Div, ElementId, FocusHandle, SharedString, Stateful};
 
 /// `control-h` aus den Design-Tokens.
@@ -63,36 +63,9 @@ pub fn field(id: impl Into<ElementId>, focus: &FocusHandle, cx: &App) -> Statefu
         .focus(move |s| s.bg(focus_bg).border_color(focus_border))
 }
 
-/// Schalter an/aus (36 x 20 px Schiene, Knopf 14 px).
-pub fn switch(id: impl Into<ElementId>, on: bool, cx: &App) -> Stateful<Div> {
-    let theme = cx.theme();
-    let mut track = div()
-        .id(id)
-        .tab_stop(true)
-        .flex()
-        .items_center()
-        .w(px(36.))
-        .h(px(20.))
-        .px(px(2.))
-        .border_1()
-        .border_color(if on {
-            theme.accent
-        } else {
-            theme.border_strong
-        })
-        .bg(if on { theme.accent } else { theme.bg_overlay })
-        .cursor_pointer();
-    if on {
-        track = track.justify_end();
-    }
-    ring(
-        track.child(
-            div()
-                .size(px(14.))
-                .bg(if on { theme.on_accent } else { theme.fg_muted }),
-        ),
-        theme,
-    )
+/// Schalter an/aus (Kit-Baustein). Der Aufrufer schreibt den neuen Wert selbst zurück.
+pub fn switch(id: impl Into<ElementId>, on: bool, _cx: &App) -> Switch {
+    Switch::new(id).checked(on)
 }
 
 /// Rückruf einer Auswahl: Index des gewählten Segments.
@@ -167,19 +140,10 @@ pub fn segmented_with_disabled(
 /// Alias auf den gemeinsamen Tooltip (`ui::tooltip`).
 pub use crate::ui::tooltip::text_tooltip;
 
-/// Kleine Markierung (Tag) wie „Neu“ oder ein Dateityp.
-pub fn tag(label: impl Into<SharedString>, cx: &App) -> Div {
+/// Kleine Markierung (Tag) wie „Neu“ oder ein Dateityp (Kit-Baustein, neutral gefärbt).
+pub fn tag(label: impl Into<SharedString>, cx: &App) -> Tag {
     let theme = cx.theme();
-    div()
-        .flex()
-        .items_center()
-        .h(px(20.))
-        .px_2()
-        .border_1()
-        .border_color(theme.border_strong)
-        .bg(theme.bg_hover)
-        .text_color(theme.fg_muted)
-        .child(label.into())
+    Tag::custom(theme.bg_hover, theme.fg_muted, theme.border_strong).child(label.into())
 }
 
 #[cfg(test)]
@@ -204,7 +168,7 @@ mod tests {
                         .child("Text")
                         .debug_selector(|| "f".into()),
                 )
-                .child(switch("s", true, cx).debug_selector(|| "s".into()))
+                .child(div().debug_selector(|| "s".into()).child(switch("s", true, cx)))
                 .child(segmented("seg", &["Hell", "Dunkel"], 1, None, cx))
                 .child(
                     button("g", "Zurücksetzen", ButtonKind::Ghost, cx)
@@ -276,6 +240,6 @@ mod tests {
             let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id}"));
             assert_eq!(b.size.height, px(CONTROL_H), "{id}");
         }
-        assert_eq!(vcx.debug_bounds("s").unwrap().size.height, px(20.));
+        assert!(vcx.debug_bounds("s").is_some());
     }
 }

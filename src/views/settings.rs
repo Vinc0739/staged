@@ -1639,12 +1639,17 @@ impl SettingsView {
                     .items_center()
                     .gap_2()
                     .child(
-                        switch(SharedString::from(format!("switch-{key}")), on, cx)
-                            .tab_stop(false)
+                        div()
                             .debug_selector(move || format!("switch-{key}"))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.step(key, 1, window, cx)
-                            })),
+                            .child(
+                                switch(SharedString::from(format!("switch-{key}")), on, cx)
+                                    .tab_stop(false)
+                                    .on_click(cx.listener(
+                                        move |this, _: &bool, window, cx| {
+                                            this.step(key, 1, window, cx)
+                                        },
+                                    )),
+                            ),
                     )
                     .child(if on { "An" } else { "Aus" })
                     .into_any_element()
