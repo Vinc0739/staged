@@ -20,6 +20,8 @@ pub struct Item {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
     pub start: usize,
+    /// Ende des ersetzten Textes, wenn es hinter dem Cursor liegt (ganzes Sprachwort).
+    pub end: Option<usize>,
     pub items: Vec<Item>,
     /// Art der Liste, für die Überschrift und die Hilfe.
     pub kind: Kind,
@@ -29,7 +31,36 @@ pub struct Offer {
 pub enum Kind {
     Formula,
     Math,
+    Language,
 }
+
+/// Sprachen für Code-Blöcke (Name im Zaun).
+const LANGUAGES: &[&str] = &[
+    "rust",
+    "python",
+    "javascript",
+    "typescript",
+    "json",
+    "toml",
+    "yaml",
+    "bash",
+    "sh",
+    "powershell",
+    "c",
+    "cpp",
+    "csharp",
+    "go",
+    "java",
+    "kotlin",
+    "swift",
+    "html",
+    "css",
+    "sql",
+    "markdown",
+    "diff",
+    "latex",
+    "text",
+];
 
 const FUNCTIONS: &[(&str, &str)] = &[
     ("SUMME", "SUMME(B2:B9): Summe"),
@@ -114,6 +145,9 @@ pub fn offer(text: &str, caret: usize) -> Option<Offer> {
     }
     let (ls, le) = line_bounds(text, caret);
     let line = &text[ls..le];
+    if let Some(o) = language_offer(text, caret, ls, le) {
+        return Some(o);
+    }
     if line.contains('\\') && in_math(text, caret) {
         return math_offer(text, caret, ls);
     }
@@ -121,6 +155,56 @@ pub fn offer(text: &str, caret: usize) -> Option<Offer> {
         return formula_offer(text, caret);
     }
     None
+}
+
+/// Sprachwahl hinter dem öffnenden Zaun (```` ```ru ````).
+fn language_offer(text: &str, caret: usize, ls: usize, le: usize) -> Option<Offer> {
+    let line = &text[ls..le];
+    let range = crate::editor::markdown::language_range(line)?;
+    let (start, end) = (ls + range.start, ls + range.end);
+    if caret < start || caret > end.max(start) {
+        return None;
+    }
+    // Nur der öffnende Zaun: davor steht kein offener Block.
+    let mut fence = crate::editor::markdown::FenceTracker::default();
+    for l in text[..ls]
+        .split('\n')
+        .take(text[..ls].matches('\n').count())
+    {
+        fence.feed(l);
+    }
+    if fence.is_open() {
+        return None;
+    }
+    let typed = text[start..caret].to_lowercase();
+    let items: Vec<Item> = LANGUAGES
+        .iter()
+        .filter(|l| l.starts_with(&typed))
+        .map(|l| lang_item(l))
+        .collect();
+    let exact = items.len() == 1 && items[0].label == typed && caret != start;
+    // Steht der Cursor am Wortanfang (Klick auf das Schild), gelten alle Sprachen.
+    let typed = if caret == start { String::new() } else { typed };
+    let items: Vec<Item> = if typed.is_empty() {
+        LANGUAGES.iter().map(|l| lang_item(l)).collect()
+    } else {
+        items
+    };
+    (!items.is_empty() && !exact).then_some(Offer {
+        start,
+        end: Some(end),
+        items,
+        kind: Kind::Language,
+    })
+}
+
+fn lang_item(l: &str) -> Item {
+    Item {
+        label: l.to_string(),
+        detail: String::new(),
+        insert: l.to_string(),
+        caret: l.len(),
+    }
 }
 
 fn in_math(text: &str, caret: usize) -> bool {
@@ -153,6 +237,7 @@ fn math_offer(text: &str, caret: usize, line_start: usize) -> Option<Offer> {
         return None;
     }
     Some(Offer {
+        end: None,
         start: line_start + bs,
         items,
         kind: Kind::Math,
@@ -203,6 +288,7 @@ fn formula_offer(text: &str, caret: usize) -> Option<Offer> {
         return None;
     }
     Some(Offer {
+        end: None,
         start: ls + local - prefix.len(),
         items,
         kind: Kind::Formula,
@@ -256,5 +342,23 @@ mod tests {
         assert!(offer(doc, at(doc, "\\")).unwrap().items.len() > 20);
         // Außerhalb eines Formelblocks kein Vorschlag.
         assert!(offer("a \\fr b", 5).is_none());
+    }
+
+    #[test]
+    fn the_opening_fence_offers_languages_by_prefix_but_the_closing_one_does_not() {
+        let doc = "```ru\ncode\n```\n";
+        let o = offer(doc, 5).expect("Sprachen");
+        assert_eq!(o.kind, Kind::Language);
+        assert_eq!(o.start, 3);
+        assert_eq!(
+            o.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            ["rust"]
+        );
+        assert!(offer(doc, doc.len() - 1).is_none(), "schließender Zaun");
+        assert!(offer("```rust\nx\n```", 7).is_none(), "ganz getippt");
+        assert!(
+            offer("```\nx\n```", 3).unwrap().items.len() > 10,
+            "leer: alle"
+        );
     }
 }
