@@ -32,6 +32,8 @@ pub enum Kind {
     Formula,
     Math,
     Language,
+    /// `:` + Name: Phosphor-Icons (`:ph-name:`) und Emojis.
+    Icon,
 }
 
 /// Sprachen für Code-Blöcke (Name im Zaun).
@@ -253,9 +255,94 @@ pub fn offer(text: &str, caret: usize) -> Option<Offer> {
         return math_offer(text, caret, ls);
     }
     if line.contains('|') && line.contains('=') {
-        return formula_offer(text, caret);
+        if let Some(o) = formula_offer(text, caret) {
+            return Some(o);
+        }
     }
-    None
+    icon_offer(text, caret, ls)
+}
+
+/// Mehr Vorschläge zeigt die Liste für `:`-Eingaben nicht.
+const ICON_ITEMS: usize = 10;
+const EMOJI_ITEMS: usize = 8;
+
+/// `:stern` → Icons (`:ph-star:`) und Emojis (⭐); nicht in Code, Formeln und Uhrzeiten (`12:30`).
+fn icon_offer(text: &str, caret: usize, ls: usize) -> Option<Offer> {
+    let before = &text[ls..caret];
+    let colon = before.rfind(':')?;
+    let typed = &before[colon + 1..];
+    if colon > 0 {
+        let prev = before[..colon].chars().next_back()?;
+        if !(prev.is_whitespace() || prev == '(') {
+            return None;
+        }
+    }
+    if typed.chars().count() < 2
+        || typed.chars().all(|c| c.is_ascii_digit())
+        || !typed
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    // Inline-Code und Code-Blöcke: nichts anbieten.
+    if before[..colon].matches('`').count() % 2 == 1 {
+        return None;
+    }
+    let mut fence = crate::editor::markdown::FenceTracker::default();
+    for l in text[..ls]
+        .split('\n')
+        .take(text[..ls].matches('\n').count())
+    {
+        fence.feed(l);
+    }
+    let (_, le) = line_bounds(text, caret);
+    if fence.feed(&text[ls..le]) || in_math(text, caret) {
+        return None;
+    }
+    let query = typed
+        .strip_prefix("ph-")
+        .unwrap_or(typed)
+        .replace(['-', '_'], " ");
+    if query.trim().is_empty() {
+        return None;
+    }
+    let idx = crate::icon_index::index();
+    let mut items: Vec<Item> = idx
+        .search(&query)
+        .into_iter()
+        .take(ICON_ITEMS)
+        .map(|ix| {
+            let name = idx.entries()[ix].name;
+            let insert = format!(":ph-{name}:");
+            Item {
+                label: name.to_string(),
+                detail: "Icon".into(),
+                caret: insert.len(),
+                insert,
+            }
+        })
+        .collect();
+    items.extend(
+        crate::icon_index::search_emoji(&query)
+            .into_iter()
+            .take(EMOJI_ITEMS)
+            .map(|ix| {
+                let (emoji, terms) = crate::icon_index::EMOJIS[ix];
+                Item {
+                    label: format!("{emoji} {}", terms.split_whitespace().next().unwrap_or("")),
+                    detail: "Emoji".into(),
+                    insert: emoji.to_string(),
+                    caret: emoji.len(),
+                }
+            }),
+    );
+    (!items.is_empty()).then(|| Offer {
+        start: ls + colon,
+        end: None,
+        items,
+        kind: Kind::Icon,
+    })
 }
 
 /// Alle Sprachen für den Zaun, der bei `fence_start` beginnt (Titelleiste); ersetzt das Sprachwort.
@@ -448,6 +535,24 @@ fn formula_offer(text: &str, caret: usize) -> Option<Offer> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_colon_offers_icons_and_emojis_but_not_in_code_times_or_words() {
+        let o = offer("Text :stern", 11).unwrap();
+        assert_eq!(o.kind, Kind::Icon);
+        assert_eq!(o.start, 5);
+        assert!(
+            o.items.iter().any(|i| i.insert.starts_with(":ph-star")),
+            "{:?}",
+            o.items
+        );
+        assert!(o.items.iter().any(|i| i.detail == "Emoji"));
+        assert!(offer("um 12:30", 8).is_none(), "Uhrzeit");
+        assert!(offer("http://stern", 12).is_none(), "Adresse");
+        assert!(offer("`:stern", 7).is_none(), "Inline-Code");
+        assert!(offer("```\n:stern", 11).is_none(), "Code-Block");
+        assert!(offer(":s", 2).is_none(), "ein Zeichen reicht nicht");
+    }
+
     #[test]
     fn every_listed_language_has_an_existing_icon() {
         use gpui::AssetSource as _;

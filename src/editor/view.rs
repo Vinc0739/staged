@@ -4792,7 +4792,11 @@ impl EditorView {
         }
         let line = b.line_text(b.line_of(sel.head));
         let fence = line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~");
-        if !(line.contains('\\') || (line.contains('|') && line.contains('=')) || fence) {
+        if !(line.contains('\\')
+            || line.contains(':')
+            || (line.contains('|') && line.contains('='))
+            || fence)
+        {
             return;
         }
         let Some(offer) = complete::offer(&b.text(), sel.head) else {
@@ -4873,6 +4877,7 @@ impl EditorView {
             complete::Kind::Formula => "function",
             complete::Kind::Math => "function",
             complete::Kind::Language => "code",
+            complete::Kind::Icon => "smiley",
         };
         let rows: Vec<SlashRow> = c
             .offer
@@ -4880,10 +4885,13 @@ impl EditorView {
             .iter()
             .map(|i| SlashRow {
                 label: i.label.clone().into(),
-                icon: if c.offer.kind == complete::Kind::Language {
-                    complete::lang_icon(&i.label)
-                } else {
-                    icon
+                icon: match c.offer.kind {
+                    complete::Kind::Language => complete::lang_icon(&i.label),
+                    // Icons zeigen sich selbst; Emojis tragen ihr Zeichen im Namen.
+                    complete::Kind::Icon => crate::icon_index::index()
+                        .get(&i.label)
+                        .map_or(icon, |e| e.name),
+                    _ => icon,
                 },
                 detail: i.detail.clone().into(),
             })
@@ -7970,6 +7978,22 @@ mod tests {
             0..text(&w, cx).len(),
             "dann alles"
         );
+    }
+
+    #[gpui::test]
+    fn typing_a_colon_and_a_word_offers_icons_and_emojis_and_enter_inserts(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        draw(&w, cx);
+        cx.simulate_input(w.into(), "Ein :stern");
+        let open = w.read_with(cx, |v, _| v.completion.is_some()).unwrap();
+        assert!(open, "Liste öffnet sich");
+        cx.simulate_keystrokes(w.into(), "enter");
+        let t = text(&w, cx);
+        assert!(t.starts_with("Ein :ph-") && t.ends_with(':'), "{t}");
     }
 
     #[gpui::test]
