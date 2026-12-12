@@ -1203,6 +1203,32 @@ struct MathPlan {
     /// Zeilen bearbeiteter Blöcke (Festschrift im Kasten) und ihre ersten Zeilen.
     editing: std::collections::HashSet<usize>,
     first: std::collections::HashSet<usize>,
+    /// Öffnende und schließende `$$`-Zeile bearbeiteter Blöcke: sie verschwinden
+    /// (Titelleiste statt `$$`), solange der Cursor nicht darauf steht.
+    open: std::collections::HashSet<usize>,
+    close: std::collections::HashSet<usize>,
+}
+
+/// Kleines Schild in Festschrift (Sprache oder „LaTeX“) für die Titelleiste.
+fn title_label(text: &str, st: &FlowStyle, window: &Window) -> ShapedLine {
+    let text = SharedString::from(text.to_string());
+    let run = TextRun {
+        len: text.len(),
+        font: Font {
+            family: st.mono.clone(),
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+        },
+        color: st.muted,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text, st.body * 0.75, &[run], None)
 }
 
 fn math_row(src: &str, st: &FlowStyle, m: &WinMeasure) -> MathRow {
@@ -1262,7 +1288,17 @@ fn build_math(
             row.below = true;
             plan.editing.extend(b.lines.clone());
             plan.first.insert(b.lines.start);
-            plan.previews.insert(b.lines.end - 1, row);
+            // Ohne `$$`-Zeilen hängt die Vorschau an der letzten Quelltextzeile.
+            let mut last = b.lines.end - 1;
+            if b.lines.len() >= 3
+                && raws[b.lines.start].trim() == "$$"
+                && raws[b.lines.end - 1].trim() == "$$"
+            {
+                plan.open.insert(b.lines.start);
+                plan.close.insert(b.lines.end - 1);
+                last -= 1;
+            }
+            plan.previews.insert(last, row);
         } else {
             plan.rows.insert(b.lines.start, Some(row));
             for i in b.lines.start + 1..b.lines.end {
@@ -1407,6 +1443,36 @@ fn build_flow(
             continue;
         }
         let editing_math = maths.editing.contains(&line_ix);
+        let on_line = st.caret.start <= end && st.caret.end >= start;
+        if !st.raw && !on_line && (maths.open.contains(&line_ix) || maths.close.contains(&line_ix))
+        {
+            let opening = maths.open.contains(&line_ix);
+            let title_h = if opening { px(CODE_TITLE_H) } else { px(0.) };
+            if opening {
+                pending_label = Some(title_label("LaTeX · \\ für Befehle", st, window));
+            }
+            lines.push(FlowLine {
+                start,
+                end,
+                y,
+                gap,
+                line_height: st.body * st.line_spacing,
+                height: title_h,
+                block: Block::Code,
+                wrapped: None,
+                slots: IconSlots::default(),
+                icon_colors: Vec::new(),
+                font_size: st.body,
+                rows: vec![0],
+                grid: None,
+                fence: true,
+                label: None,
+                math: None,
+            });
+            y += title_h;
+            start += raw.len() + 1;
+            continue;
+        }
         let (_, block, heading) = {
             // Zeilenstil: was die ganze Zeile deckt (Überschrift, Block).
             let whole: Vec<&StyledSpan> = covering
@@ -6952,14 +7018,10 @@ mod tests {
         .unwrap();
         draw(&w, cx);
         let s = rows(&w, cx);
-        // Quelltext sichtbar, die Vorschau hängt an der letzten Blockzeile.
-        assert!(s[1..4].iter().all(|(_, h)| *h), "{s:?}");
-        assert_eq!(
-            s[1..4].iter().filter(|(m, _)| *m).count(),
-            1,
-            "genau eine Vorschau: {s:?}"
-        );
-        assert!(s[3].0, "Vorschau unter dem Quelltext");
+        // Titelleiste statt `$$`, Quelltext sichtbar, Vorschau an der Quelltextzeile.
+        assert_eq!(s[1], (false, true), "Titelleiste: {s:?}");
+        assert_eq!(s[2], (true, true), "Quelltext mit Vorschau: {s:?}");
+        assert_eq!(s[3], (false, false), "schließendes `$$` ausgeblendet");
         // Markdown-Ansicht: nie gesetzt.
         w.update(cx, |v, window, cx| {
             v.set_selection(Selection::caret(0), window, cx);
