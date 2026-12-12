@@ -117,6 +117,42 @@ Legende: ✅ fertig · 🔶 Teil fertig · ⬜ offen. Nichts davon wurde im Fens
 
 **Kit-Bausteine in Gebrauch:** `Button`, `ButtonGroup`, `Switch`, `Tag` (plus Theme). Weitere nutzbare Bausteine im Kit: `Input`, `Select`/`Combobox`, `Checkbox`, `Radio`, `Slider`, `Tab`, `Tree`, `List`, `VirtualList`, `Table`, `Dialog`, `Sheet`, `Popover`, `Menu`, `Tooltip`, `Kbd`, `Breadcrumb`, `Resizable` (Teilungen!), `Dock`, `Highlighter`, `Command` (Palette), `Notification`, `Progress`, `Skeleton`. Eigene bleiben: Menüs mit Safe Triangle, Icon-Auswahl, Farbwähler.
 
+## 13. Frühere Wünsche, gesammelt (Stand 2026-12-12)
+
+Aus allen bisherigen Nachrichten von Vinc, soweit nicht schon in Abschnitt 12. ✅ fertig · 🔶 Teil · ⬜ offen.
+
+**Regeln, die bleiben**
+- Zugangsdaten nur als GitHub-Secrets/-Variablen, nie im Repo oder Log; Pushes nur auf `claude/…`; keine PRs ohne Auftrag; UI Deutsch, Code und Commits Englisch; Crates nur von crates.io (keine Git-Links in `Cargo.toml`); R2-Cache höchstens 5 GB.
+- Das Kit (`gpui-kit`) bleibt; Icon-Auswahl und Farbwähler werden **nicht** durch das Kit ersetzt, nur verbessert.
+- Icons nicht in vielen Farben (✅ neutral außer Hauptaktion).
+
+**Infrastruktur und CI**
+- ✅ Runner auf dem Pi (Coolify), Leichtjobs dort; ✅ sccache auf R2 eingerichtet. ⬜ Trefferquote messen. ⬜ `PR_TESTS=true` wieder an, wenn Actions-Minuten zurück sind. ⬜ Windows- und macOS-Build mit `gpui-pre` und Kit prüfen.
+- ✅ rtk ist installiert.
+
+**Oberfläche**
+- ✅ Ansichts-Umschalter unten in der Statusleiste (Vorschau / Markdown / Render); ✅ Render zeigt nie Markdown-Zeichen.
+- ✅ Git-Menü ohne „letzte Commits“.
+- ✅ Safe Triangle (jede Mausbewegung ins Modell, 350 ms Ruhe). ⬜ Auf echtem Bildschirm prüfen; Vinc meldet Fehler mit Debug-Modus-Bild.
+- ✅ Debug-Modus (Umschalter, Overlay mit Dreiecken und Zeigerlage).
+- ✅ F1 zeigt jede Einstellung einmal.
+- ⬜ Layout mit VS Code vergleichen (`docs/layout-vs-vscode.md` ergänzen: Splitview, Tab-Ziehen, Statusleiste).
+- ⬜ Kontextmenüs in jeder Ansicht mit Icons; Kürzel- und Tastatur-Tests je Ansicht.
+- ⬜ Sidebar-Griff: Doppelklick setzt Breite zurück ✅; Seitenleiste ein/aus: Menü, Kürzel, Palette angleichen.
+
+**Editor**
+- ✅ Tabellen als Gitter, ✅ Formeln, ✅ LaTeX-Blöcke, ✅ Code-Kasten mit Kopieren.
+- ⬜ Syntaxfarben, ⬜ Inline-Formeln `$…$`, ⬜ Matrizen, ⬜ WENN/RUNDEN in Formeln.
+- ⬜ Dokument-Knoten: PDF (🔶 Anzeige da), PowerPoint (⬜), Text aus PDF kopieren.
+
+**Anmeldung und Verbindung**
+- ⬜ GitHub-Anmeldung mit Rückleitung in die App (PKCE ohne Client-Secret, Spike zuerst).
+- ⬜ Fehler beim Verbinden eines zweiten Rechners: Fehlermeldung von Vinc fehlt, dann Integrationstest.
+- ⬜ Remote Control zum Windows-PC (Ordner `staged` wurde immer „nicht verfügbar“); bis dahin prüft Vinc lokal mit `cargo run`.
+
+**Später (Roadmap)**
+- Mehrere Repositories und weitere Anbieter, GitLab (ausgegraut), anpassbare Werkzeugleiste (⬜ Abschnitt 12 C), Merge von Branches, Canvas, Rechtschreibprüfung, Vim-Bewegungen.
+
 ## Reihenfolge
 
 2 → 1 → 3 → 4 → 5 → 6 → 7 → 8 → 10 → 9.
