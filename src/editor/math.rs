@@ -1780,6 +1780,42 @@ pub struct MathBlock {
     pub lines: std::ops::Range<usize>,
     /// Die Formel ohne `$$`.
     pub src: String,
+    /// Lage der Formel in der Zeile: `$$ left`, `$$ right`, sonst Mitte.
+    pub align: MathAlign,
+}
+
+/// Wo die gesetzte Formel in der Zeile steht.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MathAlign {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+impl MathAlign {
+    /// Das Wort hinter dem öffnenden `$$` (leer = Mitte).
+    pub fn word(self) -> &'static str {
+        match self {
+            MathAlign::Left => "left",
+            MathAlign::Center => "",
+            MathAlign::Right => "right",
+        }
+    }
+
+    fn from_word(w: &str) -> Option<MathAlign> {
+        match w {
+            "" | "center" => Some(MathAlign::Center),
+            "left" => Some(MathAlign::Left),
+            "right" => Some(MathAlign::Right),
+            _ => None,
+        }
+    }
+}
+
+/// Öffnende Zeile eines Formelblocks (`$$`, `$$ left`, `$$ right`): die Ausrichtung, sonst `None`.
+pub fn open_marker(line: &str) -> Option<MathAlign> {
+    MathAlign::from_word(line.trim().strip_prefix("$$")?.trim())
 }
 
 pub fn find_blocks(lines: &[&str], fenced: &[bool]) -> Vec<MathBlock> {
@@ -1796,12 +1832,19 @@ pub fn find_blocks(lines: &[&str], fenced: &[bool]) -> Vec<MathBlock> {
             out.push(MathBlock {
                 lines: i..i + 1,
                 src: body.trim().to_string(),
+                align: MathAlign::Center,
             });
             i += 1;
             continue;
         }
-        // Mehrzeilig: bis zur Zeile, die mit `$$` endet.
-        let mut body = vec![rest.trim().to_string()];
+        // Mehrzeilig: bis zur Zeile, die mit `$$` endet. Ein Ausrichtungswort hinter `$$` gehört
+        // nicht zur Formel.
+        let align = MathAlign::from_word(rest.trim());
+        let mut body = vec![if align.is_some() {
+            String::new()
+        } else {
+            rest.trim().to_string()
+        }];
         let mut j = i + 1;
         let mut closed = false;
         while j < lines.len() && !fenced.get(j).copied().unwrap_or(false) {
@@ -1819,6 +1862,7 @@ pub fn find_blocks(lines: &[&str], fenced: &[bool]) -> Vec<MathBlock> {
             out.push(MathBlock {
                 lines: i..j,
                 src: body.join(" ").trim().to_string(),
+                align: align.unwrap_or_default(),
             });
             i = j;
         } else {
@@ -2037,5 +2081,15 @@ mod tests {
         .is_empty());
         let boxed = layout(r"\boxed{x}", 20., &Fake);
         assert!(boxed.w > layout("x", 20., &Fake).w);
+    }
+
+    #[test]
+    fn the_word_after_the_opening_dollars_is_the_alignment_not_the_formula() {
+        let lines = ["$$ right", "x^2", "$$", "$$", "y", "$$"];
+        let b = find_blocks(&lines, &[false; 6]);
+        assert_eq!((b[0].src.as_str(), b[0].align), ("x^2", MathAlign::Right));
+        assert_eq!(b[1].align, MathAlign::Center);
+        assert_eq!(open_marker("$$ left"), Some(MathAlign::Left));
+        assert_eq!(open_marker("$$ x"), None);
     }
 }

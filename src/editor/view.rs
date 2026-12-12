@@ -16,9 +16,9 @@ use crate::actions::editor::{
     ToggleCode, ToggleItalic, ToggleStrike, Undo,
 };
 use crate::actions::editor::{
-    CodeCopy, CodeLanguage, CodeTabWidth, CodeToggleLines, MathCommands, TableAlignCenter,
-    TableAlignLeft, TableAlignRight, TableColLeft, TableColRight, TableDeleteCol, TableDeleteRow,
-    TableRowAbove, TableRowBelow, TableToggleRefs,
+    CodeCopy, CodeLanguage, CodeTabWidth, CodeToggleLines, MathAlignCenter, MathAlignLeft,
+    MathAlignRight, MathCommands, TableAlignCenter, TableAlignLeft, TableAlignRight, TableColLeft,
+    TableColRight, TableDeleteCol, TableDeleteRow, TableRowAbove, TableRowBelow, TableToggleRefs,
 };
 use crate::actions::editor::{NextChange, PrevChange, RevertChange, ShowChange};
 use crate::editor::blocks::{self, Block as InsertBlock, Stamp};
@@ -655,6 +655,7 @@ struct MathRow {
     area_h: Pixels,
     /// Leerer Block: er bekommt einen Rahmen mit Hinweis, damit man ihn findet.
     hint: Option<ShapedLine>,
+    align: math::MathAlign,
 }
 
 /// Eine Zeile einer gezeigten Tabelle: gesetzte Zellen und die Spaltengrenzen.
@@ -837,7 +838,12 @@ fn paint_math_row(
         h.paint(at, st.body, TextAlign::Left, None, window, cx).ok();
         return;
     }
-    let x0 = origin.x + ((width - m.w) / 2.).max(px(0.));
+    let x0 = origin.x
+        + match m.align {
+            math::MathAlign::Left => px(8.),
+            math::MathAlign::Center => ((width - m.w) / 2.).max(px(0.)),
+            math::MathAlign::Right => (width - m.w - px(8.)).max(px(0.)),
+        };
     // Unter dem Quelltext: die Formel sitzt im unteren Streifen der Zeile.
     let area_top = if m.below {
         line.y + line.height - m.area_h
@@ -1305,6 +1311,7 @@ fn math_row(src: &str, st: &FlowStyle, m: &WinMeasure) -> MathRow {
         area_h: (px(l.ascent) + px(f32::from(st.body) * 0.4) + pad * 2.)
             .max(st.body * st.line_spacing),
         hint: None,
+        align: math::MathAlign::Center,
     };
     for it in &l.items {
         match it {
@@ -1352,6 +1359,7 @@ fn build_math(
         let end_byte = starts[b.lines.end - 1] + raws[b.lines.end - 1].len();
         let inside = touches(&st.caret, starts[b.lines.start], end_byte);
         let mut row = math_row(&b.src, st, &m);
+        row.align = b.align;
         if inside {
             row.below = true;
             plan.editing.extend(b.lines.clone());
@@ -1359,7 +1367,7 @@ fn build_math(
             // Ohne `$$`-Zeilen hängt die Vorschau an der letzten Quelltextzeile.
             let mut last = b.lines.end - 1;
             if b.lines.len() >= 3
-                && raws[b.lines.start].trim() == "$$"
+                && math::open_marker(raws[b.lines.start]).is_some()
                 && raws[b.lines.end - 1].trim() == "$$"
             {
                 plan.open.insert(b.lines.start);
@@ -2429,7 +2437,9 @@ impl gpui::Element for FlowElement {
                     {
                         self.paint_line_numbers(flow, i..j, origin, window, cx);
                     }
-                    if !self.style.raw {
+                    // Führungslinien nur im Block, in dem der Cursor steht.
+                    let (from, to) = (flow.lines[i].start, flow.lines[j - 1].end);
+                    if !self.style.raw && (from..=to).contains(&self.selection.head) {
                         self.paint_indent_guides(flow, i..j, origin, window);
                     }
                     i = j;
@@ -2473,6 +2483,28 @@ impl gpui::Element for FlowElement {
                     Bounds::new(origin + r.origin, r.size),
                     self.selection_color,
                 ));
+            }
+        }
+        // Eine markierte gesetzte Formel: die Markierung liegt auf der Formel, nicht auf den
+        // versteckten Quelltextzeilen darunter.
+        if !self.selection.is_empty() {
+            let sel = self.selection.range();
+            for (i, l) in flow.lines.iter().enumerate() {
+                let Some(m) = l.math.as_ref().filter(|m| !m.below) else {
+                    continue;
+                };
+                let end = flow.lines[i + 1..]
+                    .iter()
+                    .take_while(|n| n.height == px(0.) && n.math.is_none())
+                    .last()
+                    .map_or(l.end, |n| n.end);
+                if sel.start <= end && sel.end > l.start {
+                    let frame = Bounds::new(
+                        point(origin.x - px(4.), origin.y + l.y + px(3.)),
+                        size(bounds.size.width + px(8.), m.area_h.max(l.height) - px(6.)),
+                    );
+                    window.paint_quad(fill(frame, self.selection_color));
+                }
             }
         }
         if self.selection.is_empty() {
@@ -3313,6 +3345,11 @@ impl EditorView {
                 )
             })
         };
+        let math_align = {
+            let text = self.note.read(cx).buffer().text();
+            fences::math_open_at(&text, self.selection(cx).head)
+                .map_or_else(Default::default, |(_, a)| a)
+        };
         let groups: Vec<(&'static str, Vec<Item>)> = match kind {
             BlockKind::Table => vec![
                 (
@@ -3366,10 +3403,20 @@ impl EditorView {
                     ("copy", "Code kopieren", Box::new(CodeCopy)),
                 ],
             )],
-            BlockKind::Math => vec![(
-                "Formel",
-                vec![("function", "LaTeX-Befehle", Box::new(MathCommands))],
-            )],
+            BlockKind::Math => vec![
+                (
+                    "Ausrichtung",
+                    vec![
+                        ("text-align-left", "Links", Box::new(MathAlignLeft)),
+                        ("text-align-center", "Mitte", Box::new(MathAlignCenter)),
+                        ("text-align-right", "Rechts", Box::new(MathAlignRight)),
+                    ],
+                ),
+                (
+                    "Formel",
+                    vec![("function", "LaTeX-Befehle", Box::new(MathCommands))],
+                ),
+            ],
         };
         // Unter dem Block, links bündig mit dem Kasten.
         let flow = self.flow.as_ref()?;
@@ -3389,7 +3436,14 @@ impl EditorView {
                 .map(|(i, (icon, tip, action))| {
                     use gpui_kit::component::button::Button;
                     let id = ("block-bar-item", gi * 10 + i);
-                    let on = icon == "hash-straight" && lines_on;
+                    let on = (icon == "hash-straight" && lines_on)
+                        || (kind == BlockKind::Math
+                            && matches!(
+                                (icon, math_align),
+                                ("text-align-left", math::MathAlign::Left)
+                                    | ("text-align-center", math::MathAlign::Center)
+                                    | ("text-align-right", math::MathAlign::Right)
+                            ));
                     let tint = if on { theme.accent } else { theme.fg_default };
                     // Symbol, optional Beschriftung (Sprache, Tabbreite) und Pfeil bei Auswahllisten.
                     let (glyph, text, caret) = match icon {
@@ -3760,6 +3814,21 @@ impl EditorView {
             }
         }
         false
+    }
+
+    /// Setzt die Ausrichtung des Formelblocks unter dem Cursor (`$$`, `$$ left`, `$$ right`).
+    fn set_math_align(&mut self, align: math::MathAlign, w: &mut Window, cx: &mut Context<Self>) {
+        let text = self.note.read(cx).buffer().text();
+        let head = self.selection(cx).head;
+        if let Some((line, _)) = fences::math_open_at(&text, head) {
+            let indent = &text[line.clone()]
+                [..text[line.clone()].len() - text[line.clone()].trim_start().len()];
+            let new = match align.word() {
+                "" => format!("{indent}$$"),
+                word => format!("{indent}$$ {word}"),
+            };
+            self.replace_keep_caret(line, &new, w, cx);
+        }
     }
 
     /// Einrückung an `offset`: die `tab=`-Angabe des Code-Blocks dort, sonst die Einstellung.
@@ -6546,6 +6615,15 @@ impl Render for EditorView {
                         text[body.clone()].to_string(),
                     ));
                 }
+            }))
+            .on_action(cx.listener(|t, _: &MathAlignLeft, w, cx| {
+                t.set_math_align(math::MathAlign::Left, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &MathAlignCenter, w, cx| {
+                t.set_math_align(math::MathAlign::Center, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &MathAlignRight, w, cx| {
+                t.set_math_align(math::MathAlign::Right, w, cx)
             }))
             .on_action(cx.listener(|t, _: &MathCommands, w, cx| {
                 let head = t.selection(cx).head;

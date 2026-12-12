@@ -55,6 +55,19 @@ pub fn body_at(text: &str, at: usize) -> Option<std::ops::Range<usize>> {
     (last > b.open).then(|| starts[b.open + 1]..starts[last] + lines[last].len())
 }
 
+/// Öffnende `$$`-Zeile (Byte-Bereich) und Ausrichtung des Formelblocks, in dem `at` steht.
+pub fn math_open_at(text: &str, at: usize) -> Option<(std::ops::Range<usize>, math::MathAlign)> {
+    let (lines, starts) = lines_of(text);
+    let line = starts.partition_point(|s| *s <= at).saturating_sub(1);
+    scan(&lines)
+        .into_iter()
+        .filter(|b| (b.open..=b.close).contains(&line))
+        .find_map(|b| {
+            let align = math::open_marker(lines[b.open])?;
+            Some((starts[b.open]..starts[b.open] + lines[b.open].len(), align))
+        })
+}
+
 /// Alle Blöcke mit eigener Öffnungs- und Schlusszeile.
 pub fn scan(lines: &[&str]) -> Vec<Fenced> {
     let mut out = Vec::new();
@@ -86,7 +99,7 @@ pub fn scan(lines: &[&str]) -> Vec<Fenced> {
     }
     for b in math::find_blocks(lines, &fenced) {
         let (a, z) = (b.lines.start, b.lines.end - 1);
-        if z > a && lines[a].trim() == "$$" && lines[z].trim() == "$$" {
+        if z > a && math::open_marker(lines[a]).is_some() && lines[z].trim() == "$$" {
             out.push(Fenced {
                 open: a,
                 close: z,
@@ -329,5 +342,14 @@ $$
         assert_eq!(&t[body_at(t, 17).unwrap()], "z");
         assert_eq!(body_at(t, 0), None, "außerhalb");
         assert_eq!(body_at("```\n```", 1), None, "leer");
+    }
+
+    #[test]
+    fn the_math_opening_line_carries_the_alignment() {
+        let t = "a\n$$ right\nx\n$$\n";
+        let (r, a) = math_open_at(t, 12).unwrap();
+        assert_eq!(&t[r], "$$ right");
+        assert_eq!(a, math::MathAlign::Right);
+        assert!(math_open_at("```\nx\n```", 5).is_none());
     }
 }

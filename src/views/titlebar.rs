@@ -96,6 +96,9 @@ const CODE: &[Entry] = &[
     A("editor::CodeTabWidth"),
     A("editor::CodeCopy"),
     Sep,
+    A("editor::MathAlignLeft"),
+    A("editor::MathAlignCenter"),
+    A("editor::MathAlignRight"),
     A("editor::MathCommands"),
 ];
 

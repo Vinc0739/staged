@@ -200,6 +200,18 @@ Offen: echte Tab-Zeichen auf Tabbreite ziehen, Theme-Vorschau vor dem Übernehme
 
 Die Aufgaben dazu stehen in der Checkliste `2026-12-13-checkliste.md`.
 
+## 18. Wünsche vom 2026-12-13 (nach Wichtigkeit)
+
+1. **Formel markieren:** Wird ein Formelblock ausgewählt, muss die Formel selbst markiert aussehen (heute liegt die Markierung auf den versteckten Quelltextzeilen darunter).
+2. **Einrückungslinien** nur in dem Code-Block zeigen, in dem der Cursor steht.
+3. **Formel ausrichten:** Werkzeugleiste des Formelblocks mit Links, Mitte, Rechts. Speicherform: `$$ left` / `$$ right` (Mitte ist der Standard `$$`).
+4. **Seitenbreite je Notiz:** Schalter in der Statusleiste (unten): feste Breite oder bis zu den Rändern. Nur diese beiden Stufen, dazu die Einstellung `editor.full_width`.
+5. **Notizen verlinken:** Befehl und Werkzeugleistenknopf „Notiz verlinken“ (Auswahl wird `[[Notiz]]`), Links als klickbarer Text mit eigenem Stil (Akzentfarbe, Unterstreichung bei Zeiger); fehlende Ziele anders gefärbt.
+
+6. **Inline-Icons und Emojis mit Autocomplete:** Tippt man `:` und zwei Zeichen (nach Leerzeichen oder am Zeilenanfang), schlägt ein Menü Phosphor-Icons (Suche auch auf Deutsch, Einfügen als `:ph-name:`) und Emojis (Einfügen als Zeichen) vor; nicht in Code, Inline-Code, Tabellenformeln und bei Zeiten wie `12:30`.
+7. **Panels verschiebbar und in der Größe änderbar:** Der Griff am oberen Rand (8 px) ist zu unauffällig; stattdessen die ganze Kopfzeile als Griff, dazu Ziehen an Rand und Ecke zum Ändern der Größe, mit Mindest- und Höchstgröße.
+8. **Fehler Icon-Auswahl:** Der Platzhalter des Suchfelds ragt ohne Fokus über den Knopf rechts daneben; das Feld muss abschneiden.
+
 ## Reihenfolge
 
 2 → 1 → 3 → 4 → 5 → 6 → 7 → 8 → 10 → 9.

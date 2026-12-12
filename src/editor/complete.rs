@@ -367,7 +367,7 @@ fn in_math(text: &str, caret: usize) -> bool {
         .iter()
         .any(|b| b.lines.contains(&line))
         // Ein noch nicht geschlossener Block (`$$` oben, nichts darunter) zählt auch.
-        || lines[..=line].iter().rev().skip(1).take(8).any(|l| l.trim() == "$$")
+        || lines[..=line].iter().rev().skip(1).take(8).any(|l| math::open_marker(l).is_some())
             && !lines[line + 1..].iter().take(8).all(|l| !l.trim().starts_with("$$"))
 }
 
