@@ -4,8 +4,9 @@
 //! `{}`, `\frac{a}{b}`, `\sqrt{x}`, `\sum \prod \int \lim` mit Grenzen, `\left( \right)`,
 //! `\text{..}`, Funktionsnamen (`\sin` …), griechische Buchstaben und gängige Symbole.
 //! Unbekannte Befehle erscheinen als Text mit Backslash, nie als Absturz.
-//! shortcut: keine Matrizen, Umgebungen (`\begin`), Akzente und Zeilenumbrüche; ergänzen, wenn
-//! Nutzer sie brauchen. Das Setzen folgt TeX nur grob (feste Verhältnisse zur Schriftgröße).
+//! Dazu Pfeile und Relationen, Akzente, `\binom`, `\overset`, `\xrightarrow`, Schriften
+//! (`\mathbb` …), Matrizen, `cases` und `align`. Das Setzen folgt TeX nur grob (feste Verhältnisse
+//! zur Schriftgröße); Farben, Nummern und Größenbefehle werden gelesen, aber nicht gezeigt.
 
 /// Messung der Textbreite in Pixeln für eine Schriftgröße.
 pub trait Measure {
@@ -19,8 +20,28 @@ enum Node {
         italic: bool,
     },
     Row(Vec<Node>),
-    Frac(Box<Node>, Box<Node>),
-    Sqrt(Box<Node>),
+    /// Bruch; `false`: ohne Strich (`\binom`).
+    Frac(Box<Node>, Box<Node>, bool),
+    Sqrt(Box<Node>, Option<Box<Node>>),
+    Accent(Acc, Box<Node>),
+    /// Zeichen oder Beschriftung über/unter einem Grundteil (`\overset`, Klammer mit Beschriftung).
+    Stack {
+        base: Box<Node>,
+        over: Option<Box<Node>>,
+        under: Option<Box<Node>>,
+    },
+    /// `\xrightarrow[unten]{oben}`.
+    XArrow {
+        right: bool,
+        over: Option<Box<Node>>,
+        under: Option<Box<Node>>,
+    },
+    Matrix {
+        rows: Vec<Vec<Node>>,
+        open: &'static str,
+        close: &'static str,
+        mode: MMode,
+    },
     Script {
         base: Box<Node>,
         sup: Option<Box<Node>>,
@@ -42,11 +63,41 @@ enum Node {
     Space(f32),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Acc {
+    Hat,
+    Check,
+    Tilde,
+    Breve,
+    Acute,
+    Grave,
+    Dot,
+    DDot,
+    Vec,
+    Bar,
+    Under,
+    OverBrace,
+    UnderBrace,
+    Cancel,
+    Boxed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MMode {
+    Center,
+    /// `cases`: Spalten linksbündig.
+    Left,
+    /// `align`: Spalten wechseln rechts/links, Paare ohne Lücke.
+    Aligned,
+}
+
 // ------------------------------------------------------------------ Parser
 
 struct P<'a> {
     c: Vec<char>,
     i: usize,
+    /// Tiefe verschachtelter Umgebungen: `&` und `\\` beenden dann eine Zelle.
+    env: usize,
     _src: &'a str,
 }
 
@@ -74,6 +125,14 @@ fn greek(name: &str) -> Option<&'static str> {
         "chi" => "χ",
         "psi" => "ψ",
         "omega" => "ω",
+        "omicron" => "ο",
+        "upsilon" => "υ",
+        "varpi" => "ϖ",
+        "varrho" => "ϱ",
+        "varsigma" => "ς",
+        "vartheta" => "ϑ",
+        "varkappa" => "ϰ",
+        "Upsilon" => "Υ",
         "Gamma" => "Γ",
         "Delta" => "Δ",
         "Theta" => "Θ",
@@ -90,43 +149,319 @@ fn greek(name: &str) -> Option<&'static str> {
 
 fn symbol(name: &str) -> Option<&'static str> {
     Some(match name {
-        "infty" => "∞",
-        "partial" => "∂",
-        "nabla" => "∇",
+        // Operatoren
         "pm" => "±",
         "mp" => "∓",
         "times" => "×",
-        "cdot" => "·",
+        "cdot" | "cdotp" | "centerdot" => "·",
         "div" => "÷",
-        "leq" | "le" => "≤",
-        "geq" | "ge" => "≥",
-        "neq" | "ne" => "≠",
-        "approx" => "≈",
-        "equiv" => "≡",
-        "sim" => "∼",
-        "to" | "rightarrow" => "→",
-        "leftarrow" => "←",
-        "Rightarrow" | "implies" => "⇒",
-        "Leftrightarrow" | "iff" => "⇔",
-        "in" => "∈",
-        "notin" => "∉",
-        "subset" => "⊂",
-        "cup" => "∪",
+        "ast" => "∗",
+        "star" => "⋆",
+        "circ" => "∘",
+        "bullet" => "∙",
+        "oplus" => "⊕",
+        "ominus" => "⊖",
+        "otimes" => "⊗",
+        "oslash" => "⊘",
+        "odot" => "⊙",
+        "circledcirc" => "⊚",
+        "circledast" => "⊛",
+        "wedge" | "land" => "∧",
+        "vee" | "lor" => "∨",
         "cap" => "∩",
-        "forall" => "∀",
-        "exists" => "∃",
-        "ldots" | "dots" | "cdots" => "…",
-        "degree" => "°",
-        "prime" => "′",
+        "cup" => "∪",
+        "sqcap" => "⊓",
+        "sqcup" => "⊔",
+        "uplus" => "⊎",
+        "setminus" | "smallsetminus" => "∖",
+        "dagger" => "†",
+        "ddagger" => "‡",
+        "boxplus" => "⊞",
+        "boxminus" => "⊟",
+        "boxtimes" => "⊠",
+        "boxdot" => "⊡",
+        "ltimes" => "⋉",
+        "rtimes" => "⋊",
+        "veebar" => "⊻",
+        "barwedge" => "⊼",
+        "dotplus" => "∔",
+        // Relationen
+        "leq" | "le" | "leqslant" => "≤",
+        "geq" | "ge" | "geqslant" => "≥",
+        "neq" | "ne" => "≠",
         "ll" => "≪",
         "gg" => "≫",
+        "prec" => "≺",
+        "succ" => "≻",
+        "preceq" => "⪯",
+        "succeq" => "⪰",
+        "lesssim" => "≲",
+        "gtrsim" => "≳",
+        "lt" => "<",
+        "gt" => ">",
+        "sim" => "∼",
+        "simeq" => "≃",
+        "approx" => "≈",
+        "cong" => "≅",
+        "equiv" => "≡",
+        "propto" => "∝",
+        "doteq" => "≐",
+        "asymp" => "≍",
+        "coloneqq" => "≔",
+        "perp" | "bot" => "⊥",
+        "top" => "⊤",
+        "mid" => "∣",
+        "parallel" => "∥",
+        "nmid" => "∤",
+        "nparallel" => "∦",
+        "nleq" => "≰",
+        "ngeq" => "≱",
+        "nless" => "≮",
+        "ngtr" => "≯",
+        "nsim" => "≁",
+        "napprox" => "≉",
+        "ncong" => "≇",
+        "subset" => "⊂",
+        "supset" => "⊃",
+        "subseteq" => "⊆",
+        "supseteq" => "⊇",
+        "subsetneq" => "⊊",
+        "supsetneq" => "⊋",
+        "nsubseteq" => "⊈",
+        "nsupseteq" => "⊉",
+        "sqsubset" => "⊏",
+        "sqsupset" => "⊐",
+        "sqsubseteq" => "⊑",
+        "sqsupseteq" => "⊒",
+        "in" => "∈",
+        "ni" | "owns" => "∋",
+        "notin" => "∉",
+        "vdash" => "⊢",
+        "dashv" => "⊣",
+        "models" | "vDash" => "⊨",
+        "triangleleft" | "lhd" => "◁",
+        "triangleright" | "rhd" => "▷",
+        "bowtie" => "⋈",
+        "smile" => "⌣",
+        "frown" => "⌢",
+        // Pfeile
+        "to" | "rightarrow" => "→",
+        "leftarrow" | "gets" => "←",
+        "leftrightarrow" => "↔",
+        "Rightarrow" | "implies" => "⇒",
+        "Leftarrow" | "impliedby" => "⇐",
+        "Leftrightarrow" | "iff" => "⇔",
+        "longrightarrow" => "⟶",
+        "longleftarrow" => "⟵",
+        "longleftrightarrow" => "⟷",
+        "Longrightarrow" => "⟹",
+        "Longleftarrow" => "⟸",
+        "Longleftrightarrow" => "⟺",
+        "mapsto" => "↦",
+        "longmapsto" => "⟼",
+        "uparrow" => "↑",
+        "downarrow" => "↓",
+        "updownarrow" => "↕",
+        "Uparrow" => "⇑",
+        "Downarrow" => "⇓",
+        "Updownarrow" => "⇕",
+        "nearrow" => "↗",
+        "searrow" => "↘",
+        "swarrow" => "↙",
+        "nwarrow" => "↖",
+        "hookrightarrow" => "↪",
+        "hookleftarrow" => "↩",
+        "rightharpoonup" => "⇀",
+        "rightharpoondown" => "⇁",
+        "leftharpoonup" => "↼",
+        "leftharpoondown" => "↽",
+        "rightleftharpoons" => "⇌",
+        "leftrightharpoons" => "⇋",
+        "rightsquigarrow" => "⇝",
+        "twoheadrightarrow" => "↠",
+        "nrightarrow" => "↛",
+        "nleftarrow" => "↚",
+        "nRightarrow" => "⇏",
+        "nLeftarrow" => "⇍",
+        "nLeftrightarrow" => "⇎",
+        "circlearrowright" => "↻",
+        "circlearrowleft" => "↺",
+        // Sonstiges
+        "infty" => "∞",
+        "partial" => "∂",
+        "nabla" => "∇",
+        "forall" => "∀",
+        "exists" => "∃",
+        "nexists" => "∄",
+        "emptyset" | "varnothing" => "∅",
+        "neg" | "lnot" => "¬",
+        "angle" => "∠",
+        "measuredangle" => "∡",
+        "triangle" => "△",
+        "triangledown" => "▽",
+        "square" | "Box" => "□",
+        "blacksquare" => "■",
+        "lozenge" => "◊",
+        "diamond" => "⋄",
+        "bigstar" => "★",
+        "hbar" | "hslash" => "ℏ",
+        "ell" => "ℓ",
+        "Re" => "ℜ",
+        "Im" => "ℑ",
+        "aleph" => "ℵ",
+        "beth" => "ℶ",
+        "wp" => "℘",
+        "imath" => "ı",
+        "jmath" => "ȷ",
+        "mho" => "℧",
+        "complement" => "∁",
+        "therefore" => "∴",
+        "because" => "∵",
+        "checkmark" => "✓",
+        "surd" => "√",
+        "sharp" => "♯",
+        "flat" => "♭",
+        "natural" => "♮",
+        "clubsuit" => "♣",
+        "diamondsuit" => "♢",
+        "heartsuit" => "♡",
+        "spadesuit" => "♠",
+        "degree" => "°",
+        "prime" => "′",
+        "backprime" => "‵",
+        "S" => "§",
+        "P" => "¶",
+        "copyright" => "©",
+        "pounds" => "£",
+        "euro" => "€",
+        "yen" => "¥",
+        "ldots" | "dots" | "dotsc" | "dotsb" | "dotsm" | "dotsi" | "mathellipsis" => "…",
+        "cdots" => "⋯",
+        "vdots" => "⋮",
+        "ddots" => "⋱",
+        "lbrace" => "{",
+        "rbrace" => "}",
+        "lbrack" => "[",
+        "rbrack" => "]",
+        "langle" => "⟨",
+        "rangle" => "⟩",
+        "lfloor" => "⌊",
+        "rfloor" => "⌋",
+        "lceil" => "⌈",
+        "rceil" => "⌉",
+        "vert" | "lvert" | "rvert" => "|",
+        "Vert" | "lVert" | "rVert" => "‖",
+        "backslash" => "\\",
         _ => return None,
     })
 }
 
+/// Zeichen, die als Operator oder Relation Luft links und rechts bekommen.
+const BINARY: &str = "+−=<>±∓×÷·∗⋆∘∙⊕⊖⊗⊘⊙⊚⊛∧∨∩∪⊓⊔⊎∖⊞⊟⊠⊡⋉⋊⊻⊼∔≤≥≠≪≫≺≻⪯⪰≲≳≔≇≁≉≰≱≮≯∼≃≈≅≡∝≐≍⊥⊤∣∥∤∦⊂⊃⊆⊇⊊⊋⊈⊉∈∋∉⊏⊐⊑⊒⊢⊣⊨◁▷⋈→←↔⇒⇐⇔⟶⟵⟷⟹⟸⟺↦⟼↑↓↕⇑⇓⇕↗↘↙↖↪↩⇀⇁↼↽⇌⇋⇝↠↛↚⇏⇍⇎↻↺";
+
+fn is_binary(s: &str) -> bool {
+    let mut cs = s.chars();
+    matches!((cs.next(), cs.next()), (Some(c), None) if BINARY.contains(c))
+}
+
+/// Buchstaben in einer Schrift (`bb`, `cal`, `frak`, `bold`, `sans`, `mono`) als Unicode-Zeichen.
+fn styled(kind: &str, c: char) -> char {
+    let up = c.is_ascii_uppercase();
+    let lo = c.is_ascii_lowercase();
+    let dg = c.is_ascii_digit();
+    if !(up || lo || dg) {
+        return c;
+    }
+    let i = if up {
+        c as u32 - 'A' as u32
+    } else if lo {
+        c as u32 - 'a' as u32
+    } else {
+        c as u32 - '0' as u32
+    };
+    let special = |table: &[(char, u32)]| table.iter().find(|(k, _)| *k == c).map(|(_, v)| *v);
+    let code = match kind {
+        "bold" => 0x1D400 + if up { i } else if lo { 26 + i } else { 0x1D7CE - 0x1D400 + i },
+        "sans" => 0x1D5A0 + if up { i } else if lo { 26 + i } else { 0x1D7E2 - 0x1D5A0 + i },
+        "mono" => 0x1D670 + if up { i } else if lo { 26 + i } else { 0x1D7F6 - 0x1D670 + i },
+        "bb" => special(&[
+            ('C', 0x2102),
+            ('H', 0x210D),
+            ('N', 0x2115),
+            ('P', 0x2119),
+            ('Q', 0x211A),
+            ('R', 0x211D),
+            ('Z', 0x2124),
+        ])
+        .unwrap_or(if up {
+            0x1D538 + i
+        } else if lo {
+            0x1D552 + i
+        } else {
+            0x1D7D8 + i
+        }),
+        "cal" if !dg => special(&[
+            ('B', 0x212C),
+            ('E', 0x2130),
+            ('F', 0x2131),
+            ('H', 0x210B),
+            ('I', 0x2110),
+            ('L', 0x2112),
+            ('M', 0x2133),
+            ('R', 0x211B),
+            ('e', 0x212F),
+            ('g', 0x210A),
+            ('o', 0x2134),
+        ])
+        .unwrap_or(if up { 0x1D49C + i } else { 0x1D4B6 + i }),
+        "frak" if !dg => special(&[
+            ('C', 0x212D),
+            ('H', 0x210C),
+            ('I', 0x2111),
+            ('R', 0x211C),
+            ('Z', 0x2128),
+        ])
+        .unwrap_or(if up { 0x1D504 + i } else { 0x1D51E + i }),
+        _ => return c,
+    };
+    char::from_u32(code).unwrap_or(c)
+}
+
+/// Wendet eine Schrift auf alle Buchstaben unterhalb von `n` an.
+fn restyle(n: &mut Node, kind: &str) {
+    match n {
+        Node::Text { s, italic } => {
+            if kind == "it" {
+                *italic = true;
+            } else {
+                *s = s.chars().map(|c| styled(kind, c)).collect();
+                *italic = false;
+            }
+        }
+        Node::Row(v) => v.iter_mut().for_each(|x| restyle(x, kind)),
+        Node::Frac(a, b, _) => {
+            restyle(a, kind);
+            restyle(b, kind);
+        }
+        Node::Sqrt(a, _) | Node::Accent(_, a) => restyle(a, kind),
+        Node::Script { base, sup, sub } => {
+            restyle(base, kind);
+            sup.iter_mut().chain(sub.iter_mut()).for_each(|x| restyle(x, kind));
+        }
+        Node::Delim { inner, .. } => restyle(inner, kind),
+        Node::Stack { base, over, under } => {
+            restyle(base, kind);
+            over.iter_mut().chain(under.iter_mut()).for_each(|x| restyle(x, kind));
+        }
+        Node::Matrix { rows, .. } => rows.iter_mut().flatten().for_each(|x| restyle(x, kind)),
+        Node::BigOp { .. } | Node::Space(_) | Node::XArrow { .. } => {}
+    }
+}
+
 const FUNCTIONS: &[&str] = &[
     "sin", "cos", "tan", "cot", "log", "ln", "exp", "min", "max", "det", "arcsin", "arccos",
-    "arctan", "sinh", "cosh", "tanh",
+    "arctan", "sinh", "cosh", "tanh", "coth", "sec", "csc", "arg", "deg", "dim", "gcd", "hom", "ker",
+    "lg", "Pr", "mod", "bmod", "pmod",
 ];
 
 impl P<'_> {
@@ -152,6 +487,9 @@ impl P<'_> {
                     self.i += 1;
                 }
                 Some('\\') if self.at_right() => break,
+                Some('&') if self.env > 0 => break,
+                Some('\\') if self.env > 0 && self.starts("\\\\") => break,
+                Some('\\') if self.env > 0 && self.starts("\\end") => break,
                 _ => {}
             }
             if self.peek().is_none() {
@@ -171,6 +509,10 @@ impl P<'_> {
         }
     }
 
+    fn starts(&self, pat: &str) -> bool {
+        pat.chars().enumerate().all(|(k, ch)| self.c.get(self.i + k) == Some(&ch))
+    }
+
     fn at_right(&self) -> bool {
         self.c[self.i..].iter().take(6).collect::<String>() == "\\right"
     }
@@ -181,6 +523,14 @@ impl P<'_> {
         loop {
             self.skip_ws();
             match self.peek() {
+                Some('\'') if sup.is_none() => {
+                    let mut p = String::new();
+                    while self.peek() == Some('\'') {
+                        p.push('′');
+                        self.i += 1;
+                    }
+                    sup = Some(Box::new(Node::Text { s: p, italic: false }));
+                }
                 Some('^') if sup.is_none() => {
                     self.i += 1;
                     sup = Some(Box::new(self.arg()));
@@ -196,6 +546,11 @@ impl P<'_> {
             return base;
         }
         match base {
+            Node::Accent(a @ (Acc::OverBrace | Acc::UnderBrace), _) => Node::Stack {
+                base: Box::new(base),
+                over: if a == Acc::OverBrace { sup } else { None },
+                under: if a == Acc::UnderBrace { sub } else { None },
+            },
             Node::BigOp { sym, limits, .. } => Node::BigOp {
                 sym,
                 sub,
@@ -296,42 +651,191 @@ impl P<'_> {
         }
         let name = self.name();
         match name.as_str() {
-            "frac" | "dfrac" | "tfrac" => {
+            "frac" | "dfrac" | "tfrac" | "cfrac" => {
                 let (a, b) = (self.arg(), self.arg());
-                Node::Frac(Box::new(a), Box::new(b))
+                Node::Frac(Box::new(a), Box::new(b), true)
+            }
+            "binom" | "dbinom" | "tbinom" => {
+                let (a, b) = (self.arg(), self.arg());
+                Node::Delim {
+                    open: "(".into(),
+                    close: ")".into(),
+                    inner: Box::new(Node::Frac(Box::new(a), Box::new(b), false)),
+                }
             }
             "sqrt" => {
                 self.skip_ws();
-                if self.peek() == Some('[') {
-                    // Wurzelexponent wird ignoriert (shortcut).
-                    while self.peek().is_some_and(|c| c != ']') {
-                        self.i += 1;
-                    }
+                let index = self.optional().map(|src| Box::new(parse(&src)));
+                Node::Sqrt(Box::new(self.arg()), index)
+            }
+            "text" | "mathrm" | "operatorname" | "mbox" | "textrm" | "textnormal" => {
+                if self.peek() == Some('*') {
                     self.i += 1;
                 }
-                Node::Sqrt(Box::new(self.arg()))
+                Node::Text { s: self.raw_group(), italic: false }
             }
-            "text" | "mathrm" | "operatorname" | "mbox" => {
+            "mathbb" | "mathcal" | "mathscr" | "mathfrak" | "mathbf" | "boldsymbol" | "bm"
+            | "mathit" | "mathsf" | "mathtt" | "textbf" | "textit" | "textsf" | "texttt"
+            | "pmb" => {
+                let kind = match name.as_str() {
+                    "mathbb" => "bb",
+                    "mathcal" | "mathscr" => "cal",
+                    "mathfrak" => "frak",
+                    "mathbf" | "boldsymbol" | "bm" | "textbf" | "pmb" => "bold",
+                    "mathsf" | "textsf" => "sans",
+                    "mathtt" | "texttt" => "mono",
+                    _ => "it",
+                };
+                let mut n = self.arg();
+                restyle(&mut n, kind);
+                n
+            }
+            "hat" | "widehat" => self.accent(Acc::Hat),
+            "check" | "widecheck" => self.accent(Acc::Check),
+            "tilde" | "widetilde" => self.accent(Acc::Tilde),
+            "breve" => self.accent(Acc::Breve),
+            "acute" => self.accent(Acc::Acute),
+            "grave" => self.accent(Acc::Grave),
+            "dot" => self.accent(Acc::Dot),
+            "ddot" => self.accent(Acc::DDot),
+            "vec" | "overrightarrow" | "overleftrightarrow" => self.accent(Acc::Vec),
+            "bar" | "overline" => self.accent(Acc::Bar),
+            "underline" | "underbar" => self.accent(Acc::Under),
+            "overbrace" => self.accent(Acc::OverBrace),
+            "underbrace" => self.accent(Acc::UnderBrace),
+            "cancel" | "bcancel" | "xcancel" | "sout" => self.accent(Acc::Cancel),
+            "boxed" | "fbox" => self.accent(Acc::Boxed),
+            "overset" | "stackrel" => {
+                let (o, b) = (self.arg(), self.arg());
+                Node::Stack { base: Box::new(b), over: Some(Box::new(o)), under: None }
+            }
+            "underset" => {
+                let (u, b) = (self.arg(), self.arg());
+                Node::Stack { base: Box::new(b), over: None, under: Some(Box::new(u)) }
+            }
+            "xrightarrow" | "xleftarrow" => {
                 self.skip_ws();
-                let mut s = String::new();
+                let under = self.optional().map(|src| Box::new(parse(&src)));
+                let over = Some(Box::new(self.arg()));
+                Node::XArrow { right: name == "xrightarrow", over, under }
+            }
+            "substack" | "shortstack" => {
+                self.skip_ws();
                 if self.peek() == Some('{') {
                     self.i += 1;
-                    while self.peek().is_some_and(|c| c != '}') {
-                        s.push(self.c[self.i]);
-                        self.i += 1;
+                }
+                self.matrix("", "", MMode::Center, None)
+            }
+            "begin" => {
+                let env = self.raw_group();
+                let (open, close, mode) = match env.trim_end_matches('*') {
+                    "pmatrix" => ("(", ")", MMode::Center),
+                    "bmatrix" => ("[", "]", MMode::Center),
+                    "Bmatrix" => ("{", "}", MMode::Center),
+                    "vmatrix" => ("|", "|", MMode::Center),
+                    "Vmatrix" => ("‖", "‖", MMode::Center),
+                    "cases" => ("{", "", MMode::Left),
+                    "align" | "aligned" | "alignat" | "split" | "eqnarray" | "flalign" => {
+                        ("", "", MMode::Aligned)
                     }
+                    _ => ("", "", MMode::Center),
+                };
+                if env == "array" || env == "alignat" {
+                    self.raw_group(); // Spaltenangabe
+                }
+                self.matrix(open, close, mode, Some(env))
+            }
+            "end" => {
+                self.raw_group();
+                Node::Row(Vec::new())
+            }
+            "not" => {
+                let next = self.atom();
+                match next {
+                    Node::Text { s, italic } => {
+                        let neg = match s.as_str() {
+                            "=" => "≠",
+                            "<" => "≮",
+                            ">" => "≯",
+                            "∈" => "∉",
+                            "∋" => "∌",
+                            "⊂" => "⊄",
+                            "⊃" => "⊅",
+                            "⊆" => "⊈",
+                            "⊇" => "⊉",
+                            "≡" => "≢",
+                            "∼" => "≁",
+                            "≈" => "≉",
+                            "≅" => "≇",
+                            "≤" => "≰",
+                            "≥" => "≱",
+                            "→" => "↛",
+                            "⇒" => "⇏",
+                            "⇔" => "⇎",
+                            "∃" => "∄",
+                            "∣" => "∤",
+                            "∥" => "∦",
+                            _ => "",
+                        };
+                        let s = if neg.is_empty() { format!("{s}\u{338}") } else { neg.to_string() };
+                        Node::Text { s, italic }
+                    }
+                    other => other,
+                }
+            }
+            // Schalter ohne Wirkung auf das Bild.
+            "displaystyle" | "textstyle" | "scriptstyle" | "scriptscriptstyle" | "limits"
+            | "nolimits" | "mathstrut" | "strut" | "relax" | "allowbreak" | "mathbin"
+            | "mathrel" | "mathord" | "mathop" | "centering" | "nonumber"
+            | "notag" => Node::Row(Vec::new()),
+            // Befehle mit einem Argument, das nicht erscheint.
+            "label" | "tag" | "color" | "hspace" | "vspace" | "ref" | "eqref" => {
+                if self.peek() == Some('*') {
                     self.i += 1;
                 }
-                Node::Text { s, italic: false }
+                self.raw_group();
+                Node::Row(Vec::new())
             }
-            "sum" | "prod" | "int" | "iint" | "oint" | "bigcup" | "bigcap" => {
+            "textcolor" | "colorbox" => {
+                self.raw_group();
+                self.arg()
+            }
+            "phantom" | "hphantom" | "vphantom" => {
+                self.arg();
+                Node::Space(0.5)
+            }
+            "big" | "Big" | "bigg" | "Bigg" | "bigl" | "Bigl" | "biggl" | "Biggl" | "bigr"
+            | "Bigr" | "biggr" | "Biggr" | "bigm" | "Bigm" | "middle" => {
+                let d = self.delim();
+                Node::Text { s: d, italic: false }
+            }
+            "quad" | "qquad" | "enspace" | "thinspace" | "medspace" | "thickspace" | "negthinspace" => {
+                Node::Space(match name.as_str() {
+                    "qquad" => 2.,
+                    "quad" | "enspace" => 1.,
+                    "negthinspace" => 0.,
+                    _ => 0.2,
+                })
+            }
+            "sum" | "prod" | "coprod" | "int" | "iint" | "iiint" | "oint" | "bigcup" | "bigcap"
+            | "bigoplus" | "bigotimes" | "bigodot" | "bigvee" | "bigwedge" | "bigsqcup"
+            | "biguplus" => {
                 let (sym, limits) = match name.as_str() {
                     "sum" => ("∑", true),
                     "prod" => ("∏", true),
+                    "coprod" => ("∐", true),
                     "int" => ("∫", false),
                     "iint" => ("∬", false),
+                    "iiint" => ("∭", false),
                     "oint" => ("∮", false),
                     "bigcup" => ("⋃", true),
+                    "bigoplus" => ("⨁", true),
+                    "bigotimes" => ("⨂", true),
+                    "bigodot" => ("⨀", true),
+                    "bigvee" => ("⋁", true),
+                    "bigwedge" => ("⋀", true),
+                    "bigsqcup" => ("⨆", true),
+                    "biguplus" => ("⨄", true),
                     _ => ("⋂", true),
                 };
                 Node::BigOp {
@@ -341,7 +845,7 @@ impl P<'_> {
                     limits,
                 }
             }
-            "lim" | "limsup" | "liminf" => Node::BigOp {
+            "lim" | "limsup" | "liminf" | "sup" | "inf" | "varlimsup" | "varliminf" => Node::BigOp {
                 sym: name.clone(),
                 sub: None,
                 sup: None,
@@ -363,8 +867,6 @@ impl P<'_> {
                 }
             }
             "right" => Node::Row(Vec::new()),
-            "quad" => Node::Space(1.),
-            "qquad" => Node::Space(2.),
             n if FUNCTIONS.contains(&n) => Node::Text {
                 s: n.to_string(),
                 italic: false,
@@ -388,6 +890,92 @@ impl P<'_> {
                 }
             }
         }
+    }
+
+    /// Eckige Klammer `[..]` als Quelltext, wenn eine folgt.
+    fn optional(&mut self) -> Option<String> {
+        self.skip_ws();
+        if self.peek() != Some('[') {
+            return None;
+        }
+        self.i += 1;
+        let mut s = String::new();
+        while let Some(c) = self.peek() {
+            self.i += 1;
+            if c == ']' {
+                break;
+            }
+            s.push(c);
+        }
+        Some(s)
+    }
+
+    /// Inhalt einer `{..}`-Gruppe als Text (Klammern darin dürfen verschachtelt sein).
+    fn raw_group(&mut self) -> String {
+        self.skip_ws();
+        let mut s = String::new();
+        if self.peek() != Some('{') {
+            return s;
+        }
+        self.i += 1;
+        let mut depth = 1;
+        while let Some(c) = self.peek() {
+            self.i += 1;
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            s.push(c);
+        }
+        s
+    }
+
+    fn accent(&mut self, kind: Acc) -> Node {
+        Node::Accent(kind, Box::new(self.arg()))
+    }
+
+    /// Zeilen und Zellen bis `\end{env}` (oder bis zur schließenden `}` bei `\substack`).
+    fn matrix(
+        &mut self,
+        open: &'static str,
+        close: &'static str,
+        mode: MMode,
+        env: Option<String>,
+    ) -> Node {
+        let mut rows: Vec<Vec<Node>> = vec![Vec::new()];
+        self.env += 1;
+        loop {
+            let cell = self.row(env.is_none());
+            rows.last_mut().unwrap().push(cell);
+            self.skip_ws();
+            if self.peek() == Some('&') {
+                self.i += 1;
+            } else if self.starts("\\\\") {
+                self.i += 2;
+                self.optional();
+                rows.push(Vec::new());
+            } else {
+                if self.starts("\\end") {
+                    self.i += 4;
+                    self.raw_group();
+                } else if self.peek() == Some('}') {
+                    self.i += 1;
+                }
+                break;
+            }
+        }
+        self.env -= 1;
+        // Eine leere letzte Zeile (nach dem letzten `\\`) fällt weg.
+        if rows.len() > 1 && rows.last().is_some_and(|r| r.iter().all(|c| *c == Node::Row(Vec::new()))) {
+            rows.pop();
+        }
+        Node::Matrix { rows, open, close, mode }
     }
 
     /// Klammerzeichen nach `\left` / `\right`; `.` heißt unsichtbar.
@@ -422,6 +1010,16 @@ impl P<'_> {
                             "rfloor" => "⌋".into(),
                             "lceil" => "⌈".into(),
                             "rceil" => "⌉".into(),
+                            "lbrace" => "{".into(),
+                            "rbrace" => "}".into(),
+                            "lbrack" => "[".into(),
+                            "rbrack" => "]".into(),
+                            "vert" | "lvert" | "rvert" => "|".into(),
+                            "Vert" | "lVert" | "rVert" => "‖".into(),
+                            "uparrow" => "↑".into(),
+                            "downarrow" => "↓".into(),
+                            "updownarrow" => "↕".into(),
+                            "backslash" => "\\".into(),
                             _ => String::new(),
                         }
                     }
@@ -440,6 +1038,7 @@ fn parse(src: &str) -> Node {
     let mut p = P {
         c: src.chars().collect(),
         i: 0,
+        env: 0,
         _src: src,
     };
     p.row(false)
@@ -515,10 +1114,6 @@ impl Layout {
     }
 }
 
-const BINARY: &[&str] = &[
-    "+", "−", "=", "<", ">", "±", "∓", "×", "÷", "≤", "≥", "≠", "≈", "≡", "→", "←", "⇒", "⇔", "∈",
-    "∉", "⊂", "∪", "∩", "≪", "≫", "∼",
-];
 
 fn text_layout(m: &dyn Measure, s: &str, size: f32, italic: bool) -> Layout {
     Layout {
@@ -539,7 +1134,7 @@ fn place(n: &Node, m: &dyn Measure, size: f32) -> Layout {
     match n {
         Node::Text { s, italic } => {
             let mut l = text_layout(m, s, size, *italic);
-            if BINARY.contains(&s.as_str()) {
+            if is_binary(s) {
                 let pad = size * 0.22;
                 l = l.shifted(pad, 0.);
                 l.w += 2. * pad;
@@ -563,7 +1158,7 @@ fn place(n: &Node, m: &dyn Measure, size: f32) -> Layout {
             }
             out
         }
-        Node::Frac(a, b) => {
+        Node::Frac(a, b, bar) => {
             let (num, den) = (place(a, m, size * 0.9), place(b, m, size * 0.9));
             let axis = size * 0.3;
             let gap = size * 0.14;
@@ -580,19 +1175,22 @@ fn place(n: &Node, m: &dyn Measure, size: f32) -> Layout {
                 items: Vec::new(),
             };
             out.items.extend(num.shifted((w - nw) / 2., num_y).items);
-            out.items.push(Item::Rule {
-                x: size * 0.05,
-                y: -axis - size * 0.03,
-                w: w - size * 0.1,
-                h: size * 0.06,
-            });
+            if *bar {
+                out.items.push(Item::Rule {
+                    x: size * 0.05,
+                    y: -axis - size * 0.03,
+                    w: w - size * 0.1,
+                    h: size * 0.06,
+                });
+            }
             out.items.extend(den.shifted((w - dw) / 2., den_y).items);
             let _ = (nd, da);
             out
         }
-        Node::Sqrt(inner) => {
+        Node::Sqrt(inner, index) => {
             let l = place(inner, m, size);
-            let rad = size * 0.6;
+            let idx = index.as_ref().map(|n| place(n, m, size * 0.55));
+            let rad = size * 0.6 + idx.as_ref().map_or(0., |i| (i.w - size * 0.25).max(0.));
             let top = -(l.ascent + size * 0.16);
             let t = size * 0.06;
             let (iw, ia, id) = (l.w, l.ascent, l.descent);
@@ -613,8 +1211,78 @@ fn place(n: &Node, m: &dyn Measure, size: f32) -> Layout {
                 thickness: t,
             });
             out.items.extend(l.shifted(rad, 0.).items);
+            if let Some(i) = idx {
+                let iw = i.w;
+                let y = -size * 0.22 + i.descent * 0.0;
+                out.ascent = out.ascent.max(-y + i.ascent);
+                out.items
+                    .extend(i.shifted((rad - size * 0.45 - iw).max(0.), y).items);
+            }
             out
         }
+        Node::Accent(kind, inner) => place_accent(*kind, inner, m, size),
+        Node::Stack { base, over, under } => {
+            let b = place(base, m, size);
+            let (o, u) = (
+                over.as_ref().map(|n| place(n, m, size * 0.7)),
+                under.as_ref().map(|n| place(n, m, size * 0.7)),
+            );
+            let w = b
+                .w
+                .max(o.as_ref().map_or(0., |l| l.w))
+                .max(u.as_ref().map_or(0., |l| l.w));
+            let mut out = Layout { w, ascent: b.ascent, descent: b.descent, items: Vec::new() };
+            let bw = b.w;
+            out.items.extend(b.shifted((w - bw) / 2., 0.).items);
+            if let Some(l) = o {
+                let y = -(out.ascent + size * 0.06 + l.descent);
+                out.ascent = -y + l.ascent;
+                let lw = l.w;
+                out.items.extend(l.shifted((w - lw) / 2., y).items);
+            }
+            if let Some(l) = u {
+                let y = out.descent + size * 0.06 + l.ascent;
+                out.descent = y + l.descent;
+                let lw = l.w;
+                out.items.extend(l.shifted((w - lw) / 2., y).items);
+            }
+            out
+        }
+        Node::XArrow { right, over, under } => {
+            let (o, u) = (
+                over.as_ref().map(|n| place(n, m, size * 0.7)),
+                under.as_ref().map(|n| place(n, m, size * 0.7)),
+            );
+            let w = (o.as_ref().map_or(0., |l| l.w))
+                .max(u.as_ref().map_or(0., |l| l.w))
+                .max(size * 0.8)
+                + size * 0.6;
+            let axis = -size * 0.3;
+            let mut out = Layout { w, ascent: size * 0.5, descent: size * 0.1, items: Vec::new() };
+            let (x0, x1) = if *right { (0., w) } else { (w, 0.) };
+            let t = size * 0.06;
+            let h = size * 0.16;
+            let d = if *right { -1. } else { 1. };
+            out.items.push(Item::Line { points: vec![(x0, axis), (x1, axis)], thickness: t });
+            out.items.push(Item::Line {
+                points: vec![(x1 + d * h, axis - h * 0.8), (x1, axis), (x1 + d * h, axis + h * 0.8)],
+                thickness: t,
+            });
+            if let Some(l) = o {
+                let y = axis - size * 0.1 - l.descent;
+                out.ascent = out.ascent.max(-y + l.ascent);
+                let lw = l.w;
+                out.items.extend(l.shifted((w - lw) / 2., y).items);
+            }
+            if let Some(l) = u {
+                let y = axis + size * 0.1 + l.ascent;
+                out.descent = out.descent.max(y + l.descent);
+                let lw = l.w;
+                out.items.extend(l.shifted((w - lw) / 2., y).items);
+            }
+            out
+        }
+        Node::Matrix { rows, open, close, mode } => place_matrix(rows, open, close, *mode, m, size),
         Node::Script { base, sup, sub } => {
             let b = place(base, m, size);
             let s2 = size * 0.7;
@@ -738,6 +1406,217 @@ fn place(n: &Node, m: &dyn Measure, size: f32) -> Layout {
             out
         }
     }
+}
+
+/// Die Gestalt einer Klammer als Linienzüge zwischen `top` und `bot`, im Streifen `x..x+w`.
+fn bracket(kind: &str, left: bool, x: f32, w: f32, top: f32, bot: f32, t: f32) -> Vec<Item> {
+    let h = bot - top;
+    // Punkte als (Anteil der Breite von der Außenkante, Anteil der Höhe); Außenkante = die Seite zum Inhalt.
+    let pts: Vec<(f32, f32)> = match kind {
+        "(" | ")" => vec![(0.9, 0.), (0.4, 0.2), (0.1, 0.5), (0.4, 0.8), (0.9, 1.)],
+        "[" | "]" => vec![(0.9, 0.), (0.2, 0.), (0.2, 1.), (0.9, 1.)],
+        "{" | "}" => vec![
+            (0.9, 0.),
+            (0.6, 0.05),
+            (0.55, 0.4),
+            (0.1, 0.5),
+            (0.55, 0.6),
+            (0.6, 0.95),
+            (0.9, 1.),
+        ],
+        "‖" => {
+            let a = x + w * 0.3;
+            let b = x + w * 0.7;
+            return vec![
+                Item::Line { points: vec![(a, top), (a, bot)], thickness: t },
+                Item::Line { points: vec![(b, top), (b, bot)], thickness: t },
+            ];
+        }
+        _ => vec![(0.5, 0.), (0.5, 1.)],
+    };
+    let flip = |fx: f32| if left { x + fx * w } else { x + w - fx * w };
+    // Für die rechte Seite spiegeln; die Punkte oben sind für die linke Klammer gezeichnet.
+    vec![Item::Line {
+        points: pts.into_iter().map(|(fx, fy)| (flip(fx), top + fy * h)).collect(),
+        thickness: t,
+    }]
+}
+
+fn place_matrix(
+    rows: &[Vec<Node>],
+    open: &str,
+    close: &str,
+    mode: MMode,
+    m: &dyn Measure,
+    size: f32,
+) -> Layout {
+    let cells: Vec<Vec<Layout>> = rows
+        .iter()
+        .map(|r| r.iter().map(|c| place(c, m, size)).collect())
+        .collect();
+    let ncols = cells.iter().map(Vec::len).max().unwrap_or(0);
+    if ncols == 0 {
+        return Layout::empty();
+    }
+    let mut col_w = vec![0f32; ncols];
+    for r in &cells {
+        for (c, l) in r.iter().enumerate() {
+            col_w[c] = col_w[c].max(l.w);
+        }
+    }
+    let gap = |c: usize| match mode {
+        MMode::Aligned if c.is_multiple_of(2) => 0.,
+        MMode::Aligned => size * 2.,
+        _ => size * 1.,
+    };
+    let mut col_x = vec![0f32; ncols];
+    for c in 1..ncols {
+        col_x[c] = col_x[c - 1] + col_w[c - 1] + gap(c - 1);
+    }
+    let width = col_x[ncols - 1] + col_w[ncols - 1];
+    let row_gap = size * 0.35;
+    let heights: Vec<(f32, f32)> = cells
+        .iter()
+        .map(|r| {
+            r.iter().fold((size * 0.8, size * 0.2), |(a, d), l| (a.max(l.ascent), d.max(l.descent)))
+        })
+        .collect();
+    let total: f32 = heights.iter().map(|(a, d)| a + d).sum::<f32>() + row_gap * (rows.len() - 1) as f32;
+    let axis = size * 0.3;
+    let top = -axis - total / 2.;
+    let bot = top + total;
+    let pad = if open.is_empty() && close.is_empty() { 0. } else { size * 0.5 };
+    let mut out = Layout { w: width + 2. * pad, ascent: -top, descent: bot, items: Vec::new() };
+    let mut y = top;
+    for (r, row) in cells.into_iter().enumerate() {
+        let (a, d) = heights[r];
+        for (c, l) in row.into_iter().enumerate() {
+            let dx = match mode {
+                MMode::Center => (col_w[c] - l.w) / 2.,
+                MMode::Left => 0.,
+                MMode::Aligned if c.is_multiple_of(2) => col_w[c] - l.w,
+                MMode::Aligned => 0.,
+            };
+            out.items.extend(l.shifted(pad + col_x[c] + dx, y + a).items);
+        }
+        y += a + d + row_gap;
+    }
+    let t = size * 0.06;
+    let (ex_top, ex_bot) = (top - size * 0.1, bot + size * 0.1);
+    if !open.is_empty() {
+        out.items.extend(bracket(open, true, 0., pad, ex_top, ex_bot, t));
+    }
+    if !close.is_empty() {
+        out.items.extend(bracket(close, false, pad + width, pad, ex_top, ex_bot, t));
+    }
+    out
+}
+
+fn place_accent(kind: Acc, inner: &Node, m: &dyn Measure, size: f32) -> Layout {
+    let l = place(inner, m, size);
+    let t = size * 0.06;
+    let w = l.w;
+    let cx = w / 2.;
+    let a = (w * 0.5).clamp(size * 0.16, size * 0.9);
+    let mut out = Layout { w, ascent: l.ascent, descent: l.descent, items: Vec::new() };
+    let top = -(l.ascent + size * 0.1);
+    let mut dx = 0.;
+    match kind {
+        Acc::Bar => {
+            out.items.push(Item::Rule { x: 0., y: top, w, h: t });
+            out.ascent += size * 0.15;
+        }
+        Acc::Under => {
+            out.items.push(Item::Rule { x: 0., y: l.descent + size * 0.08, w, h: t });
+            out.descent += size * 0.15;
+        }
+        Acc::OverBrace | Acc::UnderBrace => {
+            let up = kind == Acc::OverBrace;
+            let y = if up { top } else { l.descent + size * 0.1 };
+            let d = if up { 1. } else { -1. };
+            let e = size * 0.14;
+            // Spitze zeigt vom Inhalt weg.
+            out.items.push(Item::Line {
+                points: vec![
+                    (0., y + d * e),
+                    (size * 0.07, y + d * e * 0.3),
+                    (cx - size * 0.1, y + d * e * 0.3),
+                    (cx, y - d * e * 0.5),
+                    (cx + size * 0.1, y + d * e * 0.3),
+                    (w - size * 0.07, y + d * e * 0.3),
+                    (w, y + d * e),
+                ],
+                thickness: t,
+            });
+            if up {
+                out.ascent += size * 0.3;
+            } else {
+                out.descent += size * 0.3;
+            }
+        }
+        Acc::Cancel => out.items.push(Item::Line {
+            points: vec![(0., l.descent), (w, -l.ascent)],
+            thickness: t,
+        }),
+        Acc::Boxed => {
+            let p = size * 0.15;
+            let (x1, y0, y1) = (w + 2. * p, -l.ascent - p, l.descent + p);
+            out.items.push(Item::Line {
+                points: vec![(0., y0), (x1, y0), (x1, y1), (0., y1), (0., y0)],
+                thickness: t,
+            });
+            out.w += 2. * p;
+            out.ascent += p;
+            out.descent += p;
+            dx = p;
+        }
+        Acc::Dot | Acc::DDot => {
+            let s = size * 0.09;
+            let xs: &[f32] = if kind == Acc::Dot { &[0.] } else { &[-0.1, 0.1] };
+            for dx in xs {
+                out.items.push(Item::Rule { x: cx + dx * size - s / 2., y: top - s, w: s, h: s });
+            }
+            out.ascent = out.ascent.max(-top + s);
+        }
+        _ => {
+            let y = top;
+            let pts = match kind {
+                Acc::Hat => vec![(cx - a, y), (cx, y - size * 0.18), (cx + a, y)],
+                Acc::Check => vec![(cx - a, y - size * 0.18), (cx, y), (cx + a, y - size * 0.18)],
+                Acc::Breve => vec![
+                    (cx - a * 0.8, y - size * 0.16),
+                    (cx - a * 0.4, y),
+                    (cx + a * 0.4, y),
+                    (cx + a * 0.8, y - size * 0.16),
+                ],
+                Acc::Tilde => vec![
+                    (cx - a, y),
+                    (cx - a * 0.5, y - size * 0.12),
+                    (cx, y - size * 0.04),
+                    (cx + a * 0.5, y - size * 0.16),
+                    (cx + a, y - size * 0.06),
+                ],
+                Acc::Acute => vec![(cx - size * 0.06, y), (cx + size * 0.1, y - size * 0.16)],
+                Acc::Grave => vec![(cx + size * 0.06, y), (cx - size * 0.1, y - size * 0.16)],
+                _ => {
+                    // Vektorpfeil.
+                    let h = size * 0.12;
+                    let ay = y - size * 0.06;
+                    out.items.push(Item::Line {
+                        points: vec![(cx + a - h, ay - h * 0.8), (cx + a, ay), (cx + a - h, ay + h * 0.8)],
+                        thickness: t,
+                    });
+                    vec![(cx - a, ay), (cx + a, ay)]
+                }
+            };
+            out.items.push(Item::Line { points: pts, thickness: t });
+            out.ascent = out.ascent.max(-y + size * 0.22);
+        }
+    }
+    let mut items = l.shifted(dx, 0.).items;
+    items.extend(out.items);
+    out.items = items;
+    out
 }
 
 /// Setzt `src` (ohne `$$`) bei Schriftgröße `size`.
@@ -952,5 +1831,47 @@ mod tests {
             1,
             "im Code-Block ignoriert"
         );
+    }
+
+    #[test]
+    fn arrows_fonts_accents_and_environments_are_set() {
+        let t = texts(&layout(r"A \Longrightarrow B \iff C \Leftrightarrow D \mapsto \leftrightarrow", 20., &Fake));
+        for want in ["⟹", "⇔", "↦", "↔"] {
+            assert!(t.contains(&want.to_string()), "{want} in {t:?}");
+        }
+        assert_eq!(texts(&layout(r"\mathbb{R}", 20., &Fake)), ["ℝ"]);
+        assert_eq!(texts(&layout(r"\mathcal{L}", 20., &Fake)), ["ℒ"]);
+        let hat = layout(r"\hat{x}", 20., &Fake);
+        assert!(hat.items.iter().any(|i| matches!(i, Item::Line { .. })));
+        assert!(hat.ascent > layout("x", 20., &Fake).ascent);
+        let m = layout(r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}", 20., &Fake);
+        let t = texts(&m);
+        for want in ["a", "b", "c", "d"] {
+            assert!(t.contains(&want.to_string()), "{want} in {t:?}");
+        }
+        assert!(m.items.iter().any(|i| matches!(i, Item::Line { .. })), "Klammern");
+        let y = |l: &Layout, s: &str| {
+            l.items
+                .iter()
+                .find_map(|i| match i {
+                    Item::Text { text, y, .. } if text == s => Some(*y),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(y(&m, "a") < y(&m, "c"), "zweite Zeile liegt tiefer");
+        let c = layout(r"f(x)=\begin{cases} 1 & x>0 \\ 0 & \text{sonst} \end{cases}", 20., &Fake);
+        assert!(texts(&c).contains(&"sonst".to_string()));
+        let al = layout(r"\begin{align} a &= b \\ c &= d \end{align}", 20., &Fake);
+        assert_eq!(texts(&al).iter().filter(|t| *t == "=").count(), 2);
+        let b = layout(
+            r"\binom{n}{k} \xrightarrow{f} \overset{!}{=} \underbrace{x+y}_{n} \sqrt[3]{8} \vec{v}'",
+            20.,
+            &Fake,
+        );
+        assert!(texts(&b).contains(&"n".to_string()));
+        assert!(!texts(&layout(r"\begin{bmatrix} 1 \end{bmatrix} \substack{a \\ b}", 20., &Fake)).is_empty());
+        let boxed = layout(r"\boxed{x}", 20., &Fake);
+        assert!(boxed.w > layout("x", 20., &Fake).w);
     }
 }

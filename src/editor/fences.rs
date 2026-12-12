@@ -26,6 +26,18 @@ fn lines_of(text: &str) -> (Vec<&str>, Vec<usize>) {
     (lines, starts)
 }
 
+/// Shift+Enter: Cursor hinter den Block unter `caret`. Der Text ist, wenn nötig, um eine Zeile zu verlängern
+/// (zweiter Wert `true`); der erste Wert ist die neue Cursorstelle.
+pub fn exit(text: &str, caret: usize) -> Option<(usize, bool)> {
+    let (lines, starts) = lines_of(text);
+    let line = starts.partition_point(|s| *s <= caret).saturating_sub(1);
+    let b = scan(&lines).into_iter().find(|b| (b.open..=b.close).contains(&line))?;
+    Some(match starts.get(b.close + 1) {
+        Some(s) => (*s, false),
+        None => (text.len() + 1, true),
+    })
+}
+
 /// Alle Blöcke mit eigener Öffnungs- und Schlusszeile.
 pub fn scan(lines: &[&str]) -> Vec<Fenced> {
     let mut out = Vec::new();
@@ -253,5 +265,12 @@ mod tests {
         let mut out = doc.to_string();
         out.replace_range(r, "");
         assert_eq!(out, "a\nb");
+    }
+
+    #[test]
+    fn shift_enter_leaves_a_block_downwards() {
+        assert_eq!(exit("```rust\nlet a;\n```\nnext", 10), Some((19, false)));
+        assert_eq!(exit("$$\nx\n$$", 4), Some((8, true)));
+        assert_eq!(exit("plain\n```\nx\n```", 2), None);
     }
 }
