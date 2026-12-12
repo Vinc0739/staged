@@ -9,6 +9,8 @@ pub enum SpanKind {
     Italic,
     Code,
     Link,
+    /// Ein Link auf eine andere Notiz (`[[Notiz]]`): eigener Stil, nicht wie ein Weblink.
+    NoteLink,
     /// Ein Link, dessen Ziel es nicht gibt (legt die Ansicht über `Link`).
     LinkBroken,
     ListMarker,
@@ -338,9 +340,14 @@ fn inline(text: &str, base: usize, out: &mut Vec<StyledSpan>) {
                     None => i += k,
                 }
             }
-            b'[' | b'!' => match link_end(b, i) {
-                Some(end) => {
+            b'[' | b'!' => match link_parts(b, i) {
+                Some((open, close, end)) => {
                     push(out, base + i..base + end, SpanKind::Link);
+                    // Ein Weblink zeigt nur den Text: `[` und `](Adresse)` sind Syntax (Bilder nicht).
+                    if b[i] == b'[' {
+                        push(out, base + open..base + open + 1, SpanKind::Marker);
+                        push(out, base + close..base + end, SpanKind::Marker);
+                    }
                     i = end;
                 }
                 None => i += 1,
@@ -440,8 +447,8 @@ fn find_closer(b: &[u8], from: usize, c: u8, k: usize) -> Option<usize> {
     None
 }
 
-/// Ende von `[text](url)` bzw. `![text](url)`, das bei `i` beginnt.
-fn link_end(b: &[u8], i: usize) -> Option<usize> {
+/// `[Text](Adresse)` bzw. `![Text](Adresse)` an `i`: Lage von `[`, `]` und Ende hinter `)`.
+fn link_parts(b: &[u8], i: usize) -> Option<(usize, usize, usize)> {
     let open = if b[i] == b'!' { i + 1 } else { i };
     if b.get(open) != Some(&b'[') {
         return None;
@@ -451,7 +458,7 @@ fn link_end(b: &[u8], i: usize) -> Option<usize> {
         return None;
     }
     let end = close + 2 + b[close + 2..].iter().position(|c| *c == b')')?;
-    Some(end + 1)
+    Some((open, close, end + 1))
 }
 
 // ------------------------------------------------------------ Icons im Text
@@ -652,6 +659,23 @@ impl IconSlots {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_web_link_hides_everything_but_its_text() {
+        let t = "a [Text](https://x.de) b";
+        let spans = style_spans(t);
+        let markers: Vec<&str> = spans
+            .iter()
+            .filter(|s| s.kind == SpanKind::Marker)
+            .map(|s| &t[s.range.clone()])
+            .collect();
+        assert_eq!(markers, ["[", "](https://x.de)"]);
+        let img = style_spans("![alt](a.png)");
+        assert!(
+            !img.iter().any(|s| s.kind == SpanKind::Marker),
+            "Bilder bleiben"
+        );
+    }
+
     use super::*;
 
     fn tint_spans(text: &str) -> Vec<(String, crate::editor::tint::Tint)> {

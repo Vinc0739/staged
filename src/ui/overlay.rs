@@ -731,23 +731,24 @@ impl Render for OverlayStack {
             }))
             .children(self.entries.iter().any(|e| e.drag.is_some()).then(|| {
                 // Solange gezogen wird, fängt eine unsichtbare Fläche Bewegung und Loslassen ab.
+                // `deferred` setzt Kinder relativ zum Elternelement; erst `anchored` bringt die
+                // Fläche an die linke obere Fensterecke.
                 deferred(
-                    div()
-                        .id("overlay-drag-capture")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .w(viewport.width)
-                        .h(viewport.height)
-                        .occlude()
-                        .cursor(CursorStyle::ClosedHand)
-                        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                            this.drag_to(ev.position, cx)
-                        }))
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_drag(cx)),
-                        ),
+                    anchored().position(point(px(0.), px(0.))).child(
+                        div()
+                            .id("overlay-drag-capture")
+                            .w(viewport.width)
+                            .h(viewport.height)
+                            .occlude()
+                            .cursor(CursorStyle::ClosedHand)
+                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                                this.drag_to(ev.position, cx)
+                            }))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_drag(cx)),
+                            ),
+                    ),
                 )
                 .with_priority(10)
             }))

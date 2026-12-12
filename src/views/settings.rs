@@ -27,7 +27,7 @@ use crate::settings::transfer::{self, ImportPlan};
 use crate::settings::{SettingsNotice, SettingsStore, Source};
 use crate::theme::{FontFamilies, FontRole, ThemeExt};
 use crate::ui::controls::{
-    button, segmented, segmented_with_disabled, switch, ButtonKind, OnSelect, CONTROL_H,
+    button, segmented_with_disabled, switch, ButtonKind, OnSelect, CONTROL_H,
 };
 use crate::ui::overlay::{OverlayStack, Placement};
 use crate::ui::select_popup::{OnPick as OnPickFn, SelectOption, SelectPopup};
@@ -2275,12 +2275,23 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
+        // Ein Beispiel-Theme gibt es nur in einer Variante: der andere Reiter ist ausgegraut und
+        // der Dialog zeigt die Farben dieser Variante.
+        let only = self
+            .theme_choice
+            .checked_sub(1)
+            .and_then(|i| crate::themes::presets().into_iter().nth(i))
+            .map(|p| p.dark);
+        if let Some(d) = only {
+            self.colors_dark = d;
+        }
         let dark = self.colors_dark;
         let changed = crate::appearance::COLOR_TOKENS
             .iter()
             .filter(|t| settings(cx).source(t.key(dark)) != Source::Default)
             .count();
-        let preview = (dark != active_dark(cx)).then(|| self.theme_preview(dark, cx));
+        let preview =
+            (only.is_none() && dark != active_dark(cx)).then(|| self.theme_preview(dark, cx));
         let on_select: OnSelect = {
             let me = cx.weak_entity();
             Rc::new(move |ix, _, cx| {
@@ -2301,17 +2312,16 @@ impl SettingsView {
                         .px_3()
                         .mt_3()
                         .child(div().flex_1().child(format!("Farben · {changed} geändert")))
-                        .child(
-                            div()
-                                .debug_selector(|| "colors-theme".into())
-                                .child(segmented(
-                                    "colors-theme",
-                                    &["Dunkel", "Hell"],
-                                    usize::from(!dark),
-                                    Some(on_select),
-                                    cx,
-                                )),
-                        )
+                        .child(div().debug_selector(|| "colors-theme".into()).child(
+                            crate::ui::controls::segmented_with_disabled(
+                                "colors-theme",
+                                &["Dunkel", "Hell"],
+                                usize::from(!dark),
+                                &only.map_or(Vec::new(), |d| vec![usize::from(d)]),
+                                Some(on_select),
+                                cx,
+                            ),
+                        ))
                         .when(changed > 0, |d| {
                             d.child(
                                 button(

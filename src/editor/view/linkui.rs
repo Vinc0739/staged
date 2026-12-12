@@ -50,7 +50,11 @@ pub(super) fn decorate(
         if l.kind != LinkKind::Markdown {
             out.push(StyledSpan {
                 range: r.clone(),
-                kind: SpanKind::Link,
+                kind: if l.kind == LinkKind::Wiki {
+                    SpanKind::NoteLink
+                } else {
+                    SpanKind::Link
+                },
             });
         }
         if l.kind == LinkKind::Wiki && r.len() >= 4 {
@@ -613,7 +617,7 @@ mod tests {
     #[test]
     fn wiki_links_get_link_and_marker_spans() {
         let got = spans("[[Plan]]", false);
-        assert!(got.contains(&(SpanKind::Link, "[[Plan]]".into())));
+        assert!(got.contains(&(SpanKind::NoteLink, "[[Plan]]".into())));
         assert!(got.contains(&(SpanKind::Marker, "[[".into())));
         assert!(got.contains(&(SpanKind::Marker, "]]".into())));
         assert!(!got.iter().any(|g| g.0 == SpanKind::LinkBroken));

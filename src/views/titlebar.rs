@@ -116,7 +116,7 @@ const INSERT: &[Entry] = &[
     Sub("Code und Formel", CODE),
     Sep,
     A("editor::InsertImage"),
-    A("editor::InsertDocumentLink"),
+    A("editor::InsertWebLink"),
     A("editor::InsertPageLink"),
     Sep,
     A("editor::InsertIcon"),

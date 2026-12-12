@@ -268,7 +268,14 @@ const EMOJI_ITEMS: usize = 8;
 
 /// `:stern` → Icons (`:ph-star:`) und Emojis (⭐); nicht in Code, Formeln und Uhrzeiten (`12:30`).
 fn icon_offer(text: &str, caret: usize, ls: usize) -> Option<Offer> {
-    let before = &text[ls..caret];
+    let line_before = &text[ls..caret];
+    // Ein schon getipptes schließendes `:` direkt vor dem Cursor gehört zum Ersetzten.
+    let typed_closing = line_before.ends_with(':') && line_before.len() > 1;
+    let before = if typed_closing {
+        &line_before[..line_before.len() - 1]
+    } else {
+        line_before
+    };
     let colon = before.rfind(':')?;
     let typed = &before[colon + 1..];
     if colon > 0 {
@@ -277,7 +284,8 @@ fn icon_offer(text: &str, caret: usize, ls: usize) -> Option<Offer> {
             return None;
         }
     }
-    if typed.chars().count() < 2
+    let closing = usize::from(!typed_closing && text[caret..].starts_with(':'));
+    if typed.chars().count() < 1
         || typed.chars().all(|c| c.is_ascii_digit())
         || !typed
             .chars()
@@ -337,9 +345,11 @@ fn icon_offer(text: &str, caret: usize, ls: usize) -> Option<Offer> {
                 }
             }),
     );
+    // Hinter dem Cursor stehendes `:` mitnehmen; ein schon getipptes liegt vor dem Cursor.
+    let end = caret + closing;
     (!items.is_empty()).then(|| Offer {
         start: ls + colon,
-        end: None,
+        end: Some(end),
         items,
         kind: Kind::Icon,
     })
@@ -550,7 +560,11 @@ mod tests {
         assert!(offer("http://stern", 12).is_none(), "Adresse");
         assert!(offer("`:stern", 7).is_none(), "Inline-Code");
         assert!(offer("```\n:stern", 11).is_none(), "Code-Block");
-        assert!(offer(":s", 2).is_none(), "ein Zeichen reicht nicht");
+        assert!(offer(":s", 2).is_some(), "ein Zeichen genügt");
+        let o = offer(":stern:", 7).unwrap();
+        assert_eq!(o.end, Some(7), "das getippte schließende : gehört dazu");
+        let o = offer(":stern:", 6).unwrap();
+        assert_eq!(o.end, Some(7), "das : hinter dem Cursor wird mit ersetzt");
     }
 
     #[test]

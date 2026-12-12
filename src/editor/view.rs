@@ -6,12 +6,12 @@
 use crate::actions::editor::{
     BulletList, Copy, Cut, DeleteLine, DeleteWordLeft, DeleteWordRight, DuplicateLine, Find,
     FindNext, FindPrev, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6, Indent,
-    InsertBulletList, InsertCodeBlock, InsertDateTime, InsertDivider, InsertDocumentLink,
-    InsertEmoji, InsertIcon, InsertImage, InsertLink, InsertMath, InsertNumberedList,
-    InsertPageLink, InsertQuote, InsertTable, InsertTaskList, InsertText, MoveDocEnd, MoveDocStart,
-    MoveEnd, MoveHome, MoveLineDown, MoveLineUp, MovePageDown, MovePageUp, MoveWordLeft,
-    MoveWordRight, NumberedList, Outdent, Paste, PasteAsPlainText, QuoteBlock, Redo, Replace,
-    SelectAll, SelectDocEnd, SelectDocStart, SelectEnd, SelectHome, SelectPageDown, SelectPageUp,
+    InsertBulletList, InsertCodeBlock, InsertDateTime, InsertDivider, InsertEmoji, InsertIcon,
+    InsertImage, InsertLink, InsertMath, InsertNumberedList, InsertPageLink, InsertQuote,
+    InsertTable, InsertTaskList, InsertText, InsertWebLink, MoveDocEnd, MoveDocStart, MoveEnd,
+    MoveHome, MoveLineDown, MoveLineUp, MovePageDown, MovePageUp, MoveWordLeft, MoveWordRight,
+    NumberedList, Outdent, Paste, PasteAsPlainText, QuoteBlock, Redo, Replace, SelectAll,
+    SelectDocEnd, SelectDocStart, SelectEnd, SelectHome, SelectPageDown, SelectPageUp,
     SelectWordLeft, SelectWordRight, TextBackground, TextColor, ToggleBold, ToggleCheckbox,
     ToggleCode, ToggleItalic, ToggleStrike, Undo,
 };
@@ -578,6 +578,8 @@ struct FlowStyle {
     /// Eine Stelle in der Tabelle, über der der Zeiger steht: nur dort zeigen sich die `+`-Knöpfe.
     hover_table: Option<usize>,
     code_bg: Hsla,
+    /// Grund eines Links auf eine Notiz.
+    note_bg: Hsla,
     /// Hintergrund eines gesetzten Formelblocks.
     math_bg: Hsla,
     /// Markdown-Ansicht: Quelltext in einer Schrift und Größe, nur Farben.
@@ -760,6 +762,8 @@ struct Flags {
     italic: bool,
     code: bool,
     link: bool,
+    /// Link auf eine Notiz: Akzentfarbe auf blassem Grund, ohne Unterstreichung.
+    note: bool,
     broken: bool,
     marker: bool,
     muted: bool,
@@ -778,6 +782,7 @@ fn flags_for(spans: &[&StyledSpan]) -> (Flags, Block, u8) {
             SpanKind::Italic => f.italic = true,
             SpanKind::Code => f.code = true,
             SpanKind::Link => f.link = true,
+            SpanKind::NoteLink => f.note = true,
             SpanKind::LinkBroken => f.broken = true,
             SpanKind::Marker => f.marker = true,
             SpanKind::ListMarker => f.muted = true,
@@ -799,7 +804,7 @@ fn flags_for(spans: &[&StyledSpan]) -> (Flags, Block, u8) {
 fn raw_color(f: &Flags, block: Block, heading: u8, st: &FlowStyle) -> Hsla {
     if f.marker || (f.muted && !f.code) {
         st.muted
-    } else if heading > 0 || f.link {
+    } else if heading > 0 || f.link || f.note {
         st.accent
     } else if f.bold || f.italic {
         st.emphasis
@@ -836,7 +841,6 @@ fn paint_math_row(
         size(width + px(8.), line.height - px(6.)),
     );
     if !m.below {
-        window.paint_quad(fill(frame, st.math_bg));
         window.paint_quad(gpui::outline(
             frame,
             st.muted.opacity(if m.hint.is_some() { 0.6 } else { 0.4 }),
@@ -1723,7 +1727,7 @@ fn build_flow(
                     };
                     let color = if st.raw {
                         raw_color(&f, blk, h, st)
-                    } else if f.link {
+                    } else if f.link || f.note {
                         st.accent
                     } else if f.marker || f.muted {
                         st.muted
@@ -1743,6 +1747,7 @@ fn build_flow(
                         .bg
                         .filter(|_| !st.raw)
                         .map(|c| tint_color(c, true, st.adapt_tints))
+                        .or_else(|| (f.note && !st.raw).then_some(st.note_bg))
                         .or_else(|| (f.code && blk != Block::Code).then_some(st.code_bg));
                     let is_marked =
                         marked.is_some_and(|m| m.start <= a && m.end >= b && !m.is_empty());
@@ -2230,6 +2235,17 @@ struct GutterPaint {
 impl FlowElement {
     /// Zeilennummern links neben dem Code-Kasten (nur der Quelltext, nicht die Zäune).
     // shortcut: die Nummern stehen im Seitenrand und werden dort abgeschnitten, wenn er fehlt.
+    /// Breite des Streifens links vom Code für die Zeilennummern (Ziffern plus Polster).
+    fn line_number_gutter(&self, run: &[FlowLine]) -> Pixels {
+        let count = run.iter().filter(|l| !l.fence).count().max(1);
+        let digits = count.to_string().len() as f32;
+        let font = run
+            .iter()
+            .find(|l| !l.fence)
+            .map_or(self.style.body, |l| l.font_size);
+        px(digits * f32::from(font) * 0.85 * 0.62 + 12.)
+    }
+
     fn paint_line_numbers(
         &self,
         flow: &Flow,
@@ -2259,7 +2275,7 @@ impl FlowElement {
             let shaped = window
                 .text_system()
                 .shape_line(text, l.font_size * 0.85, &[style], None);
-            let at = point(origin.x - px(16.) - shaped.width(), origin.y + l.y);
+            let at = point(origin.x - px(12.) - shaped.width(), origin.y + l.y);
             shaped
                 .paint(at, l.line_height, TextAlign::Left, None, window, cx)
                 .ok();
@@ -2435,19 +2451,25 @@ impl gpui::Element for FlowElement {
                     let last = &flow.lines[j - 1];
                     let top = line.y + top_margin(line);
                     let bottom = last.y + last.height - bottom_margin(last);
-                    let width = bounds.size.width + px(16.);
+                    let numbered = flow
+                        .code_boxes
+                        .iter()
+                        .any(|c| c.top == top && c.fence.is_some() && c.ln_on);
+                    // Mit Zeilennummern wächst der Kasten nach links, damit die Zahlen darin stehen.
+                    let gutter = if numbered {
+                        self.line_number_gutter(&flow.lines[i..j])
+                    } else {
+                        px(0.)
+                    };
+                    let width = bounds.size.width + px(16.) + gutter;
                     window.paint_quad(fill(
                         Bounds::new(
-                            point(origin.x - px(8.), origin.y + top),
+                            point(origin.x - px(8.) - gutter, origin.y + top),
                             size(width, bottom - top),
                         ),
                         self.style.code_bg,
                     ));
-                    if flow
-                        .code_boxes
-                        .iter()
-                        .any(|c| c.top == top && c.fence.is_some() && c.ln_on)
-                    {
+                    if numbered {
                         self.paint_line_numbers(flow, i..j, origin, window, cx);
                     }
                     // Führungslinien nur im Block, in dem der Cursor steht.
@@ -2490,6 +2512,16 @@ impl gpui::Element for FlowElement {
                 window.paint_quad(fill(Bounds::new(origin + r.origin, r.size), color));
             }
         }
+        // Fläche der gesetzten Formeln unter der Markierung (sonst verdeckte sie diese).
+        for l in &flow.lines {
+            if let Some(m) = l.math.as_ref().filter(|m| !m.below) {
+                let frame = Bounds::new(
+                    point(origin.x - px(4.), origin.y + l.y + px(3.)),
+                    size(bounds.size.width + px(8.), m.area_h.max(l.height) - px(6.)),
+                );
+                window.paint_quad(fill(frame, self.style.math_bg));
+            }
+        }
         if !self.selection.is_empty() {
             for r in flow.selection_rects(self.selection.range()) {
                 window.paint_quad(fill(
@@ -2520,7 +2552,14 @@ impl gpui::Element for FlowElement {
                 }
             }
         }
-        if self.selection.is_empty() {
+        // Klammerpaare nur im Code-Block, in dem der Cursor steht.
+        let in_code = flow.lines.iter().any(|l| {
+            l.block == Block::Code
+                && !l.fence
+                && l.start <= self.selection.head
+                && self.selection.head <= l.end
+        });
+        if self.selection.is_empty() && in_code {
             if let Some((a, b)) = crate::editor::brackets::matching(&self.text, self.selection.head)
             {
                 for at in [a, b] {
@@ -2538,7 +2577,7 @@ impl gpui::Element for FlowElement {
             }
         }
         let caret = flow.caret_rect(self.selection.head, self.caret_end, self.shape);
-        let show_caret = self.cursor_on && focus.is_focused(window);
+        let show_caret = self.cursor_on && focus.is_focused(window) && window.is_window_active();
         if show_caret && self.shape == CursorShape::Block {
             // Der Block liegt unter dem Text, damit der Buchstabe lesbar bleibt.
             window.paint_quad(fill(
@@ -6162,6 +6201,7 @@ fn style_for(
         ],
         hover_table: None,
         code_bg: theme.code_bg,
+        note_bg: theme.accent_subtle,
         math_bg: theme.math_bg,
         raw: mode.is_raw(),
         hide_syntax: mode.hides_syntax(),
@@ -6664,7 +6704,7 @@ impl Render for EditorView {
             }))
             .on_action(cx.listener(|t, _: &InsertImage, w, cx| t.insert_command("image", w, cx)))
             .on_action(
-                cx.listener(|t, _: &InsertDocumentLink, w, cx| t.insert_command("document", w, cx)),
+                cx.listener(|t, _: &InsertWebLink, w, cx| t.insert_command("weblink", w, cx)),
             )
             .on_action(cx.listener(|t, _: &InsertPageLink, w, cx| {
                 let at = t.selection(cx).range().end;
@@ -7265,6 +7305,7 @@ mod tests {
             tok: [gpui::hsla(0.6, 1., 0.5, 1.); 4],
             hover_table: None,
             code_bg: gpui::hsla(0., 0., 0.1, 1.),
+            note_bg: gpui::hsla(0.6, 0.5, 0.2, 1.),
             math_bg: gpui::hsla(0., 0., 0., 0.),
             raw: true,
             hide_syntax: false,

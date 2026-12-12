@@ -657,6 +657,8 @@ impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let focused = self.focus.is_focused(window);
+        // Ohne aktives Fenster zeigt kein Feld einen Cursor.
+        let caret_visible = focused && window.is_window_active();
         let me: Entity<TextField> = cx.entity();
         let focus = self.focus.clone();
         let text = self.edit.text();
@@ -778,7 +780,7 @@ impl Render for TextField {
             let (a, b) = (&text[..sel.start], &text[sel.end..]);
             row = row.child(underlined(piece(a), in_mark(0, sel.start)));
             if sel.is_empty() {
-                if focused {
+                if caret_visible {
                     row = row.child(caret_bar());
                 }
             } else {
@@ -790,7 +792,7 @@ impl Render for TextField {
                         .bg(theme.selection)
                         .text_color(theme.fg_default),
                 );
-                if focused && caret == sel.end {
+                if caret_visible && caret == sel.end {
                     row = row.child(caret_bar());
                 }
             }

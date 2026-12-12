@@ -268,7 +268,7 @@ action_table! {
     ("editor::InsertMath", "Formel einfügen", INSERT, &[], Some("Editor"), true, &["formel","latex","mathe","gleichung"]),
     ("editor::InsertTable", "Tabelle einfügen", INSERT, &[], Some("Editor"), true, &["tabelle","table","raster"]),
     ("editor::InsertImage", "Bild oder Datei einfügen", INSERT, &[], Some("Editor"), true, &["bild","datei","foto","image"]),
-    ("editor::InsertDocumentLink", "Dokument verlinken", INSERT, &[], Some("Editor"), true, &["pdf","ppt","powerpoint","dokument"]),
+    ("editor::InsertWebLink", "Link hinzufügen", INSERT, &[], Some("Editor"), true, &["link","website","url","adresse","http"]),
     ("editor::InsertPageLink", "Link einfügen…", INSERT, &["ctrl-shift-j"], Some("Editor"), true, &["notiz","seite","link","wiki","verlinken","verweis"]),
     ("editor::OpenLinkInNewTab", "Link in neuem Tab öffnen", NAV, &["ctrl-f12"], Some("Editor"), true, &["link","tab","öffnen","verweis"]),
     ("editor::RemoveLink", "Link entfernen", EDIT, &[], Some("Editor"), true, &["link","verweis","löschen","entlinken"]),

@@ -142,12 +142,12 @@ pub static SLASH_COMMANDS: &[SlashCommand] = &[
         "editor::InsertImage"
     ),
     cmd!(
-        "document",
-        "Dokument verlinken",
-        &["pdf", "ppt", "powerpoint", "dokument", "link"],
-        "book-open",
-        Block::DocumentLink,
-        "editor::InsertDocumentLink"
+        "weblink",
+        "Link hinzufügen",
+        &["link", "website", "url", "adresse", "web", "internet", "http"],
+        "link",
+        Block::WebLink,
+        "editor::InsertWebLink"
     ),
     cmd!(
         "page",
@@ -373,7 +373,7 @@ mod tests {
         }
         assert_eq!(labels("ueberschrift 2")[0], "Überschrift 2");
         assert_eq!(labels("todo")[0], "Aufgabenliste");
-        assert_eq!(labels("pdf")[0], "Dokument verlinken");
+        assert_eq!(labels("website")[0], "Link hinzufügen");
         assert_eq!(labels("table")[0], "Tabelle");
         assert!(labels("qqqq").is_empty());
         assert!(labels("2").is_empty(), "Ziffern allein sind kein Befehl");
@@ -402,7 +402,7 @@ mod tests {
             "Trennlinie",
             "Tabelle",
             "Bild/Datei einfügen",
-            "Dokument verlinken",
+            "Link hinzufügen",
             "Seite verlinken",
             "Icon",
             "Emoji",
