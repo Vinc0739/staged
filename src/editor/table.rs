@@ -146,11 +146,6 @@ pub fn separator_info(line: &str) -> Option<Vec<(Align, usize)>> {
     Some(out)
 }
 
-/// Nur die Ausrichtung je Spalte.
-pub fn separator_aligns(line: &str) -> Option<Vec<Align>> {
-    separator_info(line).map(|v| v.into_iter().map(|(a, _)| a).collect())
-}
-
 fn is_row(line: &str) -> bool {
     line.trim_start().starts_with('|')
 }
