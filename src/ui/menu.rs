@@ -1454,6 +1454,11 @@ impl Render for MenuView {
             .size_full()
             .child(outside_guard)
             .children(debug_zone.map(|z| {
+                // Unten links, außer der Zeiger ist in der unteren Hälfte: dann oben, damit das
+                // Etikett nie den untersten Eintrag verdeckt.
+                let low = z
+                    .pointer
+                    .is_some_and(|p| p.y * 2. > window_bounds.size.height);
                 let label = format!(
                     "Zone: {} · wartet: {} · Fehlschritte: {}/{}",
                     if z.active { "im Dreieck" } else { "außerhalb" },
@@ -1485,7 +1490,8 @@ impl Render for MenuView {
                         .child(
                             div()
                                 .absolute()
-                                .bottom_2()
+                                .when(low, |d| d.top_2())
+                                .when(!low, |d| d.bottom_2())
                                 .left_2()
                                 .px_2()
                                 .bg(gpui::black().opacity(0.8))
