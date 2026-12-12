@@ -376,45 +376,48 @@ impl Render for FindBar {
                             .text_color(counter_color)
                             .child(counter),
                     )
-                    .child(
-                        toggle("find-case", "text-aa", self.opts.case_sensitive, cx)
-                            .tooltip("Groß-/Kleinschreibung beachten")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                    .child(crate::ui::controls::tipped(
+                        "Groß-/Kleinschreibung beachten",
+                        toggle("find-case", "text-aa", self.opts.case_sensitive, cx).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 let on = !this.opts.case_sensitive;
                                 this.set_case_sensitive(on, cx)
-                            })),
-                    )
-                    .child(
-                        toggle("find-word", "text-t", self.opts.whole_word, cx)
-                            .tooltip("Ganzes Wort")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            }),
+                        ),
+                    ))
+                    .child(crate::ui::controls::tipped(
+                        "Ganzes Wort",
+                        toggle("find-word", "text-t", self.opts.whole_word, cx).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 let on = !this.opts.whole_word;
                                 this.set_whole_word(on, cx)
-                            })),
-                    )
-                    .child(
-                        toggle("find-regex", "asterisk", self.opts.regex, cx)
-                            .tooltip("Regulärer Ausdruck")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            }),
+                        ),
+                    ))
+                    .child(crate::ui::controls::tipped(
+                        "Regulärer Ausdruck",
+                        toggle("find-regex", "asterisk", self.opts.regex, cx).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 let on = !this.opts.regex;
                                 this.set_regex(on, cx)
-                            })),
-                    )
-                    .child(
+                            }),
+                        ),
+                    ))
+                    .child(crate::ui::controls::tipped(
+                        "Vorheriger Treffer",
                         icon_button("find-prev", "arrow-up", false, cx)
-                            .tooltip("Vorheriger Treffer")
                             .on_click(cx.listener(|this, _, _, cx| this.step(false, cx))),
-                    )
-                    .child(
+                    ))
+                    .child(crate::ui::controls::tipped(
+                        "Nächster Treffer",
                         icon_button("find-next", "arrow-down", false, cx)
-                            .tooltip("Nächster Treffer")
                             .on_click(cx.listener(|this, _, _, cx| this.step(true, cx))),
-                    )
-                    .child(
+                    ))
+                    .child(crate::ui::controls::tipped(
+                        "Suche schließen (Esc)",
                         icon_button("find-close", "x", false, cx)
-                            .tooltip("Suche schließen (Esc)")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(FindEvent::Close))),
-                    ),
+                    )),
             );
         if self.replace_mode {
             col = col.child(

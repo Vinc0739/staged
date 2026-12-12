@@ -381,9 +381,36 @@ fn styled(kind: &str, c: char) -> char {
     };
     let special = |table: &[(char, u32)]| table.iter().find(|(k, _)| *k == c).map(|(_, v)| *v);
     let code = match kind {
-        "bold" => 0x1D400 + if up { i } else if lo { 26 + i } else { 0x1D7CE - 0x1D400 + i },
-        "sans" => 0x1D5A0 + if up { i } else if lo { 26 + i } else { 0x1D7E2 - 0x1D5A0 + i },
-        "mono" => 0x1D670 + if up { i } else if lo { 26 + i } else { 0x1D7F6 - 0x1D670 + i },
+        "bold" => {
+            0x1D400
+                + if up {
+                    i
+                } else if lo {
+                    26 + i
+                } else {
+                    0x1D7CE - 0x1D400 + i
+                }
+        }
+        "sans" => {
+            0x1D5A0
+                + if up {
+                    i
+                } else if lo {
+                    26 + i
+                } else {
+                    0x1D7E2 - 0x1D5A0 + i
+                }
+        }
+        "mono" => {
+            0x1D670
+                + if up {
+                    i
+                } else if lo {
+                    26 + i
+                } else {
+                    0x1D7F6 - 0x1D670 + i
+                }
+        }
         "bb" => special(&[
             ('C', 0x2102),
             ('H', 0x210D),
@@ -446,12 +473,16 @@ fn restyle(n: &mut Node, kind: &str) {
         Node::Sqrt(a, _) | Node::Accent(_, a) => restyle(a, kind),
         Node::Script { base, sup, sub } => {
             restyle(base, kind);
-            sup.iter_mut().chain(sub.iter_mut()).for_each(|x| restyle(x, kind));
+            sup.iter_mut()
+                .chain(sub.iter_mut())
+                .for_each(|x| restyle(x, kind));
         }
         Node::Delim { inner, .. } => restyle(inner, kind),
         Node::Stack { base, over, under } => {
             restyle(base, kind);
-            over.iter_mut().chain(under.iter_mut()).for_each(|x| restyle(x, kind));
+            over.iter_mut()
+                .chain(under.iter_mut())
+                .for_each(|x| restyle(x, kind));
         }
         Node::Matrix { rows, .. } => rows.iter_mut().flatten().for_each(|x| restyle(x, kind)),
         Node::BigOp { .. } | Node::Space(_) | Node::XArrow { .. } => {}
@@ -460,8 +491,8 @@ fn restyle(n: &mut Node, kind: &str) {
 
 const FUNCTIONS: &[&str] = &[
     "sin", "cos", "tan", "cot", "log", "ln", "exp", "min", "max", "det", "arcsin", "arccos",
-    "arctan", "sinh", "cosh", "tanh", "coth", "sec", "csc", "arg", "deg", "dim", "gcd", "hom", "ker",
-    "lg", "Pr", "mod", "bmod", "pmod",
+    "arctan", "sinh", "cosh", "tanh", "coth", "sec", "csc", "arg", "deg", "dim", "gcd", "hom",
+    "ker", "lg", "Pr", "mod", "bmod", "pmod",
 ];
 
 impl P<'_> {
@@ -510,7 +541,9 @@ impl P<'_> {
     }
 
     fn starts(&self, pat: &str) -> bool {
-        pat.chars().enumerate().all(|(k, ch)| self.c.get(self.i + k) == Some(&ch))
+        pat.chars()
+            .enumerate()
+            .all(|(k, ch)| self.c.get(self.i + k) == Some(&ch))
     }
 
     fn at_right(&self) -> bool {
@@ -529,7 +562,10 @@ impl P<'_> {
                         p.push('′');
                         self.i += 1;
                     }
-                    sup = Some(Box::new(Node::Text { s: p, italic: false }));
+                    sup = Some(Box::new(Node::Text {
+                        s: p,
+                        italic: false,
+                    }));
                 }
                 Some('^') if sup.is_none() => {
                     self.i += 1;
@@ -672,7 +708,10 @@ impl P<'_> {
                 if self.peek() == Some('*') {
                     self.i += 1;
                 }
-                Node::Text { s: self.raw_group(), italic: false }
+                Node::Text {
+                    s: self.raw_group(),
+                    italic: false,
+                }
             }
             "mathbb" | "mathcal" | "mathscr" | "mathfrak" | "mathbf" | "boldsymbol" | "bm"
             | "mathit" | "mathsf" | "mathtt" | "textbf" | "textit" | "textsf" | "texttt"
@@ -707,17 +746,29 @@ impl P<'_> {
             "boxed" | "fbox" => self.accent(Acc::Boxed),
             "overset" | "stackrel" => {
                 let (o, b) = (self.arg(), self.arg());
-                Node::Stack { base: Box::new(b), over: Some(Box::new(o)), under: None }
+                Node::Stack {
+                    base: Box::new(b),
+                    over: Some(Box::new(o)),
+                    under: None,
+                }
             }
             "underset" => {
                 let (u, b) = (self.arg(), self.arg());
-                Node::Stack { base: Box::new(b), over: None, under: Some(Box::new(u)) }
+                Node::Stack {
+                    base: Box::new(b),
+                    over: None,
+                    under: Some(Box::new(u)),
+                }
             }
             "xrightarrow" | "xleftarrow" => {
                 self.skip_ws();
                 let under = self.optional().map(|src| Box::new(parse(&src)));
                 let over = Some(Box::new(self.arg()));
-                Node::XArrow { right: name == "xrightarrow", over, under }
+                Node::XArrow {
+                    right: name == "xrightarrow",
+                    over,
+                    under,
+                }
             }
             "substack" | "shortstack" => {
                 self.skip_ws();
@@ -777,7 +828,11 @@ impl P<'_> {
                             "∥" => "∦",
                             _ => "",
                         };
-                        let s = if neg.is_empty() { format!("{s}\u{338}") } else { neg.to_string() };
+                        let s = if neg.is_empty() {
+                            format!("{s}\u{338}")
+                        } else {
+                            neg.to_string()
+                        };
                         Node::Text { s, italic }
                     }
                     other => other,
@@ -786,8 +841,9 @@ impl P<'_> {
             // Schalter ohne Wirkung auf das Bild.
             "displaystyle" | "textstyle" | "scriptstyle" | "scriptscriptstyle" | "limits"
             | "nolimits" | "mathstrut" | "strut" | "relax" | "allowbreak" | "mathbin"
-            | "mathrel" | "mathord" | "mathop" | "centering" | "nonumber"
-            | "notag" => Node::Row(Vec::new()),
+            | "mathrel" | "mathord" | "mathop" | "centering" | "nonumber" | "notag" => {
+                Node::Row(Vec::new())
+            }
             // Befehle mit einem Argument, das nicht erscheint.
             "label" | "tag" | "color" | "hspace" | "vspace" | "ref" | "eqref" => {
                 if self.peek() == Some('*') {
@@ -807,16 +863,18 @@ impl P<'_> {
             "big" | "Big" | "bigg" | "Bigg" | "bigl" | "Bigl" | "biggl" | "Biggl" | "bigr"
             | "Bigr" | "biggr" | "Biggr" | "bigm" | "Bigm" | "middle" => {
                 let d = self.delim();
-                Node::Text { s: d, italic: false }
+                Node::Text {
+                    s: d,
+                    italic: false,
+                }
             }
-            "quad" | "qquad" | "enspace" | "thinspace" | "medspace" | "thickspace" | "negthinspace" => {
-                Node::Space(match name.as_str() {
-                    "qquad" => 2.,
-                    "quad" | "enspace" => 1.,
-                    "negthinspace" => 0.,
-                    _ => 0.2,
-                })
-            }
+            "quad" | "qquad" | "enspace" | "thinspace" | "medspace" | "thickspace"
+            | "negthinspace" => Node::Space(match name.as_str() {
+                "qquad" => 2.,
+                "quad" | "enspace" => 1.,
+                "negthinspace" => 0.,
+                _ => 0.2,
+            }),
             "sum" | "prod" | "coprod" | "int" | "iint" | "iiint" | "oint" | "bigcup" | "bigcap"
             | "bigoplus" | "bigotimes" | "bigodot" | "bigvee" | "bigwedge" | "bigsqcup"
             | "biguplus" => {
@@ -845,12 +903,14 @@ impl P<'_> {
                     limits,
                 }
             }
-            "lim" | "limsup" | "liminf" | "sup" | "inf" | "varlimsup" | "varliminf" => Node::BigOp {
-                sym: name.clone(),
-                sub: None,
-                sup: None,
-                limits: true,
-            },
+            "lim" | "limsup" | "liminf" | "sup" | "inf" | "varlimsup" | "varliminf" => {
+                Node::BigOp {
+                    sym: name.clone(),
+                    sub: None,
+                    sup: None,
+                    limits: true,
+                }
+            }
             "left" => {
                 let open = self.delim();
                 let inner = self.row(false);
@@ -972,10 +1032,19 @@ impl P<'_> {
         }
         self.env -= 1;
         // Eine leere letzte Zeile (nach dem letzten `\\`) fällt weg.
-        if rows.len() > 1 && rows.last().is_some_and(|r| r.iter().all(|c| *c == Node::Row(Vec::new()))) {
+        if rows.len() > 1
+            && rows
+                .last()
+                .is_some_and(|r| r.iter().all(|c| *c == Node::Row(Vec::new())))
+        {
             rows.pop();
         }
-        Node::Matrix { rows, open, close, mode }
+        Node::Matrix {
+            rows,
+            open,
+            close,
+            mode,
+        }
     }
 
     /// Klammerzeichen nach `\left` / `\right`; `.` heißt unsichtbar.
@@ -1114,7 +1183,6 @@ impl Layout {
     }
 }
 
-
 fn text_layout(m: &dyn Measure, s: &str, size: f32, italic: bool) -> Layout {
     Layout {
         w: m.width(s, size, italic),
@@ -1227,11 +1295,15 @@ fn place(n: &Node, m: &dyn Measure, size: f32) -> Layout {
                 over.as_ref().map(|n| place(n, m, size * 0.7)),
                 under.as_ref().map(|n| place(n, m, size * 0.7)),
             );
-            let w = b
-                .w
-                .max(o.as_ref().map_or(0., |l| l.w))
-                .max(u.as_ref().map_or(0., |l| l.w));
-            let mut out = Layout { w, ascent: b.ascent, descent: b.descent, items: Vec::new() };
+            let w =
+                b.w.max(o.as_ref().map_or(0., |l| l.w))
+                    .max(u.as_ref().map_or(0., |l| l.w));
+            let mut out = Layout {
+                w,
+                ascent: b.ascent,
+                descent: b.descent,
+                items: Vec::new(),
+            };
             let bw = b.w;
             out.items.extend(b.shifted((w - bw) / 2., 0.).items);
             if let Some(l) = o {
@@ -1258,14 +1330,26 @@ fn place(n: &Node, m: &dyn Measure, size: f32) -> Layout {
                 .max(size * 0.8)
                 + size * 0.6;
             let axis = -size * 0.3;
-            let mut out = Layout { w, ascent: size * 0.5, descent: size * 0.1, items: Vec::new() };
+            let mut out = Layout {
+                w,
+                ascent: size * 0.5,
+                descent: size * 0.1,
+                items: Vec::new(),
+            };
             let (x0, x1) = if *right { (0., w) } else { (w, 0.) };
             let t = size * 0.06;
             let h = size * 0.16;
             let d = if *right { -1. } else { 1. };
-            out.items.push(Item::Line { points: vec![(x0, axis), (x1, axis)], thickness: t });
             out.items.push(Item::Line {
-                points: vec![(x1 + d * h, axis - h * 0.8), (x1, axis), (x1 + d * h, axis + h * 0.8)],
+                points: vec![(x0, axis), (x1, axis)],
+                thickness: t,
+            });
+            out.items.push(Item::Line {
+                points: vec![
+                    (x1 + d * h, axis - h * 0.8),
+                    (x1, axis),
+                    (x1 + d * h, axis + h * 0.8),
+                ],
                 thickness: t,
             });
             if let Some(l) = o {
@@ -1282,7 +1366,12 @@ fn place(n: &Node, m: &dyn Measure, size: f32) -> Layout {
             }
             out
         }
-        Node::Matrix { rows, open, close, mode } => place_matrix(rows, open, close, *mode, m, size),
+        Node::Matrix {
+            rows,
+            open,
+            close,
+            mode,
+        } => place_matrix(rows, open, close, *mode, m, size),
         Node::Script { base, sup, sub } => {
             let b = place(base, m, size);
             let s2 = size * 0.7;
@@ -1428,8 +1517,14 @@ fn bracket(kind: &str, left: bool, x: f32, w: f32, top: f32, bot: f32, t: f32) -
             let a = x + w * 0.3;
             let b = x + w * 0.7;
             return vec![
-                Item::Line { points: vec![(a, top), (a, bot)], thickness: t },
-                Item::Line { points: vec![(b, top), (b, bot)], thickness: t },
+                Item::Line {
+                    points: vec![(a, top), (a, bot)],
+                    thickness: t,
+                },
+                Item::Line {
+                    points: vec![(b, top), (b, bot)],
+                    thickness: t,
+                },
             ];
         }
         _ => vec![(0.5, 0.), (0.5, 1.)],
@@ -1437,7 +1532,10 @@ fn bracket(kind: &str, left: bool, x: f32, w: f32, top: f32, bot: f32, t: f32) -
     let flip = |fx: f32| if left { x + fx * w } else { x + w - fx * w };
     // Für die rechte Seite spiegeln; die Punkte oben sind für die linke Klammer gezeichnet.
     vec![Item::Line {
-        points: pts.into_iter().map(|(fx, fy)| (flip(fx), top + fy * h)).collect(),
+        points: pts
+            .into_iter()
+            .map(|(fx, fy)| (flip(fx), top + fy * h))
+            .collect(),
         thickness: t,
     }]
 }
@@ -1478,15 +1576,27 @@ fn place_matrix(
     let heights: Vec<(f32, f32)> = cells
         .iter()
         .map(|r| {
-            r.iter().fold((size * 0.8, size * 0.2), |(a, d), l| (a.max(l.ascent), d.max(l.descent)))
+            r.iter().fold((size * 0.8, size * 0.2), |(a, d), l| {
+                (a.max(l.ascent), d.max(l.descent))
+            })
         })
         .collect();
-    let total: f32 = heights.iter().map(|(a, d)| a + d).sum::<f32>() + row_gap * (rows.len() - 1) as f32;
+    let total: f32 =
+        heights.iter().map(|(a, d)| a + d).sum::<f32>() + row_gap * (rows.len() - 1) as f32;
     let axis = size * 0.3;
     let top = -axis - total / 2.;
     let bot = top + total;
-    let pad = if open.is_empty() && close.is_empty() { 0. } else { size * 0.5 };
-    let mut out = Layout { w: width + 2. * pad, ascent: -top, descent: bot, items: Vec::new() };
+    let pad = if open.is_empty() && close.is_empty() {
+        0.
+    } else {
+        size * 0.5
+    };
+    let mut out = Layout {
+        w: width + 2. * pad,
+        ascent: -top,
+        descent: bot,
+        items: Vec::new(),
+    };
     let mut y = top;
     for (r, row) in cells.into_iter().enumerate() {
         let (a, d) = heights[r];
@@ -1497,17 +1607,20 @@ fn place_matrix(
                 MMode::Aligned if c.is_multiple_of(2) => col_w[c] - l.w,
                 MMode::Aligned => 0.,
             };
-            out.items.extend(l.shifted(pad + col_x[c] + dx, y + a).items);
+            out.items
+                .extend(l.shifted(pad + col_x[c] + dx, y + a).items);
         }
         y += a + d + row_gap;
     }
     let t = size * 0.06;
     let (ex_top, ex_bot) = (top - size * 0.1, bot + size * 0.1);
     if !open.is_empty() {
-        out.items.extend(bracket(open, true, 0., pad, ex_top, ex_bot, t));
+        out.items
+            .extend(bracket(open, true, 0., pad, ex_top, ex_bot, t));
     }
     if !close.is_empty() {
-        out.items.extend(bracket(close, false, pad + width, pad, ex_top, ex_bot, t));
+        out.items
+            .extend(bracket(close, false, pad + width, pad, ex_top, ex_bot, t));
     }
     out
 }
@@ -1518,16 +1631,31 @@ fn place_accent(kind: Acc, inner: &Node, m: &dyn Measure, size: f32) -> Layout {
     let w = l.w;
     let cx = w / 2.;
     let a = (w * 0.5).clamp(size * 0.16, size * 0.9);
-    let mut out = Layout { w, ascent: l.ascent, descent: l.descent, items: Vec::new() };
+    let mut out = Layout {
+        w,
+        ascent: l.ascent,
+        descent: l.descent,
+        items: Vec::new(),
+    };
     let top = -(l.ascent + size * 0.1);
     let mut dx = 0.;
     match kind {
         Acc::Bar => {
-            out.items.push(Item::Rule { x: 0., y: top, w, h: t });
+            out.items.push(Item::Rule {
+                x: 0.,
+                y: top,
+                w,
+                h: t,
+            });
             out.ascent += size * 0.15;
         }
         Acc::Under => {
-            out.items.push(Item::Rule { x: 0., y: l.descent + size * 0.08, w, h: t });
+            out.items.push(Item::Rule {
+                x: 0.,
+                y: l.descent + size * 0.08,
+                w,
+                h: t,
+            });
             out.descent += size * 0.15;
         }
         Acc::OverBrace | Acc::UnderBrace => {
@@ -1572,9 +1700,18 @@ fn place_accent(kind: Acc, inner: &Node, m: &dyn Measure, size: f32) -> Layout {
         }
         Acc::Dot | Acc::DDot => {
             let s = size * 0.09;
-            let xs: &[f32] = if kind == Acc::Dot { &[0.] } else { &[-0.1, 0.1] };
+            let xs: &[f32] = if kind == Acc::Dot {
+                &[0.]
+            } else {
+                &[-0.1, 0.1]
+            };
             for dx in xs {
-                out.items.push(Item::Rule { x: cx + dx * size - s / 2., y: top - s, w: s, h: s });
+                out.items.push(Item::Rule {
+                    x: cx + dx * size - s / 2.,
+                    y: top - s,
+                    w: s,
+                    h: s,
+                });
             }
             out.ascent = out.ascent.max(-top + s);
         }
@@ -1582,7 +1719,11 @@ fn place_accent(kind: Acc, inner: &Node, m: &dyn Measure, size: f32) -> Layout {
             let y = top;
             let pts = match kind {
                 Acc::Hat => vec![(cx - a, y), (cx, y - size * 0.18), (cx + a, y)],
-                Acc::Check => vec![(cx - a, y - size * 0.18), (cx, y), (cx + a, y - size * 0.18)],
+                Acc::Check => vec![
+                    (cx - a, y - size * 0.18),
+                    (cx, y),
+                    (cx + a, y - size * 0.18),
+                ],
                 Acc::Breve => vec![
                     (cx - a * 0.8, y - size * 0.16),
                     (cx - a * 0.4, y),
@@ -1603,13 +1744,20 @@ fn place_accent(kind: Acc, inner: &Node, m: &dyn Measure, size: f32) -> Layout {
                     let h = size * 0.12;
                     let ay = y - size * 0.06;
                     out.items.push(Item::Line {
-                        points: vec![(cx + a - h, ay - h * 0.8), (cx + a, ay), (cx + a - h, ay + h * 0.8)],
+                        points: vec![
+                            (cx + a - h, ay - h * 0.8),
+                            (cx + a, ay),
+                            (cx + a - h, ay + h * 0.8),
+                        ],
                         thickness: t,
                     });
                     vec![(cx - a, ay), (cx + a, ay)]
                 }
             };
-            out.items.push(Item::Line { points: pts, thickness: t });
+            out.items.push(Item::Line {
+                points: pts,
+                thickness: t,
+            });
             out.ascent = out.ascent.max(-y + size * 0.22);
         }
     }
@@ -1835,7 +1983,11 @@ mod tests {
 
     #[test]
     fn arrows_fonts_accents_and_environments_are_set() {
-        let t = texts(&layout(r"A \Longrightarrow B \iff C \Leftrightarrow D \mapsto \leftrightarrow", 20., &Fake));
+        let t = texts(&layout(
+            r"A \Longrightarrow B \iff C \Leftrightarrow D \mapsto \leftrightarrow",
+            20.,
+            &Fake,
+        ));
         for want in ["⟹", "⇔", "↦", "↔"] {
             assert!(t.contains(&want.to_string()), "{want} in {t:?}");
         }
@@ -1849,7 +2001,10 @@ mod tests {
         for want in ["a", "b", "c", "d"] {
             assert!(t.contains(&want.to_string()), "{want} in {t:?}");
         }
-        assert!(m.items.iter().any(|i| matches!(i, Item::Line { .. })), "Klammern");
+        assert!(
+            m.items.iter().any(|i| matches!(i, Item::Line { .. })),
+            "Klammern"
+        );
         let y = |l: &Layout, s: &str| {
             l.items
                 .iter()
@@ -1860,7 +2015,11 @@ mod tests {
                 .unwrap()
         };
         assert!(y(&m, "a") < y(&m, "c"), "zweite Zeile liegt tiefer");
-        let c = layout(r"f(x)=\begin{cases} 1 & x>0 \\ 0 & \text{sonst} \end{cases}", 20., &Fake);
+        let c = layout(
+            r"f(x)=\begin{cases} 1 & x>0 \\ 0 & \text{sonst} \end{cases}",
+            20.,
+            &Fake,
+        );
         assert!(texts(&c).contains(&"sonst".to_string()));
         let al = layout(r"\begin{align} a &= b \\ c &= d \end{align}", 20., &Fake);
         assert_eq!(texts(&al).iter().filter(|t| *t == "=").count(), 2);
@@ -1870,7 +2029,12 @@ mod tests {
             &Fake,
         );
         assert!(texts(&b).contains(&"n".to_string()));
-        assert!(!texts(&layout(r"\begin{bmatrix} 1 \end{bmatrix} \substack{a \\ b}", 20., &Fake)).is_empty());
+        assert!(!texts(&layout(
+            r"\begin{bmatrix} 1 \end{bmatrix} \substack{a \\ b}",
+            20.,
+            &Fake
+        ))
+        .is_empty());
         let boxed = layout(r"\boxed{x}", 20., &Fake);
         assert!(boxed.w > layout("x", 20., &Fake).w);
     }

@@ -187,11 +187,31 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("underset", "Zeichen darunter", "\\underset{|}{}"),
     ("boxed", "Rahmen", "\\boxed{|}"),
     ("cancel", "durchgestrichen", "\\cancel{|}"),
-    ("pmatrix", "Matrix ( )", "\\begin{pmatrix} | & \\\\ & \\end{pmatrix}"),
-    ("bmatrix", "Matrix [ ]", "\\begin{bmatrix} | & \\\\ & \\end{bmatrix}"),
-    ("vmatrix", "Determinante", "\\begin{vmatrix} | & \\\\ & \\end{vmatrix}"),
-    ("cases", "Fallunterscheidung", "\\begin{cases} | & \\\\ & \\end{cases}"),
-    ("align", "ausgerichtete Zeilen", "\\begin{aligned} | &= \\\\ &= \\end{aligned}"),
+    (
+        "pmatrix",
+        "Matrix ( )",
+        "\\begin{pmatrix} | & \\\\ & \\end{pmatrix}",
+    ),
+    (
+        "bmatrix",
+        "Matrix [ ]",
+        "\\begin{bmatrix} | & \\\\ & \\end{bmatrix}",
+    ),
+    (
+        "vmatrix",
+        "Determinante",
+        "\\begin{vmatrix} | & \\\\ & \\end{vmatrix}",
+    ),
+    (
+        "cases",
+        "Fallunterscheidung",
+        "\\begin{cases} | & \\\\ & \\end{cases}",
+    ),
+    (
+        "align",
+        "ausgerichtete Zeilen",
+        "\\begin{aligned} | &= \\\\ &= \\end{aligned}",
+    ),
     ("oint", "∮ Kurvenintegral", "\\oint_{|}"),
     ("iint", "∬ Doppelintegral", "\\iint_{|}"),
     ("bigcup", "⋃", "\\bigcup_{|}^{}"),
@@ -286,26 +306,45 @@ fn language_offer(text: &str, caret: usize, ls: usize, le: usize) -> Option<Offe
     })
 }
 
-/// Phosphor-Icon zur Sprache (Dateityp-Symbol, sonst „code“).
+/// Markenzeichen der Sprache (`assets/icons/brands/`, Simple Icons, CC0); ohne eines „code“.
 pub fn lang_icon(l: &str) -> &'static str {
     match l.to_lowercase().as_str() {
-        "rust" | "rs" => "file-rs",
-        "python" | "py" => "file-py",
-        "javascript" | "js" => "file-js",
-        "typescript" | "ts" => "file-ts",
-        "jsx" => "file-jsx",
-        "tsx" => "file-tsx",
-        "c" => "file-c",
-        "cpp" | "c++" => "file-cpp",
-        "html" => "file-html",
-        "css" => "file-css",
-        "sql" => "file-sql",
-        "markdown" | "md" => "file-md",
-        "toml" | "ini" => "file-ini",
-        "csv" => "file-csv",
-        "vue" => "file-vue",
-        "bash" | "sh" | "shell" | "powershell" | "zsh" => "terminal",
-        "json" => "brackets-curly",
+        "rust" | "rs" => "brands/rust",
+        "python" | "py" => "brands/python",
+        "javascript" | "js" => "brands/javascript",
+        "typescript" | "ts" => "brands/typescript",
+        "jsx" | "tsx" => "brands/react",
+        "c" => "brands/c",
+        "cpp" | "c++" => "brands/cpp",
+        "csharp" | "cs" => "brands/csharp",
+        "go" => "brands/go",
+        "java" => "brands/java",
+        "kotlin" => "brands/kotlin",
+        "swift" => "brands/swift",
+        "html" => "brands/html",
+        "css" => "brands/css",
+        "json" => "brands/json",
+        "yaml" | "yml" => "brands/yaml",
+        "toml" => "brands/toml",
+        "bash" | "sh" | "shell" | "zsh" => "brands/bash",
+        "sql" => "brands/sql",
+        "markdown" | "md" => "brands/markdown",
+        "latex" | "tex" => "brands/latex",
+        "php" => "brands/php",
+        "ruby" | "rb" => "brands/ruby",
+        "lua" => "brands/lua",
+        "dart" => "brands/dart",
+        "r" => "brands/r",
+        "docker" | "dockerfile" => "brands/docker",
+        "perl" => "brands/perl",
+        "haskell" | "hs" => "brands/haskell",
+        "scala" => "brands/scala",
+        "elixir" => "brands/elixir",
+        "zig" => "brands/zig",
+        "vue" => "brands/vue",
+        "svelte" => "brands/svelte",
+        "diff" | "git" => "brands/git",
+        "powershell" => "terminal",
         _ => "code",
     }
 }
@@ -409,6 +448,19 @@ fn formula_offer(text: &str, caret: usize) -> Option<Offer> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_listed_language_has_an_existing_icon() {
+        use gpui::AssetSource as _;
+        for l in super::LANGUAGES {
+            let name = super::lang_icon(l);
+            let path = format!("icons/{name}.svg");
+            assert!(
+                crate::assets::Assets.load(&path).unwrap().is_some(),
+                "{l}: {path}"
+            );
+        }
+    }
+
     use super::*;
 
     fn at(text: &str, marker: &str) -> usize {

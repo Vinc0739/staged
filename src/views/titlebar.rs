@@ -93,6 +93,7 @@ const TABLE: &[Entry] = &[
 const CODE: &[Entry] = &[
     A("editor::CodeLanguage"),
     A("editor::CodeToggleLines"),
+    A("editor::CodeTabWidth"),
     A("editor::CodeCopy"),
     Sep,
     A("editor::MathCommands"),

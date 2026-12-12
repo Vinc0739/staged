@@ -66,6 +66,15 @@ pub fn icon_button(
     }
 }
 
+/// Legt den Tooltip der App um ein Element. Kits eigene Tooltips (`Button::tooltip`) zeigen sich
+/// nur unter Kits `Root`, das die App nicht benutzt.
+pub fn tipped(text: &'static str, child: impl IntoElement) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(format!("tip-{text}")))
+        .tooltip(text_tooltip(text))
+        .child(child)
+}
+
 /// Einzeiliges Feld (Rahmen); der Inhalt kommt als Kind. `focus` folgt dem
 /// Fokus, der Ring erscheint auch bei Mausfokus, damit man die Eingabe sieht.
 pub fn field(id: impl Into<ElementId>, focus: &FocusHandle, cx: &App) -> Stateful<Div> {

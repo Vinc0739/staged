@@ -586,6 +586,8 @@ pub struct Workspace {
     titlebar: Entity<TitleBar>,
     /// Icon und bearbeitbarer Titel über dem Text.
     note_header: Entity<NoteHeader>,
+    /// Kopf der zweiten Seite einer Teilung.
+    split_header: Entity<NoteHeader>,
     /// Startansicht ohne offene Notiz.
     start: Entity<StartView>,
     /// Wie die nächste Seitenleisten-Öffnung als Tab erscheint.
@@ -744,6 +746,7 @@ impl Workspace {
         });
         let outline = cx.new(OutlineView::new);
         let note_header = cx.new(|cx| NoteHeader::new(window, cx));
+        let split_header = cx.new(|cx| NoteHeader::new(window, cx));
         let start = cx.new(StartView::new);
         let outline_visible = cx
             .try_global::<AppSettings>()
@@ -768,11 +771,15 @@ impl Workspace {
             let StartEvent::OpenNote(path) = ev;
             this.open_path(path, None, cx);
         }));
-        subs.push(cx.subscribe_in(
-            &note_header,
-            window,
-            |this, _, ev: &NoteHeaderEvent, window, cx| this.on_note_header_event(ev, window, cx),
-        ));
+        for header in [&note_header, &split_header] {
+            subs.push(cx.subscribe_in(
+                header,
+                window,
+                |this, _, ev: &NoteHeaderEvent, window, cx| {
+                    this.on_note_header_event(ev, window, cx)
+                },
+            ));
+        }
         subs.push(cx.subscribe_in(
             &titlebar,
             window,
@@ -871,6 +878,7 @@ impl Workspace {
             tab_bar,
             titlebar,
             note_header,
+            split_header,
             start,
             pending_mode: None,
             session_path: session_path(cx),
@@ -1616,6 +1624,41 @@ impl Workspace {
 
     /// Öffnet die Einstellungen, bei `key` direkt an dieser Zeile (sie wird
     /// kurz hervorgehoben). Ist der Dialog schon offen, springt er dorthin.
+    /// Brotkrumen, Titel und Eigenschaften einer Notiz für den Kopf einer Seite.
+    fn page_header(
+        &self,
+        sb: &Entity<SidebarView>,
+        id: EntryId,
+        header: &Entity<NoteHeader>,
+        theme: &crate::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let (title, icon, color) = sb
+            .read(cx)
+            .tree()
+            .get(id)
+            .map(|e| (e.title.clone(), e.icon.clone(), e.icon_color.clone()))
+            .unwrap_or_default();
+        header.update(cx, |h, _| h.set_page(Some(id), &title, icon, color));
+        let props = inherited_props(sb.read(cx).tree(), id);
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(breadcrumb(sb, id, cx))
+            .child(header.clone())
+            .children(crate::views::note_header::prop_chips(&props, theme))
+            .into_any_element()
+    }
+
+    /// Schließt eine Seite der Teilung: danach ist nur noch die andere Notiz zu sehen.
+    fn close_split_side(&mut self, active_side: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if active_side {
+            self.swap_panes(cx);
+        }
+        self.close_pane(window, cx);
+    }
+
     fn on_note_header_event(
         &mut self,
         ev: &NoteHeaderEvent,
@@ -2140,7 +2183,11 @@ impl Workspace {
     /// Aktion „Startseite öffnen“: genau ein Start-Tab, der in der Tab-Folge
     /// mitläuft; ist er schon offen, wird er nur aktiv.
     pub(crate) fn open_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.tabs.open(&start_path(), OpenMode::Permanent);
+        // Nur ohne offene Notiz: sonst bliebe die Startseite als versteckter Tab liegen.
+        if self.tabs.tabs().iter().any(|t| !is_start(&t.path)) {
+            return;
+        }
+        self.tabs.open(&start_path(), OpenMode::Preview);
         self.show_start_tab(cx);
         let focus = self.start.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -2157,7 +2204,7 @@ impl Workspace {
         }
     }
 
-    /// Was die Startansicht zeigt: zuletzt geöffnete Notizen, Kürzel, Git-Stand.
+    /// Was die Startansicht zeigt: zuletzt geöffnete Notizen und Kürzel der Start-Aktionen.
     fn start_data(&self, cx: &App) -> StartData {
         let overrides = snapshot(cx).map(|s| s.overrides).unwrap_or_default();
         let lookup = |id: &str| overrides.get(id).cloned();
@@ -2177,21 +2224,10 @@ impl Workspace {
             }
             _ => Vec::new(),
         };
-        let git = self.git.settings.as_ref().map(|_| {
-            let bar = self.statusbar.read(cx);
-            let sync = bar.sync();
-            crate::views::start::GitSummary {
-                health: crate::git_status::Health::of(sync, self.git.behind),
-                branch: bar.branch().map(str::to_string),
-                sync_text: crate::views::statusbar::sync_text(sync, bar.branch().is_some()),
-            }
-        });
         StartData {
             root: self.root.clone(),
             recent,
             start: crate::views::start::rows_for(crate::views::start::START_ACTIONS, &lookup, mac),
-            shortcuts: crate::views::start::shortcut_rows(&lookup, mac),
-            git,
         }
     }
 
@@ -2482,10 +2518,20 @@ impl Workspace {
         }
     }
 
+    /// In welcher Seite einer Teilung der Tab steht: (0 = links/oben, 1 = rechts/unten, untereinander?).
+    fn pane_of(&self, path: &Path) -> Option<(u8, bool)> {
+        let s = self.split.as_ref().filter(|s| s.editor.is_some())?;
+        let main = (self.shown.as_deref() == Some(path)).then_some(!s.main_first as u8);
+        let other = (s.path.as_deref() == Some(path)).then_some(s.main_first as u8);
+        main.or(other).map(|n| (n, s.vertical))
+    }
+
     fn tab_items(&self, cx: &App) -> Vec<TabItem> {
+        // Die Startseite ist keine eigene Seite: sie erscheint nicht in der Leiste.
         self.tabs
             .tabs()
             .iter()
+            .filter(|t| !is_start(&t.path))
             .map(|t| {
                 let note = self
                     .tab_views
@@ -2499,6 +2545,7 @@ impl Workspace {
                     pinned: t.pinned,
                     deleted: note.is_some_and(|n| n.is_deleted()),
                     logo: is_start(&t.path),
+                    pane: self.pane_of(&t.path),
                 }
             })
             .collect()
@@ -2507,7 +2554,10 @@ impl Workspace {
     /// Gibt der Tab-Leiste den aktuellen Stand.
     fn refresh_tabs(&mut self, cx: &mut Context<Self>) {
         let items = self.tab_items(cx);
-        let active = self.tabs.active_index();
+        let active = self
+            .tabs
+            .active_path()
+            .and_then(|p| items.iter().position(|i| i.path == p));
         self.tab_bar
             .update(cx, |bar, cx| bar.set_items(items, active, cx));
         cx.notify();
@@ -3760,25 +3810,7 @@ impl Render for Workspace {
             window.focus(&focus, cx);
         }
         let header = match page {
-            Some((sb, id, title)) => {
-                let (icon, color) = sb
-                    .read(cx)
-                    .tree()
-                    .get(id)
-                    .map(|e| (e.icon.clone(), e.icon_color.clone()))
-                    .unwrap_or_default();
-                self.note_header
-                    .update(cx, |h, _| h.set_page(Some(id), &title, icon, color));
-                let props = inherited_props(sb.read(cx).tree(), id);
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(breadcrumb(&sb, id, cx))
-                    .child(self.note_header.clone())
-                    .children(crate::views::note_header::prop_chips(&props, &theme))
-                    .into_any_element()
-            }
+            Some((sb, id, _)) => self.page_header(&sb, id, &self.note_header, &theme, cx),
             None => div()
                 .font_family(display_font)
                 .font_weight(display_weight)
@@ -3786,6 +3818,11 @@ impl Render for Workspace {
                 .child("Staged")
                 .into_any_element(),
         };
+        let other_header = self.split.as_ref().and_then(|sp| {
+            let sb = self.sidebar.clone()?;
+            let id = sb.read(cx).tree().find(sp.path.as_ref()?)?;
+            Some(self.page_header(&sb, id, &self.split_header, &theme, cx))
+        });
         let page_pattern = self.page_pattern();
         let resize_color = if self.resizing {
             theme.accent
@@ -4209,33 +4246,99 @@ impl Render for Workspace {
                         .children(
                             (!self.tabs.is_empty() && !self.zen).then(|| self.tab_bar.clone()),
                         )
-                        .children((!show_start).then(|| {
-                            div().w_full().flex().justify_center().px_6().pt_6().child(
-                                div()
-                                    .w_full()
-                                    .max_w(px(self.editor_options.page_width))
-                                    .child(header),
-                            )
-                        }))
                         .children(self.editor.clone().map(|e| {
                             let vertical = self.split.as_ref().is_some_and(|s| s.vertical);
                             let main_first = self.split.as_ref().is_none_or(|s| s.main_first);
-                            let main = div().flex_1().min_h_0().min_w_0().child(e);
-                            let other = self.split.as_ref().map(|s| {
-                                let side = div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .min_w_0()
-                                    .border_color(theme.border_default);
-                                match &s.editor {
-                                    Some(ed) => side.child(ed.clone()),
-                                    None => side
+                            let has_split = self.split.is_some();
+                            let page_width = self.editor_options.page_width;
+                            let close_hint = theme.fg_muted;
+                            // Eine Seite: Kopf (Titel) über dem Editor, bei Teilung mit Schließen-Knopf.
+                            let pane =
+                                |header: gpui::AnyElement,
+                                 editor: Option<gpui::AnyElement>,
+                                 active_side: bool,
+                                 cx: &mut Context<Self>| {
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .min_w_0()
                                         .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_color(theme.fg_muted)
-                                        .child("Notiz für diese Seite wählen"),
-                                }
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .justify_center()
+                                                .px_6()
+                                                .pt_6()
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .max_w(px(page_width))
+                                                        .child(header),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_color(close_hint)
+                                                .children(editor),
+                                        )
+                                        .when(has_split, |d| {
+                                            d.child(
+                                            div()
+                                                .id(("close-pane", active_side as usize))
+                                                .absolute()
+                                                .top_1()
+                                                .right_1()
+                                                .size(px(22.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme.bg_hover))
+                                                .tooltip(crate::ui::controls::text_tooltip(
+                                                    "Seite schließen",
+                                                ))
+                                                .on_click(cx.listener(
+                                                    move |this, _: &gpui::ClickEvent, window, cx| {
+                                                        this.close_split_side(
+                                                            active_side,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    },
+                                                ))
+                                                .child(
+                                                    crate::icons::icon("x")
+                                                        .size(px(14.))
+                                                        .color(theme.fg_muted),
+                                                ),
+                                        )
+                                        })
+                                };
+                            let main = pane(
+                                header,
+                                Some(div().size_full().child(e).into_any_element()),
+                                true,
+                                cx,
+                            );
+                            let other = self.split.as_ref().map(|s| {
+                                let body = match &s.editor {
+                                    Some(ed) => {
+                                        div().size_full().child(ed.clone()).into_any_element()
+                                    }
+                                    None => div()
+                                        .child("Notiz für diese Seite wählen")
+                                        .into_any_element(),
+                                };
+                                let head = other_header.unwrap_or_else(|| div().into_any_element());
+                                pane(head, Some(body), false, cx)
                             });
                             let (first, second) = if main_first {
                                 (Some(main), other)
@@ -4260,21 +4363,32 @@ impl Render for Workspace {
                                 }
                             });
                             let handle = has_two.then(|| {
+                                // Breiter Griff, darin eine dünne Linie über die ganze Höhe.
+                                let line = if dragging {
+                                    theme.accent
+                                } else {
+                                    theme.border_default
+                                };
                                 let h = div()
                                     .id("split-handle")
                                     .flex_none()
-                                    .bg(if dragging {
-                                        theme.accent
-                                    } else {
-                                        theme.border_default
-                                    })
-                                    .hover(|s| s.bg(theme.accent))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .group("split-handle")
                                     .when(vertical, |d| {
                                         d.h(px(SPLIT_HANDLE)).w_full().cursor_row_resize()
                                     })
                                     .when(!vertical, |d| {
                                         d.w(px(SPLIT_HANDLE)).h_full().cursor_col_resize()
                                     })
+                                    .child(
+                                        div()
+                                            .bg(line)
+                                            .group_hover("split-handle", |s| s.bg(theme.accent))
+                                            .when(vertical, |d| d.h(px(1.)).w_full())
+                                            .when(!vertical, |d| d.w(px(1.)).h_full()),
+                                    )
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -4654,10 +4768,6 @@ mod tests {
         cx.update(|cx| {
             crate::theme::set_theme(Theme::dark(), cx);
             init_fonts(cx);
-            // Kein Git-Prozess im Hintergrund der Startansicht: fester, leerer Verlauf.
-            cx.set_global(crate::views::start::StartHistory(std::sync::Arc::new(
-                |_| Some(Vec::new()),
-            )));
             let (bindings, _) = crate::keymap::build_keymap(&|_| None, cx);
             cx.bind_keys(bindings);
             cx.bind_keys(editor_bindings());
@@ -4794,8 +4904,8 @@ mod tests {
         // Fokus per Ring, Pfeiltasten wählen, Eingabe öffnet die letzte Notiz.
         cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         let start = w.read_with(cx, |s, _| s.start.clone()).unwrap();
-        // Start: Neue Notiz, Neuer Ordner, Notiz öffnen, Repo verbinden, Ordner verwalten, dann die Notiz.
-        cx.simulate_keystrokes(w.into(), "down down down down down down");
+        // Start: Neue Notiz, Neuer Ordner, Notiz öffnen, dann die Notiz.
+        cx.simulate_keystrokes(w.into(), "down down down down");
         assert!(matches!(
             start.read_with(cx, |v, _| v.selected_item().cloned()),
             Some(crate::views::start::StartItem::Note(p)) if p.ends_with("Eins.md")
@@ -4856,75 +4966,31 @@ mod tests {
         open_note(cx, w, "Eins");
         assert_eq!(start_tabs(cx, w), 0);
         assert!(!start_is_drawn(cx, w));
-        // Die Aktion öffnet ihn wieder, ein zweites Mal nur noch aktiv.
-        w.update(cx, |s, window, cx| s.open_start(window, cx))
-            .unwrap();
+        // Mit offener Notiz tut die Aktion nichts: die Startseite ist keine eigene Seite.
         w.update(cx, |s, window, cx| s.open_start(window, cx))
             .unwrap();
         cx.run_until_parked();
-        assert_eq!(start_tabs(cx, w), 1);
-        assert!(start_active(cx, w) && start_is_drawn(cx, w));
+        assert_eq!(start_tabs(cx, w), 0);
+        assert!(!start_is_drawn(cx, w));
         assert_eq!(tab_state(cx, w), ["~Eins"], "Notizen bleiben offen");
     }
 
     #[gpui::test]
-    fn start_tab_takes_part_in_mru_cycling_and_closes_without_a_void(cx: &mut TestAppContext) {
+    fn the_start_page_is_never_a_visible_tab_and_returns_when_the_last_note_closes(
+        cx: &mut TestAppContext,
+    ) {
         init(cx);
         let d = notes_fixture(&["Eins"]);
         let w = open_window(cx, d.path());
+        cx.run_until_parked();
+        assert!(start_is_drawn(cx, w));
+        assert!(tab_state(cx, w).is_empty(), "keine Tab-Fläche für die Startseite");
         click_note(cx, w, "Eins", 2);
-        w.update(cx, |s, window, cx| s.open_start(window, cx))
-            .unwrap();
-        cx.run_until_parked();
-        assert!(start_active(cx, w));
-        // Zurück zur zuletzt benutzten Notiz per Tab-Wechsel.
-        w.update(cx, |s, _, cx| {
-            s.cycle_tabs(false, cx);
-            s.commit_cycle(cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        assert!(!start_active(cx, w));
-        assert_eq!(shown_note(cx, w).as_deref(), Some("Eins"));
-        w.update(cx, |s, _, cx| {
-            s.cycle_tabs(false, cx);
-            s.commit_cycle(cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        assert!(start_active(cx, w), "MRU führt zur Startseite zurück");
-        // Schließen: die Notiz kommt zurück.
-        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
-        cx.run_until_parked();
-        assert_eq!(start_tabs(cx, w), 0);
-        assert_eq!(shown_note(cx, w).as_deref(), Some("Eins"));
-        // Letzten Tab schließen: Startseite springt ein; schließt man sie selbst, folgt
-        // der schlichte Leerzustand statt einer leeren Fläche.
-        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
-        cx.run_until_parked();
-        assert!(start_active(cx, w));
-        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
-        cx.run_until_parked();
-        assert!(w.read_with(cx, |s, _| s.tabs.is_empty()).unwrap());
         assert!(!start_is_drawn(cx, w));
-        assert!(empty_state_drawn(cx, w), "kein leerer Bereich");
-    }
-
-    #[gpui::test]
-    fn start_tab_is_restored_with_the_session(cx: &mut TestAppContext) {
-        init(cx);
-        let cfg = crate::test_keys::tempdir();
-        install_settings(cx, cfg.path());
-        let d = notes_fixture(&["Eins"]);
-        let w = open_window(cx, d.path());
-        click_note(cx, w, "Eins", 2);
-        w.update(cx, |s, window, cx| s.open_start(window, cx))
-            .unwrap();
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
         cx.run_until_parked();
-        let w2 = open_window(cx, d.path());
-        cx.run_until_parked();
-        assert_eq!(start_tabs(cx, w2), 1, "Start-Tab wiederhergestellt");
-        assert!(start_active(cx, w2) && start_is_drawn(cx, w2));
+        assert!(start_is_drawn(cx, w), "ohne Notiz ist sie wieder da");
+        assert!(tab_state(cx, w).is_empty());
     }
 
     #[gpui::test]
@@ -5357,13 +5423,11 @@ mod tests {
                     );
                 }
                 "OpenStart" => {
-                    press(cx, id);
-                    assert!(w.read_with(cx, |s, _| s.tabs.active_path().is_some_and(|p| is_start(&p))).unwrap());
+                    // Mit offener Notiz bleibt die Startseite zu: keine eigene Seite.
                     press(cx, id);
                     assert_eq!(
                         w.read_with(cx, |s, _| s.tabs.tabs().iter().filter(|t| is_start(&t.path)).count()).unwrap(),
-                        1,
-                        "genau ein Start-Tab"
+                        0
                     );
                 }
                 "OpenPalette" | "ShowHotkeys" | "ShowLicenses" | "QuickOpen" | "ShowTrash" => {
@@ -7717,13 +7781,7 @@ mod tests {
         cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-alt-o"));
         let outline = w.read_with(cx, |s, _| s.outline.clone()).unwrap();
         assert_eq!(outline.read_with(cx, |o, _| o.items().len()), 2);
-        // Startseite: keine Notiz, leerer Zustand.
-        cx.dispatch_action(w.into(), OpenStart);
-        cx.run_until_parked();
-        assert_eq!(outline.read_with(cx, |o, _| o.items().len()), 0);
-        assert!(!outline.read_with(cx, |o, _| o.note_open()));
-        // Zurück zur Notiz, dann Tab schließen: die Gliederung folgt.
-        click_note(cx, w, "N", 2);
+        // Tab schließen: die Gliederung folgt.
         assert_eq!(outline.read_with(cx, |o, _| o.items().len()), 2);
         assert!(outline.read_with(cx, |o, _| o.note_open()));
         cx.dispatch_action(w.into(), CloseTab);

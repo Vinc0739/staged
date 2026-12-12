@@ -31,7 +31,9 @@ fn lines_of(text: &str) -> (Vec<&str>, Vec<usize>) {
 pub fn exit(text: &str, caret: usize) -> Option<(usize, bool)> {
     let (lines, starts) = lines_of(text);
     let line = starts.partition_point(|s| *s <= caret).saturating_sub(1);
-    let b = scan(&lines).into_iter().find(|b| (b.open..=b.close).contains(&line))?;
+    let b = scan(&lines)
+        .into_iter()
+        .find(|b| (b.open..=b.close).contains(&line))?;
     Some(match starts.get(b.close + 1) {
         Some(s) => (*s, false),
         None => (text.len() + 1, true),

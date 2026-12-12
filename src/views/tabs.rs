@@ -41,6 +41,8 @@ pub struct TabItem {
     pub deleted: bool,
     /// Die Startseite: Staged-Logo statt Notiz, nie ungespeichert.
     pub logo: bool,
+    /// Steht in einer Seite einer Teilung: (0 = links/oben, 1 = rechts/unten; untereinander?).
+    pub pane: Option<(u8, bool)>,
 }
 
 /// Meldungen der Leiste an den Arbeitsbereich.
@@ -79,6 +81,15 @@ pub fn tooltip_text(item: &TabItem, root: Option<&Path>) -> String {
     }
     if item.preview {
         text.push_str(" · Vorschau");
+    }
+    if let Some((n, vertical)) = item.pane {
+        let side = match (n, vertical) {
+            (0, false) => "linke Seite",
+            (_, false) => "rechte Seite",
+            (0, true) => "obere Seite",
+            _ => "untere Seite",
+        };
+        text.push_str(&format!(" · Geteilt, {side}"));
     }
     text
 }
@@ -499,6 +510,13 @@ impl Render for TabBar {
                         })
                         .when(left_edge, |d| d.child(edge_bar(Edge::Left, accent)))
                         .when(right_edge, |d| d.child(edge_bar(Edge::Right, accent)))
+                        .children(item.pane.map(|(n, vertical)| {
+                            // Tabs, die zusammen geteilt angezeigt werden, tragen dasselbe Symbol;
+                            // die Farbe zeigt die Seite.
+                            icon(if vertical { "rows" } else { "columns" })
+                                .size(ICON_SM)
+                                .color(if n == 0 { theme.accent } else { theme.info })
+                        }))
                         .children(
                             item.pinned
                                 .then(|| icon("push-pin").size(ICON_SM).color(color)),
@@ -655,6 +673,7 @@ mod tests {
             pinned: false,
             deleted: false,
             logo: false,
+            pane: None,
         }
     }
 

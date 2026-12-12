@@ -123,6 +123,26 @@ pub fn info_has(info: &str, flag: &str) -> bool {
     info.split_whitespace().skip(1).any(|w| w == flag) || info == flag
 }
 
+/// Wert eines `key=Zahl`-Eintrags der Infozeile, z. B. `tab=2`.
+pub fn info_value(info: &str, key: &str) -> Option<usize> {
+    info.split_whitespace()
+        .find_map(|w| w.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
+}
+
+/// Zaunzeile mit gesetztem (`Some`) oder entferntem (`None`) `key=Zahl`.
+pub fn set_info_value(line: &str, key: &str, value: Option<usize>) -> Option<String> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let (_, _, end) = fence_run(line)?;
+    let prefix = format!("{key}=");
+    let mut out: Vec<String> = line[end..]
+        .split_whitespace()
+        .filter(|w| !w.starts_with(&prefix))
+        .map(str::to_string)
+        .collect();
+    out.extend(value.map(|v| format!("{prefix}{v}")));
+    Some(format!("{}{}", &line[..end], out.join(" ")))
+}
+
 /// Zaunzeile mit umgeschaltetem Schalter: ```` ```rust ```` wird ```` ```rust ln ````.
 pub fn toggle_info_flag(line: &str, flag: &str) -> Option<String> {
     let line = line.strip_suffix('\r').unwrap_or(line);
@@ -142,7 +162,7 @@ pub fn language_range(line: &str) -> Option<std::ops::Range<usize>> {
     let rest = &line[end..];
     let lead = rest.len() - rest.trim_start().len();
     let word = rest.split_whitespace().next().unwrap_or("");
-    if word == "ln" {
+    if word == "ln" || word.contains('=') {
         return Some(end + lead..end + lead);
     }
     Some(end + lead..end + lead + word.len())
@@ -903,5 +923,20 @@ mod tests {
         assert!(info_has("rust ln", "ln") && info_has("ln", "ln") && !info_has("rust", "ln"));
         assert_eq!(language_range("```rust ln"), Some(3..7));
         assert_eq!(language_range("```ln"), Some(3..3));
+        assert_eq!(language_range("```tab=2"), Some(3..3));
+        assert_eq!(info_value("rust ln tab=2", "tab"), Some(2));
+        assert_eq!(info_value("rust", "tab"), None);
+        assert_eq!(
+            set_info_value("```rust ln", "tab", Some(8)).unwrap(),
+            "```rust ln tab=8"
+        );
+        assert_eq!(
+            set_info_value("```rust tab=2 ln", "tab", Some(4)).unwrap(),
+            "```rust ln tab=4"
+        );
+        assert_eq!(
+            set_info_value("```rust tab=2", "tab", None).unwrap(),
+            "```rust"
+        );
     }
 }
