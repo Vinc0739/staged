@@ -40,6 +40,21 @@ pub fn exit(text: &str, caret: usize) -> Option<(usize, bool)> {
     })
 }
 
+/// Inhalt (ohne Rahmenzeilen) des Blocks, in dem `at` steht; `None` außerhalb oder bei leerem Block.
+pub fn body_at(text: &str, at: usize) -> Option<std::ops::Range<usize>> {
+    let (lines, starts) = lines_of(text);
+    let line = starts.partition_point(|s| *s <= at).saturating_sub(1);
+    let b = scan(&lines)
+        .into_iter()
+        .find(|b| (b.open..=b.close).contains(&line))?;
+    let last = if b.closed {
+        b.close.checked_sub(1)?
+    } else {
+        b.close
+    };
+    (last > b.open).then(|| starts[b.open + 1]..starts[last] + lines[last].len())
+}
+
 /// Alle Blöcke mit eigener Öffnungs- und Schlusszeile.
 pub fn scan(lines: &[&str]) -> Vec<Fenced> {
     let mut out = Vec::new();
@@ -305,5 +320,14 @@ $$
         // Von der Formel nach oben: ins Ende des Codes.
         let up = snap(t, 11, 14);
         assert_eq!(&t[up - 2..up], "ab", "{up}");
+    }
+
+    #[test]
+    fn the_body_is_the_content_between_the_fences() {
+        let t = "a\n```\nx\ny\n```\n$$\nz\n$$\n";
+        assert_eq!(body_at(t, 6), Some(6..9), "Code");
+        assert_eq!(&t[body_at(t, 17).unwrap()], "z");
+        assert_eq!(body_at(t, 0), None, "außerhalb");
+        assert_eq!(body_at("```\n```", 1), None, "leer");
     }
 }

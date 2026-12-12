@@ -25,6 +25,7 @@ pub const COLOR_GROUPS: &[&str] = &[
     "Text",
     "Rahmen",
     "Akzent",
+    "Code",
     "Git-Status",
     "Status",
 ];
@@ -60,6 +61,10 @@ tokens! {
     ("accent_subtle", "Akzent, blass", "Akzent"),
     ("on_accent", "Text auf Akzent", "Akzent"),
     ("selection", "Textauswahl", "Akzent"),
+    ("syntax_keyword", "Code: Schlüsselwörter", "Code"),
+    ("syntax_string", "Code: Zeichenketten", "Code"),
+    ("syntax_comment", "Code: Kommentare", "Code"),
+    ("syntax_number", "Code: Zahlen", "Code"),
     ("git_modified", "Geändert", "Git-Status"),
     ("git_added", "Neu", "Git-Status"),
     ("git_deleted", "Gelöscht", "Git-Status"),

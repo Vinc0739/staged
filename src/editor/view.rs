@@ -1333,6 +1333,12 @@ fn math_row(src: &str, st: &FlowStyle, m: &WinMeasure) -> MathRow {
     row
 }
 
+/// Berührt der Cursor den Bereich `a..=z`? Eine Auswahl zählt nur, wenn sie ganz darin liegt:
+/// zieht sie über Blöcke hinweg, bleiben deren Zäune und `$$` verborgen und die Kästen getrennt.
+fn touches(caret: &Range<usize>, a: usize, z: usize) -> bool {
+    caret.start <= z && caret.end >= a && (caret.is_empty() || (caret.start >= a && caret.end <= z))
+}
+
 fn build_math(
     raws: &[&str],
     starts: &[usize],
@@ -1344,7 +1350,7 @@ fn build_math(
     let m = WinMeasure { window, st };
     for b in math::find_blocks(raws, fenced) {
         let end_byte = starts[b.lines.end - 1] + raws[b.lines.end - 1].len();
-        let inside = st.caret.start <= end_byte && st.caret.end >= starts[b.lines.start];
+        let inside = touches(&st.caret, starts[b.lines.start], end_byte);
         let mut row = math_row(&b.src, st, &m);
         if inside {
             row.below = true;
@@ -1511,7 +1517,7 @@ fn build_flow(
             continue;
         }
         let editing_math = maths.editing.contains(&line_ix);
-        let on_line = st.caret.start <= end && st.caret.end >= start;
+        let on_line = touches(&st.caret, start, end);
         if !st.raw && !on_line && (maths.open.contains(&line_ix) || maths.close.contains(&line_ix))
         {
             let opening = maths.open.contains(&line_ix);
@@ -1580,7 +1586,7 @@ fn build_flow(
         // Zaunzeilen verschwinden (der Block ist ein Kasten), außer der Cursor steht darin.
         if in_fence && !st.raw {
             if crate::editor::markdown::fence_info(content).is_some() {
-                let on_it = st.caret.start <= end && st.caret.end >= start;
+                let on_it = touches(&st.caret, start, end);
                 if !on_it {
                     let title_h = if was_open {
                         px(CODE_TAIL + CODE_MARGIN)
@@ -6053,7 +6059,12 @@ fn style_for(
         muted: theme.fg_muted,
         accent: theme.accent,
         danger: theme.danger,
-        tok: [theme.accent, theme.success, theme.fg_muted, theme.info],
+        tok: [
+            theme.syntax_keyword,
+            theme.syntax_string,
+            theme.syntax_comment,
+            theme.syntax_number,
+        ],
         hover_table: None,
         code_bg: theme.code_bg,
         math_bg: theme.math_bg,
@@ -6305,6 +6316,29 @@ impl Render for EditorView {
                 cx.listener(|t, _: &SelectPageDown, w, cx| t.motion(Motion::PageDown, true, w, cx)),
             )
             .on_action(cx.listener(|this, _: &SelectAll, w, cx| {
+                // In einem Code- oder Formelblock zuerst nur dessen Inhalt, beim zweiten Mal alles.
+                let (text, sel) = {
+                    let b = this.note.read(cx).buffer();
+                    (b.text(), b.selection())
+                };
+                if !this.mode.is_raw() {
+                    if let Some(body) = crate::editor::fences::body_at(&text, sel.range().start) {
+                        if body.start <= sel.range().start
+                            && sel.range().end <= body.end
+                            && sel.range() != body
+                        {
+                            this.set_selection(
+                                Selection {
+                                    anchor: body.start,
+                                    head: body.end,
+                                },
+                                w,
+                                cx,
+                            );
+                            return;
+                        }
+                    }
+                }
                 let len = this.note.read(cx).buffer().len();
                 this.set_selection(
                     Selection {
@@ -7838,6 +7872,26 @@ mod tests {
             .read_with(cx, |v, _| v.flow.as_ref().unwrap().code_boxes.len())
             .unwrap();
         assert_eq!(boxes, 2, "zwei Kästen statt einem verbundenen");
+    }
+
+    #[gpui::test]
+    fn select_all_in_a_block_takes_its_content_first(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\n```\nx\ny\n```\nb\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        draw(&w, cx);
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(6), window, cx)
+        })
+        .unwrap();
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a"));
+        assert_eq!(selection(&w, cx).range(), 6..9, "nur der Code");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a"));
+        assert_eq!(
+            selection(&w, cx).range(),
+            0..text(&w, cx).len(),
+            "dann alles"
+        );
     }
 
     #[gpui::test]

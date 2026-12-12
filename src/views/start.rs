@@ -401,6 +401,7 @@ impl Render for StartView {
                     .child(SLOGAN),
             );
 
+        // Der Inhalt füllt mindestens die Höhe des Fensters und steht darin mittig; ist er höher, scrollt es.
         let body = div()
             .id("start-view-scroll")
             .track_scroll(&self.scroll)
@@ -408,21 +409,28 @@ impl Render for StartView {
             .size_full()
             .flex()
             .flex_col()
-            .items_center()
-            .px_6()
-            .py_8()
             .child(
                 div()
+                    .flex_1()
                     .w_full()
-                    .max_w(px(PAGE_MAX))
-                    // Automatische Ränder zentrieren senkrecht und lassen bei viel Inhalt das Scrollen zu.
-                    .my_auto()
                     .flex()
                     .flex_col()
-                    .gap_8()
-                    .child(head)
-                    .child(start)
-                    .children(recent),
+                    .items_center()
+                    .justify_center()
+                    .px_6()
+                    .py_8()
+                    .child(
+                        div()
+                            .debug_selector(|| "start-content".into())
+                            .w_full()
+                            .max_w(px(PAGE_MAX))
+                            .flex()
+                            .flex_col()
+                            .gap_8()
+                            .child(head)
+                            .child(start)
+                            .children(recent),
+                    ),
             );
 
         let view = div()
@@ -431,6 +439,9 @@ impl Render for StartView {
             .key_context("Menu")
             .track_focus(&self.focus)
             .size_full()
+            // `scroll_pane` füllt den Rest eines Flex-Containers; ohne ihn hätte die Fläche keine Höhe.
+            .flex()
+            .flex_col()
             .text_size(ui_size)
             .text_color(theme.fg_default)
             .on_action(
@@ -533,5 +544,29 @@ mod tests {
         vcx.simulate_mouse_move(gpui::point(px(-5.), px(-5.)), None, Default::default());
         vcx.run_until_parked();
         assert!(view.read_with(&vcx, |v, _| v.selected.is_none()));
+    }
+
+    #[gpui::test]
+    fn the_content_sits_in_the_middle_of_the_window_vertically_and_horizontally(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
+            crate::theme::init_fonts(cx);
+        });
+        let window = cx.add_window(|_, cx| StartView::new(cx));
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        let view = vcx.debug_bounds("start-view").expect("Ansicht");
+        let content = vcx.debug_bounds("start-content").expect("Inhalt");
+        let (dy, dx) = (
+            (content.center().y - view.center().y).abs(),
+            (content.center().x - view.center().x).abs(),
+        );
+        assert!(
+            dy < px(2.),
+            "senkrecht mittig: {dy:?} view {view:?} content {content:?}"
+        );
+        assert!(dx < px(2.), "waagerecht mittig: {dx:?}");
     }
 }
