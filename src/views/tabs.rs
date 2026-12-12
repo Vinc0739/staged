@@ -230,6 +230,18 @@ impl TabBar {
         self.drag.as_ref().is_some_and(|d| d.moving)
     }
 
+    /// Pfad des Tabs, der gerade mit der Maus gegriffen ist.
+    pub fn dragging_path(&self) -> Option<PathBuf> {
+        self.drag.as_ref().map(|d| d.path.clone())
+    }
+
+    /// Beendet das Ziehen (der Tab wurde anderswo abgelegt).
+    pub fn cancel_drag(&mut self, cx: &mut Context<Self>) {
+        if self.drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
     fn spans(&self) -> Vec<(f32, f32)> {
         self.bounds
             .borrow()

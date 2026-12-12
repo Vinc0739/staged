@@ -123,14 +123,6 @@ pub fn info_has(info: &str, flag: &str) -> bool {
     info.split_whitespace().skip(1).any(|w| w == flag) || info == flag
 }
 
-/// Die Sprache aus der Infozeile (erstes Wort, sofern es kein Schalter ist).
-pub fn info_language(info: &str) -> &str {
-    info.split_whitespace()
-        .next()
-        .filter(|w| *w != "ln")
-        .unwrap_or("")
-}
-
 /// Zaunzeile mit umgeschaltetem Schalter: ```` ```rust ```` wird ```` ```rust ln ````.
 pub fn toggle_info_flag(line: &str, flag: &str) -> Option<String> {
     let line = line.strip_suffix('\r').unwrap_or(line);
@@ -149,7 +141,7 @@ pub fn language_range(line: &str) -> Option<std::ops::Range<usize>> {
     let (_, _, end) = fence_run(line)?;
     let rest = &line[end..];
     let lead = rest.len() - rest.trim_start().len();
-    let word = rest.trim_start().split_whitespace().next().unwrap_or("");
+    let word = rest.split_whitespace().next().unwrap_or("");
     if word == "ln" {
         return Some(end + lead..end + lead);
     }
@@ -908,8 +900,6 @@ mod tests {
         assert_eq!(toggle_info_flag("```rust ln", "ln").unwrap(), "```rust");
         assert_eq!(toggle_info_flag("```", "ln").unwrap(), "```ln");
         assert!(toggle_info_flag("text", "ln").is_none());
-        assert_eq!(info_language("rust ln"), "rust");
-        assert_eq!(info_language("ln"), "");
         assert!(info_has("rust ln", "ln") && info_has("ln", "ln") && !info_has("rust", "ln"));
         assert_eq!(language_range("```rust ln"), Some(3..7));
         assert_eq!(language_range("```ln"), Some(3..3));

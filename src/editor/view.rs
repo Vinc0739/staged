@@ -17,7 +17,8 @@ use crate::actions::editor::{
 };
 use crate::actions::editor::{NextChange, PrevChange, RevertChange, ShowChange};
 use crate::actions::editor::{
-    TableColLeft, TableColRight, TableDeleteCol, TableDeleteRow, TableRowAbove, TableRowBelow,
+    TableAlignCenter, TableAlignLeft, TableAlignRight, TableColLeft, TableColRight, TableDeleteCol,
+    TableDeleteRow, TableRowAbove, TableRowBelow, TableToggleRefs,
 };
 use crate::editor::blocks::{self, Block as InsertBlock, Stamp};
 use crate::editor::buffer::{
@@ -5335,6 +5336,11 @@ impl ContextMenuProvider for EditorView {
                 item("editor::TableDeleteRow").with_icon("arrows-in-line-vertical"),
                 item("editor::TableDeleteCol").with_icon("arrows-in-line-horizontal"),
                 MenuItem::Separator,
+                item("editor::TableAlignLeft").with_icon("text-align-left"),
+                item("editor::TableAlignCenter").with_icon("text-align-center"),
+                item("editor::TableAlignRight").with_icon("text-align-right"),
+                item("editor::TableToggleRefs").with_icon("text-columns"),
+                MenuItem::Separator,
             ]);
         }
         menu.extend(vec![
@@ -5997,6 +6003,19 @@ impl Render for EditorView {
             }))
             .on_action(cx.listener(|t, _: &TableDeleteRow, w, cx| {
                 t.table_op_selected(table::Op::DeleteRow, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TableAlignLeft, w, cx| {
+                t.table_op_selected(table::Op::Align(table::Align::Left), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TableAlignCenter, w, cx| {
+                t.table_op_selected(table::Op::Align(table::Align::Center), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TableAlignRight, w, cx| {
+                t.table_op_selected(table::Op::Align(table::Align::Right), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TableToggleRefs, _, cx| {
+                t.options.table_refs = !t.options.table_refs;
+                cx.notify()
             }))
             .on_action(cx.listener(|t, _: &TableDeleteCol, w, cx| {
                 t.table_op_selected(table::Op::DeleteCol, w, cx)
@@ -6861,6 +6880,40 @@ mod tests {
         vcx.simulate_click(a, gpui::Modifiers::none());
         assert!(
             text(&w, &mut vcx).contains("=SUMME(A2)"),
+            "{:?}",
+            text(&w, &mut vcx)
+        );
+    }
+
+    #[gpui::test]
+    fn dragging_over_cells_inside_a_formula_inserts_a_range(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | =SUMME() |\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = text(&w, &mut vcx).find("()").unwrap() + 1;
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(Selection::caret(at), window, cx)
+        })
+        .unwrap();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let cell = |w: &WindowHandle<EditorView>, vcx: &mut VisualTestContext, line: usize| {
+            w.read_with(vcx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                let l = &f.lines[line];
+                let g = l.grid.as_ref().unwrap();
+                v.text_bounds.origin + point((g.edges[0] + g.edges[1]) / 2., l.y + l.height / 2.)
+            })
+            .unwrap()
+        };
+        let (a, b) = (cell(&w, &mut vcx, 2), cell(&w, &mut vcx, 3));
+        vcx.simulate_mouse_down(a, MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_move(b, Some(MouseButton::Left), gpui::Modifiers::none());
+        vcx.simulate_mouse_up(b, MouseButton::Left, gpui::Modifiers::none());
+        assert!(
+            text(&w, &mut vcx).contains("=SUMME(A2:A3)"),
             "{:?}",
             text(&w, &mut vcx)
         );

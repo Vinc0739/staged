@@ -226,6 +226,8 @@ pub enum Op {
     ColRight,
     DeleteRow,
     DeleteCol,
+    /// Ausrichtung der Spalte des Cursors.
+    Align(Align),
     /// Breite der Spalte in Strichen (mindestens 3).
     Width {
         col: usize,
@@ -579,6 +581,10 @@ pub fn edit_table(text: &str, caret: usize, op: Op) -> Option<NavResult> {
             t.aligns.remove(c);
             t.widths.remove(c);
             Some(x.replace_table(&t, r, c.min(cols - 2)))
+        }
+        Op::Align(a) => {
+            *t.aligns.get_mut(c)? = a;
+            Some(x.replace_table(&t, r, c))
         }
         Op::Width { col, dashes } => {
             *t.widths.get_mut(col)? = dashes.max(3);
@@ -1136,5 +1142,16 @@ mod tests {
         assert!(pick_context(doc, doc.find("2 |").unwrap()).is_none());
         assert_eq!(ref_text((1, 0), (1, 0)), "A2");
         assert_eq!(ref_text((3, 1), (1, 0)), "A2:B4");
+    }
+
+    #[test]
+    fn a_column_can_be_aligned_left_centered_or_right() {
+        let at = off("1 |");
+        let (t, _) = run(DOC, &edit_table(DOC, at, Op::Align(Align::Right)).unwrap());
+        let lines: Vec<&str> = t.lines().collect();
+        let tables = find_tables(&lines, &vec![false; lines.len()]);
+        assert_eq!(tables[0].aligns, [Align::Right, Align::Left]);
+        let (t, _) = run(&t, &edit_table(&t, at, Op::Align(Align::Center)).unwrap());
+        assert!(t.contains(":-:"), "{t:?}");
     }
 }

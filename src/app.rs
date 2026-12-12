@@ -578,6 +578,10 @@ pub struct Workspace {
     split: Option<Split>,
     /// Die nächste geöffnete Notiz geht in die zweite Seite.
     pending_split: bool,
+    /// Fläche von Editor (und Teilung) für Ziehen und Ablegen.
+    pane_area: Rc<std::cell::Cell<Bounds<gpui::Pixels>>>,
+    /// Randzone, über der gerade ein Tab gezogen wird, mit seinem Pfad.
+    tab_drop: Option<(DropZone, PathBuf)>,
     tab_bar: Entity<TabBar>,
     titlebar: Entity<TitleBar>,
     /// Icon und bearbeitbarer Titel über dem Text.
@@ -651,8 +655,31 @@ struct Split {
     ratio: f32,
     /// Die Trennlinie wird gerade gezogen.
     dragging: bool,
-    /// Fläche beider Seiten (für die Mausposition).
-    area: Rc<std::cell::Cell<Bounds<gpui::Pixels>>>,
+}
+
+/// Wohin ein gezogener Tab fällt: an welchen Rand der Editorfläche.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropZone {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Randzone unter `p` in der Fläche `a`: das äußere Viertel; die Mitte teilt nichts.
+fn drop_zone(a: Bounds<gpui::Pixels>, p: gpui::Point<gpui::Pixels>) -> Option<DropZone> {
+    if !a.contains(&p) || a.size.width <= px(1.) || a.size.height <= px(1.) {
+        return None;
+    }
+    let rx = f32::from(p.x - a.origin.x) / f32::from(a.size.width);
+    let ry = f32::from(p.y - a.origin.y) / f32::from(a.size.height);
+    match (rx, ry) {
+        (x, _) if x < 0.25 => Some(DropZone::Left),
+        (x, _) if x > 0.75 => Some(DropZone::Right),
+        (_, y) if y < 0.25 => Some(DropZone::Top),
+        (_, y) if y > 0.75 => Some(DropZone::Bottom),
+        _ => None,
+    }
 }
 
 /// Kleinster Anteil einer Seite.
@@ -818,6 +845,8 @@ impl Workspace {
             view_modes: HashMap::new(),
             split: None,
             pending_split: false,
+            pane_area: Rc::default(),
+            tab_drop: None,
             tab_bar,
             titlebar,
             note_header,
@@ -3212,7 +3241,6 @@ impl Workspace {
             main_first: true,
             ratio: 0.5,
             dragging: false,
-            area: Rc::default(),
         });
         let other = self
             .recent
@@ -3225,6 +3253,24 @@ impl Workspace {
                 self.pending_split = true;
                 window.dispatch_action(Box::new(QuickOpen), cx);
             }
+        }
+        cx.notify();
+    }
+
+    /// Ein Tab wurde an einen Rand der Editorfläche gelegt: Teilung mit dieser Notiz auf dieser Seite.
+    fn drop_tab(
+        &mut self,
+        zone: DropZone,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shown.as_deref() != Some(path) && !self.open_path(path, None, cx) {
+            return;
+        }
+        self.split_pane(matches!(zone, DropZone::Top | DropZone::Bottom), window, cx);
+        if let Some(s) = &mut self.split {
+            s.main_first = matches!(zone, DropZone::Left | DropZone::Top);
         }
         cx.notify();
     }
@@ -4008,8 +4054,18 @@ impl Render for Workspace {
             if this.resizing {
                 this.set_sidebar_width(f32::from(ev.position.x), false, cx);
             }
+            let area_now = this.pane_area.get();
+            // Ein Tab über dem Rand der Editorfläche: Zone zeigen (wie VS Code).
+            let dragged = (ev.pressed_button == Some(MouseButton::Left))
+                .then(|| this.tab_bar.read(cx).dragging_path())
+                .flatten();
+            let zone = dragged.and_then(|p| drop_zone(area_now, ev.position).map(|z| (z, p)));
+            if zone != this.tab_drop {
+                this.tab_drop = zone;
+                cx.notify();
+            }
             if let Some(sp) = this.split.as_mut().filter(|s| s.dragging) {
-                let a = sp.area.get();
+                let a = area_now;
                 let (pos, start, len) = if sp.vertical {
                     (ev.position.y, a.origin.y, a.size.height)
                 } else {
@@ -4029,7 +4085,12 @@ impl Render for Workspace {
         }))
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+            cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                let dropped = this.tab_drop.take();
+                this.tab_bar.update(cx, |t, cx| t.cancel_drag(cx));
+                if let Some((zone, path)) = dropped {
+                    this.drop_tab(zone, &path, window, cx);
+                }
                 if this.resizing {
                     this.resizing = false;
                     let w = this.sidebar_width;
@@ -4158,12 +4219,12 @@ impl Render for Workspace {
                             } else {
                                 (other, Some(main))
                             };
-                            let (ratio, area, dragging) = self
+                            let (ratio, dragging) = self
                                 .split
                                 .as_ref()
-                                .map_or((0.5, Rc::default(), false), |s| {
-                                    (s.ratio, s.area.clone(), s.dragging)
-                                });
+                                .map_or((0.5, false), |s| (s.ratio, s.dragging));
+                            let area = self.pane_area.clone();
+                            let drop_hint = self.tab_drop.as_ref().map(|(z, _)| *z);
                             let has_two = second.is_some();
                             // Die erste Seite hat feste Größe, die zweite füllt den Rest.
                             let first = first.map(|d| {
@@ -4222,6 +4283,20 @@ impl Render for Workspace {
                                 .children(first)
                                 .children(handle)
                                 .children(second)
+                                .children(drop_hint.map(|z| {
+                                    // Die Hälfte, in die der Tab fällt.
+                                    let d = div()
+                                        .absolute()
+                                        .bg(theme.accent.opacity(0.18))
+                                        .border_2()
+                                        .border_color(theme.accent);
+                                    match z {
+                                        DropZone::Left => d.left_0().top_0().w_1_2().h_full(),
+                                        DropZone::Right => d.right_0().top_0().w_1_2().h_full(),
+                                        DropZone::Top => d.left_0().top_0().h_1_2().w_full(),
+                                        DropZone::Bottom => d.left_0().bottom_0().h_1_2().w_full(),
+                                    }
+                                }))
                         }))
                         .children(
                             show_start.then(|| div().flex_1().min_h_0().child(self.start.clone())),
@@ -7155,6 +7230,56 @@ mod tests {
         vcx.run_until_parked();
         assert_eq!(tab_state(&mut vcx, w), ["C", "A"]);
         assert!(!bar.read_with(&vcx, |b, _| b.is_dragging()));
+    }
+
+    #[test]
+    fn drop_zones_are_the_outer_quarters_of_the_pane() {
+        let a = Bounds::new(point(px(100.), px(50.)), size(px(400.), px(200.)));
+        let z = |x: f32, y: f32| drop_zone(a, point(px(x), px(y)));
+        assert_eq!(z(120., 150.), Some(DropZone::Left));
+        assert_eq!(z(480., 150.), Some(DropZone::Right));
+        assert_eq!(z(300., 60.), Some(DropZone::Top));
+        assert_eq!(z(300., 240.), Some(DropZone::Bottom));
+        assert_eq!(z(300., 150.), None, "Mitte");
+        assert_eq!(z(10., 10.), None, "außerhalb");
+    }
+
+    #[gpui::test]
+    fn dragging_a_tab_to_the_left_edge_splits_with_it_on_the_left(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, VisualTestContext};
+        init(cx);
+        let d = notes_fixture(&["A", "B"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "A", 2);
+        click_note(cx, w, "B", 2);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let b = vcx.debug_bounds("tab-1").expect("Tab B");
+        let area = w.read_with(&vcx, |s, _| s.pane_area.get()).unwrap();
+        let edge = point(area.left() + px(10.), area.center().y);
+        vcx.simulate_mouse_down(b.center(), MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(edge, Some(MouseButton::Left), Modifiers::default());
+        assert!(
+            w.read_with(&vcx, |s, _| s.tab_drop.is_some()).unwrap(),
+            "Zone sichtbar"
+        );
+        vcx.simulate_mouse_up(edge, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        let (split, first, vertical) = w
+            .read_with(&vcx, |s, _| {
+                (
+                    s.split.as_ref().and_then(|s| s.path.clone()),
+                    s.split.as_ref().is_some_and(|s| s.main_first),
+                    s.split.as_ref().is_some_and(|s| s.vertical),
+                )
+            })
+            .unwrap();
+        assert!(
+            split.is_some_and(|p| p.ends_with("A.md")),
+            "A steht in der anderen Seite"
+        );
+        assert!(first, "B (gezogen) links");
+        assert!(!vertical);
     }
 
     #[gpui::test]

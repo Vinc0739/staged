@@ -82,6 +82,12 @@ const TABLE: &[Entry] = &[
     Sep,
     A("editor::TableDeleteRow"),
     A("editor::TableDeleteCol"),
+    Sep,
+    A("editor::TableAlignLeft"),
+    A("editor::TableAlignCenter"),
+    A("editor::TableAlignRight"),
+    Sep,
+    A("editor::TableToggleRefs"),
 ];
 
 const INSERT: &[Entry] = &[
