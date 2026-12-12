@@ -957,7 +957,7 @@ impl Render for StatusBar {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{init_fonts, ActiveTheme, Theme};
+    use crate::theme::{init_fonts, Theme};
 
     #[test]
     fn sync_state_speaks_in_words_and_maps_to_actions() {

@@ -409,7 +409,7 @@ mod tests {
     use super::*;
     use crate::actions::ShowTrash;
     use crate::notes::storage::Trash;
-    use crate::theme::{init_fonts, ActiveTheme, Theme};
+    use crate::theme::{init_fonts, Theme};
     use gpui::TestAppContext;
 
     struct Host {

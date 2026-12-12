@@ -4319,7 +4319,7 @@ impl Render for EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{init_fonts, ActiveTheme};
+    use crate::theme::init_fonts;
     use gpui::{TestAppContext, VisualTestContext, WindowHandle};
     use std::cell::Cell;
 
