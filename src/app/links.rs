@@ -328,6 +328,13 @@ impl Workspace {
         self.pending_jump = jump;
         if !self.open_path_as(path, None, mode, cx) {
             self.pending_jump = None;
+            self.say(
+                Notice::info(
+                    format!("Die Notiz „{}“ ließ sich nicht öffnen.", path.display()),
+                    vec![],
+                ),
+                cx,
+            );
         }
     }
 

@@ -585,6 +585,22 @@ impl NoteIndex {
     }
 }
 
+/// Vergleichsschlüssel für Pfade verschiedener Schreibweise: `/` als Trenner, ohne `\\?\\`-Vorsatz und
+/// Schlussstrich, auf Wunsch ohne Unterschied von Groß- und Kleinschreibung (Windows).
+pub fn path_key(path: &Path, fold_case: bool) -> String {
+    let mut s = path.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    if fold_case {
+        s = s.to_lowercase();
+    }
+    s
+}
+
 /// Pfad mit `/` als Trenner.
 pub fn rel_slash(rel: &Path) -> String {
     rel.components()
@@ -647,6 +663,15 @@ pub fn find_heading(text: &str, anchor: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn path_keys_ignore_separator_prefix_and_optionally_case() {
+        let a = Path::new(r"\\?\C:\Users\X\Notes\Github\ende.md");
+        let b = Path::new("c:/users/x/Notes/github/ende.md/");
+        assert_eq!(path_key(a, true), path_key(b, true));
+        assert_ne!(path_key(a, false), path_key(b, false));
+        assert_eq!(path_key(Path::new("/n/a"), false), "/n/a");
+    }
+
     use super::*;
     use std::path::{Path, PathBuf};
 

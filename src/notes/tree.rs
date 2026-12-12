@@ -237,7 +237,17 @@ impl NoteTree {
         reason = "Schnellsuche und Palette öffnen Notizen per Pfad (spätere Tasks)"
     )]
     pub fn find(&self, path: &Path) -> Option<EntryId> {
-        self.by_path.get(path).copied()
+        if let Some(id) = self.by_path.get(path) {
+            return Some(*id);
+        }
+        // Gleicher Pfad in anderer Schreibweise (Trenner, `\\?\\`, unter Windows Groß- und
+        // Kleinschreibung): Links aus dem Index und Pfade des Baums müssen sich trotzdem treffen.
+        let fold = cfg!(windows);
+        let key = crate::notes::links::path_key(path, fold);
+        self.by_path
+            .iter()
+            .find(|(p, _)| crate::notes::links::path_key(p, fold) == key)
+            .map(|(_, id)| *id)
     }
 
     /// Pfad vom Wurzelordner (ohne ihn) bis `id` (einschließlich), für Breadcrumb.

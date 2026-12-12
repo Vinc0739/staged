@@ -192,6 +192,16 @@ impl LinkIndex {
 
     /// Die Notizen, die auf `target` verweisen, in Pfad- und Zeilenfolge.
     pub fn backlinks(&mut self, target: &Path) -> Vec<Backlink> {
+        // Der Pfad der Anfrage kann anders geschrieben sein als der im Index.
+        let fold = cfg!(windows);
+        let key = crate::notes::links::path_key(target, fold);
+        let target: PathBuf = self
+            .files
+            .keys()
+            .find(|p| crate::notes::links::path_key(p, fold) == key)
+            .cloned()
+            .unwrap_or_else(|| target.to_path_buf());
+        let target = target.as_path();
         let notes = self.note_index();
         let mut out = Vec::new();
         for (from, links) in &self.files {
