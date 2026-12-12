@@ -29,13 +29,15 @@ Run the CI workflow manually (*Run workflow*) with `recache` ticked, on `main`. 
 
 ## Self-hosted runner (`coolify-runner`, Raspberry Pi 4B, 4 GB, arm64)
 
-The runner takes only the light jobs: `fmt`, `cargo-deny`, `cargo-audit`. Repository variable `LIGHT_RUNNER` selects it:
+The runner is a Docker container in Coolify (image `myoung34/github-runner`, extended with `build-essential pkg-config libssl-dev git curl ca-certificates` and rustup installed with `--default-toolchain none`). It registers itself with the labels `self-hosted`, `linux`, `arm64` and the custom label `coolify-runner`. Two volumes keep downloads between runs: `runner-data:/runner` and `rust-data:/opt/rust` (rustup and toolchains). The Docker socket is **not** mounted, so jobs cannot reach the host.
 
-- Value `["self-hosted","linux","arm64","coolify-runner"]` (labels as registered), unset = GitHub `ubuntu-latest`.
+It takes only the light jobs: `changes`, `fmt`, `cargo-deny`, `cargo-audit`, `ci-ok`. Repository variable `LIGHT_RUNNER` selects it:
+
+- Value `["self-hosted","linux","arm64","coolify-runner"]`, unset = GitHub `ubuntu-latest`. It must be a **repository variable**, not an environment variable of the container.
 - Runner offline: delete or empty the variable, the jobs run on GitHub again.
+- The jobs add `/opt/rust/cargo/bin` to `PATH` themselves, because the runner's job shell does not inherit the image's `PATH`.
 
-Compiling GPUI needs several GB of RAM per rustc and a cold arm64 cache would take hours, so `test` (clippy and tests) stays on GitHub runners.
-The arm64 runner needs `rustup`, `git`, `curl`, `gcc`, `pkg-config`, `libssl-dev` (for `cargo-deny`/`cargo-audit` installs, `taiki-e/install-action` downloads prebuilt binaries).
+Compiling GPUI needs several GB of RAM per rustc and a cold arm64 cache would take hours, so `test` (clippy and tests) stays on GitHub runners. On pull requests only Linux runs; Windows (2x minutes) and macOS (10x) run on `main` and on manual runs.
 Security: register the runner for this repository only, require approval for outside collaborators, run it without root.
 
 ## Targets (measure after the first warm runs)
