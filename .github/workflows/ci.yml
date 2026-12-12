@@ -76,10 +76,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-latest, key: linux-x64 }
-          - { os: windows-latest, key: windows-x64 }
-          - { os: macos-latest, key: macos-arm64 }
+        # PRs only run Linux (Windows costs 2x, macOS 10x Actions minutes); push to main and manual runs cover all three.
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","key":"linux-x64"}]' || '[{"os":"ubuntu-latest","key":"linux-x64"},{"os":"windows-latest","key":"windows-x64"},{"os":"macos-latest","key":"macos-arm64"}]') }}
     steps:
       - uses: actions/checkout@v7
       - name: Install Linux system packages
