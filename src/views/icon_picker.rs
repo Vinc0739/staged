@@ -888,7 +888,7 @@ impl Render for IconPicker {
                         .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
                             this.open_color_popover(ev.position(), window, cx)
                         }))
-                        .child(icon("palette").size(px(12.)).color(theme.accent)),
+                        .child(icon("palette").size(px(12.)).color(theme.fg_muted)),
                 )
                 .child(
                     div()

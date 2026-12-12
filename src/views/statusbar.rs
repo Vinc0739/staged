@@ -734,7 +734,7 @@ impl Render for StatusBar {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .on_click(cx.listener(|this, _, _, cx| this.activate(Control::Branch, cx)))
-                .child(icon("git-branch").size(px(12.)).color(theme.info))
+                .child(icon("git-branch").size(px(12.)).color(theme.fg_muted))
                 .child(SharedString::from(name))
         });
 

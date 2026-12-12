@@ -656,7 +656,7 @@ impl Render for GitPopover {
             Some("caret-down"),
             false,
             RowVariant::Secondary,
-            Some(theme.info),
+            None,
             None,
             cx,
         ));
@@ -677,7 +677,7 @@ impl Render for GitPopover {
             } else {
                 RowVariant::Disabled
             },
-            Some(theme.info),
+            None,
             Some("Nur bei automatischem Sichern verfügbar."),
             cx,
         ));
@@ -743,7 +743,7 @@ impl Render for GitPopover {
             None,
             false,
             RowVariant::Secondary,
-            Some(theme.accent),
+            None,
             None,
             cx,
         ));
@@ -756,7 +756,7 @@ impl Render for GitPopover {
             None,
             false,
             RowVariant::Secondary,
-            Some(theme.git_modified),
+            None,
             None,
             cx,
         ));
@@ -770,7 +770,7 @@ impl Render for GitPopover {
                 None,
                 false,
                 RowVariant::Secondary,
-                Some(theme.accent),
+                None,
                 None,
                 cx,
             ));

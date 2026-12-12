@@ -676,7 +676,7 @@ impl Render for StartView {
                                     div()
                                         .size(ICON_MD)
                                         .flex_none()
-                                        .child(icon("git-commit").color(marker)),
+                                        .child(icon("git-commit").color(theme.fg_muted)),
                                 )
                                 .child(
                                     div()
