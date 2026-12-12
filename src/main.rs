@@ -26,6 +26,7 @@ mod settings;
 #[cfg(test)]
 mod test_keys;
 mod theme;
+mod themes;
 mod ui;
 mod views;
 

@@ -49,6 +49,8 @@ tokens! {
     ("bg_overlay", "Menüs und Dialoge", "Hintergrund"),
     ("bg_hover", "Unter der Maus", "Hintergrund"),
     ("bg_active", "Ausgewählt", "Hintergrund"),
+    ("code_bg", "Code-Blöcke", "Hintergrund"),
+    ("math_bg", "Formelblöcke", "Hintergrund"),
     ("fg_default", "Text", "Text"),
     ("fg_muted", "Gedämpfter Text", "Text"),
     ("fg_disabled", "Deaktivierter Text", "Text"),

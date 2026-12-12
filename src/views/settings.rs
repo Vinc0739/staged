@@ -163,6 +163,8 @@ pub struct SettingsView {
     font_scroll: UniformListScrollHandle,
     installed: Rc<Vec<SharedString>>,
     note: Option<String>,
+    /// Rückmeldung zu Theme-Import und -Export im Reiter „Aussehen“.
+    theme_note: Option<String>,
     key_filter: Entity<TextField>,
     key_query: String,
     /// Geplanter Import, bis der Nutzer ihn bestätigt oder verwirft.
@@ -321,6 +323,7 @@ impl SettingsView {
                 font_scroll: UniformListScrollHandle::new(),
                 installed: Rc::new(installed),
                 note: None,
+                theme_note: None,
                 key_filter,
                 key_query: String::new(),
                 import: None,
@@ -2124,6 +2127,108 @@ impl SettingsView {
         }
     }
 
+    /// Übernimmt ein Theme: seine Farben ersetzen die eigenen Farben des Modus, den es meint.
+    pub(crate) fn apply_theme(&mut self, t: crate::themes::ThemeData, cx: &mut Context<Self>) {
+        use crate::appearance::COLOR_TOKENS;
+        let dark = t.dark;
+        for tok in COLOR_TOKENS {
+            self.reset_key(tok.key(dark), cx);
+        }
+        for (name, hex) in &t.colors {
+            if let Some(tok) = COLOR_TOKENS.iter().find(|x| x.name == name) {
+                self.set_value(tok.key(dark), Value::String(hex.clone()), cx);
+            }
+        }
+        self.colors_dark = dark;
+        self.theme_note = Some(format!(
+            "Theme „{}“ übernommen; es gilt im {}en Modus.",
+            t.name,
+            if dark { "dunkl" } else { "hell" }
+        ));
+        cx.notify();
+    }
+
+    /// Die Farben, die im Modus `dark` gerade gelten (Standard plus eigene), als Theme.
+    fn current_theme(&self, dark: bool, cx: &mut Context<Self>) -> crate::themes::ThemeData {
+        let t = if dark {
+            crate::theme::Theme::dark()
+        } else {
+            crate::theme::Theme::light()
+        }
+        .with_overrides(&crate::theme::color_overrides(settings(cx), dark));
+        let colors = crate::appearance::COLOR_TOKENS
+            .iter()
+            .filter_map(|tok| {
+                let c = gpui::Rgba::from(t.color_of(tok.name)?);
+                let byte = |v: f32| (v * 255.).round().clamp(0., 255.) as u8;
+                let hex =
+                    crate::appearance::format_color([byte(c.r), byte(c.g), byte(c.b), byte(c.a)]);
+                Some((tok.name.to_string(), hex))
+            })
+            .collect();
+        crate::themes::ThemeData {
+            name: "Eigenes Theme".into(),
+            dark,
+            colors,
+        }
+    }
+
+    fn pick_theme_export(&mut self, cx: &mut Context<Self>) {
+        let dir = settings(cx)
+            .user_path()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default();
+        let dark = self.colors_dark;
+        let theme = self.current_theme(dark, cx);
+        let rx = cx.prompt_for_new_path(&dir, Some("staged-theme.toml"));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let note = match std::fs::write(&path, crate::themes::to_toml(&theme)) {
+                    Ok(()) => format!("Theme exportiert nach {}.", path.display()),
+                    Err(e) => format!("Der Export ist fehlgeschlagen ({e})."),
+                };
+                this.update(cx, |this, cx| {
+                    this.theme_note = Some(note);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn pick_theme_import(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.first().cloned() {
+                    this.update(cx, |this, cx| this.import_theme_file(&path, cx))
+                        .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn import_theme_file(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        match std::fs::read_to_string(path)
+            .map_err(|e| format!("Die Datei ließ sich nicht lesen ({e})."))
+            .and_then(|text| crate::themes::from_toml(&text))
+        {
+            Ok(theme) => self.apply_theme(theme, cx),
+            Err(message) => {
+                self.theme_note = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
     /// Setzt alle eigenen Farben zurück.
     fn reset_colors(&mut self, cx: &mut Context<Self>) {
         let dark = self.colors_dark;
@@ -2200,6 +2305,7 @@ impl SettingsView {
                             )
                         }),
                 )
+                .child(self.theme_row(cx))
                 .children(preview)
             })
             .child(
@@ -2212,6 +2318,72 @@ impl SettingsView {
                     .border_color(theme.border_default)
                     .text_color(theme.fg_muted)
                     .child(title),
+            )
+            .into_any_element()
+    }
+
+    /// Beispiel-Themes, Import und Export.
+    fn theme_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let small = cx.global::<crate::theme::Fonts>().scale.ui_small;
+        let mut presets = div().flex().flex_wrap().gap_2();
+        for (i, p) in crate::themes::presets().into_iter().enumerate() {
+            let id: SharedString = format!("theme-preset-{i}").into();
+            let name: SharedString = p.name.clone().into();
+            presets = presets.child(
+                button(id.clone(), name, ButtonKind::Ghost, cx)
+                    .debug_selector(move || id.to_string())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.apply_theme(p.clone(), cx)
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .pb_2()
+            .child(
+                div()
+                    .text_size(small)
+                    .text_color(theme.fg_muted)
+                    .child("Themes: Beispiele übernehmen oder eigene Dateien tauschen."),
+            )
+            .child(presets)
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        button(
+                            "theme-import",
+                            "Theme importieren …",
+                            ButtonKind::Secondary,
+                            cx,
+                        )
+                        .debug_selector(|| "theme-import".into())
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.pick_theme_import(cx)),
+                        ),
+                    )
+                    .child(
+                        button(
+                            "theme-export",
+                            "Theme exportieren …",
+                            ButtonKind::Secondary,
+                            cx,
+                        )
+                        .debug_selector(|| "theme-export".into())
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.pick_theme_export(cx)),
+                        ),
+                    ),
+            )
+            .children(
+                self.theme_note
+                    .clone()
+                    .map(|n| div().text_size(small).text_color(theme.fg_muted).child(n)),
             )
             .into_any_element()
     }

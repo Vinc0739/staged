@@ -565,6 +565,8 @@ struct FlowStyle {
     /// Eine Stelle in der Tabelle, über der der Zeiger steht: nur dort zeigen sich die `+`-Knöpfe.
     hover_table: Option<usize>,
     code_bg: Hsla,
+    /// Hintergrund eines gesetzten Formelblocks.
+    math_bg: Hsla,
     /// Markdown-Ansicht: Quelltext in einer Schrift und Größe, nur Farben.
     raw: bool,
     /// Render-Ansicht: Syntaxzeichen ausblenden, außer in der Zeile ab `reveal`.
@@ -820,6 +822,7 @@ fn paint_math_row(
         size(width + px(8.), line.height - px(6.)),
     );
     if !m.below {
+        window.paint_quad(fill(frame, st.math_bg));
         window.paint_quad(gpui::outline(
             frame,
             st.muted.opacity(if m.hint.is_some() { 0.6 } else { 0.4 }),
@@ -6052,7 +6055,8 @@ fn style_for(
         danger: theme.danger,
         tok: [theme.accent, theme.success, theme.fg_muted, theme.info],
         hover_table: None,
-        code_bg: theme.bg_overlay,
+        code_bg: theme.code_bg,
+        math_bg: theme.math_bg,
         raw: mode.is_raw(),
         hide_syntax: mode.hides_syntax(),
         reveal,
@@ -7123,6 +7127,7 @@ mod tests {
             tok: [gpui::hsla(0.6, 1., 0.5, 1.); 4],
             hover_table: None,
             code_bg: gpui::hsla(0., 0., 0.1, 1.),
+            math_bg: gpui::hsla(0., 0., 0., 0.),
             raw: true,
             hide_syntax: false,
             reveal: None,
