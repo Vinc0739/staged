@@ -172,6 +172,12 @@ Aus allen bisherigen Nachrichten von Vinc, soweit nicht schon in Abschnitt 12. �
 
 Bewusst offen: Tab-Breite im Code, Ausrichtung je Zeile/Zelle (Markdown kennt nur Spalten), mehr als zwei Seiten in der Teilung, Blockleiste frei konfigurierbar (nur ein/aus), PDF-Text kopieren und Suche im PDF, Eigenschaften-Typen und Filter, Windows/macOS-Build, GitHub-Anmeldung.
 
+## 16. Stand nach Runde 3
+
+✅ Startseite nur noch Logo, Start und Zuletzt, senkrecht mittig, kein Tab; ✅ Splitview mit Titel je Seite, 1-px-Trennlinie, Tab-Markierung und Schließen je Seite; ✅ Code- und Formelblöcke nie verschmolzen, Cursor rastet auch zwischen Nachbarblöcken ein; ✅ obere Zeile der Blöcke entfällt (Sprache, Zeilen, Tabbreite, Kopieren in der Werkzeugleiste, Tooltips über den App-Tooltip); ✅ Marken-Icons der Sprachen (Simple Icons, CC0); ✅ Rücktaste löscht eine Tabstufe, Klammerpaare hervorgehoben, Einrückungslinien; ✅ LaTeX: Pfeile, Akzente, Matrizen, Umgebungen, Schriften; ✅ Farben für Code- und Formelhintergrund; ✅ Themes als Dateien (Export, Import) mit Night Owl, Catppuccin, Dracula, Nord; ✅ einheitlicher Rand der Menüs und verschiebbare Panels (Griff am oberen Rand).
+
+Offen: echte Tab-Zeichen auf Tabbreite ziehen, Theme-Vorschau vor dem Übernehmen, Themes mit Syntaxfarben, freie Anordnung der Blockleiste, mehr als zwei Seiten in der Teilung, Kits `Root` für Kit-Tooltips, Ausrichtung je Tabellenzeile.
+
 ## Reihenfolge
 
 2 → 1 → 3 → 4 → 5 → 6 → 7 → 8 → 10 → 9.

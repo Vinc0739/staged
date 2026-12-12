@@ -9,8 +9,9 @@ use crate::theme::ThemeExt;
 use crate::ui::motion::{self, Motion, MotionKind};
 use gpui::{
     anchored, deferred, div, point, prelude::FluentBuilder as _, px, AnyView, App, Bounds, Context,
-    FocusHandle, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Pixels, Point,
-    Render, Size, StatefulInteractiveElement, Styled, WeakFocusHandle, Window,
+    CursorStyle, FocusHandle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Size,
+    StatefulInteractiveElement, Styled, WeakFocusHandle, Window,
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -183,6 +184,8 @@ pub fn fit_placement(p: Placement, viewport: Size<Pixels>, margin: Pixels) -> Pl
     }
 }
 
+/// Höhe des Griffs zum Verschieben am oberen Rand eines Panels.
+const DRAG_GRIP: f32 = 8.;
 /// Rand zum Fenster, den Overlays einhalten.
 const FIT_MARGIN: f32 = 8.;
 
@@ -200,8 +203,10 @@ struct Entry {
     areas: Option<HitAreas>,
     /// Zeigt oben rechts einen Schließen-Knopf (X) zusätzlich zu `Esc`.
     closable: bool,
-    /// Kräftiger Rand, damit sich die Fläche klar vom Grund abhebt.
-    strong_border: bool,
+    /// Verschiebung durch Ziehen am oberen Rand (nur Panels mit Schließen-Knopf).
+    offset: Point<Pixels>,
+    /// Ziehen läuft: Mausposition und Verschiebung bei Beginn.
+    drag: Option<(Point<Pixels>, Point<Pixels>)>,
 }
 
 /// Vom Overlay-Inhalt gepflegte Flächen, die zum Overlay gehören, obwohl sie
@@ -220,8 +225,6 @@ pub struct OverlayStack {
     /// Eingaben noch Fokus an und zählen nicht zu `len()`.
     closing: Vec<Closing>,
     next_serial: u64,
-    /// Gilt für das nächste `push_*`: kräftiger Rand.
-    next_strong: bool,
 }
 
 /// Ein ausblendendes Overlay.
@@ -276,8 +279,7 @@ impl OverlayStack {
         );
     }
 
-    /// Wie `push_placed`, mit kräftigem Rand: für Auswahlflächen, die sich
-    /// deutlich vom Grund abheben sollen (Icon-Auswahl).
+    /// Wie `push_placed`; Auswahlflächen wie die Icon-Auswahl sehen aus wie jedes andere Menü.
     pub fn push_placed_surface(
         &mut self,
         view: impl Into<AnyView>,
@@ -286,7 +288,6 @@ impl OverlayStack {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.next_strong = true;
         self.push_placed(view, placement, restore_focus, window, cx);
     }
 
@@ -355,9 +356,33 @@ impl OverlayStack {
             panel_focus,
             areas,
             closable,
-            strong_border: self.next_strong,
+            offset: point(px(0.), px(0.)),
+            drag: None,
         });
-        self.next_strong = false;
+        cx.notify();
+    }
+
+    /// Beginnt das Verschieben des Panels `ix` (Maus bei `at`).
+    fn begin_drag(&mut self, ix: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(e) = self.entries.get_mut(ix) {
+            e.drag = Some((at, e.offset));
+            cx.notify();
+        }
+    }
+
+    fn drag_to(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        for e in &mut self.entries {
+            if let Some((from, start)) = e.drag {
+                e.offset = start + (at - from);
+                cx.notify();
+            }
+        }
+    }
+
+    fn end_drag(&mut self, cx: &mut Context<Self>) {
+        for e in &mut self.entries {
+            e.drag = None;
+        }
         cx.notify();
     }
 
@@ -551,7 +576,7 @@ impl Render for OverlayStack {
         div()
             .children(closing)
             .children(self.entries.iter().enumerate().map(|(ix, entry)| {
-                let mut panel = panel_surface(&theme, entry.strong_border)
+                let mut panel = panel_surface(&theme, false)
                     .id(("overlay", ix))
                     // Mausrad und Klicks gehören dem Overlay, nicht der Seite dahinter.
                     .occlude()
@@ -562,6 +587,26 @@ impl Render for OverlayStack {
                     .child(entry.view.clone());
                 if entry.closable {
                     panel = panel.relative().child(close_button(ix, &theme, cx));
+                    if entry.placement.is_some() {
+                        // Schmaler Griff am oberen Rand: Ziehen verschiebt das Panel.
+                        panel = panel.child(
+                            div()
+                                .id(("overlay-drag", ix))
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right(px(CLOSE_RESERVE))
+                                .h(px(DRAG_GRIP))
+                                .cursor(CursorStyle::OpenHand)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        this.begin_drag(ix, ev.position, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                ),
+                        );
+                    }
                 }
                 let mut layer = anchored();
                 if let Some(p) = fit(entry.placement) {
@@ -569,7 +614,7 @@ impl Render for OverlayStack {
                     if p.scrolls {
                         panel = panel.overflow_y_scroll();
                     }
-                    layer = layer.position(p.origin).snap_to_window();
+                    layer = layer.position(p.origin + entry.offset).snap_to_window();
                 }
                 let areas = entry.areas.clone();
                 if ix == top {
@@ -590,6 +635,28 @@ impl Render for OverlayStack {
                 }
                 let panel = motion::fade_in(panel, ("overlay-in", entry.serial), &motion);
                 deferred(layer.child(panel))
+            }))
+            .children(self.entries.iter().any(|e| e.drag.is_some()).then(|| {
+                // Solange gezogen wird, fängt eine unsichtbare Fläche Bewegung und Loslassen ab.
+                deferred(
+                    div()
+                        .id("overlay-drag-capture")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(viewport.width)
+                        .h(viewport.height)
+                        .occlude()
+                        .cursor(CursorStyle::ClosedHand)
+                        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                            this.drag_to(ev.position, cx)
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_drag(cx)),
+                        ),
+                )
+                .with_priority(10)
             }))
     }
 }
@@ -1105,6 +1172,25 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(60));
         cx.run_until_parked();
         assert_eq!(stack.read_with(cx, |s, _| s.closing_len()), 0);
+    }
+
+    #[gpui::test]
+    fn a_panel_moves_with_the_mouse_while_dragged_by_its_top_edge(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        window
+            .update(cx, |_, window, cx| {
+                let (view, _) = content(cx);
+                stack.update(cx, |s, cx| {
+                    s.push_placed(view, placement_at(300., 300.), base.clone(), window, cx);
+                    s.begin_drag(0, point(px(310.), px(302.)), cx);
+                    s.drag_to(point(px(330.), px(312.)), cx);
+                    s.end_drag(cx);
+                });
+            })
+            .unwrap();
+        let off = stack.read_with(cx, |s, _| s.entries[0].offset);
+        assert_eq!(off, point(px(20.), px(10.)));
+        assert!(stack.read_with(cx, |s, _| s.entries[0].drag.is_none()));
     }
 
     #[gpui::test]
