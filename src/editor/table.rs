@@ -53,6 +53,58 @@ pub fn parse_row(line: &str) -> Vec<String> {
     cells
 }
 
+/// Lage einer Zelle in ihrer Zeile (Byte-Bereiche relativ zur Zeile).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellSpan {
+    /// Der Text zwischen den Trennstrichen samt Leerzeichen; hier liegt der Cursor „in“ der Zelle.
+    pub seg: Range<usize>,
+    /// Der Inhalt ohne Leerzeichen am Rand (leer: Einfügestelle).
+    pub content: Range<usize>,
+}
+
+/// Zerlegt eine Tabellenzeile wie `parse_row` und gibt die Lage jeder Zelle zurück.
+pub fn cell_spans(line: &str) -> Vec<CellSpan> {
+    let b = line.as_bytes();
+    let lead = line.len() - line.trim_start().len();
+    let mut start = lead;
+    if b.get(start) == Some(&b'|') {
+        start += 1;
+    }
+    let trimmed_end = line.trim_end().len();
+    let mut end = trimmed_end;
+    if end > start && b[end - 1] == b'|' && !(end >= 2 && b[end - 2] == b'\\') {
+        end -= 1;
+    }
+    let mut out = Vec::new();
+    let mut seg_start = start;
+    let mut i = start;
+    let push = |out: &mut Vec<CellSpan>, a: usize, e: usize| {
+        let seg = &line[a..e];
+        let l = seg.len() - seg.trim_start().len();
+        let content = if seg.trim().is_empty() {
+            // Leere Zelle: Einfügestelle nach dem ersten Leerzeichen.
+            let at = a + usize::from(!seg.is_empty());
+            at..at
+        } else {
+            a + l..a + seg.trim_end().len()
+        };
+        out.push(CellSpan { seg: a..e, content });
+    };
+    while i < end {
+        match b[i] {
+            b'\\' if b.get(i + 1) == Some(&b'|') => i += 2,
+            b'|' => {
+                push(&mut out, seg_start, i);
+                i += 1;
+                seg_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    push(&mut out, seg_start, end.max(seg_start));
+    out
+}
+
 /// Ist die Zeile eine Trennzeile? Dann die Ausrichtung je Spalte.
 pub fn separator_aligns(line: &str) -> Option<Vec<Align>> {
     if !line.contains('-') || !line.contains('|') && !line.trim_start().starts_with(['-', ':']) {
@@ -117,6 +169,154 @@ pub fn find_tables(lines: &[&str], fenced: &[bool]) -> Vec<Table> {
         i = j;
     }
     out
+}
+
+// --------------------------------------------------------------- Navigation
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nav {
+    /// Pfeil links am Anfang des Zelltextes.
+    Left,
+    /// Pfeil rechts am Ende des Zelltextes.
+    Right,
+    /// Tab: nächste Zelle, in der letzten eine neue Zeile.
+    Next,
+    /// Umschalt+Tab: vorige Zelle.
+    Prev,
+    /// Enter: dieselbe Zelle eine Zeile tiefer, unten eine neue Zeile.
+    Down,
+}
+
+/// Wohin der Cursor springt und was dafür einzufügen ist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NavResult {
+    /// Auswahl danach (`anchor == head`: Cursor).
+    pub anchor: usize,
+    pub head: usize,
+    /// Text, der vor dem Springen an der Stelle eingefügt wird (neue Tabellenzeile).
+    pub insert: Option<(usize, String)>,
+}
+
+/// Cursorbewegung innerhalb einer Tabelle. `None`: Cursor steht in keiner Tabelle oder die
+/// Bewegung bleibt im Zelltext (dann gilt die gewöhnliche Bearbeitung).
+pub fn navigate(text: &str, caret: usize, nav: Nav) -> Option<NavResult> {
+    let mut starts = Vec::new();
+    let mut raws: Vec<&str> = Vec::new();
+    let mut pos = 0;
+    for l in text.split('\n') {
+        starts.push(pos);
+        raws.push(l.strip_suffix('\r').unwrap_or(l));
+        pos += l.len() + 1;
+    }
+    let mut fence = crate::editor::markdown::FenceTracker::default();
+    let fenced: Vec<bool> = raws.iter().map(|l| fence.feed(l)).collect();
+    let line = starts.partition_point(|s| *s <= caret).saturating_sub(1);
+    let t = find_tables(&raws, &fenced)
+        .into_iter()
+        .find(|t| t.lines.contains(&line) && line != t.lines.start + 1)?;
+    let cols = t.aligns.len();
+    let rows = t.rows.len();
+    let line_of = |r: usize| {
+        if r == 0 {
+            t.lines.start
+        } else {
+            t.lines.start + 1 + r
+        }
+    };
+    let r = if line == t.lines.start {
+        0
+    } else {
+        line - t.lines.start - 1
+    };
+    let local = caret - starts[line];
+    let spans = cell_spans(raws[line]);
+    let c = spans
+        .iter()
+        .position(|c| c.seg.start <= local && local <= c.seg.end)
+        .or_else(|| spans.iter().rposition(|c| c.seg.start <= local))
+        .unwrap_or(0)
+        .min(cols - 1);
+    let content = |r: usize, c: usize| -> Range<usize> {
+        let sp = cell_spans(raws[line_of(r)]);
+        let sp = sp
+            .get(c)
+            .map_or(raws[line_of(r)].len()..raws[line_of(r)].len(), |s| {
+                s.content.clone()
+            });
+        starts[line_of(r)] + sp.start..starts[line_of(r)] + sp.end
+    };
+    let at = |range: Range<usize>, select: bool| NavResult {
+        anchor: if select { range.start } else { range.end },
+        head: range.end,
+        insert: None,
+    };
+    let here = content(r, c);
+    match nav {
+        Nav::Left => {
+            if starts[line] + local > here.start {
+                return None;
+            }
+            let (pr, pc) = if c > 0 {
+                (r, c - 1)
+            } else if r > 0 {
+                (r - 1, cols - 1)
+            } else {
+                return Some(at(here, false));
+            };
+            Some(at(content(pr, pc), false))
+        }
+        Nav::Right => {
+            if starts[line] + local < here.end {
+                return None;
+            }
+            let (nr, nc) = if c + 1 < cols {
+                (r, c + 1)
+            } else if r + 1 < rows {
+                (r + 1, 0)
+            } else {
+                return Some(at(here, false));
+            };
+            let to = content(nr, nc);
+            Some(NavResult {
+                anchor: to.start,
+                head: to.start,
+                insert: None,
+            })
+        }
+        Nav::Prev => {
+            let (pr, pc) = if c > 0 {
+                (r, c - 1)
+            } else if r > 0 {
+                (r - 1, cols - 1)
+            } else {
+                return Some(at(here, true));
+            };
+            Some(at(content(pr, pc), true))
+        }
+        Nav::Next | Nav::Down => {
+            let (nr, nc) = match nav {
+                Nav::Next if c + 1 < cols => (r, c + 1),
+                Nav::Next => (r + 1, 0),
+                _ => (r + 1, c),
+            };
+            if nr < rows {
+                return Some(at(content(nr, nc), nav == Nav::Next));
+            }
+            // Unter der letzten Zeile: neue leere Zeile anhängen.
+            let last = t.lines.end - 1;
+            let at_end = starts[last] + raws[last].len();
+            let row_text = format!("\n|{}", "   |".repeat(cols));
+            let new_start = at_end + 1;
+            let first = new_start + 2; // hinter `|` und einem Leerzeichen
+            let col_off = if nav == Nav::Down { nc } else { 0 };
+            let head = first + col_off * 4;
+            Some(NavResult {
+                anchor: head,
+                head,
+                insert: Some((at_end, row_text)),
+            })
+        }
+    }
 }
 
 // ------------------------------------------------------------------ Formeln
@@ -426,6 +626,23 @@ mod tests {
     }
 
     #[test]
+    fn cell_spans_locate_each_cell_and_match_parse_row() {
+        for line in ["| a | b |", "|a|b|", "| a \\| x |  |", "  | 1 | |", "a | b"] {
+            let spans = cell_spans(line);
+            let cells = parse_row(line);
+            assert_eq!(spans.len(), cells.len(), "{line}");
+            for (sp, c) in spans.iter().zip(&cells) {
+                if !c.contains('|') {
+                    assert_eq!(&line[sp.content.clone()], c, "{line}");
+                }
+            }
+        }
+        let s = cell_spans("| ab |  |");
+        assert_eq!(s[0].content, 2..4);
+        assert_eq!(s[1].content, 7..7, "leere Zelle: Einfügestelle");
+    }
+
+    #[test]
     fn escaped_pipes_stay_in_the_cell() {
         assert_eq!(parse_row("| a \\| b | c |"), ["a | b", "c"]);
     }
@@ -464,5 +681,65 @@ mod tests {
         assert_eq!(format_number(3.0), "3");
         assert_eq!(format_number(1.0 / 3.0), "0,333333");
         assert_eq!(format_number(-0.0), "0");
+    }
+
+    const DOC: &str = "Text\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\nEnde";
+
+    fn off(needle: &str) -> usize {
+        DOC.find(needle).unwrap()
+    }
+
+    #[test]
+    fn tab_moves_through_cells_and_selects_their_text() {
+        // Kopf A -> Kopf B -> erste Datenzelle (die Trennzeile wird übersprungen).
+        let r = navigate(DOC, off("A |"), Nav::Next).unwrap();
+        assert_eq!(&DOC[r.anchor..r.head], "B");
+        let r = navigate(DOC, off("B |"), Nav::Next).unwrap();
+        assert_eq!(&DOC[r.anchor..r.head], "1");
+        let r = navigate(DOC, off("1 |") + 1, Nav::Prev).unwrap();
+        assert_eq!(&DOC[r.anchor..r.head], "B");
+    }
+
+    #[test]
+    fn arrows_only_jump_at_the_cell_edges() {
+        let in_text = off("1 | 2") + 0;
+        assert!(
+            navigate(DOC, in_text, Nav::Left).is_none()
+                || navigate(DOC, in_text, Nav::Left).unwrap().head < in_text
+        );
+        // Mitten im Text: gewöhnliche Bearbeitung.
+        let two_words = "| ab | c |\n| - | - |\n";
+        assert!(
+            navigate(two_words, 3, Nav::Right).is_none(),
+            "zwischen a und b"
+        );
+        // Am Ende von `ab` springt es in die nächste Zelle.
+        let r = navigate(two_words, 4, Nav::Right).unwrap();
+        assert_eq!(&two_words[r.head..r.head + 1], "c");
+    }
+
+    #[test]
+    fn enter_goes_down_and_tab_in_the_last_cell_appends_a_row() {
+        let r = navigate(DOC, off("1 |"), Nav::Down).unwrap();
+        assert_eq!(
+            &DOC[r.head - 1..r.head],
+            "3",
+            "Cursor am Ende der Zelle darunter"
+        );
+        // Letzte Zelle, Tab: neue Zeile am Ende der Tabelle.
+        let r = navigate(DOC, off("4 |"), Nav::Next).unwrap();
+        let (at, text) = r.insert.clone().expect("neue Zeile");
+        assert_eq!(&DOC[at - 5..at], "| 4 |");
+        assert_eq!(text, "\n|   |   |");
+        let mut edited = DOC.to_string();
+        edited.insert_str(at, &text);
+        assert_eq!(r.head, at + 3, "erste Zelle der neuen Zeile");
+        assert_eq!(&edited[at..r.head], "\n| ");
+    }
+
+    #[test]
+    fn outside_a_table_nothing_happens() {
+        assert!(navigate(DOC, 2, Nav::Next).is_none());
+        assert!(navigate(DOC, off("Ende"), Nav::Down).is_none());
     }
 }

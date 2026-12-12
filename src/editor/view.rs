@@ -607,13 +607,22 @@ struct FlowLine {
 
 /// Eine Zeile einer gezeigten Tabelle: gesetzte Zellen und die Spaltengrenzen.
 struct GridRow {
-    /// Gesetzter Text und x-Lage je Zelle.
+    /// Gesetzter Text und x-Lage je Zelle. Die Zelle mit dem Cursor zeigt ihren Quelltext
+    /// (bei einer Formel die Formel), die anderen das Ergebnis.
     cells: Vec<(ShapedLine, Pixels)>,
     /// Spaltengrenzen von links, `cols + 1` Werte.
     edges: Rc<Vec<Pixels>>,
     header: bool,
     /// Trennzeile: kein Inhalt, Höhe 0.
     separator: bool,
+    /// Lage der Zellen im Quelltext der Zeile.
+    spans: Vec<table::CellSpan>,
+    /// Zelle, in der der Cursor steht.
+    caret_cell: Option<usize>,
+    /// Zelle zeigt genau ihren Quelltext (Klick kann auf das Zeichen genau landen).
+    exact: Vec<bool>,
+    /// Höhe des gesetzten Textes (Cursor- und Auswahlhöhe).
+    text_h: Pixels,
 }
 
 /// Der gesetzte Text: logische Zeilen mit eigener Größe, je nach Breite
@@ -733,6 +742,16 @@ fn paint_grid_row(
             rule,
         ));
     }
+    if let Some(c) = g.caret_cell {
+        window.paint_quad(gpui::outline(
+            Bounds::new(
+                point(origin.x + g.edges[c], top),
+                size(g.edges[c + 1] - g.edges[c], line.height),
+            ),
+            st.accent,
+            gpui::BorderStyle::Solid,
+        ));
+    }
     let text_h = st.body * st.line_spacing;
     for (shaped, x) in &g.cells {
         let at = point(origin.x + *x, top + (line.height - text_h) / 2.);
@@ -742,7 +761,7 @@ fn paint_grid_row(
     }
 }
 
-/// Gesetzte Gitter für alle Tabellen, die nicht bearbeitet werden: Zeilennummer -> Zeile.
+/// Gesetzte Gitter für alle Tabellen: Zeilennummer -> Zeile.
 fn build_grids(
     raws: &[&str],
     starts: &[usize],
@@ -753,6 +772,7 @@ fn build_grids(
     let mut fence = crate::editor::markdown::FenceTracker::default();
     let fenced: Vec<bool> = raws.iter().map(|l| fence.feed(l)).collect();
     let pad = px(10.);
+    let text_h = st.body * st.line_spacing;
     let family = |bold: bool| Font {
         family: st.editor.clone(),
         features: FontFeatures::default(),
@@ -777,16 +797,60 @@ fn build_grids(
         window.text_system().shape_line(text, st.body, &[run], None)
     };
     for t in table::find_tables(raws, &fenced) {
-        let end_byte = starts[t.lines.end - 1] + raws[t.lines.end - 1].len();
-        if st.caret.start <= end_byte && st.caret.end >= starts[t.lines.start] {
-            continue;
-        }
         let shown = table::display(&t);
         let cols = t.aligns.len();
-        let shaped: Vec<Vec<ShapedLine>> = shown
+        // Zeile im Text je Tabellenzeile: Kopf, dann (nach der Trennzeile) die Daten.
+        let line_of = |r: usize| {
+            if r == 0 {
+                t.lines.start
+            } else {
+                t.lines.start + 1 + r
+            }
+        };
+        // Quelltext und Lage der Zellen, Cursorzelle je Zeile.
+        let spans: Vec<Vec<table::CellSpan>> = (0..shown.len())
+            .map(|r| {
+                let mut sp = table::cell_spans(raws[line_of(r)]);
+                sp.resize(
+                    cols,
+                    table::CellSpan {
+                        seg: raws[line_of(r)].len()..raws[line_of(r)].len(),
+                        content: raws[line_of(r)].len()..raws[line_of(r)].len(),
+                    },
+                );
+                sp
+            })
+            .collect();
+        let caret_cell = |r: usize| -> Option<usize> {
+            let line_start = starts[line_of(r)];
+            let (a, b) = (
+                st.caret.start.checked_sub(line_start)?,
+                st.caret.end.checked_sub(line_start)?,
+            );
+            spans[r]
+                .iter()
+                .position(|c| c.seg.start <= a && b <= c.seg.end.max(c.content.end))
+        };
+        let carets: Vec<Option<usize>> = (0..shown.len()).map(caret_cell).collect();
+        let texts: Vec<Vec<(String, bool)>> = (0..shown.len())
+            .map(|r| {
+                (0..cols)
+                    .map(|c| {
+                        let src = &raws[line_of(r)][spans[r][c].content.clone()];
+                        if carets[r] == Some(c) {
+                            (src.to_string(), true)
+                        } else {
+                            let exact = shown[r][c] == src;
+                            (shown[r][c].clone(), exact)
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let shaped: Vec<Vec<ShapedLine>> = texts
             .iter()
             .enumerate()
-            .map(|(r, row)| row.iter().map(|c| shape(c, r == 0)).collect())
+            .map(|(r, row)| row.iter().map(|(c, _)| shape(c, r == 0)).collect())
             .collect();
         let mut edges = vec![px(0.)];
         for c in 0..cols {
@@ -798,12 +862,14 @@ fn build_grids(
         }
         let edges = Rc::new(edges);
         for (r, row) in shaped.into_iter().enumerate() {
+            let exact: Vec<bool> = texts[r].iter().map(|(_, e)| *e).collect();
             let cells = row
                 .into_iter()
                 .enumerate()
                 .map(|(c, line)| {
+                    let numeric = r > 0 && carets[r] != Some(c) && is_number(&texts[r][c].0);
                     let right = t.aligns[c] == table::Align::Right
-                        || (t.aligns[c] == table::Align::Left && r > 0 && is_number(&shown[r][c]));
+                        || (t.aligns[c] == table::Align::Left && numeric);
                     let x = match (t.aligns[c], right) {
                         (table::Align::Center, _) => {
                             edges[c] + (edges[c + 1] - edges[c] - line.width()) / 2.
@@ -814,19 +880,17 @@ fn build_grids(
                     (line, x)
                 })
                 .collect();
-            // Zeile 0 ist die Kopfzeile (Zeile t.lines.start), Zeile 1 die Trennzeile.
-            let line_ix = if r == 0 {
-                t.lines.start
-            } else {
-                t.lines.start + 1 + r
-            };
             out.insert(
-                line_ix,
+                line_of(r),
                 GridRow {
                     cells,
                     edges: edges.clone(),
                     header: r == 0,
                     separator: false,
+                    spans: spans[r].clone(),
+                    caret_cell: carets[r],
+                    exact,
+                    text_h,
                 },
             );
         }
@@ -837,6 +901,10 @@ fn build_grids(
                 edges,
                 header: false,
                 separator: true,
+                spans: Vec::new(),
+                caret_cell: None,
+                exact: Vec::new(),
+                text_h,
             },
         );
     }
@@ -1135,6 +1203,50 @@ fn build_flow(
     }
 }
 
+impl GridRow {
+    /// Zelle, zu der die Stelle `local` (Byte in der Zeile) gehört.
+    fn cell_for(&self, local: usize) -> usize {
+        self.spans
+            .iter()
+            .position(|c| c.seg.start <= local && local <= c.seg.end)
+            .or_else(|| self.spans.iter().rposition(|c| c.seg.start <= local))
+            .unwrap_or(0)
+    }
+
+    /// x-Lage der Stelle `local` in Zelle `c`, vom Flussrand aus.
+    fn x_for(&self, c: usize, local: usize) -> Pixels {
+        let Some((shaped, x)) = self.cells.get(c) else {
+            return px(0.);
+        };
+        let content = &self.spans[c].content;
+        if self.caret_cell == Some(c) || self.exact.get(c).copied().unwrap_or(false) {
+            let idx = local.saturating_sub(content.start).min(content.len());
+            *x + shaped.x_for_index(idx)
+        } else {
+            *x
+        }
+    }
+
+    /// Stelle (Byte in der Zeile) zum x-Wert `x` vom Flussrand aus.
+    fn local_for_x(&self, x: Pixels) -> usize {
+        let cols = self.spans.len();
+        let c = (0..cols)
+            .rposition(|c| self.edges[c] <= x)
+            .unwrap_or(0)
+            .min(cols.saturating_sub(1));
+        let content = &self.spans[c].content;
+        let Some((shaped, cx)) = self.cells.get(c) else {
+            return content.end;
+        };
+        if self.caret_cell == Some(c) || self.exact.get(c).copied().unwrap_or(false) {
+            let idx = shaped.closest_index_for_x(x - *cx).min(content.len());
+            content.start + idx
+        } else {
+            content.end
+        }
+    }
+}
+
 impl FlowLine {
     /// x-Lage des Zeichens bei `local` (Zeilenversatz im Quelltext) in der
     /// ungebrochenen Zeile.
@@ -1159,6 +1271,16 @@ impl Flow {
     fn point_for_offset(&self, offset: usize) -> (Point<Pixels>, Pixels) {
         let line = &self.lines[self.line_at_offset(offset)];
         let local = offset.saturating_sub(line.start).min(line.end - line.start);
+        if let Some(g) = &line.grid {
+            if g.separator || g.spans.is_empty() {
+                return (point(px(0.), line.y), line.line_height);
+            }
+            let c = g.cell_for(local);
+            return (
+                point(g.x_for(c, local), line.y + (line.height - g.text_h) / 2.),
+                g.text_h,
+            );
+        }
         let Some(w) = &line.wrapped else {
             return (point(px(0.), line.y), line.line_height);
         };
@@ -1179,6 +1301,12 @@ impl Flow {
             .partition_point(|l| l.y + l.height <= p.y)
             .min(self.lines.len() - 1);
         let line = &self.lines[ix];
+        if let Some(g) = &line.grid {
+            if g.separator || g.spans.is_empty() {
+                return line.start;
+            }
+            return line.start + g.local_for_x(p.x).min(line.end - line.start);
+        }
         let Some(w) = &line.wrapped else {
             return line.start;
         };
@@ -1252,6 +1380,26 @@ impl Flow {
             let a = range.start.max(line.start) - line.start;
             let b = range.end.min(line.end) - line.start;
             let past_end = range.end > line.end;
+            if let Some(g) = &line.grid {
+                if g.separator || g.spans.is_empty() || (a == b && !past_end) {
+                    continue;
+                }
+                let (ca, cb) = (g.cell_for(a), g.cell_for(b));
+                if ca == cb && g.caret_cell == Some(ca) && !past_end {
+                    let (x0, x1) = (g.x_for(ca, a), g.x_for(ca, b));
+                    out.push(Bounds::new(
+                        point(x0, line.y + (line.height - g.text_h) / 2.),
+                        size((x1 - x0).max(px(1.)), g.text_h),
+                    ));
+                } else {
+                    let last = if past_end { g.spans.len() - 1 } else { cb };
+                    out.push(Bounds::new(
+                        point(g.edges[ca], line.y),
+                        size(g.edges[last + 1] - g.edges[ca], line.height),
+                    ));
+                }
+                continue;
+            }
             let Some(w) = &line.wrapped else {
                 if past_end {
                     out.push(Bounds::new(
@@ -2103,6 +2251,51 @@ impl EditorView {
             return buffer.len();
         }
         buffer.floor(flow.offset_for_point(point(x, y)))
+    }
+
+    /// Tabellenzelle: Tab, Enter und Pfeile an den Zellrändern springen zwischen Zellen.
+    /// `true`, wenn die Taste verbraucht ist. Nicht in der Markdown-Ansicht.
+    fn table_nav(&mut self, nav: table::Nav, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(r) = self.table_nav_target(nav, cx) else {
+            return false;
+        };
+        if let Some((at, ins)) = r.insert {
+            self.replace_range(at..at, &ins, window, cx);
+        }
+        self.end_composition(cx);
+        self.set_selection(
+            Selection {
+                anchor: r.anchor,
+                head: r.head,
+            },
+            window,
+            cx,
+        );
+        true
+    }
+
+    /// Steht der Cursor in einer als Gitter gezeigten Tabellenzelle?
+    fn in_table_cell(&self, cx: &App) -> bool {
+        self.table_nav_target(table::Nav::Down, cx).is_some()
+    }
+
+    fn table_nav_target(&self, nav: table::Nav, cx: &App) -> Option<table::NavResult> {
+        if self.mode.is_raw() {
+            return None;
+        }
+        let sel = self.selection(cx);
+        if !sel.is_empty() && matches!(nav, table::Nav::Left | table::Nav::Right) {
+            return None;
+        }
+        let b = self.note.read(cx).buffer();
+        if !b
+            .line_text(b.line_of(sel.head))
+            .trim_start()
+            .starts_with('|')
+        {
+            return None;
+        }
+        table::navigate(&b.text(), sel.head, nav)
     }
 
     fn motion(&mut self, m: Motion, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -3978,6 +4171,12 @@ impl EntityInputHandler for EditorView {
                 .unwrap_or_else(|| b.selection().range())
         };
         let composing = self.marked.take().is_some();
+        // Ein getipptes `|` in einer Tabellenzelle bleibt Zelltext: `\\|`.
+        if !composing && plain && text == "|" && self.in_table_cell(cx) {
+            let r = r.clone();
+            self.replace_range(r, "\\|", window, cx);
+            return;
+        }
         // Ein getipptes Zeichen kann Auswahl umschließen, Klammern schließen oder überschreiben.
         if !composing && plain {
             let mut chars = text.chars();
@@ -4254,6 +4453,12 @@ impl Render for EditorView {
                 CursorStyle::IBeam
             })
             .on_action(cx.listener(|this, _: &Backspace, w, cx| {
+                // Am Anfang einer Tabellenzelle nichts löschen: der Trennstrich bleibt.
+                if this.selection(cx).is_empty()
+                    && this.table_nav_target(table::Nav::Left, cx).is_some()
+                {
+                    return;
+                }
                 if let Some(r) = this.with_buffer(cx, ops::backspace_pair) {
                     this.replace_range(r, "", w, cx);
                     return;
@@ -4261,6 +4466,11 @@ impl Render for EditorView {
                 this.delete_selection_or(|b, h| b.prev_grapheme(h)..h, w, cx)
             }))
             .on_action(cx.listener(|this, _: &DeleteForward, w, cx| {
+                if this.selection(cx).is_empty()
+                    && this.table_nav_target(table::Nav::Right, cx).is_some()
+                {
+                    return;
+                }
                 this.delete_selection_or(|b, h| h..b.next_grapheme(h), w, cx)
             }))
             .on_action(cx.listener(|this, _: &DeleteWordLeft, w, cx| {
@@ -4269,8 +4479,16 @@ impl Render for EditorView {
             .on_action(cx.listener(|this, _: &DeleteWordRight, w, cx| {
                 this.delete_selection_or(|b, h| h..b.next_word(h), w, cx)
             }))
-            .on_action(cx.listener(|t, _: &MoveLeft, w, cx| t.motion(Motion::Left, false, w, cx)))
-            .on_action(cx.listener(|t, _: &MoveRight, w, cx| t.motion(Motion::Right, false, w, cx)))
+            .on_action(cx.listener(|t, _: &MoveLeft, w, cx| {
+                if !t.table_nav(table::Nav::Left, w, cx) {
+                    t.motion(Motion::Left, false, w, cx)
+                }
+            }))
+            .on_action(cx.listener(|t, _: &MoveRight, w, cx| {
+                if !t.table_nav(table::Nav::Right, w, cx) {
+                    t.motion(Motion::Right, false, w, cx)
+                }
+            }))
             .on_action(cx.listener(|t, _: &MoveUp, w, cx| {
                 if !t.slash_step(-1, cx) {
                     t.motion(Motion::Up, false, w, cx)
@@ -4408,17 +4626,17 @@ impl Render for EditorView {
             .on_action(cx.listener(|t, _: &Undo, w, cx| t.undo(false, w, cx)))
             .on_action(cx.listener(|t, _: &Redo, w, cx| t.undo(true, w, cx)))
             .on_action(cx.listener(|t, _: &Enter, w, cx| {
-                if !t.slash_confirm(w, cx) {
+                if !t.slash_confirm(w, cx) && !t.table_nav(table::Nav::Down, w, cx) {
                     t.enter(w, cx)
                 }
             }))
             .on_action(cx.listener(|t, _: &Indent, w, cx| {
-                if !t.slash_confirm(w, cx) {
+                if !t.slash_confirm(w, cx) && !t.table_nav(table::Nav::Next, w, cx) {
                     t.indent(w, cx)
                 }
             }))
             .on_action(cx.listener(|t, _: &Outdent, w, cx| {
-                if !t.slash_step(-1, cx) {
+                if !t.slash_step(-1, cx) && !t.table_nav(table::Nav::Prev, w, cx) {
                     t.shift_lines(true, w, cx)
                 }
             }))
@@ -5145,7 +5363,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_table_shows_as_a_grid_until_the_caret_enters_it(cx: &mut TestAppContext) {
+    fn a_table_stays_a_grid_while_editing_and_the_caret_cell_shows_its_source(
+        cx: &mut TestAppContext,
+    ) {
         setup(cx);
         let (_d, p) = note_file("Text\n\n| A | B |\n| --- | --- |\n| 1 | =A2+1 |\n");
         let w = open_view(cx, &p, EditorOptions::default());
@@ -5162,19 +5382,41 @@ mod tests {
             })
             .unwrap()
         };
+        let caret_cell = |w: &WindowHandle<EditorView>, cx: &mut TestAppContext| {
+            w.read_with(cx, |v, _| {
+                v.flow
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .find_map(|l| l.grid.as_ref().and_then(|g| g.caret_cell))
+            })
+            .unwrap()
+        };
         assert_eq!(grid_lines(&w, cx), [false, false, true, true, true, false]);
-        // Die Formel steht als Ergebnis im Gitter (Zellbreite aus dem Ergebnis, nicht aus `=A2+1`).
+        assert_eq!(caret_cell(&w, cx), None);
         let sep_h = w
             .read_with(cx, |v, _| v.flow.as_ref().unwrap().lines[3].height)
             .unwrap();
         assert_eq!(sep_h, px(0.), "Trennzeile ohne Höhe");
-        // Cursor in die Tabelle: Quelltext statt Gitter.
+        // Cursor in die Formelzelle: weiter ein Gitter, die Zelle zeigt ihre Formel.
+        let at = "Text\n\n| A | B |\n| --- | --- |\n| 1 | =A2".len();
         w.update(cx, |v, window, cx| {
-            v.set_selection(Selection::caret(12), window, cx)
+            v.set_selection(Selection::caret(at), window, cx)
         })
         .unwrap();
         draw(&w, cx);
-        assert_eq!(grid_lines(&w, cx), [false; 6]);
+        assert_eq!(grid_lines(&w, cx), [false, false, true, true, true, false]);
+        assert_eq!(caret_cell(&w, cx), Some(1));
+        let (x_end, x_start) = w
+            .read_with(cx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                let line = &f.lines[4];
+                let g = line.grid.as_ref().unwrap();
+                (g.x_for(1, line.end - line.start), g.x_for(1, 0))
+            })
+            .unwrap();
+        assert!(x_end > x_start, "der Cursor wandert im Zelltext");
         // Markdown-Ansicht: nie ein Gitter.
         w.update(cx, |v, window, cx| {
             v.set_selection(Selection::caret(0), window, cx);
@@ -5183,6 +5425,52 @@ mod tests {
         .unwrap();
         draw(&w, cx);
         assert_eq!(grid_lines(&w, cx), [false; 6]);
+    }
+
+    #[gpui::test]
+    fn tab_enter_and_pipes_work_inside_table_cells(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("| A | B |\n| --- | --- |\n| 1 | 2 |\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let sel_text = |w: &WindowHandle<EditorView>, vcx: &mut VisualTestContext| {
+            let s = selection(w, vcx);
+            text(w, vcx)[s.range()].to_string()
+        };
+        // Cursor am Dokumentanfang (vor `| A`): Tab wählt zuerst B, dann die erste Datenzelle.
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(Selection::caret(3), window, cx);
+            v.table_nav(table::Nav::Next, window, cx);
+        })
+        .unwrap();
+        assert_eq!(sel_text(&w, &mut vcx), "B");
+        w.update(&mut vcx, |v, window, cx| {
+            v.table_nav(table::Nav::Next, window, cx);
+        })
+        .unwrap();
+        assert_eq!(sel_text(&w, &mut vcx), "1");
+        // Zeichen tippen ersetzt die gewählte Zelle; ein `|` bleibt Zelltext.
+        vcx.simulate_input("x|");
+        assert_eq!(
+            text(&w, &mut vcx),
+            "| A | B |\n| --- | --- |\n| x\\| | 2 |\n"
+        );
+        // Enter in der letzten Zeile hängt eine neue Zeile an.
+        w.update(&mut vcx, |v, window, cx| {
+            v.table_nav(table::Nav::Down, window, cx);
+        })
+        .unwrap();
+        let t = text(&w, &mut vcx);
+        assert!(
+            t.ends_with("|   |   |\n") || t.ends_with("|   |   |"),
+            "{t:?}"
+        );
+        // Backspace am Zellanfang löscht den Trennstrich nicht.
+        let before = text(&w, &mut vcx);
+        vcx.simulate_keystrokes("backspace");
+        assert_eq!(text(&w, &mut vcx), before);
     }
 
     #[gpui::test]
