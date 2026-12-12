@@ -161,7 +161,7 @@ impl TabModel {
         }
     }
 
-    #[cfg(test)]
+    /// Macht einen schon offenen Tab aktiv.
     pub fn activate(&mut self, path: &Path) {
         if self.index_of(path).is_some() {
             self.cycle = None;

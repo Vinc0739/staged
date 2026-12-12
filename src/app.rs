@@ -573,6 +573,8 @@ pub struct Workspace {
     view_modes: HashMap<PathBuf, ViewMode>,
     /// Zweite Seite neben dem Haupteditor (Splitview). shortcut: eine Teilung, keine eigene Tab-Leiste, Layout nicht gespeichert.
     split: Option<Split>,
+    /// Die nächste geöffnete Notiz geht in die zweite Seite.
+    pending_split: bool,
     tab_bar: Entity<TabBar>,
     titlebar: Entity<TitleBar>,
     /// Icon und bearbeitbarer Titel über dem Text.
@@ -631,11 +633,17 @@ pub struct Workspace {
 }
 
 /// Ein offener Tab: die Ansicht und das Beobachten ihres Puffers.
-/// Die zweite Seite der Splitview: eigene Ansicht auf dieselbe oder eine andere Notiz.
+/// Die zweite Seite der Splitview. Die Seite mit dem Fokus ist immer `Workspace::editor`
+/// (Tabs, Statusleiste und Gliederung folgen ihr); die andere Seite steht hier. Beim
+/// Fokuswechsel tauschen beide die Rollen, die Anordnung auf dem Bildschirm bleibt.
+/// shortcut: eine Teilung, Layout wird nicht gespeichert; mehrere Seiten, wenn nötig als Baum.
 struct Split {
-    editor: Entity<EditorView>,
+    editor: Option<Entity<EditorView>>,
+    path: Option<PathBuf>,
     /// Untereinander statt nebeneinander.
     vertical: bool,
+    /// Die aktive Seite (`Workspace::editor`) steht links beziehungsweise oben.
+    main_first: bool,
 }
 
 struct OpenTab {
@@ -794,6 +802,7 @@ impl Workspace {
             saved_cursors: HashMap::new(),
             view_modes: HashMap::new(),
             split: None,
+            pending_split: false,
             tab_bar,
             titlebar,
             note_header,
@@ -1060,6 +1069,18 @@ impl Workspace {
 
     fn on_open(&mut self, id: EntryId, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let mode = self.pending_mode.take().unwrap_or(OpenMode::Preview);
+        if std::mem::take(&mut self.pending_split) && self.split.is_some() {
+            self.set_split_note(path, window, cx);
+            return;
+        }
+        // Eine Notiz, die schon in der zweiten Seite steht, holt diese Seite nach vorn.
+        if self
+            .split
+            .as_ref()
+            .is_some_and(|s| s.path.as_deref() == Some(path))
+        {
+            self.swap_panes(cx);
+        }
         // Beim Zurück/Vor zeigt der Verlauf schon auf das Ziel; den Cursor der
         // alten Notiz hat `go_history` vorher gemerkt.
         let restore = self.navigating.take();
@@ -2598,6 +2619,13 @@ impl Workspace {
         if self.tabs.close(path, cursor).is_none() {
             return false;
         }
+        if self
+            .split
+            .as_ref()
+            .is_some_and(|s| s.path.as_deref() == Some(path))
+        {
+            self.split = None;
+        }
         self.drop_view(path, cx);
         self.saved_cursors.remove(path);
         self.after_close(cx);
@@ -3127,20 +3155,84 @@ impl Workspace {
         self.apply_settings(window, cx);
     }
 
-    /// Teilt die Seite: die gezeigte Notiz erscheint ein zweites Mal (gemeinsamer Puffer).
+    /// Teilt die Seite: die zweite Seite zeigt eine andere offene Notiz (die zuletzt benutzte),
+    /// sonst fragt „Schnell öffnen“ nach einer.
     fn split_pane(&mut self, vertical: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.shown.clone() else {
+        let Some(shown) = self.shown.clone().filter(|p| !is_start(p)) else {
             return;
         };
-        if self.split.is_some() {
+        self.split = Some(Split {
+            editor: None,
+            path: None,
+            vertical,
+            main_first: true,
+        });
+        let other = self
+            .recent
+            .iter()
+            .find(|p| **p != shown && !is_start(p) && self.tabs.get(p).is_some())
+            .cloned();
+        match other {
+            Some(path) => self.set_split_note(&path, window, cx),
+            None => {
+                self.pending_split = true;
+                window.dispatch_action(Box::new(QuickOpen), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Zeigt `path` in der zweiten Seite (nicht in der aktiven).
+    fn set_split_note(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if self.split.is_none() || self.shown.as_deref() == Some(path) {
+            return;
+        }
+        let Some(view) = self.ensure_view(path, window, cx) else {
+            return;
+        };
+        self.tabs.open(path, OpenMode::Permanent);
+        if let Some(active) = self.shown.clone() {
+            self.tabs.activate(&active);
+        }
+        if let Some(split) = &mut self.split {
+            split.editor = Some(view);
+            split.path = Some(path.to_path_buf());
+        }
+        self.tabs_changed(cx);
+        cx.notify();
+    }
+
+    /// Tauscht die Rollen: die zweite Seite wird zur aktiven (Tabs, Statusleiste, Gliederung).
+    fn swap_panes(&mut self, cx: &mut Context<Self>) {
+        let (Some(split), Some(me), Some(mp)) =
+            (self.split.as_ref(), self.editor.clone(), self.shown.clone())
+        else {
+            return;
+        };
+        let (Some(se), Some(sp)) = (split.editor.clone(), split.path.clone()) else {
+            return;
+        };
+        let page = self
+            .sidebar
+            .as_ref()
+            .and_then(|sb| sb.read(cx).tree().find(&sp));
+        if let Some(split) = &mut self.split {
+            split.editor = Some(me);
+            split.path = Some(mp.clone());
+            split.main_first = !split.main_first;
+        }
+        self.editor = Some(se);
+        self.shown = Some(sp.clone());
+        self.page = page;
+        self.tabs.activate(&sp);
+        if self.tabs.get(&mp).is_none() {
+            // Die bisher aktive Notiz ist geschlossen: nichts mehr zu teilen.
             self.split = None;
         }
-        let Some(editor) = self.open_editor(&path, cx) else {
-            return;
-        };
-        let focus = editor.focus_handle(cx);
-        window.focus(&focus, cx);
-        self.split = Some(Split { editor, vertical });
+        self.tabs_changed(cx);
+        self.refresh_status(cx);
+        self.refresh_outline(cx);
+        self.refresh_backlinks(cx);
         cx.notify();
     }
 
@@ -3164,6 +3256,7 @@ impl Workspace {
     }
 
     fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_split = false;
         if self.split.take().is_some() {
             if let Some(editor) = self.editor.clone() {
                 let focus = editor.focus_handle(cx);
@@ -3174,16 +3267,10 @@ impl Workspace {
     }
 
     fn focus_next_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(main), Some(split)) = (self.editor.clone(), self.split.as_ref()) else {
+        let Some(other) = self.split.as_ref().and_then(|s| s.editor.clone()) else {
             return;
         };
-        let side = split.editor.clone();
-        let target = if main.focus_handle(cx).contains_focused(window, cx) {
-            side
-        } else {
-            main
-        };
-        let focus = target.focus_handle(cx);
+        let focus = other.focus_handle(cx);
         window.focus(&focus, cx);
     }
 
@@ -3523,6 +3610,15 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Fokus in der zweiten Seite: sie wird zur aktiven (Tabs, Statusleiste, Gliederung).
+        if self
+            .split
+            .as_ref()
+            .and_then(|s| s.editor.as_ref())
+            .is_some_and(|e| e.focus_handle(cx).contains_focused(window, cx))
+        {
+            self.swap_panes(cx);
+        }
         let theme = cx.theme().clone();
         let (page_title, page_dirty) = self.titlebar_page(cx);
         self.titlebar
@@ -3975,21 +4071,41 @@ impl Render for Workspace {
                         }))
                         .children(self.editor.clone().map(|e| {
                             let vertical = self.split.as_ref().is_some_and(|s| s.vertical);
+                            let main_first = self.split.as_ref().is_none_or(|s| s.main_first);
+                            let main = div().flex_1().min_h_0().min_w_0().child(e);
+                            let other = self.split.as_ref().map(|s| {
+                                let side = div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .min_w_0()
+                                    .border_color(theme.border_default);
+                                match &s.editor {
+                                    Some(ed) => side.child(ed.clone()),
+                                    None => side
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(theme.fg_muted)
+                                        .child("Notiz für diese Seite wählen"),
+                                }
+                            });
+                            let (first, second) = if main_first {
+                                (Some(main), other)
+                            } else {
+                                (other, Some(main))
+                            };
                             div()
                                 .flex_1()
                                 .min_h_0()
                                 .flex()
                                 .when(vertical, |d| d.flex_col())
-                                .child(div().flex_1().min_h_0().min_w_0().child(e))
-                                .children(self.split.as_ref().map(|s| {
-                                    div()
-                                        .flex_1()
-                                        .min_h_0()
-                                        .min_w_0()
-                                        .border_color(theme.border_default)
-                                        .when(vertical, |d| d.border_t_1())
-                                        .when(!vertical, |d| d.border_l_1())
-                                        .child(s.editor.clone())
+                                .children(first)
+                                .children(second.map(|d| {
+                                    if vertical {
+                                        d.border_t_1()
+                                    } else {
+                                        d.border_l_1()
+                                    }
                                 }))
                         }))
                         .children(
@@ -5042,25 +5158,19 @@ mod tests {
                     cx.simulate_keystrokes(w.into(), "o enter");
                     assert!(root.join("o").is_dir());
                 }
-                "SplitRight" => {
+                "SplitRight" | "SplitDown" => {
+                    // Nur eine Notiz offen: die zweite Seite wartet auf die Wahl („Schnell öffnen“).
                     press(cx, id);
-                    let split = w.read_with(cx, |s, _| s.split.as_ref().map(|p| p.vertical)).unwrap();
-                    assert_eq!(split, Some(false));
-                }
-                "SplitDown" => {
-                    press(cx, id);
-                    let split = w.read_with(cx, |s, _| s.split.as_ref().map(|p| p.vertical)).unwrap();
-                    assert_eq!(split, Some(true), "ersetzt die vorige Teilung");
+                    cx.simulate_keystrokes(w.into(), "escape");
+                    let vertical = w
+                        .read_with(cx, |s, _| s.split.as_ref().map(|p| p.vertical))
+                        .unwrap();
+                    assert_eq!(vertical, Some(id == "SplitDown"), "{id}");
                 }
                 "FocusNextPane" => {
-                    // Nach dem Teilen hat die zweite Seite den Fokus; Wechsel geht zur ersten.
+                    // Ohne zweite Notiz gibt es nichts zu fokussieren, die Teilung bleibt.
                     press(cx, id);
-                    let main_focused = w
-                        .update(cx, |s, window, cx| {
-                            s.editor.as_ref().unwrap().focus_handle(cx).contains_focused(window, cx)
-                        })
-                        .unwrap();
-                    assert!(main_focused);
+                    assert!(w.read_with(cx, |s, _| s.split.is_some()).unwrap());
                 }
                 "ClosePane" => {
                     press(cx, id);
@@ -5245,6 +5355,64 @@ mod tests {
         w.update(cx, |s, window, cx| s.reload_settings(window, cx))
             .unwrap();
         assert_eq!(w.read_with(cx, |s, _| s.sidebar_width()).unwrap(), 400.);
+    }
+
+    #[gpui::test]
+    fn split_shows_a_different_note_and_the_focused_pane_becomes_active(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
+        std::fs::write(d.path().join("Zwei.md"), "Welt").unwrap();
+        let cfg = crate::test_keys::tempdir();
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        let name = |cx: &mut TestAppContext| {
+            w.read_with(cx, |s, _| {
+                s.shown
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .map(|n| n.to_string_lossy().to_string())
+            })
+            .unwrap()
+        };
+        let other = |cx: &mut TestAppContext| {
+            w.read_with(cx, |s, _| {
+                s.split
+                    .as_ref()
+                    .and_then(|p| p.path.as_ref())
+                    .and_then(|p| p.file_stem())
+                    .map(|n| n.to_string_lossy().to_string())
+            })
+            .unwrap()
+        };
+        click_note(cx, w, "Eins", 2);
+        click_note(cx, w, "Zwei", 2);
+        assert_eq!(name(cx).as_deref(), Some("Zwei"));
+        w.update(cx, |s, window, cx| s.split_pane(false, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            other(cx).as_deref(),
+            Some("Eins"),
+            "die andere offene Notiz"
+        );
+        // Fokus in die zweite Seite: sie wird zur aktiven.
+        w.update(cx, |s, window, cx| s.focus_next_pane(window, cx))
+            .unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        let cx = &mut *cx;
+        assert_eq!(name(cx).as_deref(), Some("Eins"));
+        assert_eq!(other(cx).as_deref(), Some("Zwei"));
+        // Schließt man die Notiz der zweiten Seite, bleibt eine Seite.
+        let zwei = d.path().join("Zwei.md").canonicalize().unwrap();
+        w.update(cx, |s, _, cx| {
+            s.close_tab(&zwei, cx);
+        })
+        .unwrap();
+        assert!(w.read_with(cx, |s, _| s.split.is_none()).unwrap());
+        assert_eq!(name(cx).as_deref(), Some("Eins"));
     }
 
     #[gpui::test]
