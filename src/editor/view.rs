@@ -700,7 +700,6 @@ struct CodeBox {
 
 /// Höhe und Abstand des Knopfes „Kopieren“ im Kasten.
 const CODE_BTN_H: f32 = 18.;
-const CODE_PAD: f32 = 6.;
 /// Höhe der Titelleiste eines Code-Blocks (die ausgeblendete Öffnungszeile).
 const CODE_TITLE_H: f32 = 24.;
 
@@ -6898,7 +6897,11 @@ mod tests {
             .unwrap()
         };
         let s = state(&w, cx);
-        assert_eq!(s[1], (true, false, false), "öffnender Zaun ohne Höhe");
+        assert_eq!(
+            s[1],
+            (true, true, false),
+            "öffnender Zaun ist die Titelleiste"
+        );
         assert_eq!(s[2], (false, true, true), "Code mit Sprachschild");
         assert_eq!(s[3], (true, false, false), "schließender Zaun ohne Höhe");
         // Der Cursor auf dem öffnenden Zaun zeigt ihn (Sprache ändern).
