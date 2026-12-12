@@ -16,6 +16,9 @@ use crate::actions::editor::{
     ToggleCode, ToggleItalic, ToggleStrike, Undo,
 };
 use crate::actions::editor::{NextChange, PrevChange, RevertChange, ShowChange};
+use crate::actions::editor::{
+    TableColLeft, TableColRight, TableDeleteCol, TableDeleteRow, TableRowAbove, TableRowBelow,
+};
 use crate::editor::blocks::{self, Block as InsertBlock, Stamp};
 use crate::editor::buffer::{
     DeletedChoice, DiskState, Document, Resolution, SaveOutcome, Selection,
@@ -74,6 +77,8 @@ pub struct EditorOptions {
     pub page_width: f32,
     pub line_spacing: f32,
     pub list_continue: bool,
+    /// Tabellen zeigen Spaltenbuchstaben und Zeilennummern (`editor.table_refs`).
+    pub table_refs: bool,
     pub tab_width: usize,
     pub wrap: bool,
     pub cursor_blink: bool,
@@ -105,6 +110,7 @@ impl Default for EditorOptions {
             page_width: 720.,
             line_spacing: 1.6,
             list_continue: true,
+            table_refs: false,
             tab_width: 4,
             wrap: true,
             cursor_blink: true,
@@ -125,6 +131,7 @@ impl EditorOptions {
             page_width: store.get_i64("appearance.page_width") as f32,
             line_spacing: store.get_f64("appearance.line_spacing") as f32,
             list_continue: store.get_bool("editor.list_continue"),
+            table_refs: store.get_bool("editor.table_refs"),
             tab_width: store.get_i64("editor.tab_width").clamp(1, 16) as usize,
             wrap: store.get_bool("editor.wrap"),
             cursor_blink: store.get_bool("editor.cursor_blink"),
@@ -548,8 +555,10 @@ struct FlowStyle {
     /// Render-Ansicht: Syntaxzeichen ausblenden, außer in der Zeile ab `reveal`.
     hide_syntax: bool,
     reveal: Option<usize>,
-    /// Auswahl/Cursor in Bytes: Tabellen, die sie berühren, zeigen ihren Quelltext.
+    /// Cursor/Auswahl in Bytes: die Zelle mit dem Cursor zeigt ihren Quelltext.
     caret: Range<usize>,
+    /// Tabellen mit Spaltenbuchstaben und Zeilennummern.
+    table_refs: bool,
     emphasis: Hsla,
     code: Hsla,
     /// Geschriebene Text- und Hintergrundfarben dem Theme anpassen
@@ -633,15 +642,34 @@ struct GridRow {
     header: bool,
     /// Trennzeile: kein Inhalt, Höhe 0.
     separator: bool,
+    /// Letzte Datenzeile (darunter der Knopf „Zeile hinzufügen“).
+    last: bool,
     /// Lage der Zellen im Quelltext der Zeile.
     spans: Vec<table::CellSpan>,
     /// Zelle, in der der Cursor steht.
     caret_cell: Option<usize>,
     /// Zelle zeigt genau ihren Quelltext (Klick kann auf das Zeichen genau landen).
     exact: Vec<bool>,
+    /// Zelle ist eine Formel.
+    formula: Vec<bool>,
     /// Höhe des gesetzten Textes (Cursor- und Auswahlhöhe).
     text_h: Pixels,
+    /// Streifen über der Zeile (Spaltenbuchstaben) und unter ihr (Knopf „+“).
+    top: Pixels,
+    bottom: Pixels,
+    /// Beschriftungen: Spaltenbuchstaben (nur Kopfzeile) und Zeilennummer.
+    col_labels: Vec<(ShapedLine, Pixels)>,
+    row_label: Option<ShapedLine>,
+    /// „+“ der Knöpfe (Spalte rechts am Kopf, Zeile unter der letzten Zeile).
+    plus: Option<ShapedLine>,
 }
+
+/// Höhe des Knopfstreifens unter der Tabelle und Breite des Knopfs rechts davon.
+const TABLE_ADD: f32 = 20.;
+/// Abstand der Zeilennummern links von der Tabelle.
+const TABLE_NUM_W: f32 = 26.;
+/// Pixel je Strich der Trennzeile bei festen Spaltenbreiten (`---` ist automatisch).
+const TABLE_DASH_PX: f32 = 24.;
 
 /// Der gesetzte Text: logische Zeilen mit eigener Größe, je nach Breite
 /// umbrochen.
@@ -760,7 +788,7 @@ fn paint_math_row(
     }
 }
 
-/// Zeichnet eine Gitterzeile: Kopfzeilenfläche, Linien und Zelltext.
+/// Zeichnet eine Gitterzeile: Kopfzeilenfläche, Linien, Zelltext, Beschriftungen und Knöpfe.
 fn paint_grid_row(
     g: &GridRow,
     line: &FlowLine,
@@ -773,31 +801,68 @@ fn paint_grid_row(
         return;
     }
     let (left, right) = (g.edges[0], *g.edges.last().unwrap_or(&px(0.)));
-    let top = origin.y + line.y;
+    let width = right - left;
     let rule = st.muted.opacity(0.4);
+    let row_h = g.row_h(line);
+    let top = origin.y + line.y + g.top;
+    // Spaltenbuchstaben über der Kopfzeile.
+    if g.top > px(0.) {
+        let strip = Bounds::new(
+            point(origin.x + left, origin.y + line.y),
+            size(width, g.top),
+        );
+        window.paint_quad(fill(strip, st.code_bg.opacity(0.6)));
+        for (label, x) in &g.col_labels {
+            let at = point(
+                origin.x + *x,
+                strip.origin.y + (g.top - st.body * 0.72 * 1.2) / 2.,
+            );
+            label
+                .paint(at, st.body * 0.72 * 1.2, TextAlign::Left, None, window, cx)
+                .ok();
+        }
+    }
+    // Zeilennummer links neben der Tabelle.
+    if let Some(n) = &g.row_label {
+        let at = point(
+            origin.x - px(TABLE_NUM_W) + (px(TABLE_NUM_W) - px(6.) - n.width()),
+            top + (row_h - st.body * 0.72 * 1.2) / 2.,
+        );
+        n.paint(at, st.body * 0.72 * 1.2, TextAlign::Left, None, window, cx)
+            .ok();
+    }
+    // Kopfzeilenfläche, Außenlinien, Formelzellen.
     if g.header {
         window.paint_quad(fill(
-            Bounds::new(point(origin.x + left, top), size(right - left, line.height)),
+            Bounds::new(point(origin.x + left, top), size(width, row_h)),
             st.code_bg,
         ));
         window.paint_quad(fill(
-            Bounds::new(point(origin.x + left, top), size(right - left, px(1.))),
+            Bounds::new(point(origin.x + left, top), size(width, px(1.))),
             rule,
         ));
     }
+    for (c, is_formula) in g.formula.iter().enumerate() {
+        if *is_formula && !g.header {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(origin.x + g.edges[c], top),
+                    size(g.edges[c + 1] - g.edges[c], row_h),
+                ),
+                st.accent.opacity(0.09),
+            ));
+        }
+    }
     window.paint_quad(fill(
         Bounds::new(
-            point(origin.x + left, top + line.height - px(1.)),
-            size(right - left, px(1.)),
+            point(origin.x + left, top + row_h - px(1.)),
+            size(width, px(1.)),
         ),
         rule,
     ));
     for e in g.edges.iter() {
         window.paint_quad(fill(
-            Bounds::new(
-                point(origin.x + *e - px(0.5), top),
-                size(px(1.), line.height),
-            ),
+            Bounds::new(point(origin.x + *e - px(0.5), top), size(px(1.), row_h)),
             rule,
         ));
     }
@@ -805,18 +870,54 @@ fn paint_grid_row(
         window.paint_quad(gpui::outline(
             Bounds::new(
                 point(origin.x + g.edges[c], top),
-                size(g.edges[c + 1] - g.edges[c], line.height),
+                size(g.edges[c + 1] - g.edges[c], row_h),
             ),
             st.accent,
             gpui::BorderStyle::Solid,
         ));
     }
     let text_h = st.body * st.line_spacing;
-    for (shaped, x) in &g.cells {
-        let at = point(origin.x + *x, top + (line.height - text_h) / 2.);
-        shaped
-            .paint(at, text_h, TextAlign::Left, None, window, cx)
-            .ok();
+    for (c, (shaped, x)) in g.cells.iter().enumerate() {
+        // Feste Spaltenbreite: Text nicht über die Zelle hinaus.
+        let cell = Bounds::new(
+            point(origin.x + g.edges[c], top),
+            size(g.edges[c + 1] - g.edges[c], row_h),
+        );
+        let at = point(origin.x + *x, top + (row_h - text_h) / 2.);
+        window.with_content_mask(Some(gpui::ContentMask { bounds: cell }), |window| {
+            shaped
+                .paint(at, text_h, TextAlign::Left, None, window, cx)
+                .ok();
+        });
+    }
+    // Knöpfe: Spalte hinzufügen rechts am Kopf, Zeile hinzufügen unter der letzten Zeile.
+    if let Some(plus) = &g.plus {
+        if g.header {
+            let b = Bounds::new(
+                point(origin.x + right + px(6.), top),
+                size(px(TABLE_ADD), row_h),
+            );
+            window.paint_quad(fill(b, st.code_bg));
+            let at = point(
+                b.origin.x + (b.size.width - plus.width()) / 2.,
+                top + (row_h - text_h) / 2.,
+            );
+            plus.paint(at, text_h, TextAlign::Left, None, window, cx)
+                .ok();
+        }
+        if g.last {
+            let b = Bounds::new(
+                point(origin.x + left, top + row_h + px(2.)),
+                size(width, g.bottom - px(2.)),
+            );
+            window.paint_quad(fill(b, st.code_bg.opacity(0.7)));
+            let at = point(
+                b.origin.x + (b.size.width - plus.width()) / 2.,
+                b.origin.y + (b.size.height - text_h) / 2.,
+            );
+            plus.paint(at, text_h, TextAlign::Left, None, window, cx)
+                .ok();
+        }
     }
 }
 
@@ -832,8 +933,13 @@ fn build_grids(
     let fenced: Vec<bool> = raws.iter().map(|l| fence.feed(l)).collect();
     let pad = px(10.);
     let text_h = st.body * st.line_spacing;
-    let family = |bold: bool| Font {
-        family: st.editor.clone(),
+    let small = st.body * 0.72;
+    let font = |bold: bool, mono: bool| Font {
+        family: if mono {
+            st.mono.clone()
+        } else {
+            st.editor.clone()
+        },
         features: FontFeatures::default(),
         fallbacks: None,
         weight: if bold {
@@ -843,22 +949,21 @@ fn build_grids(
         },
         style: FontStyle::Normal,
     };
-    let shape = |text: &str, bold: bool| {
+    let shape_as = |text: &str, size: Pixels, bold: bool, mono: bool, color: Hsla| {
         let text = SharedString::from(text.to_string());
         let run = TextRun {
             len: text.len(),
-            font: family(bold),
-            color: st.fg,
+            font: font(bold, mono),
+            color,
             background_color: None,
             underline: None,
             strikethrough: None,
         };
-        window.text_system().shape_line(text, st.body, &[run], None)
+        window.text_system().shape_line(text, size, &[run], None)
     };
     for t in table::find_tables(raws, &fenced) {
         let shown = table::display(&t);
         let cols = t.aligns.len();
-        // Zeile im Text je Tabellenzeile: Kopf, dann (nach der Trennzeile) die Daten.
         let line_of = |r: usize| {
             if r == 0 {
                 t.lines.start
@@ -866,15 +971,15 @@ fn build_grids(
                 t.lines.start + 1 + r
             }
         };
-        // Quelltext und Lage der Zellen, Cursorzelle je Zeile.
         let spans: Vec<Vec<table::CellSpan>> = (0..shown.len())
             .map(|r| {
+                let len = raws[line_of(r)].len();
                 let mut sp = table::cell_spans(raws[line_of(r)]);
                 sp.resize(
                     cols,
                     table::CellSpan {
-                        seg: raws[line_of(r)].len()..raws[line_of(r)].len(),
-                        content: raws[line_of(r)].len()..raws[line_of(r)].len(),
+                        seg: len..len,
+                        content: len..len,
                     },
                 );
                 sp
@@ -891,16 +996,18 @@ fn build_grids(
                 .position(|c| c.seg.start <= a && b <= c.seg.end.max(c.content.end))
         };
         let carets: Vec<Option<usize>> = (0..shown.len()).map(caret_cell).collect();
-        let texts: Vec<Vec<(String, bool)>> = (0..shown.len())
+        let source = |r: usize, c: usize| &raws[line_of(r)][spans[r][c].content.clone()];
+        // (Text, genau der Quelltext, Formel)
+        let texts: Vec<Vec<(String, bool, bool)>> = (0..shown.len())
             .map(|r| {
                 (0..cols)
                     .map(|c| {
-                        let src = &raws[line_of(r)][spans[r][c].content.clone()];
+                        let src = source(r, c);
+                        let formula = src.starts_with('=');
                         if carets[r] == Some(c) {
-                            (src.to_string(), true)
+                            (src.to_string(), true, formula)
                         } else {
-                            let exact = shown[r][c] == src;
-                            (shown[r][c].clone(), exact)
+                            (shown[r][c].clone(), shown[r][c] == src, formula)
                         }
                     })
                     .collect()
@@ -909,19 +1016,48 @@ fn build_grids(
         let shaped: Vec<Vec<ShapedLine>> = texts
             .iter()
             .enumerate()
-            .map(|(r, row)| row.iter().map(|(c, _)| shape(c, r == 0)).collect())
+            .map(|(r, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(|(c, (txt, _, formula))| {
+                        // Formeln: Quelltext in Festschrift, Ergebnis in Akzentfarbe.
+                        let editing = carets[r] == Some(c);
+                        let color = if *formula { st.accent } else { st.fg };
+                        shape_as(txt, st.body, r == 0, *formula && editing, color)
+                    })
+                    .collect()
+            })
             .collect();
         let mut edges = vec![px(0.)];
         for c in 0..cols {
-            let w = shaped
+            let auto = shaped
                 .iter()
                 .map(|r| r[c].width())
                 .fold(px(0.), Pixels::max);
-            edges.push(edges[c] + (w + pad * 2.).max(px(56.)));
+            let w = if t.widths[c] > 3 {
+                px(t.widths[c] as f32 * TABLE_DASH_PX)
+            } else {
+                (auto + pad * 2.).max(px(56.))
+            };
+            edges.push(edges[c] + w);
         }
         let edges = Rc::new(edges);
+        let letters: Vec<(ShapedLine, Pixels)> = if st.table_refs {
+            (0..cols)
+                .map(|c| {
+                    let l = shape_as(&table::col_letters(c), small, false, false, st.muted);
+                    let x = edges[c] + (edges[c + 1] - edges[c] - l.width()) / 2.;
+                    (l, x)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let plus = shape_as("+", st.body, false, false, st.muted);
         for (r, row) in shaped.into_iter().enumerate() {
-            let exact: Vec<bool> = texts[r].iter().map(|(_, e)| *e).collect();
+            let exact: Vec<bool> = texts[r].iter().map(|(_, e, _)| *e).collect();
+            let formula: Vec<bool> = texts[r].iter().map(|(_, _, f)| *f).collect();
+            let last = r + 1 == shown.len();
             let cells = row
                 .into_iter()
                 .enumerate()
@@ -946,10 +1082,27 @@ fn build_grids(
                     edges: edges.clone(),
                     header: r == 0,
                     separator: false,
+                    last,
                     spans: spans[r].clone(),
                     caret_cell: carets[r],
                     exact,
+                    formula,
                     text_h,
+                    top: if r == 0 && st.table_refs {
+                        small * 1.6
+                    } else {
+                        px(0.)
+                    },
+                    bottom: if last { px(TABLE_ADD) } else { px(0.) },
+                    col_labels: if r == 0 {
+                        letters.iter().map(|(l, x)| (l.clone(), *x)).collect()
+                    } else {
+                        Vec::new()
+                    },
+                    row_label: st
+                        .table_refs
+                        .then(|| shape_as(&(r + 1).to_string(), small, false, false, st.muted)),
+                    plus: (r == 0 || last).then(|| plus.clone()),
                 },
             );
         }
@@ -960,10 +1113,17 @@ fn build_grids(
                 edges,
                 header: false,
                 separator: true,
+                last: false,
                 spans: Vec::new(),
                 caret_cell: None,
                 exact: Vec::new(),
+                formula: Vec::new(),
                 text_h,
+                top: px(0.),
+                bottom: px(0.),
+                col_labels: Vec::new(),
+                row_label: None,
+                plus: None,
             },
         );
     }
@@ -1150,7 +1310,11 @@ fn build_flow(
             .collect();
         if let Some(grid) = grids.remove(&line_ix) {
             let row_h = st.body * st.line_spacing + px(10.);
-            let height = if grid.separator { px(0.) } else { row_h };
+            let height = if grid.separator {
+                px(0.)
+            } else {
+                row_h + grid.top + grid.bottom
+            };
             widest = widest.max(*grid.edges.last().unwrap_or(&px(0.)));
             lines.push(FlowLine {
                 start,
@@ -1473,6 +1637,11 @@ fn build_flow(
 }
 
 impl GridRow {
+    /// Höhe der eigentlichen Zeile ohne Beschriftungs- und Knopfstreifen.
+    fn row_h(&self, line: &FlowLine) -> Pixels {
+        line.height - self.top - self.bottom
+    }
+
     /// Zelle, zu der die Stelle `local` (Byte in der Zeile) gehört.
     fn cell_for(&self, local: usize) -> usize {
         self.spans
@@ -1525,6 +1694,54 @@ impl FlowLine {
 }
 
 impl Flow {
+    /// Knopf oder Griff einer Tabelle an Flussposition `p`.
+    fn table_hit(&self, p: Point<Pixels>) -> Option<TableHit> {
+        let ix = self.lines.partition_point(|l| l.y + l.height <= p.y);
+        let line = self.lines.get(ix)?;
+        let g = line.grid.as_ref().filter(|g| !g.separator)?;
+        let right = *g.edges.last()?;
+        let top = line.y + g.top;
+        let row_h = g.row_h(line);
+        let in_row = p.y >= top && p.y < top + row_h;
+        if g.last && p.y >= top + row_h && p.x >= px(0.) && p.x <= right {
+            return Some(TableHit::AddRow { offset: line.start });
+        }
+        if g.header && in_row && p.x >= right + px(6.) && p.x <= right + px(6. + TABLE_ADD) {
+            return Some(TableHit::AddCol { offset: line.end });
+        }
+        if in_row {
+            for (i, e) in g.edges.iter().enumerate().skip(1) {
+                if (p.x - *e).abs() <= px(3.) {
+                    return Some(TableHit::Resize {
+                        col: i - 1,
+                        offset: line.start,
+                        left: g.edges[i - 1],
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Obere und untere Kante der Tabelle, zu der die Zeile mit `offset` gehört.
+    fn table_extent(&self, offset: usize) -> (Pixels, Pixels) {
+        let ix = self.line_at_offset(offset);
+        let mut a = ix;
+        while a > 0 && self.lines[a - 1].grid.is_some() {
+            a -= 1;
+        }
+        let mut b = ix;
+        while b + 1 < self.lines.len() && self.lines[b + 1].grid.is_some() {
+            b += 1;
+        }
+        let (first, last) = (&self.lines[a], &self.lines[b]);
+        let g = last.grid.as_ref();
+        (
+            first.y,
+            last.y + last.height - g.map_or(px(0.), |g| g.bottom),
+        )
+    }
+
     fn line_at_offset(&self, offset: usize) -> usize {
         self.lines
             .partition_point(|l| l.start <= offset)
@@ -1546,7 +1763,10 @@ impl Flow {
             }
             let c = g.cell_for(local);
             return (
-                point(g.x_for(c, local), line.y + (line.height - g.text_h) / 2.),
+                point(
+                    g.x_for(c, local),
+                    line.y + g.top + (g.row_h(line) - g.text_h) / 2.,
+                ),
                 g.text_h,
             );
         }
@@ -1657,14 +1877,14 @@ impl Flow {
                 if ca == cb && g.caret_cell == Some(ca) && !past_end {
                     let (x0, x1) = (g.x_for(ca, a), g.x_for(ca, b));
                     out.push(Bounds::new(
-                        point(x0, line.y + (line.height - g.text_h) / 2.),
+                        point(x0, line.y + g.top + (g.row_h(line) - g.text_h) / 2.),
                         size((x1 - x0).max(px(1.)), g.text_h),
                     ));
                 } else {
                     let last = if past_end { g.spans.len() - 1 } else { cb };
                     out.push(Bounds::new(
-                        point(g.edges[ca], line.y),
-                        size(g.edges[last + 1] - g.edges[ca], line.height),
+                        point(g.edges[ca], line.y + g.top),
+                        size(g.edges[last + 1] - g.edges[ca], g.row_h(line)),
                     ));
                 }
                 continue;
@@ -1709,6 +1929,8 @@ impl Flow {
 
 struct FlowElement {
     view: Entity<EditorView>,
+    /// Führungslinie beim Ziehen einer Spaltengrenze: x, oben, unten (Flusskoordinaten).
+    table_guide: Option<(Pixels, Pixels, Pixels)>,
     text: SharedString,
     spans: Rc<Vec<StyledSpan>>,
     marked: Option<Range<usize>>,
@@ -1783,6 +2005,7 @@ impl gpui::Element for FlowElement {
         self.cache.borrow_mut().take();
         let probe = FlowElement {
             view: self.view.clone(),
+            table_guide: self.table_guide,
             text: self.text.clone(),
             spans: self.spans.clone(),
             marked: self.marked.clone(),
@@ -1951,6 +2174,15 @@ impl gpui::Element for FlowElement {
             window.paint_quad(fill(
                 Bounds::new(origin + caret.origin, caret.size),
                 self.style.fg,
+            ));
+        }
+        if let Some((x, y0, y1)) = self.table_guide {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(origin.x + x - px(1.), origin.y + y0),
+                    size(px(2.), y1 - y0),
+                ),
+                self.style.accent,
             ));
         }
         if let Some(at) = self.drop_caret {
@@ -2161,6 +2393,8 @@ pub struct EditorView {
     /// Maus: Stelle des letzten Ereignisses, Ziehen von Text, Auto-Scrollen.
     last_mouse: Point<Pixels>,
     drag_text: Option<DragText>,
+    table_drag: Option<TableDrag>,
+    table_hover: Option<TableHit>,
     drop_at: Option<usize>,
     autoscroll: Option<Task<()>>,
     find: Option<Entity<FindBar>>,
@@ -2216,6 +2450,32 @@ struct SlashState {
 }
 
 /// Markierter Text, der mit der Maus verschoben oder kopiert wird.
+/// Was unter dem Zeiger an einer Tabelle zu greifen ist.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TableHit {
+    /// Knopf „Zeile hinzufügen“ unter der Tabelle; `offset` liegt in der letzten Zeile.
+    AddRow { offset: usize },
+    /// Knopf „Spalte hinzufügen“ rechts am Kopf; `offset` liegt in der letzten Spalte.
+    AddCol { offset: usize },
+    /// Griff an einer Spaltengrenze; `left` ist die linke Kante der Spalte.
+    Resize {
+        col: usize,
+        offset: usize,
+        left: Pixels,
+    },
+}
+
+/// Laufendes Ziehen einer Spaltengrenze.
+struct TableDrag {
+    col: usize,
+    offset: usize,
+    left: Pixels,
+    /// Aktuelle Lage der Grenze im Fluss und die Höhe der Tabelle (Führungslinie).
+    x: Pixels,
+    y0: Pixels,
+    y1: Pixels,
+}
+
 struct DragText {
     range: Range<usize>,
     start: Point<Pixels>,
@@ -2280,6 +2540,8 @@ impl EditorView {
             toolbar_dismissed: None,
             last_mouse: Point::default(),
             drag_text: None,
+            table_drag: None,
+            table_hover: None,
             drop_at: None,
             autoscroll: None,
             find: None,
@@ -2920,8 +3182,79 @@ impl EditorView {
         }
     }
 
+    /// Knopf oder Griff einer Tabelle unter dem Zeiger.
+    fn table_hit_at(&self, position: Point<Pixels>) -> Option<TableHit> {
+        if self.mode.is_raw() {
+            return None;
+        }
+        self.flow
+            .as_ref()?
+            .table_hit(position - self.text_bounds.origin)
+    }
+
+    /// Tabellenbefehl an der Cursorstelle (Menü, Palette).
+    fn table_op_selected(&mut self, op: table::Op, window: &mut Window, cx: &mut Context<Self>) {
+        let head = self.selection(cx).head;
+        self.table_op_at(head, op, window, cx);
+    }
+
+    /// Wendet einen Tabellenbefehl an der Stelle `offset` an (Knöpfe, Menü, Palette).
+    fn table_op_at(
+        &mut self,
+        offset: usize,
+        op: table::Op,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let text = self.note.read(cx).buffer().text();
+        let Some(r) = table::edit_table(&text, offset, op) else {
+            return false;
+        };
+        if let Some((range, ins)) = r.edit {
+            self.replace_range(range, &ins, window, cx);
+        }
+        self.set_selection(
+            Selection {
+                anchor: r.anchor,
+                head: r.head,
+            },
+            window,
+            cx,
+        );
+        true
+    }
+
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
+        if ev.click_count <= 1 && !ev.modifiers.shift {
+            match self.table_hit_at(ev.position) {
+                Some(TableHit::AddRow { offset }) => {
+                    self.table_op_at(offset, table::Op::RowBelow, window, cx);
+                    return;
+                }
+                Some(TableHit::AddCol { offset }) => {
+                    self.table_op_at(offset, table::Op::ColRight, window, cx);
+                    return;
+                }
+                Some(TableHit::Resize { col, offset, left }) => {
+                    let (y0, y1) = self
+                        .flow
+                        .as_ref()
+                        .map_or((px(0.), px(0.)), |f| f.table_extent(offset));
+                    self.table_drag = Some(TableDrag {
+                        col,
+                        offset,
+                        left,
+                        x: ev.position.x - self.text_bounds.origin.x,
+                        y0,
+                        y1,
+                    });
+                    cx.notify();
+                    return;
+                }
+                None => {}
+            }
+        }
         // Ein Klick in den Text beendet das Menü, auch wenn der Cursor am Befehl bleibt.
         self.slash = None;
         self.link_popup = None;
@@ -3055,6 +3388,21 @@ impl EditorView {
     /// Mausbewegung im ganzen Fenster: Auswahl ziehen, Text ziehen, Griff der
     /// Scrollleiste.
     fn drag_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(d) = &mut self.table_drag {
+            if ev.pressed_button != Some(MouseButton::Left) {
+                self.table_drag = None;
+            } else {
+                d.x = (ev.position.x - self.text_bounds.origin.x)
+                    .max(d.left + px(TABLE_DASH_PX * 3.));
+            }
+            cx.notify();
+            return;
+        }
+        let hover = self.table_hit_at(ev.position);
+        if hover != self.table_hover {
+            self.table_hover = hover;
+            cx.notify();
+        }
         if self.selecting.is_none() && self.drag_text.is_none() {
             return;
         }
@@ -3088,6 +3436,17 @@ impl EditorView {
     }
 
     fn drag_end(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(d) = self.table_drag.take() {
+            let dashes = (f32::from(d.x - d.left) / TABLE_DASH_PX).round().max(3.) as usize;
+            self.table_op_at(
+                d.offset,
+                table::Op::Width { col: d.col, dashes },
+                window,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         if let Some(d) = self.drag_text.take() {
             let target = self.offset_at(ev.position, cx);
             self.drop_at = None;
@@ -4346,6 +4705,17 @@ impl ContextMenuProvider for EditorView {
                 .unwrap_or_else(|| unreachable!("{id} steht in der Aktionstabelle"))
         };
         let mut menu = self.link_menu_items(&*overrides, mac, cx);
+        if self.in_table_cell(cx) {
+            menu.extend(vec![
+                item("editor::TableRowAbove"),
+                item("editor::TableRowBelow"),
+                item("editor::TableColLeft"),
+                item("editor::TableColRight"),
+                item("editor::TableDeleteRow"),
+                item("editor::TableDeleteCol"),
+                MenuItem::Separator,
+            ]);
+        }
         menu.extend(vec![
             item("editor::Cut"),
             item("editor::Copy"),
@@ -4633,6 +5003,7 @@ fn style_for(
         hide_syntax: mode.hides_syntax(),
         reveal,
         caret: 0..0,
+        table_refs: options.table_refs,
         emphasis: theme.git_modified,
         code: theme.git_added,
         adapt_tints: (options.adapt_text_colors).then_some(theme.bg_canvas.l < 0.5),
@@ -4683,6 +5054,7 @@ impl Render for EditorView {
         let wrap = self.options.wrap;
         let flow = FlowElement {
             view: cx.entity(),
+            table_guide: self.table_drag.as_ref().map(|d| (d.x, d.y0, d.y1)),
             text,
             spans,
             marked: self.marked.clone(),
@@ -4744,10 +5116,11 @@ impl Render for EditorView {
             .flex_col()
             .border_2()
             .border_color(gpui::transparent_black())
-            .cursor(if self.hover_follow {
-                CursorStyle::PointingHand
-            } else {
-                CursorStyle::IBeam
+            .cursor(match self.table_hover {
+                Some(TableHit::Resize { .. }) => CursorStyle::ResizeLeftRight,
+                Some(_) => CursorStyle::PointingHand,
+                None if self.hover_follow => CursorStyle::PointingHand,
+                None => CursorStyle::IBeam,
             })
             .on_action(cx.listener(|this, _: &Backspace, w, cx| {
                 if this.selection(cx).is_empty() {
@@ -4970,6 +5343,24 @@ impl Render for EditorView {
             )
             .on_action(cx.listener(|t, _: &InsertTable, w, cx| t.insert_command("table", w, cx)))
             .on_action(cx.listener(|t, _: &InsertMath, w, cx| t.insert_command("math", w, cx)))
+            .on_action(cx.listener(|t, _: &TableRowAbove, w, cx| {
+                t.table_op_selected(table::Op::RowAbove, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TableRowBelow, w, cx| {
+                t.table_op_selected(table::Op::RowBelow, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TableColLeft, w, cx| {
+                t.table_op_selected(table::Op::ColLeft, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TableColRight, w, cx| {
+                t.table_op_selected(table::Op::ColRight, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TableDeleteRow, w, cx| {
+                t.table_op_selected(table::Op::DeleteRow, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TableDeleteCol, w, cx| {
+                t.table_op_selected(table::Op::DeleteCol, w, cx)
+            }))
             .on_action(cx.listener(|t, _: &InsertImage, w, cx| t.insert_command("image", w, cx)))
             .on_action(
                 cx.listener(|t, _: &InsertDocumentLink, w, cx| t.insert_command("document", w, cx)),
@@ -5571,6 +5962,7 @@ mod tests {
             hide_syntax: false,
             reveal: None,
             caret: 0..0,
+            table_refs: false,
             emphasis: gpui::hsla(0.1, 1., 0.5, 1.),
             code: gpui::hsla(0.3, 1., 0.5, 1.),
             adapt_tints: None,
@@ -5780,6 +6172,122 @@ mod tests {
         .unwrap();
         vcx.simulate_keystrokes("backspace");
         assert_eq!(text(&w, &mut vcx), before);
+    }
+
+    #[gpui::test]
+    fn table_buttons_add_rows_and_columns_and_dragging_an_edge_sets_the_width(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("x\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nEnde\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        // Fensterposition aus Flussposition.
+        let abs = |w: &WindowHandle<EditorView>, vcx: &mut VisualTestContext, p: Point<Pixels>| {
+            w.read_with(vcx, |v, _| v.text_bounds.origin + p).unwrap()
+        };
+        // Knopf unter der letzten Zeile.
+        let (below, edge, right_btn) = w
+            .read_with(&vcx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                let last = f
+                    .lines
+                    .iter()
+                    .rev()
+                    .find(|l| l.grid.as_ref().is_some_and(|g| g.last))
+                    .unwrap();
+                let g = last.grid.as_ref().unwrap();
+                let header = f
+                    .lines
+                    .iter()
+                    .find(|l| l.grid.as_ref().is_some_and(|g| g.header))
+                    .unwrap();
+                let right = *g.edges.last().unwrap();
+                (
+                    point(g.edges[1], last.y + last.height - px(5.)),
+                    point(g.edges[1], header.y + px(8.)),
+                    point(right + px(6. + TABLE_ADD / 2.), header.y + px(8.)),
+                )
+            })
+            .unwrap();
+        // Zeile hinzufügen.
+        let at = abs(&w, &mut vcx, below);
+        assert!(matches!(
+            w.read_with(&vcx, |v, _| v.table_hit_at(at)).unwrap(),
+            Some(TableHit::AddRow { .. })
+        ));
+        vcx.simulate_click(at, gpui::Modifiers::none());
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            text(&w, &mut vcx).contains("| 1 | 2 |\n|  |  |\n"),
+            "{:?}",
+            text(&w, &mut vcx)
+        );
+        // Spalte hinzufügen.
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let right_btn = w
+            .read_with(&vcx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                let header = f
+                    .lines
+                    .iter()
+                    .find(|l| l.grid.as_ref().is_some_and(|g| g.header))
+                    .unwrap();
+                let g = header.grid.as_ref().unwrap();
+                point(
+                    *g.edges.last().unwrap() + px(6. + TABLE_ADD / 2.),
+                    header.y + px(8.),
+                )
+            })
+            .unwrap_or(right_btn);
+        let at = abs(&w, &mut vcx, right_btn);
+        assert!(matches!(
+            w.read_with(&vcx, |v, _| v.table_hit_at(at)).unwrap(),
+            Some(TableHit::AddCol { .. })
+        ));
+        vcx.simulate_click(at, gpui::Modifiers::none());
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            text(&w, &mut vcx).starts_with("x\n\n| A | B |  |"),
+            "{:?}",
+            text(&w, &mut vcx)
+        );
+        // Spaltengrenze ziehen: die Breite wandert in die Trennzeile.
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let edge = w
+            .read_with(&vcx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                let header = f
+                    .lines
+                    .iter()
+                    .find(|l| l.grid.as_ref().is_some_and(|g| g.header))
+                    .unwrap();
+                point(header.grid.as_ref().unwrap().edges[1], header.y + px(8.))
+            })
+            .unwrap_or(edge);
+        let from = abs(&w, &mut vcx, edge);
+        assert!(matches!(
+            w.read_with(&vcx, |v, _| v.table_hit_at(from)).unwrap(),
+            Some(TableHit::Resize { col: 0, .. })
+        ));
+        vcx.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_move(
+            from + point(px(120.), px(0.)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.simulate_mouse_up(
+            from + point(px(120.), px(0.)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let t = text(&w, &mut vcx);
+        let sep = t.lines().nth(3).unwrap().to_string();
+        let first = sep.split('|').nth(1).unwrap().trim().len();
+        assert!(first > 3, "Breite in der Trennzeile: {sep:?}");
     }
 
     #[gpui::test]

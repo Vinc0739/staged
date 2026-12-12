@@ -74,6 +74,16 @@ const LINES: &[Entry] = &[
     A("editor::Outdent"),
 ];
 
+const TABLE: &[Entry] = &[
+    A("editor::TableRowAbove"),
+    A("editor::TableRowBelow"),
+    A("editor::TableColLeft"),
+    A("editor::TableColRight"),
+    Sep,
+    A("editor::TableDeleteRow"),
+    A("editor::TableDeleteCol"),
+];
+
 const INSERT: &[Entry] = &[
     A("editor::InsertText"),
     A("editor::InsertBulletList"),
@@ -84,6 +94,7 @@ const INSERT: &[Entry] = &[
     A("editor::InsertDivider"),
     A("editor::InsertTable"),
     A("editor::InsertMath"),
+    Sub("Tabelle bearbeiten", TABLE),
     Sep,
     A("editor::InsertImage"),
     A("editor::InsertDocumentLink"),
