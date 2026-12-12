@@ -1,5 +1,7 @@
 # Checkliste: alles, was noch fehlt (Stand 2026-12-13)
 
+Detailplan für Terminal- und Python-Block: `2026-12-14-python-und-terminal-block.md` (Reihenfolge in Abschnitt 4).
+
 Von oben nach unten abarbeiten. `[ ]` offen, `[x]` fertig. Nichts davon wurde bisher im echten Fenster angesehen; Punkte mit **(Fenster)** brauchen Vincs Blick unter Windows 11 (`cargo run`).
 
 ## 0. Zuerst (Wünsche vom 2026-12-13)
