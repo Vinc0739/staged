@@ -157,6 +157,13 @@ pub fn offer(text: &str, caret: usize) -> Option<Offer> {
     None
 }
 
+/// Alle Sprachen für den Zaun, der bei `fence_start` beginnt (Titelleiste); ersetzt das Sprachwort.
+pub fn languages_at(text: &str, fence_start: usize) -> Option<Offer> {
+    let (ls, le) = line_bounds(text, fence_start);
+    let word = crate::editor::markdown::language_range(&text[ls..le])?;
+    language_offer(text, ls + word.start, ls, le)
+}
+
 /// Sprachwahl hinter dem öffnenden Zaun (```` ```ru ````).
 fn language_offer(text: &str, caret: usize, ls: usize, le: usize) -> Option<Offer> {
     let line = &text[ls..le];
