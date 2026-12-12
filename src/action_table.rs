@@ -246,6 +246,7 @@ action_table! {
     ("editor::InsertQuote", "Zitat einfügen", INSERT, &[], Some("Editor"), true, &["zitat","quote","blockquote"]),
     ("editor::InsertCodeBlock", "Code-Block einfügen", INSERT, &[], Some("Editor"), true, &["code","programm","codeblock"]),
     ("editor::InsertDivider", "Trennlinie einfügen", INSERT, &[], Some("Editor"), true, &["linie","strich","hr"]),
+    ("editor::InsertMath", "Formel einfügen", INSERT, &[], Some("Editor"), true, &["formel","latex","mathe","gleichung"]),
     ("editor::InsertTable", "Tabelle einfügen", INSERT, &[], Some("Editor"), true, &["tabelle","table","raster"]),
     ("editor::InsertImage", "Bild oder Datei einfügen", INSERT, &[], Some("Editor"), true, &["bild","datei","foto","image"]),
     ("editor::InsertDocumentLink", "Dokument verlinken", INSERT, &[], Some("Editor"), true, &["pdf","ppt","powerpoint","dokument"]),

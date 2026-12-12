@@ -83,6 +83,7 @@ const INSERT: &[Entry] = &[
     A("editor::InsertCodeBlock"),
     A("editor::InsertDivider"),
     A("editor::InsertTable"),
+    A("editor::InsertMath"),
     Sep,
     A("editor::InsertImage"),
     A("editor::InsertDocumentLink"),

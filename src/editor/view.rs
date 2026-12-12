@@ -7,11 +7,11 @@ use crate::actions::editor::{
     BulletList, Copy, Cut, DeleteLine, DeleteWordLeft, DeleteWordRight, DuplicateLine, Find,
     FindNext, FindPrev, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6, Indent,
     InsertBulletList, InsertCodeBlock, InsertDateTime, InsertDivider, InsertDocumentLink,
-    InsertEmoji, InsertIcon, InsertImage, InsertLink, InsertNumberedList, InsertPageLink,
-    InsertQuote, InsertTable, InsertTaskList, InsertText, MoveDocEnd, MoveDocStart, MoveEnd,
-    MoveHome, MoveLineDown, MoveLineUp, MovePageDown, MovePageUp, MoveWordLeft, MoveWordRight,
-    NumberedList, Outdent, Paste, PasteAsPlainText, QuoteBlock, Redo, Replace, SelectAll,
-    SelectDocEnd, SelectDocStart, SelectEnd, SelectHome, SelectPageDown, SelectPageUp,
+    InsertEmoji, InsertIcon, InsertImage, InsertLink, InsertMath, InsertNumberedList,
+    InsertPageLink, InsertQuote, InsertTable, InsertTaskList, InsertText, MoveDocEnd, MoveDocStart,
+    MoveEnd, MoveHome, MoveLineDown, MoveLineUp, MovePageDown, MovePageUp, MoveWordLeft,
+    MoveWordRight, NumberedList, Outdent, Paste, PasteAsPlainText, QuoteBlock, Redo, Replace,
+    SelectAll, SelectDocEnd, SelectDocStart, SelectEnd, SelectHome, SelectPageDown, SelectPageUp,
     SelectWordLeft, SelectWordRight, TextBackground, TextColor, ToggleBold, ToggleCheckbox,
     ToggleCode, ToggleItalic, ToggleStrike, Undo,
 };
@@ -25,6 +25,7 @@ use crate::editor::gutter::{self, GutterBase, GutterOptions, LineBox, Shape};
 use crate::editor::markdown::{
     continue_list, empty_list_marker_len, style_spans, IconSlots, SpanKind, StyledSpan, ICON_SLOT,
 };
+use crate::editor::math;
 use crate::editor::ops::{self, Edit, Outcome};
 use crate::editor::slash::{self, SlashCommand};
 use crate::editor::table;
@@ -603,11 +604,23 @@ struct FlowLine {
     rows: Vec<usize>,
     /// Zeile einer als Gitter gezeigten Tabelle (statt gesetztem Text).
     grid: Option<GridRow>,
+    /// Gesetzte Formel (`$$ … $$`) statt Text.
+    math: Option<MathRow>,
     /// Ausgeblendete Zaunzeile eines Code-Blocks (Höhe 0); die Tests lesen es.
     #[allow(dead_code)]
     fence: bool,
     /// Sprache des Code-Blocks, oben rechts im Kasten.
     label: Option<ShapedLine>,
+}
+
+/// Eine gesetzte Formel samt Maßen.
+struct MathRow {
+    w: Pixels,
+    ascent: Pixels,
+    /// Gesetzte Textteile: Text, x, Grundlinie (y nach unten), Größe.
+    texts: Vec<(ShapedLine, Pixels, Pixels, Pixels)>,
+    rules: Vec<Bounds<Pixels>>,
+    lines: Vec<(Vec<Point<Pixels>>, Pixels)>,
 }
 
 /// Eine Zeile einer gezeigten Tabelle: gesetzte Zellen und die Spaltengrenzen.
@@ -704,6 +717,47 @@ fn tint_color(c: crate::ui::colour::Rgba, background: bool, adapt: Option<bool>)
         None => c,
     };
     crate::theme::hsla_of([c.r, c.g, c.b, c.a])
+}
+
+/// Zeichnet eine gesetzte Formel zentriert in ihrer Zeile.
+fn paint_math_row(
+    m: &MathRow,
+    line: &FlowLine,
+    origin: Point<Pixels>,
+    width: Pixels,
+    st: &FlowStyle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let x0 = origin.x + ((width - m.w) / 2.).max(px(0.));
+    let base = origin.y + line.y + (line.height - (m.ascent + st.body * 0.4)) / 2. + m.ascent;
+    for r in &m.rules {
+        window.paint_quad(fill(
+            Bounds::new(point(x0 + r.origin.x, base + r.origin.y), r.size),
+            st.fg,
+        ));
+    }
+    for (pts, thickness) in &m.lines {
+        let mut b = gpui::PathBuilder::stroke(*thickness);
+        for (i, p) in pts.iter().enumerate() {
+            let at = point(x0 + p.x, base + p.y);
+            if i == 0 {
+                b.move_to(at);
+            } else {
+                b.line_to(at);
+            }
+        }
+        if let Ok(path) = b.build() {
+            window.paint_path(path, st.fg);
+        }
+    }
+    for (shaped, x, y, size) in &m.texts {
+        // Die Grundlinie liegt bei etwa 80 % der Schriftgröße unter der Oberkante.
+        let at = point(x0 + *x, base + *y - *size * 0.8);
+        shaped
+            .paint(at, *size, TextAlign::Left, None, window, cx)
+            .ok();
+    }
 }
 
 /// Zeichnet eine Gitterzeile: Kopfzeilenfläche, Linien und Zelltext.
@@ -921,6 +975,106 @@ fn is_number(s: &str) -> bool {
     !s.is_empty() && s.replace(',', ".").parse::<f64>().is_ok()
 }
 
+/// Messung für die Formelsetzung mit dem Textsystem des Fensters.
+struct WinMeasure<'a> {
+    window: &'a Window,
+    st: &'a FlowStyle,
+}
+
+impl WinMeasure<'_> {
+    fn run(&self, text: &SharedString, italic: bool) -> TextRun {
+        TextRun {
+            len: text.len(),
+            font: Font {
+                family: self.st.editor.clone(),
+                features: FontFeatures::default(),
+                fallbacks: None,
+                weight: FontWeight::NORMAL,
+                style: if italic {
+                    FontStyle::Italic
+                } else {
+                    FontStyle::Normal
+                },
+            },
+            color: self.st.fg,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }
+    }
+
+    fn shape(&self, text: &str, size: f32, italic: bool) -> ShapedLine {
+        let text = SharedString::from(text.to_string());
+        let run = self.run(&text, italic);
+        self.window
+            .text_system()
+            .shape_line(text, px(size), &[run], None)
+    }
+}
+
+impl math::Measure for WinMeasure<'_> {
+    fn width(&self, text: &str, size: f32, italic: bool) -> f32 {
+        f32::from(self.shape(text, size, italic).width())
+    }
+}
+
+/// Gesetzte Formeln der Blöcke, in denen der Cursor nicht steht: erste Zeile -> Formel,
+/// übrige Zeilen des Blocks -> `None` (ausgeblendet).
+fn build_math(
+    raws: &[&str],
+    starts: &[usize],
+    fenced: &[bool],
+    st: &FlowStyle,
+    window: &Window,
+) -> HashMap<usize, Option<MathRow>> {
+    let mut out = HashMap::new();
+    let m = WinMeasure { window, st };
+    for b in math::find_blocks(raws, fenced) {
+        let end_byte = starts[b.lines.end - 1] + raws[b.lines.end - 1].len();
+        if st.caret.start <= end_byte && st.caret.end >= starts[b.lines.start] {
+            continue;
+        }
+        let l = math::layout(&b.src, f32::from(st.body) * 1.15, &m);
+        let mut row = MathRow {
+            w: px(l.w),
+            ascent: px(l.ascent),
+            texts: Vec::new(),
+            rules: Vec::new(),
+            lines: Vec::new(),
+        };
+        for it in &l.items {
+            match it {
+                math::Item::Text {
+                    text,
+                    x,
+                    y,
+                    size,
+                    italic,
+                } => {
+                    row.texts
+                        .push((m.shape(text, *size, *italic), px(*x), px(*y), px(*size)));
+                }
+                math::Item::Rule { x, y, w, h } => {
+                    row.rules
+                        .push(Bounds::new(point(px(*x), px(*y)), size(px(*w), px(*h))));
+                }
+                math::Item::Line { points, thickness } => {
+                    row.lines.push((
+                        points.iter().map(|(x, y)| point(px(*x), px(*y))).collect(),
+                        px(*thickness),
+                    ));
+                }
+            }
+        }
+        // Höhe der Zeile: Formelhöhe samt Luft; nie kleiner als eine Textzeile.
+        out.insert(b.lines.start, Some(row));
+        for i in b.lines.start + 1..b.lines.end {
+            out.insert(i, None);
+        }
+    }
+    out
+}
+
 fn build_flow(
     text: &str,
     spans: &[StyledSpan],
@@ -943,6 +1097,22 @@ fn build_flow(
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect();
+    let mut maths = if st.raw {
+        HashMap::new()
+    } else {
+        let mut pos = 0;
+        let starts: Vec<usize> = text
+            .split('\n')
+            .map(|l| {
+                let s = pos;
+                pos += l.len() + 1;
+                s
+            })
+            .collect();
+        let mut f = crate::editor::markdown::FenceTracker::default();
+        let fenced: Vec<bool> = raws.iter().map(|l| f.feed(l)).collect();
+        build_math(&raws, &starts, &fenced, st, window)
+    };
     let mut grids = if st.raw {
         HashMap::new()
     } else {
@@ -998,6 +1168,42 @@ fn build_flow(
                 grid: Some(grid),
                 fence: false,
                 label: None,
+                math: None,
+            });
+            y += height;
+            start += raw.len() + 1;
+            continue;
+        }
+        if let Some(entry) = maths.remove(&line_ix) {
+            let pad = st.body * 0.5;
+            let (height, math) = match entry {
+                Some(row) => (
+                    (row.ascent + px(f32::from(st.body) * 0.4) + pad * 2.)
+                        .max(st.body * st.line_spacing),
+                    Some(row),
+                ),
+                None => (px(0.), None),
+            };
+            if let Some(r) = &math {
+                widest = widest.max(r.w);
+            }
+            lines.push(FlowLine {
+                start,
+                end,
+                y,
+                gap,
+                line_height: height.max(px(1.)),
+                height,
+                block: Block::Plain,
+                wrapped: None,
+                slots: IconSlots::default(),
+                icon_colors: Vec::new(),
+                font_size: st.body,
+                rows: vec![0],
+                grid: None,
+                fence: math.is_none(),
+                label: None,
+                math,
             });
             y += height;
             start += raw.len() + 1;
@@ -1067,6 +1273,7 @@ fn build_flow(
                         grid: None,
                         fence: true,
                         label: None,
+                        math: None,
                     });
                     start += raw.len() + 1;
                     continue;
@@ -1246,6 +1453,7 @@ fn build_flow(
             grid: None,
             fence: false,
             label: pending_label.take(),
+            math: None,
         });
         y += height;
         start = start + raw.len() + 1;
@@ -1726,6 +1934,9 @@ impl gpui::Element for FlowElement {
         for line in &flow.lines {
             if let Some(g) = &line.grid {
                 paint_grid_row(g, line, origin, &self.style, window, cx);
+            }
+            if let Some(mr) = &line.math {
+                paint_math_row(mr, line, origin, bounds.size.width, &self.style, window, cx);
             }
             if let Some(w) = &line.wrapped {
                 let at = point(origin.x, origin.y + line.y);
@@ -4754,6 +4965,7 @@ impl Render for EditorView {
                 cx.listener(|t, _: &InsertDivider, w, cx| t.insert_command("divider", w, cx)),
             )
             .on_action(cx.listener(|t, _: &InsertTable, w, cx| t.insert_command("table", w, cx)))
+            .on_action(cx.listener(|t, _: &InsertMath, w, cx| t.insert_command("math", w, cx)))
             .on_action(cx.listener(|t, _: &InsertImage, w, cx| t.insert_command("image", w, cx)))
             .on_action(
                 cx.listener(|t, _: &InsertDocumentLink, w, cx| t.insert_command("document", w, cx)),
@@ -5599,6 +5811,47 @@ mod tests {
         .unwrap();
         draw(&w, cx);
         assert!(state(&w, cx).iter().all(|(fence, _, _)| !fence));
+    }
+
+    #[gpui::test]
+    fn math_blocks_render_as_a_formula_until_the_caret_enters_them(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\n$$\n\\frac{1}{2} + x^2\n$$\nb\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        draw(&w, cx);
+        let rows = |w: &WindowHandle<EditorView>, cx: &mut TestAppContext| {
+            w.read_with(cx, |v, _| {
+                v.flow
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .map(|l| (l.math.is_some(), l.height > px(0.)))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+        };
+        // Zeilen: a | $$ | Formel | $$ | b | leer. Block = Zeilen 1 bis 3.
+        let s = rows(&w, cx);
+        assert_eq!(s[1], (true, true), "Formel in der ersten Blockzeile: {s:?}");
+        assert_eq!(s[2], (false, false), "übrige Blockzeilen ausgeblendet");
+        assert_eq!(s[3], (false, false));
+        // Cursor in den Block: Quelltext.
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(5), window, cx)
+        })
+        .unwrap();
+        draw(&w, cx);
+        let s = rows(&w, cx);
+        assert!(s[1..4].iter().all(|(m, h)| !m && *h), "{s:?}");
+        // Markdown-Ansicht: nie gesetzt.
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(0), window, cx);
+            v.set_view_mode(ViewMode::Markdown, cx)
+        })
+        .unwrap();
+        draw(&w, cx);
+        assert!(rows(&w, cx).iter().all(|(m, _)| !m));
     }
 
     #[gpui::test]

@@ -21,6 +21,8 @@ pub enum Block {
     Divider,
     /// Markdown-Tabelle (3 × 3 mit Kopfzeile); Task 14 übernimmt sie.
     Table,
+    /// Formelblock `$$ … $$`.
+    Math,
     Image,
     /// Link auf ein Dokument (PDF/PPT, Task 16).
     DocumentLink,
@@ -218,6 +220,7 @@ pub fn insert(b: &Buffer, range: Range<usize>, block: &Block, now: &Stamp) -> Op
             ),
             false,
         ),
+        Block::Math => own_lines(b, range, &format!("$$\n{CARET}\n$$"), false),
         Block::Image => inline(&format!("![Bildbeschreibung]({CARET})")),
         Block::DocumentLink => inline(&format!("[Dokument]({CARET})")),
         Block::PageLink => inline(&format!("[Seite]({CARET})")),
@@ -307,6 +310,12 @@ mod tests {
         assert_eq!(caret_at(&t, s), "abc\n\n---\n|");
         let (t, s) = run("/---", 0..4, Block::Divider);
         assert_eq!(caret_at(&t, s), "---\n|");
+    }
+
+    #[test]
+    fn math_block_has_the_caret_on_its_empty_middle_line() {
+        let (t, s) = run("/formel", 0..7, Block::Math);
+        assert_eq!(caret_at(&t, s), "$$\n|\n$$");
     }
 
     #[test]

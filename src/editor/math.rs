@@ -14,7 +14,10 @@ pub trait Measure {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Node {
-    Text { s: String, italic: bool },
+    Text {
+        s: String,
+        italic: bool,
+    },
     Row(Vec<Node>),
     Frac(Box<Node>, Box<Node>),
     Sqrt(Box<Node>),
@@ -193,7 +196,12 @@ impl P<'_> {
             return base;
         }
         match base {
-            Node::BigOp { sym, limits, .. } => Node::BigOp { sym, sub, sup, limits },
+            Node::BigOp { sym, limits, .. } => Node::BigOp {
+                sym,
+                sub,
+                sup,
+                limits,
+            },
             base => Node::Script {
                 base: Box::new(base),
                 sup,
@@ -265,7 +273,10 @@ impl P<'_> {
     fn command(&mut self) -> Node {
         self.i += 1; // Backslash
         let Some(first) = self.peek() else {
-            return Node::Text { s: "\\".into(), italic: false };
+            return Node::Text {
+                s: "\\".into(),
+                italic: false,
+            };
         };
         if !first.is_ascii_alphabetic() {
             self.i += 1;
@@ -366,7 +377,10 @@ impl P<'_> {
                     };
                 }
                 if let Some(s) = symbol(n) {
-                    return Node::Text { s: s.into(), italic: false };
+                    return Node::Text {
+                        s: s.into(),
+                        italic: false,
+                    };
                 }
                 Node::Text {
                     s: format!("\\{n}"),
@@ -501,7 +515,10 @@ impl Layout {
     }
 }
 
-const BINARY: &[&str] = &["+", "−", "=", "<", ">", "±", "∓", "×", "÷", "≤", "≥", "≠", "≈", "≡", "→", "←", "⇒", "⇔", "∈", "∉", "⊂", "∪", "∩", "≪", "≫", "∼"];
+const BINARY: &[&str] = &[
+    "+", "−", "=", "<", ">", "±", "∓", "×", "÷", "≤", "≥", "≠", "≈", "≡", "→", "←", "⇒", "⇔", "∈",
+    "∉", "⊂", "∪", "∩", "≪", "≫", "∼",
+];
 
 fn text_layout(m: &dyn Measure, s: &str, size: f32, italic: bool) -> Layout {
     Layout {
@@ -562,16 +579,14 @@ fn place(n: &Node, m: &dyn Measure, size: f32) -> Layout {
                 descent: den_y + dd,
                 items: Vec::new(),
             };
-            out.items
-                .extend(num.shifted((w - nw) / 2., num_y).items);
+            out.items.extend(num.shifted((w - nw) / 2., num_y).items);
             out.items.push(Item::Rule {
                 x: size * 0.05,
                 y: -axis - size * 0.03,
                 w: w - size * 0.1,
                 h: size * 0.06,
             });
-            out.items
-                .extend(den.shifted((w - dw) / 2., den_y).items);
+            out.items.extend(den.shifted((w - dw) / 2., den_y).items);
             let _ = (nd, da);
             out
         }
@@ -630,7 +645,12 @@ fn place(n: &Node, m: &dyn Measure, size: f32) -> Layout {
             out.w += extra + 1.;
             out
         }
-        Node::BigOp { sym, sub, sup, limits } => {
+        Node::BigOp {
+            sym,
+            sub,
+            sup,
+            limits,
+        } => {
             let named = sym.chars().all(|c| c.is_ascii_alphabetic());
             let op = if named {
                 text_layout(m, sym, size, false)
@@ -652,7 +672,8 @@ fn place(n: &Node, m: &dyn Measure, size: f32) -> Layout {
                     descent: op.descent,
                     items: Vec::new(),
                 };
-                out.items.extend(op.clone().shifted((w - ow) / 2., 0.).items);
+                out.items
+                    .extend(op.clone().shifted((w - ow) / 2., 0.).items);
                 if let Some(l) = sup_l {
                     let y = -(op.ascent + size * 0.08 + l.descent);
                     out.ascent = out.ascent.max(-y + l.ascent);
@@ -891,7 +912,16 @@ mod tests {
             })
             .unwrap();
         assert!(big > 20.);
-        for bad in [r"\frac{a}", r"{{{", r"\unknowncmd x", "}}", r"x^", r"\left(", r"\sqrt[3]{8}", ""] {
+        for bad in [
+            r"\frac{a}",
+            r"{{{",
+            r"\unknowncmd x",
+            "}}",
+            r"x^",
+            r"\left(",
+            r"\sqrt[3]{8}",
+            "",
+        ] {
             let _ = layout(bad, 16., &Fake);
         }
         let t = texts(&layout(r"\unknowncmd", 16., &Fake));
@@ -900,7 +930,16 @@ mod tests {
 
     #[test]
     fn finds_single_line_and_multi_line_blocks_outside_code() {
-        let lines = ["a", "$$ x^2 $$", "b", "$$", "\\frac{1}{2}", "$$", "$$ offen", "c"];
+        let lines = [
+            "a",
+            "$$ x^2 $$",
+            "b",
+            "$$",
+            "\\frac{1}{2}",
+            "$$",
+            "$$ offen",
+            "c",
+        ];
         let blocks = find_blocks(&lines, &[false; 8]);
         assert_eq!(blocks.len(), 2, "{blocks:?}");
         assert_eq!(blocks[0].src, "x^2");
@@ -908,6 +947,10 @@ mod tests {
         assert_eq!(blocks[1].src, "\\frac{1}{2}");
         assert_eq!(blocks[1].lines, 3..6);
         let fenced = [false, true, false, false, false, false, false, false];
-        assert_eq!(find_blocks(&lines, &fenced).len(), 1, "im Code-Block ignoriert");
+        assert_eq!(
+            find_blocks(&lines, &fenced).len(),
+            1,
+            "im Code-Block ignoriert"
+        );
     }
 }

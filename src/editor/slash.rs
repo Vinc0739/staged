@@ -126,6 +126,14 @@ pub static SLASH_COMMANDS: &[SlashCommand] = &[
         "editor::InsertTable"
     ),
     cmd!(
+        "math",
+        "Formel",
+        &["math", "latex", "formel", "gleichung"],
+        "function",
+        Block::Math,
+        "editor::InsertMath"
+    ),
+    cmd!(
         "image",
         "Bild/Datei einfügen",
         &["bild", "datei", "image", "file", "foto"],
