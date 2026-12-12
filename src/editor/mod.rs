@@ -10,6 +10,7 @@ pub mod linkenv;
 pub mod markdown;
 pub mod ops;
 pub mod slash;
+pub mod table;
 pub mod tint;
 pub mod view;
 pub mod viewmode;
