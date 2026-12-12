@@ -502,6 +502,8 @@ const MAX_RECENT: usize = 10;
 /// Höhe des Gliederungs-Abschnitts in der Seitenleiste.
 /// Breite des Ziehgriffs zwischen Editor und Git-Panel.
 const CHANGES_HANDLE_W: f32 = 5.;
+/// Standardbreite der Seitenleiste (`appearance.sidebar_width`), Ziel des Doppelklicks auf den Griff.
+const DEFAULT_SIDEBAR_W: f32 = 272.;
 const OUTLINE_H: f32 = 220.;
 const WINDOW_SAVE_DELAY: Duration = Duration::from_millis(500);
 /// So lange bleibt die Tab-Liste nach dem letzten Strg Tab, falls das Loslassen
@@ -3921,10 +3923,19 @@ impl Render for Workspace {
                             .cursor_col_resize()
                             .border_l_1()
                             .border_color(resize_color)
+                            .hover(|s| s.border_color(theme.accent))
+                            .tooltip(crate::ui::controls::text_tooltip(
+                                "Breite ziehen, Doppelklick setzt zurück",
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.resizing = true;
+                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                    if ev.click_count >= 2 {
+                                        this.resizing = false;
+                                        this.set_sidebar_width(DEFAULT_SIDEBAR_W, true, cx);
+                                    } else {
+                                        this.resizing = true;
+                                    }
                                     cx.notify();
                                 }),
                             ),
@@ -5230,6 +5241,30 @@ mod tests {
         w.update(cx, |s, window, cx| s.reload_settings(window, cx))
             .unwrap();
         assert_eq!(w.read_with(cx, |s, _| s.sidebar_width()).unwrap(), 400.);
+    }
+
+    #[gpui::test]
+    fn double_clicking_the_sidebar_handle_resets_its_width(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        w.update(cx, |s, _, cx| s.set_sidebar_width(400., false, cx))
+            .unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let x = w.read_with(&vcx, |s, _| s.sidebar_width()).unwrap();
+        let at = gpui::point(px(x + 2.), px(200.));
+        vcx.simulate_event(gpui::MouseDownEvent {
+            position: at,
+            modifiers: gpui::Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        vcx.run_until_parked();
+        assert_eq!(w.read_with(&vcx, |s, _| s.sidebar_width()).unwrap(), 272.);
     }
 
     #[gpui::test]
