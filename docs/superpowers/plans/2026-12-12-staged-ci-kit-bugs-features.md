@@ -12,10 +12,10 @@
 
 ## Ausgangslage (geprüft am 2026-12-12)
 
-- `main` (`5fd33d1`) enthält nur Gerüst, README und Plan. Die App liegt auf **PR #11** (Draft, Branch `claude/project-thread-bsop2s`, Kopf `4c1695d`, 124 Dateien, +24 919 / −2 914). Splitview ist laut Handoff fertig, aber nicht gepusht; ich habe sie auf keinem Remote-Branch gefunden (Branch `claude/project-thread-5cetkm` enthält nur Plan-Texte, `gpui-kit` nur `gpui-kit-showcase/`).
+- `main` (`5fd33d1`) enthält nur Gerüst, README und Plan. Die App liegt auf **PR #11** (Draft, Branch `claude/project-thread-bsop2s`, Kopf `4c1695d`, 124 Dateien, +24 919 / −2 914). **Splitview ist nicht implementiert** (Klarstellung von Vinc 2026-12-12: nur geplant, der Handoff-Satz „fertig“ war falsch). Sie wandert in Phase 4.
 - CI des PR-Kopfs: **nur `test (windows-latest)` ist rot**, alles andere grün (macOS, Linux, fmt, deny, audit). Ursache gefunden: `src/folders.rs:52` prüft den XDG-Pfad mit `Path::new(&v).is_absolute()`. Unter Windows ist `/h/Dokumente` nicht absolut, der Test `default_folder_is_documents_staged_per_platform` bekommt `/h/Documents/Staged` statt `/h/Dokumente/Staged`. Das ist ein Test-/Logikfehler der plattformfremden Berechnung, kein Produktfehler.
 - Die jetzige CI nutzt `Swatinem/rust-cache` (pro Betriebssystem ein Cache, GitHub-Limit 10 GB je Repo) und läuft komplett auf GitHub-Runnern. Der Windows-Lauf dauerte ca. 14 Minuten (Start 07:58, Ende ca. 08:12), davon der größte Teil Kompilieren der Zed-/GPUI-Abhängigkeiten.
-- Das Repo hat mit `src/ui/*` bereits ein eigenes Kit (20 Dateien: menu, select_popup, text_field, confirm, tooltip, …). Der Branch `gpui-kit` ist ein eigenständiges Katalog-Programm für die Fremdbibliothek „GPUI Kit“ (82 Einträge), kein Teil der App.
+- Das Repo hat mit `src/ui/*` bereits ein eigenes Kit (20 Dateien: menu, select_popup, text_field, confirm, tooltip, …). Der Branch `gpui-kit` ist ein eigenständiges Katalog-Programm für die Fremdbibliothek „GPUI Kit“ (82 Einträge); laut Entscheidung vom 2026-12-12 wird diese Bibliothek die Grundlage der App-Bausteine.
 
 ## Global Constraints
 
@@ -41,6 +41,7 @@
 
 ### Entscheidungen
 
+0. **Freigaben (2026-12-12):** Bucket `staged-sccache`; Vinc trägt die R2-Secrets selbst ein.
 1. **Backend:** sccache mit S3-API gegen R2. Pflichtvariablen laut sccache-Doku: `SCCACHE_BUCKET`, `SCCACHE_ENDPOINT=https://<ACCOUNT_ID>.r2.cloudflarestorage.com`, `SCCACHE_REGION=auto`, dazu `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` und `SCCACHE_S3_KEY_PREFIX=ci/<os>/` (Präfix pro Betriebssystem, damit sich Aufräumen und Auswertung trennen lassen).
 2. **Die 5-GB-Grenze lässt sich nicht über `SCCACHE_CACHE_SIZE` erzwingen.** Diese Variable gilt nur für den lokalen Plattencache; der S3-Speicher meldet keine Größe, sccache löscht dort nie etwas (sccache-Quelltext `storage.rs`, `max_size() = None`). Ebenso kann eine R2-Lifecycle-Regel nur nach **Alter** löschen, nicht nach Größe. Deshalb drei Schichten:
    - **R2-Lifecycle-Regel:** Objekte nach 14 Tagen ablaufen lassen (billige Grundhygiene).
@@ -48,7 +49,7 @@
    - **Selbstschutz:** Der Prune-Job schlägt mit Fehler fehl, wenn nach dem Aufräumen noch mehr als 5 GB belegt sind; das Ergebnis erscheint als Zusammenfassung im Job.
    - Zusätzlich lokaler Deckel auf dem Runner (`SCCACHE_CACHE_SIZE=5G` gilt dort nur, falls der Runner einen lokalen Fallback-Cache nutzt).
 3. **Schreibrechte nur auf `main`:** PR-Läufe lesen den Cache, schreiben nicht (R2-Schlüssel nur lesend für PRs, zweiter Schlüssel mit Schreibrecht nur für `main`; technisch: zwei Token-Paare, Auswahl über `github.ref`). Das hält den Cache klein und sauber.
-4. **Runner:** `coolify-runner` (selbstgehostet) übernimmt die Linux-Jobs (fmt, clippy+test Linux, deny, audit, Docs-Filter). **Windows und macOS bleiben auf GitHub-Runnern**, weil ein Coolify-Server Linux ist; auch dort greift sccache auf R2 zu (R2 hat keine Egress-Gebühren). Sicherheit: das Repo ist privat; der Runner nimmt nur Läufe vom Repo selbst an, keine Fork-PRs.
+4. **Runner:** `coolify-runner` (selbstgehostet, **noch ohne Labels**: Vinc registriert ihn neu, wir vergeben `self-hosted, linux, x64, coolify-runner`) übernimmt die Linux-Jobs (fmt, clippy+test Linux, deny, audit, Docs-Filter). **Windows und macOS bleiben auf GitHub-Runnern**, weil ein Coolify-Server Linux ist; auch dort greift sccache auf R2 zu (R2 hat keine Egress-Gebühren). Sicherheit: das Repo ist privat; der Runner nimmt nur Läufe vom Repo selbst an, keine Fork-PRs.
 5. **`Swatinem/rust-cache` entfällt für `target/`**, weil sccache die Kompilate hält. Es bleibt nur für Cargo-Registry/Git-Checkouts (Zed als Git-Abhängigkeit ist groß) mit `cache-targets: "false"`. Auf dem Runner liegen `~/.cargo` und `target/` dauerhaft auf der Platte und brauchen keinen Cache.
 6. **Inkrementell:** `CARGO_INCREMENTAL=0` bleibt (sonst verweigert sccache das Cachen).
 
@@ -117,21 +118,25 @@
 
 ---
 
-## Phase 2: GPUI-Kit-Redesign
+## Phase 2: UI auf GPUI Kit umstellen (App-Theme darüber)
 
-**Befund:** `src/ui/` hat schon 20 Bausteine, aber `views/settings.rs` (laut Diff rund 1 900 Zeilen neu) und `views/start.rs` bauen vieles noch selbst. Der Branch `gpui-kit` ist nur ein Katalog der Fremdbibliothek; er dient als Referenz, nicht als Abhängigkeit. **Offene Frage 4 (vor Phase 2 klären): Was heißt „Redesign“ genau?** Vorschlag: (a) eigenes, vollständiges Kit in `src/ui/` mit Katalog-Fenster (`cargo run --bin kit`), (b) alle Views nutzen nur noch das Kit, (c) Fremdbibliothek GPUI Kit wird **nicht** eingebunden (zusätzlicher Zed-Pin-Konflikt, andere Gestaltungsregeln: Radius, Schatten).
+**Entscheidung von Vinc (2026-12-12):** Statt eigener Bausteine, die immer wieder Probleme machen, wird die Bibliothek **GPUI Kit** benutzt und von uns im App-Theme gestylt. Eigene Bausteine in `src/ui/` bleiben nur, wo das Kit nichts bietet (z. B. Baum, Editor, Notizkopf).
 
-### Task 7: Bestandsaufnahme (read-only)
-- [ ] Liste aller Bausteine in `src/ui/*` gegen den Katalog (82 Einträge in `gpui-kit-showcase/src/main.rs`) in `docs/ui-kit.md`: vorhanden / fehlt / nicht gebraucht. Quellscan-Tests (existieren schon für Tooltip, Padding) als Muster.
+**Rahmen, der vorher geprüft werden muss (Task 7):** GPUI Kit hängt an einem eigenen Zed-/GPUI-Stand; die App ist auf Zed-Commit `9ad6cc9…` gepinnt. Zwei GPUI-Versionen im selben Build gehen nicht. Task 7 klärt, welchen Commit das Kit voraussetzt (siehe `gpui-kit-showcase/Cargo.toml` und `Cargo.lock`) und ob ein gemeinsamer Pin möglich ist. Außerdem verlangt unser Design System: kein Radius, nur `shadow-popover`, ein Akzent. Das Kit muss sich darauf stylen lassen (Theme-Schicht), sonst wird der betroffene Baustein umhüllt statt übernommen.
 
-### Task 8: Katalog-Fenster für das eigene Kit
-- **Files:** Create `src/bin/kit.rs` (oder `examples/kit.rs`), `src/ui/catalog.rs`
-- [ ] Test: `catalog_lists_every_public_component` (Quellscan: jedes `pub fn`-Bauteil in `ui/` hat einen Katalog-Eintrag).
-- [ ] Implementierung: Seitenleiste mit Suche, Vorschau, Hell/Dunkel-Umschalter, Tastaturbedienung.
+### Task 7: Machbarkeit und Theme-Brücke (read-only plus Spike)
+- [ ] `docs/ui-kit.md`: Kit-Version, GPUI-Pin, Lizenz, Liste der 82 Bausteine gegen `src/ui/*` (ersetzen / behalten / fehlt). Ergebnis ist die Migrationsreihenfolge.
+- [ ] Spike auf einem Branch: ein Baustein (Button) aus dem Kit, über `Theme` gestylt. Test `kit_button_uses_app_tokens_in_light_and_dark` (liest nur `Theme`, keine festen Farben).
+- [ ] Entscheidung dokumentieren: gemeinsamer Pin ja/nein. Ohne Pin-Einigung wird Vinc gefragt, bevor es weitergeht.
 
-### Task 9: Fehlende Bausteine nachziehen und Views migrieren
-- [ ] Je Baustein ein Task (Checkbox, Schalter, Tabs, Tabelle, Tag, Banner …), Reihenfolge nach Häufigkeit in den Views. Jeder Task: Test der Zustände (normal, Hover, Fokus, deaktiviert), Baustein, Umstellung der Aufrufer, **Quellscan-Test**, der selbstgebaute Duplikate in `views/` verbietet.
-- [ ] Die Hell-Vorschau der Farb-Einstellungen (Bug, Phase 3) entsteht aus dem Kit-Baustein „Theme-Vorschau“, deshalb dort mitgebaut.
+### Task 8: Theme-Schicht
+- **Files:** Create `src/ui/kit_theme.rs`
+- [ ] Eine Funktion übersetzt `Theme` in das Kit-Theme (`fn kit_theme(theme: &Theme) -> ...`, Typ aus dem Kit). Tests: alle Token vorhanden, Radius 0, Schatten nur Popover, Fokusring 2 px Akzent.
+
+### Task 9: Migration, ein Baustein-Typ je Task
+- [ ] Reihenfolge nach Häufigkeit (Button, Eingabefeld, Auswahl, Menü, Dialog, Tooltip, Tabs, Schalter …). Je Task: Test der Zustände (normal, Hover, Fokus, deaktiviert), Umstellung der Aufrufer, Löschen des alten Bausteins, Quellscan-Test, der Eigenbauten in `views/` verbietet.
+- [ ] Katalog-Fenster: Der Kit-Showcase (Branch `gpui-kit`) wird für den App-Theme-Stand weitergeführt (`cargo run --bin kit`).
+- [ ] Bestehende Menü-/Hover-Logik (`ui::pointer`, Safe-Triangle) wird beim Austausch nicht verloren: Tests vorher auf das neue Bauteil portieren.
 
 ---
 
@@ -139,28 +144,37 @@
 
 Jeder Bug: zuerst fehlschlagender Test, dann Korrektur, dann Commit. Windows-Verhalten, das sich nur auf echter Hardware zeigt, bekommt zusätzlich einen Prüfschritt für Vinc (kurze Checkliste).
 
-### Task 10: Hover-Fehler unter Windows (GPUI)
-- **Stand:** `c89aca2` parkt den Zeiger bei `MouseExited` (`ui/pointer.rs`, `menu.rs`, `select_popup.rs`). Ob das unter Windows reicht, ist offen.
-- [ ] Vinc beschreibt das Symptom genau (wo, wann); ich ergänze den Test `hover_clears_when_pointer_leaves_<ort>` (`#[gpui::test]`, `simulate_mouse_move` nach außen).
-- [ ] Wenn nur echtes Windows es zeigt: Diagnose-Schalter `STAGED_DEBUG_HOVER=1` schreibt Zeigerereignisse ins Log.
+### Task 0 (vor allen Bugs): App lokal laufen lassen und selbst Screenshots machen
+Vinc will, dass ich die App selbst starte und prüfe. In diesem Container: `Xvfb` ist da, ein Vulkan-Treiber nicht.
+- [ ] Machbarkeit: `apt-get install mesa-vulkan-drivers` (lavapipe, Software-Vulkan) plus Systembibliotheken der CI-Liste; `xvfb-run cargo run`; Screenshot per `import`/`xwd` oder Playwright-fremd über `xdotool`+`scrot`. Wenn GPUI ohne GPU nicht startet, Fallback: die vorhandenen `#[gpui::test]`-Tests und eine Offscreen-Render-Probe. **Ergebnis ehrlich melden**, auch wenn es nicht geht. Windows-Eigenheiten (Hover-Verhalten von GPUI unter Windows) lassen sich auf Linux nur teilweise nachstellen; was nur unter Windows sichtbar ist, bekommt einen Prüfschritt für Vinc.
+- [ ] Ablage der Bilder: `docs/screenshots/` (nur gewollte), sonst Scratchpad.
 
-### Task 11: Falsch formatierte Hell-Vorschau in den Farb-Einstellungen
-- **Files:** `src/views/settings.rs`, `src/ui/color_picker.rs` (Theme-Vorschau je Dunkel/Hell)
-- [ ] Test: `light_preview_uses_light_tokens_regardless_of_active_theme` (Vorschau zeichnet mit dem Theme der gewählten Seite, nie mit dem aktiven).
-- [ ] Repro vorab mit Screenshot von Vinc, damit klar ist, was „falsch formatiert“ heißt (Abstände, Farben, Schrift?).
+### Task 10: Hover bleibt nach Verlassen eines Buttons hängen (Startscreen u. a.)
+- **Befund:** `c89aca2` behandelte nur Menüs und Auswahllisten (`MouseExited`). Die Buttons auf `views/start.rs` und anderen Seiten nutzen `.hover()` direkt und sind davon nicht betroffen. GPUI wertet `.hover()` gegen die letzte gemeldete Mausposition aus; nach dem Verlassen bleibt der Zustand, bis eine neue Bewegung kommt.
+- [ ] Test `button_hover_clears_when_pointer_moves_off_it` (`#[gpui::test]`, `simulate_mouse_move` auf den Button, dann daneben und aus dem Fenster) für Startscreen-Buttons.
+- [ ] Ursachen-Korrektur an **einer** Stelle (gemeinsamer Hover-Baustein, nicht pro View). Dieser Baustein entsteht ohnehin mit der Kit-Migration (Phase 2); deshalb wird der Fix dort verankert und per Quellscan abgesichert: kein rohes `.hover(` in `views/`.
+- [ ] Prüfschritt für Vinc unter Windows.
 
-### Task 12: GitHub-Rückleitung und aufgeräumtes Ordner-/Konto-Menü
-- **Stand:** Device Flow (`src/git/auth.rs`) hat keine Weiterleitung; „Rückleitung“ heißt vermutlich: nach der Freigabe im Browser springt der Nutzer zurück zu Staged.
-- [ ] Verhalten klären (Frage 5: Fenster nach erfolgreicher Anmeldung nach vorn holen? Hinweis „Du kannst den Browser schließen“?). Test für den Zustandsautomaten: `device_flow_success_focuses_window_and_shows_done`.
-- [ ] Menü: Ordner und Konto in einem Popover mit klarer Gliederung (Konto, Repository, Ordner wechseln, Abmelden). Test: Reihenfolge und Tastatur-Erreichbarkeit jedes Eintrags.
+### Task 11: Farbauswahl: Hell-Vorschau ist hell, der Rest bleibt dunkel
+- **Befund (Vinc):** Wählt man in den Einstellungen „Hell“, wird die Vorschau komplett hell, die übrigen Elemente der Seite (Rand, Beschriftung, Felder) bleiben im aktiven Dunkel-Theme. Das ergibt eine unlesbare Mischung.
+- **Files:** `src/views/settings.rs`, `src/ui/color_picker.rs`
+- [ ] Test `light_preview_is_a_self_contained_panel_with_matching_text_and_border` (Vorschau-Container zeichnet Hintergrund, Text, Rand und Kontrastfarben aus dem Theme der gewählten Seite; Kontrast mindestens 4,5:1 für Text).
+- [ ] Korrektur: Vorschau als abgeschlossene Fläche mit eigenem Theme (kein Mischen von Vorschau-Hintergrund und aktivem Text); Screenshot vorher/nachher.
+
+### Task 12: GitHub-Anmeldung wie in VS Code (Rückleitung in die App) und aufgeräumtes Ordner-/Konto-Menü
+- **Entscheidung (Vinc):** Nach der Freigabe im Browser landet man wieder in der App, ohne Code abzutippen.
+- **Technik:** Eigenes URL-Schema `staged://auth/callback` (Windows: Registry-Eintrag im Installer `packaging/windows/staged.iss`; macOS: `Info.plist`; Linux: `.desktop`-Datei) und ein Einzelinstanz-Mechanismus, der den Aufruf an das laufende Fenster weitergibt. Alternative ohne Schema: kurzlebiger lokaler Server auf `127.0.0.1` mit Zufallsport (wie die VS-Code-Anmeldung). Zu klären (Spike, vor dem Bau): Ein GitHub-App-Web-Flow braucht normalerweise ein Client-Secret, das **nicht** in die App darf. Zu prüfen, ob GitHub für GitHub Apps PKCE ohne Secret erlaubt; sonst bleibt der Device Flow als Sicherung und die Rückleitung holt nur das Fenster nach vorn und schließt den Wartedialog (Browser sagt „Zurück zu Staged“).
+- [ ] Test (reine Logik): `parse_callback_url_accepts_state_and_code_and_rejects_foreign_state` und `callback_with_wrong_state_never_stores_a_token`.
+- [ ] Test `signed_in_event_focuses_window_and_closes_wait_dialog`.
+- [ ] Menü Ordner/Konto: ein Popover mit Konto, Repository, Ordner wechseln, Abmelden. Test: Reihenfolge und Tastaturerreichbarkeit.
 
 ### Task 13: Fehler beim Verbinden eines zweiten Rechners
 - **Stand:** `c349a50` (Task 46) behandelt „Verbinden mit gefülltem Repo“. Der Fehler selbst ist mir nicht beschrieben.
-- [ ] Vinc nennt die Fehlermeldung; Reproduktion als Integrationstest in `tests/git_sync.rs` (zweiter Klon in `tempfile`-Ordner, Remote mit bestehenden Notizen, lokal andere Notizen) mit allen Fällen: leer/leer, gefüllt/leer, gefüllt/gefüllt mit gleichem Namen.
+- [ ] Vinc nennt die Fehlermeldung (noch offen); Reproduktion als Integrationstest in `tests/git_sync.rs` (zweiter Klon in `tempfile`-Ordner, Remote mit bestehenden Notizen, lokal andere Notizen) mit allen Fällen: leer/leer, gefüllt/leer, gefüllt/gefüllt mit gleichem Namen.
 - [ ] Regel bleibt: nie Text verlieren, nie `reset --hard`/force-push.
 
-### Task 14: Zusammenführen und Freigabe von PR #11
-- [ ] Splitview-Branch finden und pushen (Frage 6: wo liegt er? lokal bei Vinc?), Konflikte lösen, CI grün, PR #11 aus dem Draft nehmen. Erst nach Phase 1 Task 1.
+### Task 14: PR #11 abschließen
+- [ ] Nach Phase 1 Task 1: CI grün, PR #11 aus dem Draft nehmen (nur auf Vincs Wunsch), danach Rebase der Phasen-Branches.
 
 ---
 
@@ -175,7 +189,8 @@ Aus den festen Entscheidungen. Der Stand je Feature ist vor dem Bau zu prüfen, 
 | Hotkeys | Einstellungen mit Kürzel-Tabelle „in Arbeit“ | Import/Export, Konfliktanzeige, Tests der Keymap |
 | Volle Tastaturbedienung | Fokusring-Regel vorhanden | Durchgang je Ansicht (Tab-Reihenfolge, Esc, Enter) als Test |
 | PDF/PowerPoint-Knoten | „Fertig“ | Kopierbarkeit des Texts unter Windows prüfen; PPTX ohne LibreOffice |
-| Splitview, Seitenleiste ein/aus | Splitview fertig, nicht gemerged | siehe Task 14 |
+| Splitview | **nicht implementiert** | eigener Detailplan: zwei Seiten (auch Notiz neben Dokument), Fokuswechsel per Tastatur, je Seite eigene Tab-Leiste, Layout wird gespeichert; Tests mit `simulate_keystrokes` |
+| Seitenleiste ein/aus | prüfen | Tastenkürzel, Menü, Palette |
 | Ansichtsmodi je Notiz (Vorschau/Markdown) | „In Arbeit“ | abschließen |
 | GitLab | ausgegraut | bleibt, nur Beschriftung „kommt später“ |
 
@@ -183,18 +198,17 @@ Jedes Feature wird erst als eigener kurzer Plan ausgearbeitet, wenn Phase 3 abge
 
 ---
 
-## Offene Fragen an Vinc (blockieren die Umsetzung)
+## Antworten von Vinc (2026-12-12) und was noch offen ist
 
-1. R2-Bucket-Name (Vorschlag `staged-sccache`).
-2. R2-Zugangsdaten: als Secrets eintragen (Namen siehe Task 2); nie im Chat posten.
-3. Labels des Runners `coolify-runner` und ob die Build-Pakete im Image sind.
-4. Was meinst du mit „GPUI-Kit-Redesign“ (Vorschlag in Phase 2)?
-5. Gewünschtes Verhalten der GitHub-Rückleitung.
-6. Wo liegt der Splitview-Stand, der nicht gepusht ist?
-7. Bei den Bugs: genaue Beschreibung/Screenshots für Hover, Hell-Vorschau und zweiten Rechner.
+Beantwortet: Bucket-Name `staged-sccache` (ja), R2-Secrets trägt Vinc ein (ja), Runner hat noch keine Labels, Kit = GPUI Kit mit App-Theme, Rückleitung wie bei VS Code, Splitview nicht implementiert, App soll ich selbst starten und Screenshots machen, Hover- und Hell-Vorschau-Symptom beschrieben.
+
+Noch offen:
+1. Runner `coolify-runner`: Vinc registriert ihn mit den Labels `self-hosted, linux, x64, coolify-runner`; sind die Build-Pakete im Image?
+2. Fehlermeldung beim Verbinden des zweiten Rechners.
+3. Gemeinsamer GPUI-Pin mit GPUI Kit (Task 7 klärt das technisch, Vinc entscheidet bei Konflikt).
 
 ## Selbstprüfung
 
-- **Abdeckung:** Reihenfolge CI → Kit → Bugs → Features eingehalten; alle sieben „bekannten offenen Punkte“ haben einen Task (Windows-Test = Task 1, Hover = 10, Hell-Vorschau = 11, Rückleitung/Menü = 12, zweiter Rechner = 13, Splitview = 14, PR #11 = 14).
-- **Bewusste Lücken:** Phase 2 bis 4 sind nur auf Aufgabenebene beschrieben, weil Vorgaben fehlen (Fragen 4 bis 7); ich schreibe sie nach Freigabe von Phase 1 aus.
-- **Annahmen, die du prüfen solltest:** Runner ist Linux; PRs bekommen nur Lesezugriff auf R2; 14 Tage Lifecycle; Kit-Redesign meint das eigene `src/ui`.
+- **Abdeckung:** Reihenfolge CI → Kit → Bugs → Features eingehalten; Windows-Test = Task 1, Hover = 10, Hell-Vorschau = 11, Rückleitung/Menü = 12, zweiter Rechner = 13, PR #11 = 14, Splitview = Phase 4.
+- **Bewusste Lücken:** Task 9 (Migration) und Phase 4 sind nur auf Aufgabenebene beschrieben; ich schreibe sie nach Task 7 bzw. nach Phase 3 aus.
+- **Annahmen, die du prüfen solltest:** Runner ist Linux; PRs bekommen nur Lesezugriff auf R2; 14 Tage Lifecycle; GPUI Kit lässt sich auf unseren Zed-Pin bringen (Task 7).
