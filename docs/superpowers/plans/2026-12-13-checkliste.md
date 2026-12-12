@@ -24,6 +24,16 @@ Von oben nach unten abarbeiten. `[ ]` offen, `[x]` fertig. Nichts davon wurde bi
 - [ ] Einstellungen: Standard-Shell, Arbeitsordner, „Ausgabe speichern“; ANSI-Farben aus dem Theme
 - [ ] Spätere Shells: Git Bash, WSL, bash, zsh (gleiche Liste, nur Daten)
 
+## A2. Ausführbarer Python-Block (Abschnitt 19 im Plan)
+- [ ] Spike: Python-Prozess starten, stdout und stderr in einem Block darunter anzeigen
+- [ ] Interpreter finden (`python`, `py -0`, `.venv`, Conda) und im Dropdown der Blockleiste wählen; Standard in den Einstellungen
+- [ ] Ausführen, Stoppen, Zeitlimit; Rückfrage beim ersten Lauf je Notiz; Test: Öffnen führt nie etwas aus
+- [ ] Ausgabe unter dem Block, Fehler rot, Laufzeit; „Ausgabe speichern“ aus/an
+- [ ] Ruff als Sprachserver: Diagnose im Block (Unterstreichen, Meldung beim Zeiger)
+- [ ] basedpyright/Pyright als Pylance-Ersatz (Pylance selbst ist nur für VS Code lizenziert): Typfehler, Hover, Vervollständigung
+- [ ] Abbildung der Positionen zwischen Block und Notiz, Test mit mehreren Blöcken
+- [ ] Spätere Option: laufende Sitzung, Variablen bleiben zwischen Blöcken
+
 ## B. Blöcke und Editor
 - [ ] Echte Tab-Zeichen im Code auf die gewählte Tabbreite ziehen
 - [ ] Tabelle: Ausrichtung je Zeile und Zelle (Speicherform festlegen, Markdown kennt nur Spalten)

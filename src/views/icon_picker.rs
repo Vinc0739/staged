@@ -105,6 +105,7 @@ enum Typing {
 }
 
 pub struct IconPicker {
+    width: crate::ui::measure::WidthProbe,
     mode: Mode,
     query: String,
     cat: Cat,
@@ -199,6 +200,7 @@ impl IconPicker {
                 }),
             ];
             let mut p = IconPicker {
+                width: Default::default(),
                 mode: Mode::Icons,
                 query: String::new(),
                 cat: if recent.is_empty() {
@@ -959,7 +961,7 @@ impl Render for IconPicker {
                     .child(search_field)
                     .child(tab_icons)
                     .child(tab_emoji)
-                    .children(none_button),
+                    .children(none_button.filter(|_| self.width.at_least(420.))),
             )
             .children(color_row)
             .child(
@@ -1043,13 +1045,16 @@ impl Render for IconPicker {
                     .border_color(theme.border_default)
                     .text_size(small)
                     .text_color(theme.fg_muted)
-                    .child(preview_line)
-                    .child(
+                    .relative()
+                    .overflow_hidden()
+                    .child(div().flex_1().min_w_0().truncate().child(preview_line))
+                    .children(self.width.at_least(520.).then(|| {
                         div()
                             .flex_none()
-                            .child("Pfeile · Eingabe · Tab Kategorie · Strg+E Emoji · Esc"),
-                    ),
+                            .child("Pfeile · Eingabe · Tab Kategorie · Strg+E Emoji · Esc")
+                    })),
             )
+            .child(self.width.element())
             .child(canvas(|_, _, _| {}, |_, _, _, _| {}).absolute().size_full())
     }
 }

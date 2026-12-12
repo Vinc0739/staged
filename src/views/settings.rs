@@ -413,9 +413,15 @@ impl SettingsView {
     }
 
     /// Wählt das Theme, dessen Farben bearbeitet werden.
+    /// Der Wechsel gilt sofort: die App läuft dann auch in diesem Modus.
     fn select_color_theme(&mut self, dark: bool, cx: &mut Context<Self>) {
         if self.colors_dark != dark {
             self.colors_dark = dark;
+            self.set_value(
+                "appearance.theme",
+                Value::String(if dark { "dark" } else { "light" }.into()),
+                cx,
+            );
             cx.notify();
         }
     }
@@ -2290,8 +2296,6 @@ impl SettingsView {
             .iter()
             .filter(|t| settings(cx).source(t.key(dark)) != Source::Default)
             .count();
-        let preview =
-            (only.is_none() && dark != active_dark(cx)).then(|| self.theme_preview(dark, cx));
         let on_select: OnSelect = {
             let me = cx.weak_entity();
             Rc::new(move |ix, _, cx| {
@@ -2340,7 +2344,6 @@ impl SettingsView {
                         }),
                 )
                 .child(self.theme_row(cx))
-                .children(preview)
             })
             .child(
                 div()
@@ -2419,74 +2422,6 @@ impl SettingsView {
                 self.theme_note
                     .clone()
                     .map(|n| div().text_size(small).text_color(theme.fg_muted).child(n)),
-            )
-            .into_any_element()
-    }
-
-    /// Vorschau der Farben eines Themes, das gerade nicht aktiv ist: eine
-    /// kleine Seite mit Seitenleiste, Text, Rahmen und Akzent.
-    fn theme_preview(&self, dark: bool, cx: &mut Context<Self>) -> AnyElement {
-        let mut t = if dark {
-            crate::theme::Theme::dark()
-        } else {
-            crate::theme::Theme::light()
-        };
-        t = t.with_overrides(&crate::theme::color_overrides(settings(cx), dark));
-        div()
-            .debug_selector(|| "theme-preview".into())
-            .mx_3()
-            .mb_2()
-            .h(px(72.))
-            .flex()
-            .border_1()
-            .border_color(t.border_strong)
-            .bg(t.bg_canvas)
-            .child(
-                div()
-                    .w(px(72.))
-                    .flex_none()
-                    .bg(t.bg_sidebar)
-                    .border_r_1()
-                    .border_color(t.border_default)
-                    .p_2()
-                    .text_color(t.fg_muted)
-                    .child("Notizen"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .p_2()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_color(t.fg_default).child("Text der Notiz"))
-                    .child(div().text_color(t.fg_muted).child("Gedämpfter Text"))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .bg(t.accent)
-                                    .text_color(t.on_accent)
-                                    .child("Akzent"),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .bg(t.bg_active)
-                                    .text_color(t.fg_default)
-                                    .child("Aktiv"),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .bg(t.bg_overlay)
-                                    .text_color(t.danger)
-                                    .child("Fehler"),
-                            ),
-                    ),
             )
             .into_any_element()
     }
@@ -5032,7 +4967,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn colours_are_edited_per_theme_with_a_toggle_and_a_preview_for_the_inactive_one(
+    fn colours_are_edited_per_theme_with_a_toggle_that_switches_the_app_at_once(
         cx: &mut TestAppContext,
     ) {
         let fx = fixture(cx, "[appearance]\ntheme = \"dark\"\n");
@@ -5074,8 +5009,13 @@ mod tests {
             .debug_bounds("color-appearance.colors.dark.accent")
             .is_none());
         assert!(
-            vcx.debug_bounds("theme-preview").is_some(),
-            "inaktiv: Vorschau"
+            vcx.debug_bounds("theme-preview").is_none(),
+            "keine Vorschau"
+        );
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("appearance.theme").to_string()),
+            "light",
+            "der Wechsel gilt sofort"
         );
         // Zurücksetzen gilt nur für das gewählte Theme.
         assert!(vcx.debug_bounds("reset-colors").is_some());

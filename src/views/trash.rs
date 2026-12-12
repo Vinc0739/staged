@@ -48,6 +48,7 @@ pub struct TrashView {
     focus: FocusHandle,
     scroll: ScrollHandle,
     overlay: gpui::WeakEntity<OverlayStack>,
+    width: crate::ui::measure::WidthProbe,
 }
 
 impl EventEmitter<TrashEvent> for TrashView {}
@@ -88,6 +89,7 @@ impl TrashView {
                 focus: cx.focus_handle(),
                 scroll: ScrollHandle::new(),
                 overlay: overlay.downgrade(),
+                width: Default::default(),
             };
             v.reload();
             v
@@ -352,9 +354,10 @@ impl Render for TrashView {
                     .pr(px(CLOSE_RESERVE))
                     .border_b_1()
                     .border_color(theme.border_default)
-                    .child(div().flex_1().child("Papierkorb"))
+                    .child(div().flex_1().min_w_0().truncate().child("Papierkorb"))
                     .child(
                         div()
+                            .flex_none()
                             .text_size(small)
                             .text_color(theme.fg_muted)
                             .child(format!("{} Einträge", self.items.len())),
@@ -397,9 +400,19 @@ impl Render for TrashView {
                     .items_center()
                     .border_t_1()
                     .border_color(theme.border_default)
+                    .relative()
+                    .overflow_hidden()
                     .text_size(small)
                     .text_color(theme.fg_muted)
-                    .child("↑↓ wählen · Eingabe wiederherstellen · Entf endgültig löschen · Strg Entf leeren · Esc schließen"),
+                    // Der Hinweis passt sich an: kürzer bei wenig Platz, ganz weg bei sehr wenig.
+                    .child(if self.width.at_least(520.) {
+                        "↑↓ wählen · Eingabe wiederherstellen · Entf endgültig löschen · Strg Entf leeren · Esc schließen"
+                    } else if self.width.at_least(300.) {
+                        "Eingabe wiederherstellen · Entf löschen · Esc"
+                    } else {
+                        ""
+                    })
+                    .child(self.width.element()),
             )
     }
 }

@@ -212,6 +212,17 @@ Die Aufgaben dazu stehen in der Checkliste `2026-12-13-checkliste.md`.
 7. **Panels verschiebbar und in der Größe änderbar:** Der Griff am oberen Rand (8 px) ist zu unauffällig; stattdessen die ganze Kopfzeile als Griff, dazu Ziehen an Rand und Ecke zum Ändern der Größe, mit Mindest- und Höchstgröße.
 8. **Fehler Icon-Auswahl:** Der Platzhalter des Suchfelds ragt ohne Fokus über den Knopf rechts daneben; das Feld muss abschneiden.
 
+## 19. Ausführbarer Python-Block (Wunsch von Vinc, 2026-12-14)
+
+**Ziel:** Ein Code-Block mit Sprache `python` lässt sich in der Notiz ausführen, die Ausgabe erscheint darunter. Erst nur Python.
+
+- **Interpreter wählen:** Dropdown in der Blockleiste und Standard in den Einstellungen. Die Liste sucht `python`, `python3`, `py -0` (Windows-Launcher), `.venv` im Notizordner und Conda-Umgebungen; ein eigener Pfad ist möglich. Gewählt wird je Notiz (Zaun-Schalter `py=…` nur, wenn vom Standard abweichend).
+- **Ausführen:** Knopf und Strg+Enter im Block; Stopp-Knopf; nie beim Öffnen und nie von selbst (Rückfrage beim ersten Lauf je Notiz, wie beim Terminal-Block). Ausgabe (stdout, stderr rot) und Laufzeit unter dem Block; Ausgabe wird nicht in die Datei geschrieben, solange „Ausgabe speichern“ aus ist.
+- **Technik:** Prozess über `std::process` mit Arbeitsordner = Ordner der Notiz, Code über `-c` oder eine temporäre Datei, Zeitlimit einstellbar, Ausgabe gestreamt. Ein späterer Ausbau auf eine laufende Sitzung (REPL, Variablen bleiben zwischen Blöcken) ist offen.
+- **LSP:** Ruff (`ruff server`, Fehler, Hinweise, Formatieren) und Pylance. Pylance ist Microsofts Closed-Source-Erweiterung und nur in VS Code lizenziert; als offene Entsprechung kommt **Pyright** (`pyright-langserver`) oder `basedpyright` in Frage, die denselben Typprüfer nutzen. Vorschlag: Ruff und basedpyright, beide über stdio als Sprachserver.
+- **LSP-Anbindung (Entwurf):** Der Block ist ein Ausschnitt einer Markdown-Datei; Server bekommen ein virtuelles Dokument je Block (oder je Notiz die Python-Blöcke hintereinander) mit Zeilenabbildung zurück in die Notiz. Zuerst Diagnose (Unterstreichen, Meldung beim Zeiger), dann Vervollständigung und Hover. Aufgaben: JSON-RPC über stdio, `textDocument/didOpen|didChange`, Abbildung der Positionen, Einstellung für den Pfad der Server, Fehlermeldung wenn nicht installiert.
+- **Spike zuerst:** Prozess starten und Ausgabe in einem Block anzeigen (ohne LSP); danach Ruff-Diagnose.
+
 ## Reihenfolge
 
 2 → 1 → 3 → 4 → 5 → 6 → 7 → 8 → 10 → 9.

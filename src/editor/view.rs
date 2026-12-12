@@ -4173,9 +4173,9 @@ impl EditorView {
         let offset = self.offset_at(ev.position, cx);
         let sel = self.selection(cx);
         // Strg-Klick auf einen Link folgt ihm (wie F12).
-        let plain_follow = self.options.link_click_plain
-            && self.mode.hides_syntax()
-            && !ev.modifiers.secondary(cx);
+        // Render: jeder Link per Klick. Vorschau: Notiz-Links (`[[…]]`) ebenfalls, Weblinks nur mit Strg.
+        let plain_follow =
+            self.options.link_click_plain && !self.mode.is_raw() && !ev.modifiers.secondary(cx);
         if ev.click_count <= 1
             && (ev.modifiers.secondary(cx) || plain_follow)
             && !ev.modifiers.shift
@@ -4183,7 +4183,11 @@ impl EditorView {
         {
             let on_link = {
                 let text = self.note.read(cx).buffer().text();
-                crate::notes::links::link_at(&text, offset).is_some()
+                crate::notes::links::link_at(&text, offset).is_some_and(|l| {
+                    ev.modifiers.secondary(cx)
+                        || self.mode.hides_syntax()
+                        || l.kind == crate::notes::links::LinkKind::Wiki
+                })
             };
             if on_link {
                 self.set_selection(Selection::caret(offset), window, cx);
