@@ -111,7 +111,19 @@ pub struct FenceTracker {
     open: Option<(u8, usize)>,
 }
 
+/// Info-Text (Sprache) einer Zaunzeile (```` ```rust ````); `None`, wenn die Zeile kein Zaun ist.
+pub fn fence_info(line: &str) -> Option<&str> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let (_, _, end) = fence_run(line)?;
+    Some(line[end..].trim())
+}
+
 impl FenceTracker {
+    /// Steht der Zähler gerade in einem offenen Code-Block?
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
     /// Nächste Zeile (ohne Zeilenumbruch); `true`, wenn sie im Code-Block
     /// liegt oder ihn öffnet/schließt.
     pub fn feed(&mut self, line: &str) -> bool {

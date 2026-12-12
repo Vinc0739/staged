@@ -603,6 +603,10 @@ struct FlowLine {
     rows: Vec<usize>,
     /// Zeile einer als Gitter gezeigten Tabelle (statt gesetztem Text).
     grid: Option<GridRow>,
+    /// Ausgeblendete Zaunzeile eines Code-Blocks (Höhe 0).
+    fence: bool,
+    /// Sprache des Code-Blocks, oben rechts im Kasten.
+    label: Option<ShapedLine>,
 }
 
 /// Eine Zeile einer gezeigten Tabelle: gesetzte Zellen und die Spaltengrenzen.
@@ -933,6 +937,7 @@ fn build_flow(
     let mut fence = crate::editor::markdown::FenceTracker::default();
     let mut ghosts: Vec<(Pixels, usize)> = Vec::new();
     let mut next_ghost = 0;
+    let mut pending_label: Option<ShapedLine> = None;
     let raws: Vec<&str> = text
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
@@ -990,6 +995,8 @@ fn build_flow(
                 font_size: st.body,
                 rows: vec![0],
                 grid: Some(grid),
+                fence: false,
+                label: None,
             });
             y += height;
             start += raw.len() + 1;
@@ -1013,7 +1020,58 @@ fn build_flow(
         };
         let line_height = size * st.line_spacing;
         // Im Code-Block bleibt `:ph-name:` Text (dieselbe Regel wie im Puffer).
+        let was_open = fence.is_open();
         let in_fence = fence.feed(content);
+        // Zaunzeilen verschwinden (der Block ist ein Kasten), außer der Cursor steht darin.
+        if in_fence && !st.raw {
+            if let Some(info) = crate::editor::markdown::fence_info(content) {
+                let on_it = st.caret.start <= end && st.caret.end >= start;
+                if !on_it {
+                    if !was_open && !info.is_empty() {
+                        let text = SharedString::from(info.to_string());
+                        let run = TextRun {
+                            len: text.len(),
+                            font: Font {
+                                family: st.mono.clone(),
+                                features: FontFeatures::default(),
+                                fallbacks: None,
+                                weight: FontWeight::NORMAL,
+                                style: FontStyle::Normal,
+                            },
+                            color: st.muted,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        pending_label = Some(window.text_system().shape_line(
+                            text,
+                            st.body * 0.75,
+                            &[run],
+                            None,
+                        ));
+                    }
+                    lines.push(FlowLine {
+                        start,
+                        end,
+                        y,
+                        gap,
+                        line_height,
+                        height: px(0.),
+                        block: Block::Code,
+                        wrapped: None,
+                        slots: IconSlots::default(),
+                        icon_colors: Vec::new(),
+                        font_size: size,
+                        rows: vec![0],
+                        grid: None,
+                        fence: true,
+                        label: None,
+                    });
+                    start += raw.len() + 1;
+                    continue;
+                }
+            }
+        }
         let mut slots = if in_fence || st.raw {
             IconSlots::default()
         } else {
@@ -1185,6 +1243,8 @@ fn build_flow(
             font_size: size,
             rows,
             grid: None,
+            fence: false,
+            label: pending_label.take(),
         });
         y += height;
         start = start + raw.len() + 1;
@@ -1580,15 +1640,39 @@ impl gpui::Element for FlowElement {
             cx,
         );
         let origin = bounds.origin;
-        for line in &flow.lines {
+        let pad = if self.style.raw { px(0.) } else { px(6.) };
+        let mut i = 0;
+        while i < flow.lines.len() {
+            let line = &flow.lines[i];
             match line.block {
-                Block::Code => window.paint_quad(fill(
-                    Bounds::new(
-                        point(origin.x - px(8.), origin.y + line.y),
-                        size(bounds.size.width + px(16.), line.height),
-                    ),
-                    self.style.code_bg,
-                )),
+                Block::Code => {
+                    // Ein zusammenhängender Code-Block: ein Kasten, Sprache oben rechts.
+                    let mut j = i;
+                    while j < flow.lines.len() && flow.lines[j].block == Block::Code {
+                        j += 1;
+                    }
+                    let last = &flow.lines[j - 1];
+                    let (top, bottom) = (line.y, last.y + last.height);
+                    let width = bounds.size.width + px(16.);
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(origin.x - px(8.), origin.y + top - pad),
+                            size(width, bottom - top + pad * 2.),
+                        ),
+                        self.style.code_bg,
+                    ));
+                    if let Some(label) = flow.lines[i..j].iter().find_map(|l| l.label.as_ref()) {
+                        let at = point(
+                            origin.x + bounds.size.width - label.width() - px(4.),
+                            origin.y + top - pad + px(2.),
+                        );
+                        label
+                            .paint(at, self.style.body, TextAlign::Left, None, window, cx)
+                            .ok();
+                    }
+                    i = j;
+                    continue;
+                }
                 Block::Quote if !self.style.raw => window.paint_quad(fill(
                     Bounds::new(
                         point(origin.x - px(10.), origin.y + line.y),
@@ -1598,6 +1682,7 @@ impl gpui::Element for FlowElement {
                 )),
                 Block::Quote | Block::Plain => {}
             }
+            i += 1;
         }
         if let Some(g) = &self.gutter {
             paint_gutter(g, flow, origin, window);
@@ -5471,6 +5556,48 @@ mod tests {
         let before = text(&w, &mut vcx);
         vcx.simulate_keystrokes("backspace");
         assert_eq!(text(&w, &mut vcx), before);
+    }
+
+    #[gpui::test]
+    fn code_fences_disappear_into_a_box_with_a_language_label_until_the_caret_is_on_them(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        let (_d, p) = note_file("a\n```rust\nlet x = 1;\n```\nb\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        draw(&w, cx);
+        let state = |w: &WindowHandle<EditorView>, cx: &mut TestAppContext| {
+            w.read_with(cx, |v, _| {
+                v.flow
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .map(|l| (l.fence, l.height > px(0.), l.label.is_some()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+        };
+        let s = state(&w, cx);
+        assert_eq!(s[1], (true, false, false), "öffnender Zaun ohne Höhe");
+        assert_eq!(s[2], (false, true, true), "Code mit Sprachschild");
+        assert_eq!(s[3], (true, false, false), "schließender Zaun ohne Höhe");
+        // Der Cursor auf dem öffnenden Zaun zeigt ihn (Sprache ändern).
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(3), window, cx)
+        })
+        .unwrap();
+        draw(&w, cx);
+        let s = state(&w, cx);
+        assert!(!s[1].0 && s[1].1, "Zaunzeile sichtbar: {s:?}");
+        // Markdown-Ansicht: alle Zäune sichtbar.
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(0), window, cx);
+            v.set_view_mode(ViewMode::Markdown, cx)
+        })
+        .unwrap();
+        draw(&w, cx);
+        assert!(state(&w, cx).iter().all(|(fence, _, _)| !fence));
     }
 
     #[gpui::test]
