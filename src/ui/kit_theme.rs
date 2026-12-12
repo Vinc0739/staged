@@ -8,6 +8,8 @@ use gpui_kit::component::theme::{Theme as KitTheme, ThemeMode};
 use crate::theme::Theme;
 
 /// Schreibt die App-Token ins globale Kit-Theme. Kein Radius, kein Schatten (Design System).
+// Wird mit der Button-Migration (Task 9) aufgerufen.
+#[allow(dead_code)]
 pub fn apply(theme: &Theme, dark: bool, cx: &mut App) {
     KitTheme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
     KitTheme::update(cx, |k| {
