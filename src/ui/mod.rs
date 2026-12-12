@@ -6,6 +6,7 @@ pub mod confirm;
 pub mod context_menu;
 pub mod controls;
 pub mod measure;
+pub mod kit_theme;
 pub mod menu;
 pub mod motion;
 pub mod overlay;

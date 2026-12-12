@@ -6,11 +6,13 @@ Stand 2026-12-12. Phase 2, Task 7 des Plans.
 
 | Teil | Version | Quelle | Lizenz |
 |------|---------|--------|--------|
-| `gpui`, `gpui_platform` | 0.3.0 | crates.io (App ist umgestellt, 1923 Tests grün) | Apache-2.0 |
-| `gpui-kit` | 0.13.0 | crates.io, Edition 2024 | Apache-2.0 |
+| `gpui` (Paket `gpui-pre`), `gpui_platform` (Paket `gpui-pre-platform`) | =0.3.16 | crates.io | Apache-2.0 |
+| `gpui-kit` | 0.13.0, ohne Standard-Features (`gpui-pre`, `component`, `assets`) | crates.io, Edition 2024 | Apache-2.0 |
 | `gpui-component` (Bausteine des Kits) | 0.13.0 | crates.io | Apache-2.0 |
 
-Das Kit löst im Probe-Projekt zusammen mit `gpui 0.3.0` zu genau einer GPUI-Version auf. Empfehlung: Kit 0.13 von crates.io, nicht Git `main` (keine Git-Links in der `Cargo.toml`). Noch nicht in die App eingebaut: Es fehlt der Spike (Button, siehe unten).
+**Wichtig:** Das Kit hängt nicht am offiziellen `gpui 0.3.0`, sondern an `gpui-pre =0.3.16`, einem eigenen Paket mit anderen Typen. Mit beiden Versionen im Graph passen `Hsla` und `Pixels` nicht zusammen. Deshalb nutzt die App jetzt dasselbe Paket (`package = "gpui-pre"`), weiter nur von crates.io. Der Code kompilierte ohne Änderung, alle Tests sind grün. Die Kit-Standard-Features sind aus, damit kein zusätzliches X11-Backend im Build landet. Folge: Das Kit gibt die GPUI-Version vor. Ein Kit-Update kann ein gleichzeitiges Update von `gpui-pre` erzwingen.
+
+Spike: `src/ui/kit_theme.rs` setzt Kit-Theme aus dem App-`Theme`. Test `kit_button_uses_app_tokens_in_light_and_dark` ist grün. Ein echter Button im Fenster ist noch nicht gerendert.
 
 ## Passt zum Design System
 
