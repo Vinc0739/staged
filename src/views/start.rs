@@ -396,6 +396,13 @@ impl StartView {
                     }
                 }
             }))
+            // Zeiger verlässt die Zeile: Mausmarkierung weg (Tastaturauswahl bleibt, sie hat keinen Hover).
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if !*hovered && pos.is_some() && this.selected == pos {
+                    this.selected = None;
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.run(&item_for_click, window, cx)
             }))
@@ -1020,5 +1027,29 @@ mod tests {
         vcx.run_until_parked();
         let loading = vcx.debug_bounds("start-commits").unwrap();
         assert_eq!(loading.size, loaded.size);
+    }
+
+    /// Mausmarkierung einer Zeile verschwindet, wenn der Zeiger sie verlässt (kein Hängenbleiben).
+    #[gpui::test]
+    fn row_highlight_from_the_mouse_clears_when_the_pointer_leaves(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
+            crate::theme::init_fonts(cx);
+            cx.set_global(StartHistory(Arc::new(|_: &Path| None)));
+        });
+        let window = cx.add_window(|_, cx| StartView::new(cx));
+        let view = window.root(cx).unwrap();
+        view.update(cx, |v, cx| v.set_data(data_with_git("/n", Health::Clean), cx));
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        let row = vcx.debug_bounds("start-ConnectGit").unwrap_or_else(|| {
+            vcx.debug_bounds("start-ManageGitFolder").expect("a start row")
+        });
+        vcx.simulate_mouse_move(row.center(), None, Default::default());
+        vcx.run_until_parked();
+        assert!(view.read_with(&vcx, |v, _| v.selected.is_some()));
+        vcx.simulate_mouse_move(gpui::point(px(-5.), px(-5.)), None, Default::default());
+        vcx.run_until_parked();
+        assert!(view.read_with(&vcx, |v, _| v.selected.is_none()));
     }
 }

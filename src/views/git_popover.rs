@@ -536,6 +536,15 @@ impl GitPopover {
                             cx.notify();
                         }
                     }))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if !*hovered {
+                            let at = this.selectable(cx).iter().position(|x| *x == r);
+                            if at.is_some() && this.selected == at {
+                                this.selected = None;
+                                cx.notify();
+                            }
+                        }
+                    }))
                     .on_click(cx.listener(
                         move |this, _: &ClickEvent, window, cx| this.activate(r, window, cx),
                     ))
