@@ -6,6 +6,11 @@ on:
     tags-ignore: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      recache:
+        description: "Ignore the sccache R2 cache and overwrite it (recovery from a poisoned cache)"
+        type: boolean
+        default: false
 
 # Newer runs of the same ref cancel the older ones.
 concurrency:
@@ -50,7 +55,7 @@ jobs:
 
   fmt:
     name: fmt
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -71,7 +76,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - { os: ubuntu-latest, key: linux-x64 }
+          - { os: windows-latest, key: windows-x64 }
+          - { os: macos-latest, key: macos-arm64 }
     steps:
       - uses: actions/checkout@v7
       - name: Install Linux system packages
@@ -92,16 +100,26 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: echo "RUSTFLAGS=-C linker=rust-lld -C linker-flavor=lld-link" >> "$GITHUB_ENV"
-      - name: Install pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+      # Toolchain + sccache on R2. Only main writes; PRs read. Without the R2 secrets
+      # (fork PRs, Dependabot) the build runs uncached.
+      - uses: ./.github/actions/setup-build
+        with:
+          os-key: ${{ matrix.key }}
+          bucket: ${{ vars.R2_BUCKET }}
+          account-id: ${{ vars.R2_ACCOUNT_ID }}
+          key-id: ${{ github.ref == 'refs/heads/main' && secrets.R2_WRITE_KEY_ID || secrets.R2_READ_KEY_ID }}
+          secret: ${{ github.ref == 'refs/heads/main' && secrets.R2_WRITE_SECRET || secrets.R2_READ_SECRET }}
+          write: ${{ github.ref == 'refs/heads/main' }}
+          recache: ${{ inputs.recache }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      # sccache holds the compiled crates; this only restores the cargo registry downloads.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-${{ runner.os }}
-          # Only this job writes the per-OS cache; later runs restore it.
-          save-if: ${{ github.event_name != 'workflow_dispatch' }}
+          cache-targets: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: "true"
       - name: Clippy
         if: runner.os == 'Linux'
@@ -110,13 +128,19 @@ jobs:
       # The crate has no library target, so there are no doc tests to run.
       - name: Tests
         run: cargo nextest run --locked --all-targets --cargo-profile ci --no-fail-fast
+      - name: sccache statistics
+        if: always()
+        shell: bash
+        run: |
+          command -v sccache >/dev/null || exit 0
+          { echo "### sccache (${{ matrix.key }})"; echo '```'; sccache --show-stats; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   # Licenses, bans, sources and known vulnerabilities (config: deny.toml).
   deny:
     name: cargo-deny
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -138,7 +162,7 @@ jobs:
     name: cargo-audit
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 15
     # Advisory database changes daily; do not block unrelated PRs on a new advisory.
     continue-on-error: true

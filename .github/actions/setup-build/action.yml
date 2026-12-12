@@ -1,0 +1,55 @@
+name: setup-build
+description: Pinned toolchain, optional sccache on Cloudflare R2. Without bucket or key the build runs uncached.
+inputs:
+  os-key:
+    description: Cache key prefix per OS and CPU (linux-x64, windows-x64, ...)
+    required: true
+  bucket:
+    description: R2 bucket (empty = no sccache)
+    default: ""
+  account-id:
+    default: ""
+  key-id:
+    description: R2 access key id (empty = no sccache)
+    default: ""
+  secret:
+    default: ""
+  write:
+    description: "true: sccache may store new objects (main only); false: read-only"
+    default: "false"
+  recache:
+    description: "true: ignore existing entries and overwrite them (cache poisoning recovery)"
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Install pinned toolchain
+      shell: bash
+      run: rustup show active-toolchain || rustup toolchain install
+    - name: Install sccache
+      if: inputs.bucket != '' && inputs.key-id != ''
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Configure sccache (R2)
+      if: inputs.bucket != '' && inputs.key-id != ''
+      shell: bash
+      env:
+        IN_BUCKET: ${{ inputs.bucket }}
+        IN_ACCOUNT: ${{ inputs.account-id }}
+        IN_KEY: ${{ inputs.key-id }}
+        IN_SECRET: ${{ inputs.secret }}
+        IN_WRITE: ${{ inputs.write }}
+        IN_RECACHE: ${{ inputs.recache }}
+        IN_OS: ${{ inputs.os-key }}
+      run: |
+        echo "::add-mask::$IN_SECRET"
+        {
+          echo "RUSTC_WRAPPER=sccache"
+          echo "SCCACHE_BUCKET=$IN_BUCKET"
+          echo "SCCACHE_ENDPOINT=https://$IN_ACCOUNT.r2.cloudflarestorage.com"
+          echo "SCCACHE_REGION=auto"
+          echo "SCCACHE_S3_KEY_PREFIX=ci/$IN_OS/"
+          echo "AWS_ACCESS_KEY_ID=$IN_KEY"
+          echo "AWS_SECRET_ACCESS_KEY=$IN_SECRET"
+          [ "$IN_WRITE" = "true" ] || echo "SCCACHE_S3_RW_MODE=READ_ONLY"
+          [ "$IN_RECACHE" != "true" ] || echo "SCCACHE_RECACHE=1"
+        } >> "$GITHUB_ENV"

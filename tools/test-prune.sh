@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Self-check for prune-r2.sh with a stub `aws`: 6 objects of 1000 bytes, keep <= 3500.
+set -euo pipefail
+d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+cat >"$d/aws" <<'STUB'
+#!/usr/bin/env bash
+case " $* " in
+  *list-objects-v2*) for i in 1 2 3 4 5 6; do printf '2026-12-0%sT00:00:00+00:00\t1000\tk%s\n' "$i" "$i"; done ;;
+  *delete-objects*) echo "$*" | sed 's/.*file:\/\///' | xargs cat | jq -r '.Objects[].Key' >>"$STUB_LOG" ;;
+esac
+STUB
+chmod +x "$d/aws"
+here=$(dirname "$0")
+export PATH="$d:$PATH" S3_ENDPOINT=http://x STUB_LOG="$d/log"; : >"$d/log"
+"$here/prune-r2.sh" b 3500 | tail -1 | grep -q 'after: 3000'
+[ "$(sort "$d/log" | tr '\n' ' ')" = "k1 k2 k3 " ]   # oldest three go
+: >"$d/log"; DRY_RUN=1 "$here/prune-r2.sh" b 3500 >/dev/null; [ ! -s "$d/log" ]
+echo ok
