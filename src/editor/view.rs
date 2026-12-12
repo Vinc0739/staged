@@ -701,6 +701,8 @@ struct CodeBox {
 /// Höhe und Abstand des Knopfes „Kopieren“ im Kasten.
 const CODE_BTN_H: f32 = 18.;
 const CODE_PAD: f32 = 6.;
+/// Höhe der Titelleiste eines Code-Blocks (die ausgeblendete Öffnungszeile).
+const CODE_TITLE_H: f32 = 24.;
 
 #[derive(Clone, Copy, Default)]
 struct Flags {
@@ -1431,8 +1433,13 @@ fn build_flow(
             if let Some(info) = crate::editor::markdown::fence_info(content) {
                 let on_it = st.caret.start <= end && st.caret.end >= start;
                 if !on_it {
-                    if !was_open && !info.is_empty() {
-                        let text = SharedString::from(info.to_string());
+                    let title_h = if was_open { px(0.) } else { px(CODE_TITLE_H) };
+                    if !was_open {
+                        let text = SharedString::from(if info.is_empty() {
+                            "Code".to_string()
+                        } else {
+                            info.to_string()
+                        });
                         let run = TextRun {
                             len: text.len(),
                             font: Font {
@@ -1460,7 +1467,7 @@ fn build_flow(
                         y,
                         gap,
                         line_height,
-                        height: px(0.),
+                        height: title_h,
                         block: Block::Code,
                         wrapped: None,
                         slots: IconSlots::default(),
@@ -1472,6 +1479,7 @@ fn build_flow(
                         label: None,
                         math: None,
                     });
+                    y += title_h;
                     start += raw.len() + 1;
                     continue;
                 }
@@ -1806,7 +1814,7 @@ impl Flow {
         self.code_boxes.iter().find_map(|b| {
             let x1 = self.width - px(4.);
             let x0 = x1 - b.label_w - px(8.);
-            let y0 = b.top - px(CODE_PAD) + px(2.);
+            let y0 = b.top + px((CODE_TITLE_H - CODE_BTN_H) / 2.);
             (p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y0 + px(CODE_BTN_H))
                 .then(|| b.text.clone())
         })
@@ -2211,26 +2219,16 @@ impl gpui::Element for FlowElement {
                         ),
                         self.style.code_bg,
                     ));
-                    // Rechts oben im Kasten: „Kopieren“, links daneben die Sprache.
-                    let copy_w = flow
-                        .code_boxes
-                        .iter()
-                        .find(|c| c.top == top)
-                        .map_or(px(0.), |c| c.label_w + px(14.));
+                    // Titelleiste: links die Sprache, rechts „Kopieren“.
+                    let bar_y = origin.y + top + px((CODE_TITLE_H - CODE_BTN_H) / 2. + 2.);
                     if let Some(label) = flow.lines[i..j].iter().find_map(|l| l.label.as_ref()) {
-                        let at = point(
-                            origin.x + bounds.size.width - label.width() - px(4.) - copy_w,
-                            origin.y + top - pad + px(2.),
-                        );
+                        let at = point(origin.x + px(2.), bar_y);
                         label
                             .paint(at, self.style.body, TextAlign::Left, None, window, cx)
                             .ok();
                     }
                     if let Some(c) = flow.code_boxes.iter().find(|c| c.top == top) {
-                        let at = point(
-                            origin.x + bounds.size.width - c.label_w - px(4.),
-                            origin.y + top - pad + px(2.),
-                        );
+                        let at = point(origin.x + bounds.size.width - c.label_w - px(4.), bar_y);
                         c.label
                             .paint(at, self.style.body, TextAlign::Left, None, window, cx)
                             .ok();
