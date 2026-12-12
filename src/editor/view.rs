@@ -3215,6 +3215,11 @@ impl EditorView {
             A::Strike => self.command(|b, s| Some(ops::toggle_inline(b, s, "~~")), window, cx),
             A::Code => self.command(|b, s| Some(ops::toggle_inline(b, s, "`")), window, cx),
             A::Link => self.command(|b, s| Some(ops::insert_link(b, s)), window, cx),
+            A::PageLink => {
+                let r = self.selection(cx).range();
+                let picked = self.note.read(cx).buffer().slice(r.clone());
+                self.open_link_popup_for(r, &picked, window, cx)
+            }
             A::TextColor => self.open_tint_picker(TintKind::Text, None, window, cx),
             A::TextBackground => self.open_tint_picker(TintKind::Background, None, window, cx),
             A::Heading(l) => self.set_heading(l, window, cx),
@@ -8007,6 +8012,32 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "enter");
         let t = text(&w, cx);
         assert!(t.starts_with("Ein :ph-") && t.ends_with(':'), "{t}");
+    }
+
+    #[gpui::test]
+    fn the_toolbar_turns_a_selection_into_a_note_link_with_the_popup_open(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("Siehe Plan hier");
+        let w = open_view(cx, &p, EditorOptions::default());
+        draw(&w, cx);
+        w.update(cx, |v, window, cx| {
+            v.set_selection(
+                Selection {
+                    anchor: 6,
+                    head: 10,
+                },
+                window,
+                cx,
+            );
+            v.toolbar_action(
+                crate::views::selection_toolbar::ToolbarAction::PageLink,
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+        assert_eq!(text(&w, cx), "Siehe [[Plan]] hier");
+        assert!(w.read_with(cx, |v, _| v.link_popup.is_some()).unwrap());
     }
 
     #[gpui::test]

@@ -323,20 +323,32 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_link_popup_for(range, "", window, cx)
+    }
+
+    /// Wie `open_link_popup`; `text` (etwa die Auswahl) steht schon zwischen den Klammern und
+    /// ist die erste Suche.
+    pub(super) fn open_link_popup_for(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.slash = None;
         let start = range.start;
         self.apply_outcome(
             ops::Outcome {
                 edits: vec![ops::Edit {
                     range,
-                    text: "[[]]".into(),
+                    text: format!("[[{text}]]"),
                 }],
-                selection: Selection::caret(start + 2),
+                selection: Selection::caret(start + 2 + text.len()),
             },
             window,
             cx,
         );
-        self.link_popup = LinkPopup::open(start, "");
+        self.link_popup = LinkPopup::open(start, text);
         self.link_rows = None;
         self.link_scroll.scroll_to_item(0);
         cx.notify();

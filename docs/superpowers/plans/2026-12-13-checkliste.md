@@ -3,14 +3,14 @@
 Von oben nach unten abarbeiten. `[ ]` offen, `[x]` fertig. Nichts davon wurde bisher im echten Fenster angesehen; Punkte mit **(Fenster)** brauchen Vincs Blick unter Windows 11 (`cargo run`).
 
 ## 0. Zuerst (Wünsche vom 2026-12-13)
-- [ ] Formel markieren: Markierung liegt auf der gesetzten Formel
-- [ ] Einrückungslinien nur im Code-Block mit dem Cursor
-- [ ] Formel ausrichten (Links, Mitte, Rechts) in der Werkzeugleiste, Speicherform `$$ left`
-- [ ] Seitenbreite je Notiz: fest oder voll, Schalter in der Statusleiste
-- [ ] Notizen verlinken: Befehl, Werkzeugleiste, klickbarer Link mit eigenem Stil
-- [ ] Inline-Icons und Emojis: `:`-Autocomplete (Phosphor mit deutscher Suche, Emojis)
-- [ ] Panels: ganze Kopfzeile als Griff, Größe änderbar (Rand und Ecke)
-- [ ] Icon-Auswahl: Platzhalter des Suchfelds läuft nicht mehr über den Knopf
+- [x] Formel markieren: Markierung liegt auf der gesetzten Formel
+- [x] Einrückungslinien nur im Code-Block mit dem Cursor
+- [x] Formel ausrichten (Links, Mitte, Rechts) in der Werkzeugleiste, Speicherform `$$ left`
+- [x] Seitenbreite je Notiz: fest oder voll, Schalter in der Statusleiste
+- [x] Notizen verlinken: Befehl, Werkzeugleiste, klickbarer Link mit eigenem Stil
+- [x] Inline-Icons und Emojis: `:`-Autocomplete (Phosphor mit deutscher Suche, Emojis)
+- [x] Panels: ganze Kopfzeile als Griff, Größe änderbar (Rand und Ecke)
+- [x] Icon-Auswahl: Platzhalter des Suchfelds läuft nicht mehr über den Knopf
 
 ## A. Neue Blockart Terminal (Abschnitt 17 im Plan)
 - [ ] Spike: ConPTY mit `portable-pty` starten, Ausgabe lesen, in einem Testfenster als Raster zeichnen **(Fenster)**

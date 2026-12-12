@@ -23,6 +23,8 @@ pub enum ToolbarAction {
     Strike,
     Code,
     Link,
+    /// Auswahl oder Cursor wird zum Link auf eine andere Notiz (`[[Notiz]]`).
+    PageLink,
     TextColor,
     TextBackground,
     Heading(usize),
@@ -43,6 +45,7 @@ pub const ITEMS: &[(ToolbarAction, &str, &str, u8)] = &[
     ),
     (ToolbarAction::Code, "code", "Code", 0),
     (ToolbarAction::Link, "link", "Link", 0),
+    (ToolbarAction::PageLink, "notebook", "Notiz verlinken", 0),
     (
         ToolbarAction::TextColor,
         "text-a-underline",
@@ -81,6 +84,7 @@ pub fn is_active(action: ToolbarAction, f: &ActiveFormats) -> bool {
         ToolbarAction::Strike => f.strike,
         ToolbarAction::Code => f.code,
         ToolbarAction::Link => f.link,
+        ToolbarAction::PageLink => false,
         ToolbarAction::TextColor => f.tint.fg.is_some(),
         ToolbarAction::TextBackground => f.tint.bg.is_some(),
         ToolbarAction::Heading(l) => usize::from(f.heading) == l,
