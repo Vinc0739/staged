@@ -702,11 +702,9 @@ mod tests {
 
     #[test]
     fn arrows_only_jump_at_the_cell_edges() {
-        let in_text = off("1 | 2") + 0;
-        assert!(
-            navigate(DOC, in_text, Nav::Left).is_none()
-                || navigate(DOC, in_text, Nav::Left).unwrap().head < in_text
-        );
+        // Am Anfang der Zelle „1“ springt Links in die Zelle davor (Kopf: letzte Zelle B).
+        let r = navigate(DOC, off("1 | 2"), Nav::Left).unwrap();
+        assert_eq!(&DOC[r.head - 1..r.head], "B");
         // Mitten im Text: gewöhnliche Bearbeitung.
         let two_words = "| ab | c |\n| - | - |\n";
         assert!(
