@@ -27,6 +27,7 @@ use crate::editor::markdown::{
 };
 use crate::editor::ops::{self, Edit, Outcome};
 use crate::editor::slash::{self, SlashCommand};
+use crate::editor::table;
 use crate::editor::viewmode::ViewMode;
 use crate::git::linediff::{self, ChangeKind, LineChange};
 use crate::settings::store::SettingsStore;
@@ -47,8 +48,8 @@ use gpui::{
     Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontFeatures,
     FontStyle, FontWeight, Global, GlobalElementId, Hsla, InspectorElementId, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
-    SharedString, Style, Subscription, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
-    WeakEntity, Window, WrappedLine,
+    ShapedLine, SharedString, Style, Subscription, Task, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, WeakEntity, Window, WrappedLine,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -546,6 +547,8 @@ struct FlowStyle {
     /// Render-Ansicht: Syntaxzeichen ausblenden, außer in der Zeile ab `reveal`.
     hide_syntax: bool,
     reveal: Option<usize>,
+    /// Auswahl/Cursor in Bytes: Tabellen, die sie berühren, zeigen ihren Quelltext.
+    caret: Range<usize>,
     emphasis: Hsla,
     code: Hsla,
     /// Geschriebene Text- und Hintergrundfarben dem Theme anpassen
@@ -598,6 +601,19 @@ struct FlowLine {
     font_size: Pixels,
     /// Anfang jeder sichtbaren Zeile als Byte-Offset in der Zeile.
     rows: Vec<usize>,
+    /// Zeile einer als Gitter gezeigten Tabelle (statt gesetztem Text).
+    grid: Option<GridRow>,
+}
+
+/// Eine Zeile einer gezeigten Tabelle: gesetzte Zellen und die Spaltengrenzen.
+struct GridRow {
+    /// Gesetzter Text und x-Lage je Zelle.
+    cells: Vec<(ShapedLine, Pixels)>,
+    /// Spaltengrenzen von links, `cols + 1` Werte.
+    edges: Rc<Vec<Pixels>>,
+    header: bool,
+    /// Trennzeile: kein Inhalt, Höhe 0.
+    separator: bool,
 }
 
 /// Der gesetzte Text: logische Zeilen mit eigener Größe, je nach Breite
@@ -676,6 +692,162 @@ fn tint_color(c: crate::ui::colour::Rgba, background: bool, adapt: Option<bool>)
     crate::theme::hsla_of([c.r, c.g, c.b, c.a])
 }
 
+/// Zeichnet eine Gitterzeile: Kopfzeilenfläche, Linien und Zelltext.
+fn paint_grid_row(
+    g: &GridRow,
+    line: &FlowLine,
+    origin: Point<Pixels>,
+    st: &FlowStyle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if g.separator {
+        return;
+    }
+    let (left, right) = (g.edges[0], *g.edges.last().unwrap_or(&px(0.)));
+    let top = origin.y + line.y;
+    let rule = st.muted.opacity(0.4);
+    if g.header {
+        window.paint_quad(fill(
+            Bounds::new(point(origin.x + left, top), size(right - left, line.height)),
+            st.code_bg,
+        ));
+        window.paint_quad(fill(
+            Bounds::new(point(origin.x + left, top), size(right - left, px(1.))),
+            rule,
+        ));
+    }
+    window.paint_quad(fill(
+        Bounds::new(
+            point(origin.x + left, top + line.height - px(1.)),
+            size(right - left, px(1.)),
+        ),
+        rule,
+    ));
+    for e in g.edges.iter() {
+        window.paint_quad(fill(
+            Bounds::new(
+                point(origin.x + *e - px(0.5), top),
+                size(px(1.), line.height),
+            ),
+            rule,
+        ));
+    }
+    let text_h = st.body * st.line_spacing;
+    for (shaped, x) in &g.cells {
+        let at = point(origin.x + *x, top + (line.height - text_h) / 2.);
+        shaped
+            .paint(at, text_h, TextAlign::Left, None, window, cx)
+            .ok();
+    }
+}
+
+/// Gesetzte Gitter für alle Tabellen, die nicht bearbeitet werden: Zeilennummer -> Zeile.
+fn build_grids(
+    raws: &[&str],
+    starts: &[usize],
+    st: &FlowStyle,
+    window: &Window,
+) -> HashMap<usize, GridRow> {
+    let mut out = HashMap::new();
+    let mut fence = crate::editor::markdown::FenceTracker::default();
+    let fenced: Vec<bool> = raws.iter().map(|l| fence.feed(l)).collect();
+    let pad = px(10.);
+    let family = |bold: bool| Font {
+        family: st.editor.clone(),
+        features: FontFeatures::default(),
+        fallbacks: None,
+        weight: if bold {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        },
+        style: FontStyle::Normal,
+    };
+    let shape = |text: &str, bold: bool| {
+        let text = SharedString::from(text.to_string());
+        let run = TextRun {
+            len: text.len(),
+            font: family(bold),
+            color: st.fg,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window.text_system().shape_line(text, st.body, &[run], None)
+    };
+    for t in table::find_tables(raws, &fenced) {
+        let end_byte = starts[t.lines.end - 1] + raws[t.lines.end - 1].len();
+        if st.caret.start <= end_byte && st.caret.end >= starts[t.lines.start] {
+            continue;
+        }
+        let shown = table::display(&t);
+        let cols = t.aligns.len();
+        let shaped: Vec<Vec<ShapedLine>> = shown
+            .iter()
+            .enumerate()
+            .map(|(r, row)| row.iter().map(|c| shape(c, r == 0)).collect())
+            .collect();
+        let mut edges = vec![px(0.)];
+        for c in 0..cols {
+            let w = shaped
+                .iter()
+                .map(|r| r[c].width())
+                .fold(px(0.), Pixels::max);
+            edges.push(edges[c] + (w + pad * 2.).max(px(56.)));
+        }
+        let edges = Rc::new(edges);
+        for (r, row) in shaped.into_iter().enumerate() {
+            let cells = row
+                .into_iter()
+                .enumerate()
+                .map(|(c, line)| {
+                    let right = t.aligns[c] == table::Align::Right
+                        || (t.aligns[c] == table::Align::Left && r > 0 && is_number(&shown[r][c]));
+                    let x = match (t.aligns[c], right) {
+                        (table::Align::Center, _) => {
+                            edges[c] + (edges[c + 1] - edges[c] - line.width()) / 2.
+                        }
+                        (_, true) => edges[c + 1] - pad - line.width(),
+                        _ => edges[c] + pad,
+                    };
+                    (line, x)
+                })
+                .collect();
+            // Zeile 0 ist die Kopfzeile (Zeile t.lines.start), Zeile 1 die Trennzeile.
+            let line_ix = if r == 0 {
+                t.lines.start
+            } else {
+                t.lines.start + 1 + r
+            };
+            out.insert(
+                line_ix,
+                GridRow {
+                    cells,
+                    edges: edges.clone(),
+                    header: r == 0,
+                    separator: false,
+                },
+            );
+        }
+        out.insert(
+            t.lines.start + 1,
+            GridRow {
+                cells: Vec::new(),
+                edges,
+                header: false,
+                separator: true,
+            },
+        );
+    }
+    out
+}
+
+/// Ob ein angezeigter Zellwert eine Zahl ist (rechtsbündig gesetzt wird).
+fn is_number(s: &str) -> bool {
+    !s.is_empty() && s.replace(',', ".").parse::<f64>().is_ok()
+}
+
 fn build_flow(
     text: &str,
     spans: &[StyledSpan],
@@ -693,6 +865,24 @@ fn build_flow(
     let mut fence = crate::editor::markdown::FenceTracker::default();
     let mut ghosts: Vec<(Pixels, usize)> = Vec::new();
     let mut next_ghost = 0;
+    let raws: Vec<&str> = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut grids = if st.raw {
+        HashMap::new()
+    } else {
+        let mut pos = 0;
+        let starts: Vec<usize> = text
+            .split('\n')
+            .map(|l| {
+                let s = pos;
+                pos += l.len() + 1;
+                s
+            })
+            .collect();
+        build_grids(&raws, &starts, st, window)
+    };
     for (line_ix, raw) in text.split('\n').enumerate() {
         // Alter Text steht über der Zeile; die Zeile rückt entsprechend nach unten.
         let mut gap = px(0.);
@@ -714,6 +904,29 @@ fn build_flow(
             .copied()
             .filter(|s| s.range.start < end)
             .collect();
+        if let Some(grid) = grids.remove(&line_ix) {
+            let row_h = st.body * st.line_spacing + px(10.);
+            let height = if grid.separator { px(0.) } else { row_h };
+            widest = widest.max(*grid.edges.last().unwrap_or(&px(0.)));
+            lines.push(FlowLine {
+                start,
+                end,
+                y,
+                gap,
+                line_height: row_h,
+                height,
+                block: Block::Plain,
+                wrapped: None,
+                slots: IconSlots::default(),
+                icon_colors: Vec::new(),
+                font_size: st.body,
+                rows: vec![0],
+                grid: Some(grid),
+            });
+            y += height;
+            start += raw.len() + 1;
+            continue;
+        }
         let (_, block, heading) = {
             // Zeilenstil: was die ganze Zeile deckt (Überschrift, Block).
             let whole: Vec<&StyledSpan> = covering
@@ -903,6 +1116,7 @@ fn build_flow(
             icon_colors,
             font_size: size,
             rows,
+            grid: None,
         });
         y += height;
         start = start + raw.len() + 1;
@@ -1276,6 +1490,9 @@ impl gpui::Element for FlowElement {
             ));
         }
         for line in &flow.lines {
+            if let Some(g) = &line.grid {
+                paint_grid_row(g, line, origin, &self.style, window, cx);
+            }
             if let Some(w) = &line.wrapped {
                 let at = point(origin.x, origin.y + line.y);
                 w.paint_background(at, line.line_height, TextAlign::Left, None, window, cx)
@@ -3919,6 +4136,7 @@ fn style_for(
         raw: mode.is_raw(),
         hide_syntax: mode.hides_syntax(),
         reveal,
+        caret: 0..0,
         emphasis: theme.git_modified,
         code: theme.git_added,
         adapt_tints: (options.adapt_text_colors).then_some(theme.bg_canvas.l < 0.5),
@@ -3947,6 +4165,7 @@ impl Render for EditorView {
             self.mode,
             reveal,
         );
+        style.caret = selection.range();
         if self.gutter_active() && self.options.gutter.inline != gutter::InlineDiff::Off {
             let (mode, hover) = (self.options.gutter.inline, self.gutter.hover);
             style.ghosts = gutter::visible_blocks(&self.gutter.ghosts, mode, hover);
@@ -4831,6 +5050,7 @@ mod tests {
             raw: true,
             hide_syntax: false,
             reveal: None,
+            caret: 0..0,
             emphasis: gpui::hsla(0.1, 1., 0.5, 1.),
             code: gpui::hsla(0.3, 1., 0.5, 1.),
             adapt_tints: None,
@@ -4922,6 +5142,47 @@ mod tests {
             .unwrap();
         draw(&w, cx);
         assert_eq!(hidden(&w, cx), [0, 0, 0]);
+    }
+
+    #[gpui::test]
+    fn a_table_shows_as_a_grid_until_the_caret_enters_it(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("Text\n\n| A | B |\n| --- | --- |\n| 1 | =A2+1 |\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        draw(&w, cx);
+        let grid_lines = |w: &WindowHandle<EditorView>, cx: &mut TestAppContext| {
+            w.read_with(cx, |v, _| {
+                v.flow
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .map(|l| l.grid.is_some())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+        };
+        assert_eq!(grid_lines(&w, cx), [false, false, true, true, true, false]);
+        // Die Formel steht als Ergebnis im Gitter (Zellbreite aus dem Ergebnis, nicht aus `=A2+1`).
+        let sep_h = w
+            .read_with(cx, |v, _| v.flow.as_ref().unwrap().lines[3].height)
+            .unwrap();
+        assert_eq!(sep_h, px(0.), "Trennzeile ohne Höhe");
+        // Cursor in die Tabelle: Quelltext statt Gitter.
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(12), window, cx)
+        })
+        .unwrap();
+        draw(&w, cx);
+        assert_eq!(grid_lines(&w, cx), [false; 6]);
+        // Markdown-Ansicht: nie ein Gitter.
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(0), window, cx);
+            v.set_view_mode(ViewMode::Markdown, cx)
+        })
+        .unwrap();
+        draw(&w, cx);
+        assert_eq!(grid_lines(&w, cx), [false; 6]);
     }
 
     #[gpui::test]

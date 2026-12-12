@@ -85,7 +85,8 @@ pub fn find_tables(lines: &[&str], fenced: &[bool]) -> Vec<Table> {
     let mut out = Vec::new();
     let mut i = 0;
     while i + 1 < lines.len() {
-        let free = !fenced.get(i).copied().unwrap_or(false) && !fenced.get(i + 1).copied().unwrap_or(false);
+        let free = !fenced.get(i).copied().unwrap_or(false)
+            && !fenced.get(i + 1).copied().unwrap_or(false);
         let aligns = (free && is_row(lines[i]))
             .then(|| separator_aligns(lines[i + 1]))
             .flatten();
@@ -149,7 +150,11 @@ pub fn format_number(n: f64) -> String {
     }
     let s = format!("{n:.6}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
-    let s = if s.is_empty() || s == "-" || s == "-0" { "0" } else { s };
+    let s = if s.is_empty() || s == "-" || s == "-0" {
+        "0"
+    } else {
+        s
+    };
     s.replace('.', ",")
 }
 
@@ -282,7 +287,11 @@ impl Parser<'_> {
             }
             Some(c) if c.is_ascii_digit() || c == b'.' => {
                 let start = self.i;
-                while self.s.get(self.i).is_some_and(|c| c.is_ascii_digit() || *c == b'.') {
+                while self
+                    .s
+                    .get(self.i)
+                    .is_some_and(|c| c.is_ascii_digit() || *c == b'.')
+                {
                     self.i += 1;
                 }
                 std::str::from_utf8(&self.s[start..self.i])
@@ -297,7 +306,11 @@ impl Parser<'_> {
 
     fn word(&mut self) -> String {
         let start = self.i;
-        while self.s.get(self.i).is_some_and(|c| c.is_ascii_alphanumeric()) {
+        while self
+            .s
+            .get(self.i)
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
             self.i += 1;
         }
         String::from_utf8_lossy(&self.s[start..self.i]).to_string()
@@ -406,7 +419,10 @@ mod tests {
         let lines = ["| a | b |", "| c | d |"];
         assert!(find_tables(&lines, &[false, false]).is_empty());
         let fenced = ["| a |", "| - |"];
-        assert!(find_tables(&fenced, &[true, true]).is_empty(), "im Code-Block");
+        assert!(
+            find_tables(&fenced, &[true, true]).is_empty(),
+            "im Code-Block"
+        );
     }
 
     #[test]
