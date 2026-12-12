@@ -90,6 +90,14 @@ const TABLE: &[Entry] = &[
     A("editor::TableToggleRefs"),
 ];
 
+const CODE: &[Entry] = &[
+    A("editor::CodeLanguage"),
+    A("editor::CodeToggleLines"),
+    A("editor::CodeCopy"),
+    Sep,
+    A("editor::MathCommands"),
+];
+
 const INSERT: &[Entry] = &[
     A("editor::InsertText"),
     A("editor::InsertBulletList"),
@@ -101,6 +109,7 @@ const INSERT: &[Entry] = &[
     A("editor::InsertTable"),
     A("editor::InsertMath"),
     Sub("Tabelle bearbeiten", TABLE),
+    Sub("Code und Formel", CODE),
     Sep,
     A("editor::InsertImage"),
     A("editor::InsertDocumentLink"),

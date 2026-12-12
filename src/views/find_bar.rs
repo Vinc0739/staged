@@ -5,7 +5,7 @@
 use crate::editor::find::{self, FindOptions, Matches};
 use crate::editor::view::NoteBuffer;
 use crate::theme::ThemeExt;
-use crate::ui::controls::{button, ButtonKind};
+use crate::ui::controls::{button, icon_button, ButtonKind};
 use crate::ui::text_field::{TextField, TextFieldEvent};
 use gpui::{
     div, prelude::*, px, App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
@@ -339,17 +339,8 @@ impl FindBar {
 impl Render for FindBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let toggle = |id: &'static str, label: &'static str, on: bool, cx: &App| {
-            button(
-                id,
-                label,
-                if on {
-                    ButtonKind::Primary
-                } else {
-                    ButtonKind::Secondary
-                },
-                cx,
-            )
+        let toggle = |id: &'static str, icon: &'static str, on: bool, cx: &App| {
+            icon_button(id, icon, on, cx)
         };
         let counter: SharedString = match &self.error {
             Some(e) => e.clone().into(),
@@ -360,67 +351,71 @@ impl Render for FindBar {
         } else {
             theme.fg_muted
         };
-        let mut col =
-            div()
-                .id("find-bar")
-                .key_context("FindBar")
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .px_4()
-                .py_2()
-                .border_b_1()
-                .border_color(theme.border_strong)
-                .bg(theme.bg_overlay)
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| this.on_key(ev, w, cx)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(self.query_field.clone())
-                        .child(
-                            div()
-                                .min_w(px(96.))
-                                .text_color(counter_color)
-                                .child(counter),
-                        )
-                        .child(
-                            toggle("find-case", "Aa", self.opts.case_sensitive, cx).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    let on = !this.opts.case_sensitive;
-                                    this.set_case_sensitive(on, cx)
-                                }),
-                            ),
-                        )
-                        .child(
-                            toggle("find-word", "Ganzes Wort", self.opts.whole_word, cx).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    let on = !this.opts.whole_word;
-                                    this.set_whole_word(on, cx)
-                                }),
-                            ),
-                        )
-                        .child(toggle("find-regex", ".*", self.opts.regex, cx).on_click(
-                            cx.listener(|this, _, _, cx| {
+        let mut col = div()
+            .id("find-bar")
+            .key_context("FindBar")
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border_strong)
+            .bg(theme.bg_overlay)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| this.on_key(ev, w, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.query_field.clone())
+                    .child(
+                        div()
+                            .min_w(px(96.))
+                            .text_color(counter_color)
+                            .child(counter),
+                    )
+                    .child(
+                        toggle("find-case", "text-aa", self.opts.case_sensitive, cx)
+                            .tooltip("Groß-/Kleinschreibung beachten")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let on = !this.opts.case_sensitive;
+                                this.set_case_sensitive(on, cx)
+                            })),
+                    )
+                    .child(
+                        toggle("find-word", "text-t", self.opts.whole_word, cx)
+                            .tooltip("Ganzes Wort")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let on = !this.opts.whole_word;
+                                this.set_whole_word(on, cx)
+                            })),
+                    )
+                    .child(
+                        toggle("find-regex", "asterisk", self.opts.regex, cx)
+                            .tooltip("Regulärer Ausdruck")
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 let on = !this.opts.regex;
                                 this.set_regex(on, cx)
-                            }),
-                        ))
-                        .child(
-                            button("find-prev", "Zurück", ButtonKind::Secondary, cx)
-                                .on_click(cx.listener(|this, _, _, cx| this.step(false, cx))),
-                        )
-                        .child(
-                            button("find-next", "Weiter", ButtonKind::Secondary, cx)
-                                .on_click(cx.listener(|this, _, _, cx| this.step(true, cx))),
-                        )
-                        .child(
-                            button("find-close", "Schließen", ButtonKind::Secondary, cx)
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(FindEvent::Close))),
-                        ),
-                );
+                            })),
+                    )
+                    .child(
+                        icon_button("find-prev", "arrow-up", false, cx)
+                            .tooltip("Vorheriger Treffer")
+                            .on_click(cx.listener(|this, _, _, cx| this.step(false, cx))),
+                    )
+                    .child(
+                        icon_button("find-next", "arrow-down", false, cx)
+                            .tooltip("Nächster Treffer")
+                            .on_click(cx.listener(|this, _, _, cx| this.step(true, cx))),
+                    )
+                    .child(
+                        icon_button("find-close", "x", false, cx)
+                            .tooltip("Suche schließen (Esc)")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(FindEvent::Close))),
+                    ),
+            );
         if self.replace_mode {
             col = col.child(
                 div()

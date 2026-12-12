@@ -15,11 +15,12 @@ use crate::actions::editor::{
     SelectWordLeft, SelectWordRight, TextBackground, TextColor, ToggleBold, ToggleCheckbox,
     ToggleCode, ToggleItalic, ToggleStrike, Undo,
 };
-use crate::actions::editor::{NextChange, PrevChange, RevertChange, ShowChange};
 use crate::actions::editor::{
-    TableAlignCenter, TableAlignLeft, TableAlignRight, TableColLeft, TableColRight, TableDeleteCol,
-    TableDeleteRow, TableRowAbove, TableRowBelow, TableToggleRefs,
+    CodeCopy, CodeLanguage, CodeToggleLines, MathCommands, TableAlignCenter, TableAlignLeft,
+    TableAlignRight, TableColLeft, TableColRight, TableDeleteCol, TableDeleteRow, TableRowAbove,
+    TableRowBelow, TableToggleRefs,
 };
+use crate::actions::editor::{NextChange, PrevChange, RevertChange, ShowChange};
 use crate::editor::blocks::{self, Block as InsertBlock, Stamp};
 use crate::editor::buffer::{
     DeletedChoice, DiskState, Document, Resolution, SaveOutcome, Selection,
@@ -86,6 +87,8 @@ pub struct EditorOptions {
     pub cursor_blink: bool,
     /// Schwebende Formatleiste an der Auswahl (`editor.selection_toolbar`).
     pub selection_toolbar: bool,
+    /// Leiste über dem Text mit Werkzeugen für den Block unter dem Cursor (`editor.block_toolbar`).
+    pub block_toolbar: bool,
     /// Geschriebene Textfarben dem Theme anpassen (`editor.adapt_text_colors`).
     pub adapt_text_colors: bool,
     pub cursor_style: CursorShape,
@@ -117,6 +120,7 @@ impl Default for EditorOptions {
             wrap: true,
             cursor_blink: true,
             selection_toolbar: true,
+            block_toolbar: true,
             adapt_text_colors: false,
             cursor_style: CursorShape::Bar,
             link_click_plain: true,
@@ -138,6 +142,7 @@ impl EditorOptions {
             wrap: store.get_bool("editor.wrap"),
             cursor_blink: store.get_bool("editor.cursor_blink"),
             selection_toolbar: store.get_bool("editor.selection_toolbar"),
+            block_toolbar: store.get_bool("editor.block_toolbar"),
             adapt_text_colors: store.get_bool("editor.adapt_text_colors"),
             link_click_plain: store.get_str("editor.link_click") != "ctrl_click",
             cursor_style: match store.get_str("editor.cursor_style") {
@@ -2753,6 +2758,46 @@ struct GutterPopover {
 
 /// Das offene Slash-Menü: Ort des `/`, gewählte Zeile und die bisherige
 /// Eingabe (zum Zurücksetzen der Auswahl, wenn sie sich ändert).
+/// Art des Blocks unter dem Cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockKind {
+    Table,
+    Code,
+    Math,
+}
+
+/// Öffnender Zaun (Byte-Bereich der Zeile) und Quelltext (ohne Zäune) des Codeblocks an `caret`.
+fn code_block_at(text: &str, caret: usize) -> Option<(Range<usize>, Range<usize>)> {
+    let mut fence = crate::editor::markdown::FenceTracker::default();
+    let mut open: Option<(usize, usize)> = None; // Zeilenanfang und -ende des öffnenden Zauns
+    let mut pos = 0;
+    for line in text.split('\n') {
+        let end = pos + line.len();
+        let was_open = fence.is_open();
+        let inside = fence.feed(line);
+        if inside && !was_open {
+            open = Some((pos, end));
+        }
+        if let Some((os, oe)) = open {
+            let closed = inside && was_open && !fence.is_open();
+            if closed || end >= text.len() {
+                if caret >= os && caret <= end {
+                    let body_start = (oe + 1).min(text.len());
+                    let body_end = if closed {
+                        pos.saturating_sub(1).max(body_start)
+                    } else {
+                        end
+                    };
+                    return Some((os..oe, body_start..body_end));
+                }
+                open = None;
+            }
+        }
+        pos = end + 1;
+    }
+    None
+}
+
 /// Offene Vorschlagsliste.
 struct Completion {
     offer: complete::Offer,
@@ -3161,6 +3206,99 @@ impl EditorView {
             cx,
         );
         true
+    }
+
+    /// Block unter dem Cursor (nicht in der Markdown-Ansicht).
+    fn block_kind(&self, cx: &App) -> Option<BlockKind> {
+        if self.mode.is_raw() {
+            return None;
+        }
+        if self.in_table_cell(cx) {
+            return Some(BlockKind::Table);
+        }
+        let b = self.note.read(cx).buffer();
+        let text = b.text();
+        let head = b.selection().head;
+        if code_block_at(&text, head).is_some() {
+            return Some(BlockKind::Code);
+        }
+        let lines: Vec<&str> = text.split('\n').collect();
+        let mut fence = crate::editor::markdown::FenceTracker::default();
+        let fenced: Vec<bool> = lines.iter().map(|l| fence.feed(l)).collect();
+        let line = text[..head].matches('\n').count();
+        math::find_blocks(&lines, &fenced)
+            .iter()
+            .any(|m| m.lines.contains(&line))
+            .then_some(BlockKind::Math)
+    }
+
+    /// Werkzeugleiste für den Block unter dem Cursor.
+    fn block_bar_element(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        use crate::ui::controls::icon_button;
+        if !self.options.block_toolbar || !self.focused {
+            return None;
+        }
+        let kind = self.block_kind(cx)?;
+        type Item = (&'static str, &'static str, Box<dyn gpui::Action>);
+        let items: Vec<Option<Item>> = match kind {
+            BlockKind::Table => vec![
+                Some(("arrow-line-up", "Zeile darüber", Box::new(TableRowAbove))),
+                Some(("arrow-line-down", "Zeile darunter", Box::new(TableRowBelow))),
+                Some(("arrow-line-left", "Spalte links", Box::new(TableColLeft))),
+                Some(("arrow-line-right", "Spalte rechts", Box::new(TableColRight))),
+                None,
+                Some(("text-align-left", "Linksbündig", Box::new(TableAlignLeft))),
+                Some(("text-align-center", "Zentriert", Box::new(TableAlignCenter))),
+                Some((
+                    "text-align-right",
+                    "Rechtsbündig",
+                    Box::new(TableAlignRight),
+                )),
+                Some(("text-columns", "A1-Namen zeigen", Box::new(TableToggleRefs))),
+                None,
+                Some((
+                    "arrows-in-line-vertical",
+                    "Zeile löschen",
+                    Box::new(TableDeleteRow),
+                )),
+                Some((
+                    "arrows-in-line-horizontal",
+                    "Spalte löschen",
+                    Box::new(TableDeleteCol),
+                )),
+            ],
+            BlockKind::Code => vec![
+                Some(("code", "Sprache wählen", Box::new(CodeLanguage))),
+                Some(("list-numbers", "Zeilennummern", Box::new(CodeToggleLines))),
+                Some(("copy", "Code kopieren", Box::new(CodeCopy))),
+            ],
+            BlockKind::Math => vec![Some(("function", "LaTeX-Befehle", Box::new(MathCommands)))],
+        };
+        let mut row = div()
+            .id("block-bar")
+            .debug_selector(|| "block-bar".into())
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border_default)
+            .bg(theme.bg_overlay);
+        for (i, item) in items.into_iter().enumerate() {
+            row = match item {
+                None => row.child(div().w(px(1.)).h(px(16.)).mx_1().bg(theme.border_default)),
+                Some((icon, tip, action)) => row.child(
+                    icon_button(("block-bar-item", i), icon, false, cx)
+                        .tooltip(tip)
+                        .on_click(move |_, window, cx| {
+                            window.dispatch_action(action.boxed_clone(), cx)
+                        }),
+                ),
+            };
+        }
+        Some(row.into_any_element())
     }
 
     /// Steht der Cursor in einer als Gitter gezeigten Tabellenzelle?
@@ -5720,6 +5858,7 @@ impl Render for EditorView {
             let t = text_for_toolbar.clone();
             self.toolbar_element(&theme, &t, &spans_for_toolbar, window, cx)
         };
+        let block_bar = self.block_bar_element(&theme, cx);
         let gutter_popover = self.gutter_popover_element(&theme, window, cx);
         let banner = self.banner(cx);
         let motion = crate::ui::motion::Motion::of(cx);
@@ -6013,6 +6152,43 @@ impl Render for EditorView {
             .on_action(cx.listener(|t, _: &TableAlignRight, w, cx| {
                 t.table_op_selected(table::Op::Align(table::Align::Right), w, cx)
             }))
+            .on_action(cx.listener(|t, _: &CodeToggleLines, w, cx| {
+                let text = t.note.read(cx).buffer().text();
+                let head = t.selection(cx).head;
+                if let Some((fence, _)) = code_block_at(&text, head) {
+                    if let Some(new) =
+                        crate::editor::markdown::toggle_info_flag(&text[fence.clone()], "ln")
+                    {
+                        t.replace_range(fence, &new, w, cx);
+                    }
+                }
+            }))
+            .on_action(cx.listener(|t, _: &CodeLanguage, w, cx| {
+                let text = t.note.read(cx).buffer().text();
+                let head = t.selection(cx).head;
+                if let Some((fence, _)) = code_block_at(&text, head) {
+                    let at = crate::editor::markdown::language_range(&text[fence.clone()])
+                        .map_or(0, |r| r.start);
+                    t.set_selection(Selection::caret(fence.start + at), w, cx);
+                    t.completion_sync(cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|t, _: &CodeCopy, _, cx| {
+                let text = t.note.read(cx).buffer().text();
+                let head = t.selection(cx).head;
+                if let Some((_, body)) = code_block_at(&text, head) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        text[body.clone()].to_string(),
+                    ));
+                    t.copied_code = Some(body.start);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|t, _: &MathCommands, w, cx| {
+                let head = t.selection(cx).head;
+                t.replace_range(head..head, "\\", w, cx);
+            }))
             .on_action(cx.listener(|t, _: &TableToggleRefs, _, cx| {
                 t.options.table_refs = !t.options.table_refs;
                 cx.notify()
@@ -6094,6 +6270,7 @@ impl Render for EditorView {
             .flex_col()
             .children(banner)
             .children(find_bar)
+            .children(block_bar)
             .child(editor)
             .children(slash)
             .children(completion)
@@ -7169,6 +7346,49 @@ mod tests {
         vcx.simulate_click(lang, gpui::Modifiers::none());
         assert_eq!(selection(&w, &mut vcx).head, "a\n```".len());
         assert!(w.read_with(&vcx, |v, _| v.completion.is_some()).unwrap());
+    }
+
+    #[test]
+    fn code_blocks_are_found_by_their_fences_and_unclosed_ones_run_to_the_end() {
+        let doc = "a\n```rust\nlet x;\nlet y;\n```\nb\n";
+        let (fence, body) = code_block_at(doc, doc.find("let y").unwrap()).unwrap();
+        assert_eq!(&doc[fence], "```rust");
+        assert_eq!(&doc[body], "let x;\nlet y;");
+        assert!(code_block_at(doc, 0).is_none(), "Text davor");
+        assert!(code_block_at(doc, doc.len() - 2).is_none(), "Text danach");
+        let open = "```\nx\ny";
+        let (_, body) = code_block_at(open, 6).unwrap();
+        assert_eq!(&open[body], "x\ny");
+    }
+
+    #[gpui::test]
+    fn code_actions_toggle_line_numbers_and_copy_the_block(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("a\n```rust\nlet x = 1;\n```\nb\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(Selection::caret(12), window, cx);
+            assert_eq!(v.block_kind(cx), Some(BlockKind::Code));
+        })
+        .unwrap();
+        w.update(&mut vcx, |_, window, cx| {
+            window.dispatch_action(Box::new(CodeToggleLines), cx)
+        })
+        .unwrap();
+        assert!(
+            text(&w, &mut vcx).contains("```rust ln"),
+            "{:?}",
+            text(&w, &mut vcx)
+        );
+        w.update(&mut vcx, |_, window, cx| {
+            window.dispatch_action(Box::new(CodeCopy), cx)
+        })
+        .unwrap();
+        let copied = vcx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied.as_deref(), Some("let x = 1;"));
     }
 
     #[gpui::test]

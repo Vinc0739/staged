@@ -44,6 +44,28 @@ pub fn button(
     }
 }
 
+/// Quadratischer Knopf mit Icon (Kit-Baustein); `on` zeigt einen Schalter als gedrückt.
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    icon_name: &'static str,
+    on: bool,
+    cx: &App,
+) -> Button {
+    let theme = cx.theme();
+    let b = Button::new(id).w(px(CONTROL_H)).h(px(CONTROL_H)).child(
+        crate::icons::icon(icon_name).size(px(14.)).color(if on {
+            theme.on_accent
+        } else {
+            theme.fg_default
+        }),
+    );
+    if on {
+        b.primary()
+    } else {
+        b.ghost()
+    }
+}
+
 /// Einzeiliges Feld (Rahmen); der Inhalt kommt als Kind. `focus` folgt dem
 /// Fokus, der Ring erscheint auch bei Mausfokus, damit man die Eingabe sieht.
 pub fn field(id: impl Into<ElementId>, focus: &FocusHandle, cx: &App) -> Stateful<Div> {
