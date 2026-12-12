@@ -49,7 +49,7 @@ pub fn documents_dir(
                 t.lines().find_map(|l| {
                     let v = l.trim().strip_prefix("XDG_DOCUMENTS_DIR=")?;
                     let v = v.trim().trim_matches('"').replace("$HOME", &home);
-                    (!v.is_empty() && Path::new(&v).is_absolute()).then(|| PathBuf::from(v))
+                    (v.starts_with('/')).then(|| PathBuf::from(v))
                 })
             });
             Some(from_file.unwrap_or_else(|| Path::new(&home).join("Documents")))
