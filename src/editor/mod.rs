@@ -5,6 +5,7 @@ pub mod blocks;
 pub mod buffer;
 pub mod colorspan;
 pub mod complete;
+pub mod fences;
 pub mod find;
 pub mod gutter;
 pub mod highlight;

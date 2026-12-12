@@ -27,6 +27,7 @@ use crate::editor::buffer::{
 };
 use crate::editor::colorspan;
 use crate::editor::complete;
+use crate::editor::fences;
 use crate::editor::gutter::{self, GutterBase, GutterOptions, LineBox, Shape};
 use crate::editor::markdown::{
     continue_list, empty_list_marker_len, style_spans, IconSlots, SpanKind, StyledSpan, ICON_SLOT,
@@ -3162,6 +3163,14 @@ impl EditorView {
     }
 
     fn set_selection(&mut self, sel: Selection, window: &Window, cx: &mut Context<Self>) {
+        // Code- und Formelblöcke sind eigene Blöcke: der Cursor ruht nie auf ihren Zaunzeilen.
+        let sel = if sel.is_empty() && !self.mode.is_raw() {
+            let b = self.note.read(cx).buffer();
+            let at = fences::snap(&b.text(), sel.head, b.selection().head);
+            Selection::caret(at)
+        } else {
+            sel
+        };
         self.edit(cx, |b| b.set_selection(sel));
         window.notify_text_selection_changed(&self.focus);
         cx.notify();
@@ -3402,6 +3411,42 @@ impl EditorView {
         };
         self.end_composition(cx);
         self.set_selection(next, window, cx);
+        self.open_math_block(window, cx);
+    }
+
+    /// Rücktaste oder Entf an der Grenze eines Code- oder Formelblocks: die Zaunzeile bleibt heil,
+    /// ein leerer Block verschwindet. `true`, wenn nichts weiter zu tun ist.
+    fn block_edge(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.mode.is_raw() {
+            return false;
+        }
+        let b = self.note.read(cx).buffer();
+        match fences::edge(&b.text(), b.selection().head, forward) {
+            fences::Edge::None => false,
+            fences::Edge::Keep => true,
+            fences::Edge::Remove(r) => {
+                let at = r.start;
+                self.replace_range(r, "", window, cx);
+                self.set_selection(Selection::caret(at), window, cx);
+                true
+            }
+        }
+    }
+
+    /// Eine einzeilige Formel `$$ … $$`, in der der Cursor steht, wird zum Block (Zeile, Titelleiste).
+    fn open_math_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode.is_raw() || !self.selection(cx).is_empty() {
+            return;
+        }
+        let b = self.note.read(cx).buffer();
+        let text = b.text();
+        if !b.line_text(b.line_of(b.selection().head)).contains("$$") {
+            return;
+        }
+        if let Some((range, new, caret)) = fences::expand_single_math(&text, b.selection().head) {
+            self.replace_range(range, &new, window, cx);
+            self.set_selection(Selection::caret(caret), window, cx);
+        }
     }
 
     // ------------------------------------------------------------- Eingabe
@@ -3915,6 +3960,7 @@ impl EditorView {
         };
         self.selecting = Some((origin, grain));
         self.set_selection(next, window, cx);
+        self.open_math_block(window, cx);
         self.start_autoscroll(cx);
     }
 
@@ -5921,6 +5967,9 @@ impl Render for EditorView {
             })
             .on_action(cx.listener(|this, _: &Backspace, w, cx| {
                 if this.selection(cx).is_empty() {
+                    if this.block_edge(false, w, cx) {
+                        return;
+                    }
                     // Leere Tabellenzeile: Rücktaste löscht die Zeile.
                     if this.table_nav(table::Nav::Backspace, w, cx) {
                         return;
@@ -5937,6 +5986,9 @@ impl Render for EditorView {
                 this.delete_selection_or(|b, h| b.prev_grapheme(h)..h, w, cx)
             }))
             .on_action(cx.listener(|this, _: &DeleteForward, w, cx| {
+                if this.selection(cx).is_empty() && this.block_edge(true, w, cx) {
+                    return;
+                }
                 if this.selection(cx).is_empty()
                     && this.table_nav_target(table::Nav::Right, cx).is_some()
                 {
