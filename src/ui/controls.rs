@@ -24,11 +24,6 @@ pub fn focus_colors(theme: &Theme) -> (gpui::Hsla, gpui::Hsla) {
     (theme.bg_active, theme.border_strong)
 }
 
-fn ring<E: StatefulInteractiveElement>(el: E, theme: &Theme) -> E {
-    let (bg, border) = focus_colors(theme);
-    el.focus_visible(move |s| s.bg(bg).border_color(border))
-}
-
 pub fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
