@@ -24,6 +24,7 @@ use crate::editor::buffer::{
     DeletedChoice, DiskState, Document, Resolution, SaveOutcome, Selection,
 };
 use crate::editor::colorspan;
+use crate::editor::complete;
 use crate::editor::gutter::{self, GutterBase, GutterOptions, LineBox, Shape};
 use crate::editor::markdown::{
     continue_list, empty_list_marker_len, style_spans, IconSlots, SpanKind, StyledSpan, ICON_SLOT,
@@ -2406,6 +2407,10 @@ pub struct EditorView {
     find_subs: Vec<Subscription>,
     /// Offenes Slash-Menü.
     slash: Option<SlashState>,
+    /// Vorschläge für Formeln und LaTeX (Auswahl in `selected`).
+    completion: Option<Completion>,
+    /// Mit Esc geschlossen: für diese Startstelle nicht wieder öffnen.
+    completion_dismissed: Option<usize>,
     slash_scroll: ScrollHandle,
     /// Änderungsmarken: Basis, Treffer, Popover.
     gutter: GutterState,
@@ -2443,6 +2448,12 @@ struct GutterPopover {
 
 /// Das offene Slash-Menü: Ort des `/`, gewählte Zeile und die bisherige
 /// Eingabe (zum Zurücksetzen der Auswahl, wenn sie sich ändert).
+/// Offene Vorschlagsliste.
+struct Completion {
+    offer: complete::Offer,
+    selected: usize,
+}
+
 struct SlashState {
     start: usize,
     selected: usize,
@@ -2550,6 +2561,8 @@ impl EditorView {
             find_fade_task: None,
             find_subs: Vec::new(),
             slash: None,
+            completion: None,
+            completion_dismissed: None,
             slash_scroll: ScrollHandle::new(),
             gutter: GutterState::default(),
             gutter_task: None,
@@ -2625,6 +2638,7 @@ impl EditorView {
         self.reveal = true;
         let out = self.note.update(cx, |n, cx| n.edit(cx, f));
         self.slash_sync(cx);
+        self.completion_sync(cx);
         self.link_popup_sync(cx);
         self.restart_blink(cx);
         out
@@ -3843,6 +3857,153 @@ fn local_stamp() -> Stamp {
 }
 
 impl EditorView {
+    /// Hält die Vorschlagsliste zum Cursor passend (Formelfunktionen, LaTeX-Befehle).
+    fn completion_sync(&mut self, cx: &App) {
+        let keep = self
+            .completion
+            .as_ref()
+            .map(|c| (c.offer.start, c.selected));
+        self.completion = None;
+        if self.slash.is_some() || self.link_popup.is_some() || self.marked.is_some() {
+            return;
+        }
+        let b = self.note.read(cx).buffer();
+        let sel = b.selection();
+        if !sel.is_empty() {
+            return;
+        }
+        let line = b.line_text(b.line_of(sel.head));
+        if !(line.contains('\\') || (line.contains('|') && line.contains('='))) {
+            return;
+        }
+        let Some(offer) = complete::offer(&b.text(), sel.head) else {
+            return;
+        };
+        if self.completion_dismissed == Some(offer.start) {
+            return;
+        }
+        self.completion_dismissed = None;
+        let selected = match keep {
+            Some((start, sel)) if start == offer.start => sel.min(offer.items.len() - 1),
+            _ => 0,
+        };
+        self.completion = Some(Completion { offer, selected });
+    }
+
+    /// Pfeil in der Vorschlagsliste; `false`, wenn keine offen ist.
+    fn completion_step(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        let Some(c) = self.completion.as_mut() else {
+            return false;
+        };
+        let n = c.offer.items.len() as isize;
+        c.selected = (c.selected as isize + delta).rem_euclid(n) as usize;
+        self.slash_scroll.scroll_to_item(c.selected);
+        cx.notify();
+        true
+    }
+
+    /// Enter oder Tab übernimmt den gewählten Vorschlag; `false`, wenn keine Liste offen ist.
+    fn completion_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(c) = self.completion.as_ref() else {
+            return false;
+        };
+        self.completion_pick(c.selected, window, cx);
+        true
+    }
+
+    fn completion_pick(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.completion.take() else {
+            return;
+        };
+        let Some(item) = c.offer.items.get(ix).cloned() else {
+            return;
+        };
+        let head = self.selection(cx).head;
+        self.replace_range(c.offer.start..head, &item.insert, window, cx);
+        let at = c.offer.start + item.caret;
+        self.set_selection(Selection::caret(at), window, cx);
+    }
+
+    fn completion_element(
+        &mut self,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let c = self.completion.as_ref()?;
+        let selected = c.selected;
+        let icon = match c.offer.kind {
+            complete::Kind::Formula => "function",
+            complete::Kind::Math => "function",
+        };
+        let rows: Vec<SlashRow> = c
+            .offer
+            .items
+            .iter()
+            .map(|i| SlashRow {
+                label: i.label.clone().into(),
+                icon,
+                detail: i.detail.clone().into(),
+            })
+            .collect();
+        let at = self.caret_bounds(cx)?;
+        let placement = slash_placement(at, rows.len(), window.viewport_size());
+        let weak = cx.weak_entity();
+        let pick: OnPick = {
+            let weak = weak.clone();
+            Rc::new(move |ix, window, cx| {
+                weak.update(cx, |this, cx| this.completion_pick(ix, window, cx))
+                    .ok();
+            })
+        };
+        let hover: OnPick = {
+            let weak = weak.clone();
+            Rc::new(move |ix, _, cx| {
+                weak.update(cx, |this, cx| {
+                    if let Some(c) = this.completion.as_mut() {
+                        if c.selected != ix {
+                            c.selected = ix;
+                            cx.notify();
+                        }
+                    }
+                })
+                .ok();
+            })
+        };
+        let close: OnClose = Rc::new(move |_, cx| {
+            weak.update(cx, |this, cx| {
+                this.completion_dismiss();
+                cx.notify();
+            })
+            .ok();
+        });
+        let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
+        Some(
+            slash_menu(
+                &rows,
+                selected,
+                placement,
+                theme,
+                ui_size,
+                &self.slash_scroll,
+                SlashHandlers {
+                    on_pick: pick,
+                    on_hover: hover,
+                    on_close: close,
+                    motion: crate::ui::motion::Motion::of(cx),
+                },
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// Schließt die Liste bis zur nächsten Eingabe an anderer Stelle (Esc).
+    fn completion_dismiss(&mut self) {
+        if let Some(c) = self.completion.take() {
+            self.completion_dismissed = Some(c.offer.start);
+        }
+    }
+
     /// Ob das Slash-Menü offen ist.
     #[cfg(test)]
     fn slash_open_now(&self) -> bool {
@@ -5083,6 +5244,7 @@ impl Render for EditorView {
             }),
         };
         let slash = self.slash_element(&theme, window, cx);
+        let completion = self.completion_element(&theme, window, cx);
         let link_popup = self.link_element(&theme, window, cx);
         let link_hover = self.link_hover_element(window, cx);
         let toolbar = {
@@ -5164,12 +5326,18 @@ impl Render for EditorView {
                 }
             }))
             .on_action(cx.listener(|t, _: &MoveUp, w, cx| {
-                if !t.slash_step(-1, cx) && !t.table_nav(table::Nav::ArrowUp, w, cx) {
+                if !t.slash_step(-1, cx)
+                    && !t.completion_step(-1, cx)
+                    && !t.table_nav(table::Nav::ArrowUp, w, cx)
+                {
                     t.motion(Motion::Up, false, w, cx)
                 }
             }))
             .on_action(cx.listener(|t, _: &MoveDown, w, cx| {
-                if !t.slash_step(1, cx) && !t.table_nav(table::Nav::ArrowDown, w, cx) {
+                if !t.slash_step(1, cx)
+                    && !t.completion_step(1, cx)
+                    && !t.table_nav(table::Nav::ArrowDown, w, cx)
+                {
                     t.motion(Motion::Down, false, w, cx)
                 }
             }))
@@ -5300,12 +5468,18 @@ impl Render for EditorView {
             .on_action(cx.listener(|t, _: &Undo, w, cx| t.undo(false, w, cx)))
             .on_action(cx.listener(|t, _: &Redo, w, cx| t.undo(true, w, cx)))
             .on_action(cx.listener(|t, _: &Enter, w, cx| {
-                if !t.slash_confirm(w, cx) && !t.table_nav(table::Nav::Down, w, cx) {
+                if !t.slash_confirm(w, cx)
+                    && !t.completion_confirm(w, cx)
+                    && !t.table_nav(table::Nav::Down, w, cx)
+                {
                     t.enter(w, cx)
                 }
             }))
             .on_action(cx.listener(|t, _: &Indent, w, cx| {
-                if !t.slash_confirm(w, cx) && !t.table_nav(table::Nav::Next, w, cx) {
+                if !t.slash_confirm(w, cx)
+                    && !t.completion_confirm(w, cx)
+                    && !t.table_nav(table::Nav::Next, w, cx)
+                {
                     t.indent(w, cx)
                 }
             }))
@@ -5315,7 +5489,10 @@ impl Render for EditorView {
                 }
             }))
             .on_action(cx.listener(|t, _: &SlashClose, _, cx| {
-                if t.slash.is_some() || t.link_popup.is_some() {
+                if t.completion.is_some() {
+                    t.completion_dismiss();
+                    cx.notify();
+                } else if t.slash.is_some() || t.link_popup.is_some() {
                     t.slash = None;
                     t.link_popup = None;
                     cx.notify();
@@ -5437,6 +5614,7 @@ impl Render for EditorView {
             .children(find_bar)
             .child(editor)
             .children(slash)
+            .children(completion)
             .children(link_popup)
             .children(link_hover)
             .children(toolbar)
@@ -6288,6 +6466,78 @@ mod tests {
         let sep = t.lines().nth(3).unwrap().to_string();
         let first = sep.split('|').nth(1).unwrap().trim().len();
         assert!(first > 3, "Breite in der Trennzeile: {sep:?}");
+    }
+
+    #[gpui::test]
+    fn typing_equals_in_a_cell_offers_functions_and_tab_inserts_one(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("| A | B |\n| --- | --- |\n| 1 |  |\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = "| A | B |\n| --- | --- |\n| 1 | ".len();
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(Selection::caret(at), window, cx)
+        })
+        .unwrap();
+        let count = |w: &WindowHandle<EditorView>, vcx: &mut VisualTestContext| {
+            w.read_with(vcx, |v, _| {
+                v.completion.as_ref().map(|c| c.offer.items.len())
+            })
+            .unwrap()
+        };
+        assert_eq!(count(&w, &mut vcx), None);
+        vcx.simulate_input("=");
+        assert_eq!(count(&w, &mut vcx), Some(5), "nach `=` alle Funktionen");
+        vcx.simulate_input("SU");
+        assert_eq!(count(&w, &mut vcx), Some(1));
+        vcx.simulate_keystrokes("tab");
+        assert!(
+            text(&w, &mut vcx).contains("| 1 | =SUMME() |"),
+            "{:?}",
+            text(&w, &mut vcx)
+        );
+        assert_eq!(count(&w, &mut vcx), None);
+        // Der Cursor steht in der Klammer.
+        let s = selection(&w, &mut vcx);
+        assert_eq!(&text(&w, &mut vcx)[s.head - 1..s.head + 1], "()");
+        // Esc schließt die Liste, bis man weitertippt.
+        vcx.simulate_input("+SU");
+        assert_eq!(count(&w, &mut vcx), Some(1));
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(count(&w, &mut vcx), None);
+    }
+
+    #[gpui::test]
+    fn a_backslash_in_a_formula_block_offers_latex_commands(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("$$\n\n$$\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(Selection::caret(3), window, cx)
+        })
+        .unwrap();
+        vcx.simulate_input("\\fr");
+        let first = w
+            .read_with(&vcx, |v, _| {
+                v.completion
+                    .as_ref()
+                    .map(|c| c.offer.items[0].label.clone())
+            })
+            .unwrap();
+        assert_eq!(first.as_deref(), Some("\\frac"));
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(text(&w, &mut vcx), "$$\n\\frac{}{}\n$$\n");
+        let s = selection(&w, &mut vcx);
+        assert_eq!(
+            &text(&w, &mut vcx)[s.head - 1..s.head + 1],
+            "{}",
+            "Cursor in der ersten Klammer"
+        );
     }
 
     #[gpui::test]
