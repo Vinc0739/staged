@@ -178,6 +178,28 @@ Bewusst offen: Tab-Breite im Code, Ausrichtung je Zeile/Zelle (Markdown kennt nu
 
 Offen: echte Tab-Zeichen auf Tabbreite ziehen, Theme-Vorschau vor dem Übernehmen, Themes mit Syntaxfarben, freie Anordnung der Blockleiste, mehr als zwei Seiten in der Teilung, Kits `Root` für Kit-Tooltips, Ausrichtung je Tabellenzeile.
 
+## 17. Neue Blockart: Terminal (Wunsch von Vinc, 2026-12-13)
+
+**Ziel:** Ein fünfter Block neben Markdown, Tabelle, Mathe und Code: ein Terminal in der Notiz, mit wählbarer Shell. Start nur mit **PowerShell** und **cmd** (Vinc nutzt Windows 11); weitere Shells (Git Bash, WSL, bash, zsh) kommen später über dieselbe Liste.
+
+**Speicherform (Markdown bleibt das Format):** ```` ```terminal powershell ```` mit den Befehlen als Inhalt, Schalter wie bei Code (`ln`, `tab=4` entfallen). Die Ausgabe gehört nicht in die Datei, solange „Ausgabe speichern“ aus ist; ein anderer Editor sieht den Block als gewöhnlichen Code.
+
+**Verhalten**
+- Kasten wie ein Code-Block, darunter eine Ausgabefläche. Werkzeugleiste (Kit-Toolbar, Tooltips der App): Shell-Dropdown mit Marken-Icon, Ausführen, Stopp, Leeren, Arbeitsordner, Ausgabe speichern an/aus.
+- Ausführen nur auf ausdrücklichen Klick oder Strg+Enter, nie beim Öffnen. Beim ersten Ausführen je Notiz eine Rückfrage (Notizen kommen per Git aus fremder Hand; ein Block darf nie von selbst laufen).
+- Arbeitsordner: der Ordner der Notiz; einstellbar. Eine Sitzung lebt, solange die App offen ist; ein Block hat höchstens eine laufende Sitzung.
+- Eingabe: bei Fokus auf der Ausgabefläche geht die Tastatur an das Terminal (Pfeile, Strg+C), Esc oder Klick daneben gibt sie zurück.
+- Einstellungen: Standard-Shell, Schrift (Editor-Mono), Farben aus den Theme-Token (`syntax_*`, `fg_*`); ANSI-Farben aus dem Theme abgeleitet.
+
+**Technik (Entwurf)**
+- PTY: Crate `portable-pty` (crates.io, ConPTY unter Windows 11). Emulation: `vt100` oder `alacritty_terminal` (crates.io, keine Git-Links), Zeichnen im Fluss wie die Tabellenraster (eigene Zeile mit festem Raster).
+- Shell-Liste als Daten: Name, Programm, Argumente, Icon (`brands/…` oder Phosphor `terminal-window`); Windows: `powershell.exe -NoLogo`, `cmd.exe`; Prüfung beim Start, welche vorhanden sind.
+- **Spike zuerst:** ConPTY starten, Ausgabe lesen, im Fenster als Raster zeichnen; erst danach Block, Werkzeugleiste, Speicherform.
+
+**Risiken:** nur unter Windows prüfbar (Vinc testet lokal mit `cargo run`); Sicherheit (siehe Rückfrage); Emulation von Vollbild-Programmen (vim, less) bewusst später.
+
+Die Aufgaben dazu stehen in der Checkliste `2026-12-13-checkliste.md`.
+
 ## Reihenfolge
 
 2 → 1 → 3 → 4 → 5 → 6 → 7 → 8 → 10 → 9.
