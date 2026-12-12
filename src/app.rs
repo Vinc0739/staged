@@ -9,6 +9,7 @@ use self::git::BranchPick;
 use crate::appearance::Pattern;
 
 use crate::action_table::ACTIONS;
+use crate::actions::ImportDocument;
 use crate::actions::{
     CloseAllTabs, CloseOtherTabs, ClosePane, CloseTab, CloseTabsToRight, ConnectGit,
     CopyBreadcrumb, CopyPath, DeleteBranch, DisconnectGit, EditorZoomIn, EditorZoomOut,
@@ -3133,6 +3134,25 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Befehl „Dokument importieren“: Dateien wählen, in den Notizordner kopieren.
+    fn import_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sidebar) = self.sidebar.clone() else {
+            return;
+        };
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                sidebar.update(cx, |sb, cx| sb.import_paths(&paths, cx));
+            }
+        })
+        .detach();
+    }
+
     fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.split.take().is_some() {
             if let Some(editor) = self.editor.clone() {
@@ -3617,6 +3637,11 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|this, _: &SplitDown, window, cx| this.split_pane(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ImportDocument, window, cx| {
+                    this.import_document(window, cx)
+                }),
             )
             .on_action(cx.listener(|this, _: &ClosePane, window, cx| this.close_pane(window, cx)))
             .on_action(
@@ -4646,7 +4671,7 @@ mod tests {
     /// Aktionen ohne Tastaturweg im Arbeitsbereich, mit Grund. Alles andere
     /// ohne Tastenkontext muss unten per Standardkürzel etwas bewirken.
     const NOT_IN_WORKSPACE: &[(&str, &str)] = &[
-        ("ImportDocument", "Dokumente kommen mit Task 16"),
+        ("ImportDocument", "öffnet den Dateidialog des Systems; Kopieren: sidebar::import_paths_copies_into_the_selected_folder"),
         (
             "ToggleChanges",
             "per Menü Git und Befehlspalette; Tests in app::git_tests",

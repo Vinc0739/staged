@@ -1429,12 +1429,27 @@ impl SidebarView {
         let DropOutcome::Allowed(plan) = outcome else {
             return;
         };
-        let dir = match self.tree.folder_path(plan.parent) {
+        self.import_into(plan.parent, paths, cx);
+    }
+
+    /// Befehl „Dokument importieren“: Ziel ist der gewählte Ordner (bei einer Notiz deren
+    /// Ordner), sonst die Wurzel.
+    pub fn import_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let root = self.tree.root_id();
+        let target = match self.selected() {
+            Some(id) if self.tree.get(id).is_some_and(|e| e.kind == NodeKind::Tree) => id,
+            Some(id) => self.tree.parent(id).unwrap_or(root),
+            None => root,
+        };
+        self.import_into(target, paths, cx);
+    }
+
+    fn import_into(&mut self, target: EntryId, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let dir = match self.tree.folder_path(target) {
             Ok(d) => d,
             Err(e) => return self.fail(format!("Importieren nicht möglich: {e}"), None, cx),
         };
         let paths = paths.to_vec();
-        let target = plan.parent;
         let n = paths.len();
         self.say(
             if n == 1 {
@@ -3283,6 +3298,28 @@ mod tests {
             text.contains("3 Dateien importiert") && text.contains("1 Datei ignoriert"),
             "{text}"
         );
+    }
+
+    #[gpui::test]
+    fn import_paths_copies_into_the_selected_folder_or_the_root(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(false));
+        let sb = f.sidebar(cx);
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        let ext = f._dir.path().join("extern2");
+        fs::create_dir_all(&ext).unwrap();
+        fs::write(ext.join("x.pdf"), "x").unwrap();
+        // Nichts gewählt: Wurzel.
+        sb.update(&mut vcx, |s, cx| s.import_paths(&[ext.join("x.pdf")], cx));
+        vcx.run_until_parked();
+        let found = ["x.pdf", "Alpha/x.pdf"]
+            .iter()
+            .filter(|p| f.root.join(p).exists())
+            .count();
+        assert_eq!(
+            found, 1,
+            "genau eine Kopie im gewählten Ordner oder in der Wurzel"
+        );
+        assert!(ext.join("x.pdf").exists(), "Original bleibt");
     }
 
     #[gpui::test]
