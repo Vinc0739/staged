@@ -8,6 +8,7 @@ pub mod find;
 pub mod gutter;
 pub mod linkenv;
 pub mod markdown;
+pub mod math;
 pub mod ops;
 pub mod slash;
 pub mod table;
