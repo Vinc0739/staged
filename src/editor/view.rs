@@ -3937,11 +3937,9 @@ impl Render for EditorView {
         let text_for_toolbar = text.clone();
         let spans_for_toolbar = spans.clone();
         let selection = self.selection(cx);
-        // Render-Ansicht: die Zeile mit dem Cursor zeigt ihre Syntax.
-        let reveal = self.mode.hides_syntax().then(|| {
-            let head = selection.head.min(text.len());
-            text[..head].rfind('\n').map_or(0, |i| i + 1)
-        });
+        // Render-Ansicht: Syntaxzeichen sind überall ausgeblendet, auch in der Cursorzeile
+        // (zum Bearbeiten der Zeichen: Markdown-Ansicht).
+        let reveal = None;
         let mut style = style_for(
             &theme,
             cx.global::<Fonts>(),
@@ -4895,7 +4893,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn render_mode_hides_syntax_except_on_the_cursor_line(cx: &mut TestAppContext) {
+    fn render_mode_hides_syntax_everywhere_even_on_the_cursor_line(cx: &mut TestAppContext) {
         setup(cx);
         let (_d, p) = note_file("# Titel\nText **fett** und `code`\n");
         let w = open_view(cx, &p, EditorOptions::default());
@@ -4916,9 +4914,9 @@ mod tests {
         w.update(cx, |v, _, cx| v.set_view_mode(ViewMode::Render, cx))
             .unwrap();
         draw(&w, cx);
-        // Der Cursor steht in Zeile 0 (Überschrift): sie bleibt Quelltext.
+        // Der Cursor steht in Zeile 0 (Überschrift): auch dort ist `# ` ausgeblendet.
         let counts = hidden(&w, cx);
-        assert_eq!(counts[0], 0, "Cursorzeile zeigt ihre Syntax");
+        assert!(counts[0] > 0, "Cursorzeile zeigt keine Syntax");
         assert_eq!(counts[1], 4, "fett (2) und Code (2) ausgeblendet");
         w.update(cx, |v, _, cx| v.set_view_mode(ViewMode::Markdown, cx))
             .unwrap();

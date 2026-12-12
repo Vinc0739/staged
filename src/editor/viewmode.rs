@@ -4,8 +4,8 @@
 //!   und Größe, nur durch Farben hervorgehoben.
 //! - `Vorschau`: gestaltet (große Überschriften, fett, kursiv, Icons als
 //!   Symbole), die Syntaxzeichen (`#`, `*` …) bleiben sichtbar, abgesetzt.
-//! - `Render`: voll gestaltet, Syntaxzeichen sind ausgeblendet; nur in der
-//!   Zeile mit dem Cursor stehen sie zum Bearbeiten da.
+//! - `Render`: voll gestaltet, Syntaxzeichen sind überall ausgeblendet, auch
+//!   in der Cursorzeile; zum Bearbeiten der Zeichen dient die Markdown-Ansicht.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ViewMode {
@@ -57,7 +57,7 @@ impl ViewMode {
         self == ViewMode::Markdown
     }
 
-    /// Ob Syntaxzeichen (außerhalb der Cursorzeile) ausgeblendet werden.
+    /// Ob Syntaxzeichen ausgeblendet werden.
     pub fn hides_syntax(self) -> bool {
         self == ViewMode::Render
     }

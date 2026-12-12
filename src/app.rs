@@ -1191,10 +1191,18 @@ impl Workspace {
 
     /// Schaltet die Ansicht der gezeigten Notiz um und merkt sie für den Tab.
     fn toggle_view_mode(&mut self, cx: &mut Context<Self>) {
-        let (Some(editor), Some(path)) = (self.editor.clone(), self.shown.clone()) else {
+        let Some(editor) = self.editor.clone() else {
             return;
         };
         let mode = editor.read(cx).view_mode().toggled();
+        self.set_view_mode(mode, cx);
+    }
+
+    /// Setzt die Ansicht der gezeigten Notiz und merkt sie für den Tab.
+    fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        let (Some(editor), Some(path)) = (self.editor.clone(), self.shown.clone()) else {
+            return;
+        };
         editor.update(cx, |v, cx| v.set_view_mode(mode, cx));
         if mode == ViewMode::Preview {
             self.view_modes.remove(&path);
@@ -1371,7 +1379,7 @@ impl Workspace {
                 }
             }
             StatusBarEvent::BranchClicked => window.dispatch_action(Box::new(SwitchBranch), cx),
-            StatusBarEvent::ModeClicked => self.toggle_view_mode(cx),
+            StatusBarEvent::ModeSelected(mode) => self.set_view_mode(*mode, cx),
             StatusBarEvent::Notice(kind) => self.run_notice_action(kind, window, cx),
             StatusBarEvent::Leave => {
                 let target = match (&self.editor, &self.sidebar) {
@@ -7711,6 +7719,16 @@ mod tests {
         vcx.simulate_click(b.center(), Modifiers::none());
         vcx.run_until_parked();
         assert_eq!(mode_of(&mut vcx, w), Some(ViewMode::Markdown));
+        // Jede Ansicht ist direkt wählbar.
+        for (sel, want) in [
+            ("status-mode-render", ViewMode::Render),
+            ("status-mode-markdown", ViewMode::Markdown),
+        ] {
+            let b = vcx.debug_bounds(sel).expect(sel);
+            vcx.simulate_click(b.center(), Modifiers::none());
+            vcx.run_until_parked();
+            assert_eq!(mode_of(&mut vcx, w), Some(want), "{sel}");
+        }
         // Eine andere Notiz bleibt in der Vorschau, die erste merkt sich ihre Ansicht.
         click_note(&mut vcx, w, "Eins", 2);
         assert_eq!(mode_of(&mut vcx, w), Some(ViewMode::Preview));

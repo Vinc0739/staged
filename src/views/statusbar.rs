@@ -260,8 +260,8 @@ pub enum StatusBarEvent {
     Notice(NoticeActionKind),
     /// Klick auf den Branch-Namen: das Wechsel-Menü öffnen.
     BranchClicked,
-    /// Klick auf die Ansicht (Vorschau oder Markdown): umschalten.
-    ModeClicked,
+    /// Eine Ansicht (Vorschau, Markdown, Render) in der Leiste gewählt.
+    ModeSelected(ViewMode),
     /// `Esc` ohne Meldung: zurück zum Editor.
     Leave,
 }
@@ -610,7 +610,11 @@ impl StatusBar {
                 }
             }
             Control::Branch => cx.emit(StatusBarEvent::BranchClicked),
-            Control::Mode => cx.emit(StatusBarEvent::ModeClicked),
+            Control::Mode => {
+                if let Some(mode) = self.view_mode {
+                    cx.emit(StatusBarEvent::ModeSelected(mode.toggled()));
+                }
+            }
             Control::Action(n, a) => {
                 if let Some(action) = self.notices.get(n).and_then(|x| x.actions.get(a)) {
                     let kind = action.kind.clone();
@@ -767,22 +771,41 @@ impl Render for StatusBar {
                 .child(SharedString::from(short))
         });
 
+        // Dreiteiliger Umschalter: alle Ansichten sichtbar, die aktive hervorgehoben.
         let mode_button = self.view_mode.map(|mode| {
             let hover = theme.bg_hover;
+            let (accent, subtle, muted) = (theme.accent, theme.accent_subtle, theme.fg_muted);
             div()
                 .id("status-view-mode")
                 .debug_selector(|| "status-view-mode".into())
                 .flex()
                 .items_center()
-                .gap_1()
                 .h(px(STATUS_H - 8.))
-                .px_2()
-                .text_color(item_style.text)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .on_click(cx.listener(|this, _, _, cx| this.activate(Control::Mode, cx)))
-                .child(icon("eye").size(px(12.)).color(theme.accent))
-                .child(mode.label())
+                .border_1()
+                .border_color(theme.border_strong)
+                .children(
+                    [ViewMode::Preview, ViewMode::Markdown, ViewMode::Render].map(|m| {
+                        let active = m == mode;
+                        div()
+                            .id(SharedString::from(format!("status-mode-{}", m.id())))
+                            .debug_selector({
+                                let id = format!("status-mode-{}", m.id());
+                                move || id.clone()
+                            })
+                            .flex()
+                            .items_center()
+                            .h_full()
+                            .px_2()
+                            .cursor_pointer()
+                            .text_color(if active { accent } else { muted })
+                            .when(active, |d| d.bg(subtle))
+                            .when(!active, |d| d.hover(move |s| s.bg(hover)))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(StatusBarEvent::ModeSelected(m))
+                            }))
+                            .child(m.label())
+                    }),
+                )
         });
 
         let motion = Motion::of(cx);
