@@ -7319,8 +7319,8 @@ mod tests {
         let w = open_view(cx, &p, EditorOptions::default());
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
         vcx.update(|window, cx| window.draw(cx).clear(cx));
-        let ln = w
-            .read_with(&vcx, |v, _| {
+        let ln_at = |w: &WindowHandle<EditorView>, vcx: &mut VisualTestContext| {
+            w.read_with(vcx, |v, _| {
                 let f = v.flow.as_ref().unwrap();
                 let b = &f.code_boxes[0];
                 v.text_bounds.origin
@@ -7329,10 +7329,13 @@ mod tests {
                         b.top + px(CODE_TITLE_H / 2.),
                     )
             })
-            .unwrap();
+            .unwrap()
+        };
+        let ln = ln_at(&w, &mut vcx);
         vcx.simulate_click(ln, gpui::Modifiers::none());
         assert_eq!(text(&w, &mut vcx), "a\n```rust ln\nlet x = 1;\n```\nb\n");
         vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let ln = ln_at(&w, &mut vcx);
         vcx.simulate_click(ln, gpui::Modifiers::none());
         assert_eq!(text(&w, &mut vcx), "a\n```rust\nlet x = 1;\n```\nb\n");
         // Das Sprachschild setzt den Cursor ans Wort und öffnet die Liste.

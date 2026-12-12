@@ -255,7 +255,7 @@ action_table! {
     ("editor::TableAlignLeft", "Spalte linksbündig", INSERT, &[], Some("Editor"), true, &["spalte","ausrichtung","links","tabelle"]),
     ("editor::TableAlignCenter", "Spalte zentriert", INSERT, &[], Some("Editor"), true, &["spalte","ausrichtung","mitte","tabelle"]),
     ("editor::TableAlignRight", "Spalte rechtsbündig", INSERT, &[], Some("Editor"), true, &["spalte","ausrichtung","rechts","tabelle"]),
-    ("editor::CodeToggleLines", "Zeilennummern im Code umschalten", INSERT, &[], Some("Editor"), true, &["code","zeilen","nummern"]),
+    ("editor::CodeToggleLines", "Code-Zeilennummern", INSERT, &[], Some("Editor"), true, &["code","zeilen","nummern"]),
     ("editor::CodeLanguage", "Sprache des Codeblocks wählen", INSERT, &[], Some("Editor"), true, &["code","sprache"]),
     ("editor::CodeCopy", "Codeblock kopieren", INSERT, &[], Some("Editor"), true, &["code","kopieren"]),
     ("editor::MathCommands", "LaTeX-Befehle zeigen", INSERT, &[], Some("Editor"), true, &["formel","latex","befehle"]),
