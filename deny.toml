@@ -55,9 +55,4 @@ wildcards = "allow"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# GPUI is pinned to a Zed commit (see Cargo.toml).
-# oo7 is Zed's fork, pulled in by gpui_linux.
-allow-git = [
-  "https://github.com/zed-industries/zed",
-  "https://github.com/zed-industries/oo7",
-]
+allow-git = []
