@@ -2705,14 +2705,26 @@ mod tests {
         let t = Instant::now() + ms(1000);
         let mut m = model();
         open_sub_via_pointer(&mut m, t);
-        m.handle(MenuEvent::PointerMove(point(px(100.), px(10.))), t + ms(200));
-        m.handle(MenuEvent::PointerMove(point(px(180.), px(215.))), t + ms(210));
+        m.handle(
+            MenuEvent::PointerMove(point(px(100.), px(10.))),
+            t + ms(200),
+        );
+        m.handle(
+            MenuEvent::PointerMove(point(px(180.), px(215.))),
+            t + ms(210),
+        );
         m.handle(MenuEvent::PointerEnter(vec![5]), t + ms(210));
         // Kleiner Schritt weg vom Untermenü: Zittern, noch kein Wechsel.
-        let fx = m.handle(MenuEvent::PointerMove(point(px(178.), px(222.))), t + ms(220));
+        let fx = m.handle(
+            MenuEvent::PointerMove(point(px(178.), px(222.))),
+            t + ms(220),
+        );
         assert!(!fx.contains(&MenuEffect::CloseSub(1)), "{fx:?}");
         // Zweiter Schritt in Folge: Absicht erkannt, Wechsel.
-        let fx = m.handle(MenuEvent::PointerMove(point(px(176.), px(229.))), t + ms(230));
+        let fx = m.handle(
+            MenuEvent::PointerMove(point(px(176.), px(229.))),
+            t + ms(230),
+        );
         assert!(fx.contains(&MenuEffect::CloseSub(1)), "{fx:?}");
     }
 }

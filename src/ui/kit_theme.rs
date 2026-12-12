@@ -13,7 +13,15 @@ pub fn apply(theme: &Theme, cx: &mut App) {
         gpui_kit::component::init(cx);
     }
     let dark = theme.bg_canvas.l < 0.5;
-    KitTheme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+    KitTheme::change(
+        if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        },
+        None,
+        cx,
+    );
     KitTheme::update(cx, |k| {
         k.radius = px(0.);
         k.radius_lg = px(0.);

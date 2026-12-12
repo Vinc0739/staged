@@ -1639,17 +1639,13 @@ impl SettingsView {
                     .items_center()
                     .gap_2()
                     .child(
-                        div()
-                            .debug_selector(move || format!("switch-{key}"))
-                            .child(
-                                switch(SharedString::from(format!("switch-{key}")), on, cx)
-                                    .tab_stop(false)
-                                    .on_click(cx.listener(
-                                        move |this, _: &bool, window, cx| {
-                                            this.step(key, 1, window, cx)
-                                        },
-                                    )),
-                            ),
+                        div().debug_selector(move || format!("switch-{key}")).child(
+                            switch(SharedString::from(format!("switch-{key}")), on, cx)
+                                .tab_stop(false)
+                                .on_click(cx.listener(move |this, _: &bool, window, cx| {
+                                    this.step(key, 1, window, cx)
+                                })),
+                        ),
                     )
                     .child(if on { "An" } else { "Aus" })
                     .into_any_element()
@@ -2177,13 +2173,15 @@ impl SettingsView {
                         .mt_3()
                         .child(div().flex_1().child(format!("Farben · {changed} geändert")))
                         .child(
-                            div().debug_selector(|| "colors-theme".into()).child(segmented(
-                                "colors-theme",
-                                &["Dunkel", "Hell"],
-                                usize::from(!dark),
-                                Some(on_select),
-                                cx,
-                            )),
+                            div()
+                                .debug_selector(|| "colors-theme".into())
+                                .child(segmented(
+                                    "colors-theme",
+                                    &["Dunkel", "Hell"],
+                                    usize::from(!dark),
+                                    Some(on_select),
+                                    cx,
+                                )),
                         )
                         .when(changed > 0, |d| {
                             d.child(

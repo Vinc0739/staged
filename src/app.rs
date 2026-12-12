@@ -10,20 +10,21 @@ use crate::appearance::Pattern;
 
 use crate::action_table::ACTIONS;
 use crate::actions::{
-    CloseAllTabs, CloseOtherTabs, CloseTab, CloseTabsToRight, ConnectGit, CopyBreadcrumb, CopyPath,
-    DeleteBranch, DisconnectGit, EditorZoomIn, EditorZoomOut, EditorZoomReset, EmptyTrash,
-    FocusEditor, FocusMenuBar, FocusNextRegion, FocusPrevRegion, FocusSidebar, FollowLink,
-    GitCommit, GitFetch, GitLogout, GitManagePermissions, GitManageRepoOnGitHub, GitPull, GitPush,
-    GitSwitchAccount, GitSwitchRepo, GlobalSearch, GoBack, GoForward, GotoHeading, GotoLine,
-    GotoTab1, GotoTab2, GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7, GotoTab8, GotoTab9,
-    ManageGitFolder, MoveTabLeft, MoveTabRight, NewBranch, NewNote, NewTree, NextTab, OpenFileDiff,
-    OpenPalette, OpenRepoInBrowser, OpenSettings, OpenStart, PageBackgroundCrosses,
-    PageBackgroundDefault, PageBackgroundDots, PageBackgroundGrid, PageBackgroundLines,
-    PageBackgroundNone, PinTab, PrevTab, QuickOpen, RecentNotes, RenameBranch, ReopenClosedTab,
-    RestoreFileVersion, RestoreFromTrash, RevealInTree, RevertCommit, SaveAll, ShowAllTabs,
-    ShowBacklinks, ShowHistory, ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash,
-    SwitchBranch, SyncNow, TabLeft, TabRight, ToggleChanges, ToggleFullscreen, ToggleInlineDiff,
-    ToggleOutline, ToggleSidebar, ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
+    CloseAllTabs, CloseOtherTabs, ClosePane, CloseTab, CloseTabsToRight, ConnectGit,
+    CopyBreadcrumb, CopyPath, DeleteBranch, DisconnectGit, EditorZoomIn, EditorZoomOut,
+    EditorZoomReset, EmptyTrash, FocusEditor, FocusMenuBar, FocusNextPane, FocusNextRegion,
+    FocusPrevRegion, FocusSidebar, FollowLink, GitCommit, GitFetch, GitLogout,
+    GitManagePermissions, GitManageRepoOnGitHub, GitPull, GitPush, GitSwitchAccount, GitSwitchRepo,
+    GlobalSearch, GoBack, GoForward, GotoHeading, GotoLine, GotoTab1, GotoTab2, GotoTab3, GotoTab4,
+    GotoTab5, GotoTab6, GotoTab7, GotoTab8, GotoTab9, ManageGitFolder, MoveTabLeft, MoveTabRight,
+    NewBranch, NewNote, NewTree, NextTab, OpenFileDiff, OpenPalette, OpenRepoInBrowser,
+    OpenSettings, OpenStart, PageBackgroundCrosses, PageBackgroundDefault, PageBackgroundDots,
+    PageBackgroundGrid, PageBackgroundLines, PageBackgroundNone, PinTab, PrevTab, QuickOpen,
+    RecentNotes, RenameBranch, ReopenClosedTab, RestoreFileVersion, RestoreFromTrash, RevealInTree,
+    RevertCommit, SaveAll, ShowAllTabs, ShowBacklinks, ShowHistory, ShowHotkeys, ShowLicenses,
+    ShowNoteHistory, ShowTrash, SplitDown, SplitRight, SwitchBranch, SyncNow, TabLeft, TabRight,
+    ToggleChanges, ToggleFullscreen, ToggleInlineDiff, ToggleOutline, ToggleSidebar,
+    ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
 };
 use crate::actions::{
     SetSyncInterval, SyncModeAuto, SyncModeManual, SyncTriggerInterval, SyncTriggerOnClose,
@@ -567,6 +568,8 @@ pub struct Workspace {
     saved_cursors: HashMap<PathBuf, usize>,
     /// Ansicht je Notiz (Vorschau ist der Standard und steht nicht darin).
     view_modes: HashMap<PathBuf, ViewMode>,
+    /// Zweite Seite neben dem Haupteditor (Splitview). shortcut: eine Teilung, keine eigene Tab-Leiste, Layout nicht gespeichert.
+    split: Option<Split>,
     tab_bar: Entity<TabBar>,
     titlebar: Entity<TitleBar>,
     /// Icon und bearbeitbarer Titel über dem Text.
@@ -625,6 +628,13 @@ pub struct Workspace {
 }
 
 /// Ein offener Tab: die Ansicht und das Beobachten ihres Puffers.
+/// Die zweite Seite der Splitview: eigene Ansicht auf dieselbe oder eine andere Notiz.
+struct Split {
+    editor: Entity<EditorView>,
+    /// Untereinander statt nebeneinander.
+    vertical: bool,
+}
+
 struct OpenTab {
     view: Entity<EditorView>,
     _link_events: Subscription,
@@ -780,6 +790,7 @@ impl Workspace {
             tab_views: HashMap::new(),
             saved_cursors: HashMap::new(),
             view_modes: HashMap::new(),
+            split: None,
             tab_bar,
             titlebar,
             note_header,
@@ -884,6 +895,7 @@ impl Workspace {
                 self.root = Some(root.to_path_buf());
                 self.page = None;
                 self.editor = None;
+                self.split = None;
                 self.shown = None;
                 self.tabs = TabModel::default();
                 // Zuletzt geöffnet überlebt den Neustart; fehlende Dateien fallen weg.
@@ -3104,6 +3116,47 @@ impl Workspace {
         self.apply_settings(window, cx);
     }
 
+    /// Teilt die Seite: die gezeigte Notiz erscheint ein zweites Mal (gemeinsamer Puffer).
+    fn split_pane(&mut self, vertical: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.shown.clone() else {
+            return;
+        };
+        if self.split.is_some() {
+            self.split = None;
+        }
+        let Some(editor) = self.open_editor(&path, cx) else {
+            return;
+        };
+        let focus = editor.focus_handle(cx);
+        window.focus(&focus, cx);
+        self.split = Some(Split { editor, vertical });
+        cx.notify();
+    }
+
+    fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.split.take().is_some() {
+            if let Some(editor) = self.editor.clone() {
+                let focus = editor.focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn focus_next_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(main), Some(split)) = (self.editor.clone(), self.split.as_ref()) else {
+            return;
+        };
+        let side = split.editor.clone();
+        let target = if main.focus_handle(cx).contains_focused(window, cx) {
+            side
+        } else {
+            main
+        };
+        let focus = target.focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
     fn toggle_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.outline_visible = !self.outline_visible;
         if self.outline_visible {
@@ -3559,6 +3612,16 @@ impl Render for Workspace {
                 gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward),
                 cx.listener(|this, _, _, cx| this.go_history(false, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &SplitRight, window, cx| this.split_pane(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &SplitDown, window, cx| this.split_pane(true, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ClosePane, window, cx| this.close_pane(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &FocusNextPane, window, cx| this.focus_next_pane(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &SyncNow, window, cx| this.sync_now(window, cx)))
             .on_action(cx.listener(|this, _: &ConnectGit, window, cx| this.run_connect(window, cx)))
             .on_action(
@@ -3863,11 +3926,25 @@ impl Render for Workspace {
                                     .child(header),
                             )
                         }))
-                        .children(
-                            self.editor
-                                .clone()
-                                .map(|e| div().flex_1().min_h_0().child(e)),
-                        )
+                        .children(self.editor.clone().map(|e| {
+                            let vertical = self.split.as_ref().is_some_and(|s| s.vertical);
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .when(vertical, |d| d.flex_col())
+                                .child(div().flex_1().min_h_0().min_w_0().child(e))
+                                .children(self.split.as_ref().map(|s| {
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .min_w_0()
+                                        .border_color(theme.border_default)
+                                        .when(vertical, |d| d.border_t_1())
+                                        .when(!vertical, |d| d.border_l_1())
+                                        .child(s.editor.clone())
+                                }))
+                        }))
                         .children(
                             show_start.then(|| div().flex_1().min_h_0().child(self.start.clone())),
                         )
@@ -4569,10 +4646,6 @@ mod tests {
     /// Aktionen ohne Tastaturweg im Arbeitsbereich, mit Grund. Alles andere
     /// ohne Tastenkontext muss unten per Standardkürzel etwas bewirken.
     const NOT_IN_WORKSPACE: &[(&str, &str)] = &[
-        ("SplitRight", "Splitview kommt mit Task 15"),
-        ("SplitDown", "Splitview kommt mit Task 15"),
-        ("FocusNextPane", "Splitview kommt mit Task 15"),
-        ("ClosePane", "Splitview kommt mit Task 15"),
         ("ImportDocument", "Dokumente kommen mit Task 16"),
         (
             "ToggleChanges",
@@ -4920,6 +4993,30 @@ mod tests {
                     press(cx, id);
                     cx.simulate_keystrokes(w.into(), "o enter");
                     assert!(root.join("o").is_dir());
+                }
+                "SplitRight" => {
+                    press(cx, id);
+                    let split = w.read_with(cx, |s, _| s.split.as_ref().map(|p| p.vertical)).unwrap();
+                    assert_eq!(split, Some(false));
+                }
+                "SplitDown" => {
+                    press(cx, id);
+                    let split = w.read_with(cx, |s, _| s.split.as_ref().map(|p| p.vertical)).unwrap();
+                    assert_eq!(split, Some(true), "ersetzt die vorige Teilung");
+                }
+                "FocusNextPane" => {
+                    // Nach dem Teilen hat die zweite Seite den Fokus; Wechsel geht zur ersten.
+                    press(cx, id);
+                    let main_focused = w
+                        .update(cx, |s, window, cx| {
+                            s.editor.as_ref().unwrap().focus_handle(cx).contains_focused(window, cx)
+                        })
+                        .unwrap();
+                    assert!(main_focused);
+                }
+                "ClosePane" => {
+                    press(cx, id);
+                    assert!(w.read_with(cx, |s, _| s.split.is_none()).unwrap());
                 }
                 other => panic!("{other}: Tastaturweg ohne Test; Aktion prüfen oder in NOT_IN_WORKSPACE begründen"),
             }

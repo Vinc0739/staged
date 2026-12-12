@@ -3,8 +3,13 @@
 //! eigenen Zustand; der Aufrufer hängt Handler und Werte an.
 
 use crate::theme::{Theme, ThemeExt};
-use gpui_kit::component::{Disableable, Selectable, button::{Button, ButtonGroup, ButtonVariants}, switch::Switch, tag::Tag};
 use gpui::{div, prelude::*, px, App, Div, ElementId, FocusHandle, SharedString, Stateful};
+use gpui_kit::component::{
+    button::{Button, ButtonGroup, ButtonVariants},
+    switch::Switch,
+    tag::Tag,
+    Disableable, Selectable,
+};
 
 /// `control-h` aus den Design-Tokens.
 pub const CONTROL_H: f32 = 30.;
@@ -90,8 +95,9 @@ pub fn segmented_with_disabled(
     _cx: &App,
 ) -> ButtonGroup {
     let id: SharedString = id.into();
-    let group = ButtonGroup::new(id.clone()).outline().children(
-        labels.iter().enumerate().map(|(ix, label)| {
+    let group = ButtonGroup::new(id.clone())
+        .outline()
+        .children(labels.iter().enumerate().map(|(ix, label)| {
             let seg_id = SharedString::from(format!("{id}-{ix}"));
             let sel = seg_id.clone();
             Button::new(seg_id)
@@ -100,8 +106,7 @@ pub fn segmented_with_disabled(
                 .selected(ix == selected)
                 .disabled(disabled.contains(&ix))
                 .debug_selector(move || sel.to_string())
-        }),
-    );
+        }));
     match on_select {
         Some(f) => group.on_click(move |picked, window, cx| {
             if let Some(&ix) = picked.first() {
@@ -143,7 +148,11 @@ mod tests {
                         .child("Text")
                         .debug_selector(|| "f".into()),
                 )
-                .child(div().debug_selector(|| "s".into()).child(switch("s", true, cx)))
+                .child(
+                    div()
+                        .debug_selector(|| "s".into())
+                        .child(switch("s", true, cx)),
+                )
                 .child(segmented("seg", &["Hell", "Dunkel"], 1, None, cx))
                 .child(
                     button("g", "Zurücksetzen", ButtonKind::Ghost, cx)

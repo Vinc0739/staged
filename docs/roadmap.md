@@ -3,7 +3,6 @@
 ## In Arbeit
 
 - Einstellungen mit Reitern, Tastenkürzel-Tabelle und Import/Export
-- Ansichtsmodi je Notiz: Vorschau und Markdown
 
 ## Geplant
 
@@ -22,4 +21,5 @@
 - Git-Sicherung mit History, Diff und Branches
 - PDF und PowerPoint als Dokument-Nodes
 - Tabs, Splitview, Befehlspalette und Volltextsuche
+- Ansichtsmodi je Notiz: Vorschau, Markdown und Render
 - Papierkorb mit Wiederherstellung

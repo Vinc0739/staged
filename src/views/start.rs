@@ -1039,11 +1039,14 @@ mod tests {
         });
         let window = cx.add_window(|_, cx| StartView::new(cx));
         let view = window.root(cx).unwrap();
-        view.update(cx, |v, cx| v.set_data(data_with_git("/n", Health::Clean), cx));
+        view.update(cx, |v, cx| {
+            v.set_data(data_with_git("/n", Health::Clean), cx)
+        });
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         vcx.run_until_parked();
         let row = vcx.debug_bounds("start-ConnectGit").unwrap_or_else(|| {
-            vcx.debug_bounds("start-ManageGitFolder").expect("a start row")
+            vcx.debug_bounds("start-ManageGitFolder")
+                .expect("a start row")
         });
         vcx.simulate_mouse_move(row.center(), None, Default::default());
         vcx.run_until_parked();
