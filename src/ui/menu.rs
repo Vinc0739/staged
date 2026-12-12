@@ -141,6 +141,10 @@ pub const TRIANGLE_REST: Duration = Duration::from_millis(250);
 
 /// Toleranz des Safe-Triangles über und unter dem Untermenü in Pixeln.
 pub const TRIANGLE_TOLERANCE: f32 = 24.;
+/// So viele Bewegungen in Folge außerhalb der Zone, bevor das Untermenü wechselt.
+pub const TRIANGLE_MISSES: u8 = 2;
+/// Kleinere Schritte (px) gelten als Zittern, größere als Richtungswechsel.
+pub const TRIANGLE_JITTER: f32 = 12.;
 
 pub const TYPE_AHEAD_WINDOW: Duration = Duration::from_millis(800);
 
@@ -171,6 +175,8 @@ pub struct MenuModel {
     sub_bounds: Option<Bounds<Pixels>>,
     /// Zeile, auf die der Zeiger im Safe-Triangle gewechselt ist.
     deferred_enter: Option<(Vec<usize>, Instant)>,
+    /// Aufeinanderfolgende Bewegungen außerhalb der Sicherheitszone (React Aria: erst zwei zählen).
+    tri_misses: u8,
     pending_open: Option<(Vec<usize>, Instant)>,
     leave_deadline: Option<Instant>,
     type_buf: String,
@@ -258,6 +264,7 @@ impl MenuModel {
             anchor: None,
             sub_bounds: None,
             deferred_enter: None,
+            tri_misses: 0,
             pending_open: None,
             leave_deadline: None,
             type_buf: String::new(),
@@ -507,10 +514,27 @@ impl MenuModel {
                         *due = now + TRIANGLE_REST;
                     }
                 }
-                if self.deferred_enter.is_some() && !self.triangle_active() {
-                    if let Some((p, _)) = self.deferred_enter.take() {
-                        self.apply_enter(p, now, &mut fx);
+                if self.deferred_enter.is_some() {
+                    // Ein einzelner Ausreißer (Zittern) schaltet das Untermenü nicht um.
+                    let jump = self.pointer_prev.is_some_and(|p| {
+                        (f32::from(pos.x) - f32::from(p.x)).hypot(f32::from(pos.y) - f32::from(p.y))
+                            >= TRIANGLE_JITTER
+                    });
+                    self.tri_misses = if self.triangle_active() {
+                        0
+                    } else if jump {
+                        TRIANGLE_MISSES // klarer Richtungswechsel: sofort
+                    } else {
+                        self.tri_misses + 1
+                    };
+                    if self.tri_misses >= TRIANGLE_MISSES {
+                        self.tri_misses = 0;
+                        if let Some((p, _)) = self.deferred_enter.take() {
+                            self.apply_enter(p, now, &mut fx);
+                        }
                     }
+                } else {
+                    self.tri_misses = 0;
                 }
             }
             MenuEvent::PointerEnter(path) => {
@@ -2674,5 +2698,21 @@ mod tests {
             let h = level_height(&sample(), ROW_H);
             assert_eq!(h, 2. * PAD + 24. + 4. * ROW_H + 9.);
         }
+    }
+
+    #[test]
+    fn one_small_jitter_out_of_the_zone_keeps_the_submenu_but_two_switch() {
+        let t = Instant::now() + ms(1000);
+        let mut m = model();
+        open_sub_via_pointer(&mut m, t);
+        m.handle(MenuEvent::PointerMove(point(px(100.), px(10.))), t + ms(200));
+        m.handle(MenuEvent::PointerMove(point(px(180.), px(215.))), t + ms(210));
+        m.handle(MenuEvent::PointerEnter(vec![5]), t + ms(210));
+        // Kleiner Schritt weg vom Untermenü: Zittern, noch kein Wechsel.
+        let fx = m.handle(MenuEvent::PointerMove(point(px(178.), px(222.))), t + ms(220));
+        assert!(!fx.contains(&MenuEffect::CloseSub(1)), "{fx:?}");
+        // Zweiter Schritt in Folge: Absicht erkannt, Wechsel.
+        let fx = m.handle(MenuEvent::PointerMove(point(px(176.), px(229.))), t + ms(230));
+        assert!(fx.contains(&MenuEffect::CloseSub(1)), "{fx:?}");
     }
 }
