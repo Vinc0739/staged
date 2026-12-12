@@ -37,10 +37,10 @@ Einstellungen mit Kürzel-Tabelle, Import/Export und Konfliktanzeige sind „In 
 
 Durchgang je Ansicht (Tab-Reihenfolge, Esc, Enter) als Test. Nach der Kit-Migration neu bewerten, weil Kit-Bausteine eigene Tab-Stopps mitbringen.
 
-## 7. Tabellen und Formeln — Gitter und Formeln umgesetzt
+## 7. Tabellen, Formeln, Code, LaTeX — umgesetzt (Block-Darstellung)
 
 Formeln: `+ - * / ^`, Klammern, Zellbezüge, Bereiche, SUMME, MITTELWERT, MIN, MAX, ANZAHL (auch englisch). Offen: WENN, RUNDEN, Zellen im Gitter direkt bearbeiten, Spalten per Maus.
-LaTeX-Formeln stehen in README und Roadmap, sind aber nicht gebaut (jetzt unter „Geplant“).
+LaTeX: Formelblöcke `$$ … $$` mit Brüchen, Wurzeln, Hoch/Tief, Summen, Integralen, griechischen Buchstaben; offen: Fließtext-Formeln `$…$`, Matrizen. Code-Blöcke zeigen keine Zäune mehr (Sprache als Schild).
 
 ## 8. Seitenleiste ein/aus
 
