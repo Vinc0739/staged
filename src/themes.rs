@@ -73,6 +73,16 @@ macro_rules! preset {
     };
 }
 
+/// Namen der Beispiel-Themes in der Reihenfolge von [`presets`] (für Auswahllisten).
+pub const PRESET_NAMES: &[&str] = &[
+    "Night Owl",
+    "Light Owl",
+    "Catppuccin Mocha",
+    "Catppuccin Latte",
+    "Dracula",
+    "Nord",
+];
+
 /// Mitgelieferte Beispiel-Themes.
 pub fn presets() -> Vec<ThemeData> {
     vec![
@@ -261,6 +271,12 @@ mod tests {
                 assert_eq!(normalize_color(hex).as_deref(), Some(hex.as_str()), "{hex}");
             }
         }
+    }
+
+    #[test]
+    fn preset_names_match_the_presets() {
+        let names: Vec<_> = presets().into_iter().map(|p| p.name).collect();
+        assert_eq!(names, PRESET_NAMES);
     }
 
     #[test]

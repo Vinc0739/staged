@@ -51,11 +51,7 @@ pub fn recent_list(
         .iter()
         .filter_map(|p| {
             let title = title_of(p)?;
-            let detail = p
-                .parent()
-                .and_then(|d| d.strip_prefix(root).ok())
-                .map(|d| d.display().to_string())
-                .unwrap_or_default();
+            let detail = crate::views::tabs::folder_label(p, Some(root)).unwrap_or_default();
             Some(RecentItem {
                 path: p.clone(),
                 title,

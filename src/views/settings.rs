@@ -165,6 +165,8 @@ pub struct SettingsView {
     note: Option<String>,
     /// Rückmeldung zu Theme-Import und -Export im Reiter „Aussehen“.
     theme_note: Option<String>,
+    /// Gewählter Eintrag der Theme-Liste (0 = Standard).
+    theme_choice: usize,
     key_filter: Entity<TextField>,
     key_query: String,
     /// Geplanter Import, bis der Nutzer ihn bestätigt oder verwirft.
@@ -324,6 +326,7 @@ impl SettingsView {
                 installed: Rc::new(installed),
                 note: None,
                 theme_note: None,
+                theme_choice: 0,
                 key_filter,
                 key_query: String::new(),
                 import: None,
@@ -2127,6 +2130,21 @@ impl SettingsView {
         }
     }
 
+    /// Wählt einen Eintrag der Theme-Liste: 0 = Standard, sonst ein Beispiel-Theme.
+    fn choose_theme(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.theme_choice = ix;
+        if ix == 0 {
+            for tok in crate::appearance::COLOR_TOKENS {
+                self.reset_key(tok.key(true), cx);
+                self.reset_key(tok.key(false), cx);
+            }
+            self.theme_note = Some("Standardfarben für Hell und Dunkel.".into());
+            cx.notify();
+        } else if let Some(t) = crate::themes::presets().into_iter().nth(ix - 1) {
+            self.apply_theme(t, cx);
+        }
+    }
+
     /// Übernimmt ein Theme: seine Farben ersetzen die eigenen Farben des Modus, den es meint.
     pub(crate) fn apply_theme(&mut self, t: crate::themes::ThemeData, cx: &mut Context<Self>) {
         use crate::appearance::COLOR_TOKENS;
@@ -2140,8 +2158,14 @@ impl SettingsView {
             }
         }
         self.colors_dark = dark;
+        // Das Theme gilt sofort: der Modus folgt seiner Helligkeit.
+        self.set_value(
+            "appearance.theme",
+            Value::String(if dark { "dark" } else { "light" }.into()),
+            cx,
+        );
         self.theme_note = Some(format!(
-            "Theme „{}“ übernommen; es gilt im {}en Modus.",
+            "Theme „{}“ übernommen; die App läuft jetzt im {}en Modus.",
             t.name,
             if dark { "dunkl" } else { "hell" }
         ));
@@ -2245,7 +2269,7 @@ impl SettingsView {
     /// Überschrift eines Abschnitts im Reiter „Aussehen“; vor den Farben mit
     /// „Alle Farben zurücksetzen“.
     fn section_header(
-        &self,
+        &mut self,
         title: &'static str,
         first_color: bool,
         cx: &mut Context<Self>,
@@ -2323,21 +2347,22 @@ impl SettingsView {
     }
 
     /// Beispiel-Themes, Import und Export.
-    fn theme_row(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn theme_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let small = cx.global::<crate::theme::Fonts>().scale.ui_small;
-        let mut presets = div().flex().flex_wrap().gap_2();
-        for (i, p) in crate::themes::presets().into_iter().enumerate() {
-            let id: SharedString = format!("theme-preset-{i}").into();
-            let name: SharedString = p.name.clone().into();
-            presets = presets.child(
-                button(id.clone(), name, ButtonKind::Ghost, cx)
-                    .debug_selector(move || id.to_string())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.apply_theme(p.clone(), cx)
-                    })),
-            );
-        }
+        // Standard und die Beispiele als Auswahlliste; Standard setzt die Farben beider Modi zurück.
+        let mut labels: Vec<&'static str> = vec!["Standard"];
+        labels.extend(crate::themes::PRESET_NAMES);
+        let me = cx.weak_entity();
+        let on_select: OnSelect = Rc::new(move |ix, _, cx| {
+            me.update(cx, |this, cx| this.choose_theme(ix, cx)).ok();
+        });
+        let presets = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().child("Theme"))
+            .child(self.select_control_ro(&labels, on_select, cx));
         div()
             .flex()
             .flex_col()
@@ -2529,6 +2554,17 @@ impl SettingsView {
                 .ok();
             })
             .into_any_element()
+    }
+
+    /// Auswahlliste der Themes (zeigt `theme_choice`).
+    fn select_control_ro(
+        &mut self,
+        labels: &[&'static str],
+        on_select: OnSelect,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = self.theme_choice.min(labels.len().saturating_sub(1));
+        self.select_control("theme-select", labels, selected, &[], on_select, cx)
     }
 
     fn font_control(

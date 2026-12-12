@@ -61,15 +61,24 @@ pub enum TabBarEvent {
     ShowAll,
 }
 
+/// Ordner der Notiz für Anzeigen: relativ zum Notizordner, mit `/` getrennt, ohne Dateiname und
+/// Endung. `None` im Wurzelordner. Ohne Notizordner bleibt der volle Ordnerpfad.
+pub fn folder_label(path: &Path, root: Option<&Path>) -> Option<String> {
+    let dir = path.parent()?;
+    let rel = root.and_then(|r| dir.strip_prefix(r).ok()).unwrap_or(dir);
+    let text = rel.to_string_lossy().replace('\\', "/");
+    (!text.is_empty()).then_some(text)
+}
+
 /// Text des Tooltips: Titel, Ordner und Zustand in Worten.
 pub fn tooltip_text(item: &TabItem, root: Option<&Path>) -> String {
     if item.logo {
         return "Start · Übersicht, Zuletzt geöffnet, Kürzel".to_string();
     }
-    let rel = root
-        .and_then(|r| item.path.strip_prefix(r).ok())
-        .unwrap_or(&item.path);
-    let mut text = format!("{} · {}", item.title, rel.display());
+    let mut text = item.title.clone();
+    if let Some(folder) = folder_label(&item.path, root) {
+        text.push_str(&format!(" · {folder}"));
+    }
     if item.dirty {
         text.push_str(" · Ungespeichert");
     }
@@ -744,13 +753,19 @@ mod tests {
     #[test]
     fn tooltip_names_the_state_in_words() {
         let mut t = item("Plan");
-        assert_eq!(tooltip_text(&t, Some(Path::new("/n"))), "Plan · Plan.md");
+        assert_eq!(tooltip_text(&t, Some(Path::new("/n"))), "Plan");
+        let mut deep = item("Plan");
+        deep.path = PathBuf::from("/n/Mathe/Analysis/Plan.md");
+        assert_eq!(
+            tooltip_text(&deep, Some(Path::new("/n"))),
+            "Plan · Mathe/Analysis"
+        );
         t.dirty = true;
         t.pinned = true;
         t.preview = true;
         let text = tooltip_text(&t, None);
         assert!(text.contains("Ungespeichert") && text.contains("Angeheftet"));
-        assert!(text.contains("Vorschau") && text.contains("/n/Plan.md"));
+        assert!(text.contains("Vorschau") && text.contains("Plan · /n"));
         t.deleted = true;
         assert!(tooltip_text(&t, None).contains("gelöscht"));
     }

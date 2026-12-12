@@ -2248,11 +2248,8 @@ impl Workspace {
             .filter_map(|(id, path)| {
                 let entry = tree.get(id)?;
                 (entry.kind == NodeKind::Node).then(|| {
-                    let detail = path
-                        .parent()
-                        .and_then(|p| p.strip_prefix(&root).ok())
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default();
+                    let detail =
+                        crate::views::tabs::folder_label(&path, Some(&root)).unwrap_or_default();
                     PaletteItem {
                         id: path.to_string_lossy().to_string(),
                         kind: PaletteKind::Note,
@@ -3047,11 +3044,17 @@ impl Workspace {
 
     /// Liste „Alle Tabs“.
     fn show_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.is_empty() {
+        let paths: Vec<PathBuf> = self
+            .tabs
+            .tabs()
+            .iter()
+            .filter(|t| !is_start(&t.path))
+            .map(|t| t.path.clone())
+            .collect();
+        if paths.is_empty() {
             self.say(Notice::info("Es sind keine Tabs offen.", vec![]), cx);
             return;
         }
-        let paths: Vec<PathBuf> = self.tabs.tabs().iter().map(|t| t.path.clone()).collect();
         let items: Vec<PickItem> = self
             .tab_items(cx)
             .into_iter()
@@ -3064,17 +3067,19 @@ impl Workspace {
                 if t.logo {
                     return PickItem::new(label).icon("house").detail("Startseite");
                 }
-                let detail = self
-                    .root
-                    .as_deref()
-                    .and_then(|r| t.path.strip_prefix(r).ok())
-                    .unwrap_or(&t.path)
-                    .display()
-                    .to_string();
-                PickItem::new(label).icon("file-text").detail(detail)
+                // Nur der Ordner, normalisiert (`Mathe/Analysis`); im Wurzelordner nichts.
+                let item = PickItem::new(label).icon("file-text");
+                match crate::views::tabs::folder_label(&t.path, self.root.as_deref()) {
+                    Some(folder) => item.detail(folder),
+                    None => item,
+                }
             })
             .collect();
-        let selected = self.tabs.active_index().unwrap_or(0);
+        let selected = self
+            .tabs
+            .active_path()
+            .and_then(|a| paths.iter().position(|p| *p == a))
+            .unwrap_or(0);
         let restore = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let anchor = MenuAnchor::AtPoint(point(
             window.viewport_size().width - px(320.),
@@ -3529,11 +3534,8 @@ impl Workspace {
             .iter()
             .filter(|p| p.is_file() && self.shown.as_deref() != Some(p.as_path()))
             .map(|p| {
-                let detail = root
-                    .as_deref()
-                    .and_then(|r| p.parent()?.strip_prefix(r).ok())
-                    .map(|d| d.display().to_string())
-                    .unwrap_or_default();
+                let detail =
+                    crate::views::tabs::folder_label(p, root.as_deref()).unwrap_or_default();
                 (p.clone(), None, detail)
             })
             .collect();
@@ -4244,7 +4246,8 @@ impl Render for Workspace {
                                 }),
                         )
                         .children(
-                            (!self.tabs.is_empty() && !self.zen).then(|| self.tab_bar.clone()),
+                            (self.tabs.tabs().iter().any(|t| !is_start(&t.path)) && !self.zen)
+                                .then(|| self.tab_bar.clone()),
                         )
                         .children(self.editor.clone().map(|e| {
                             let vertical = self.split.as_ref().is_some_and(|s| s.vertical);
