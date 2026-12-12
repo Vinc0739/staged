@@ -5,7 +5,9 @@ use crate::actions::{menu, OpenPalette};
 use crate::icons::{icon, ICON_MD};
 use crate::keymap::Overrides;
 use crate::theme::{Fonts, ThemeExt};
+use crate::ui::adaptive::{self, HeightAnimator};
 use crate::ui::overlay::{OverlayStack, Placement};
+use crate::ui::text_field::{TextField, TextFieldEvent};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use gpui::{
@@ -122,7 +124,8 @@ const PALETTE_W: f32 = 560.;
 const ROW_H: f32 = 36.;
 const INPUT_H: f32 = 44.;
 const FOOTER_H: f32 = 28.;
-const VISIBLE_ROWS: usize = 8;
+/// Eingabe, Fuß und Rahmen um die Liste.
+const CHROME_H: f32 = INPUT_H + FOOTER_H + 2.;
 const TOP_MARGIN: f32 = 72.;
 const MAX_RECENT: usize = 20;
 
@@ -224,6 +227,14 @@ pub struct Palette {
     pub(crate) first_visible: usize,
     focus: FocusHandle,
     overlay: WeakEntity<OverlayStack>,
+    /// Das Eingabefeld (das gemeinsame `TextField`).
+    field: Entity<TextField>,
+    /// Höchstens so viele Zeilen sind auf einmal zu sehen (60 % der Fensterhöhe).
+    max_rows: usize,
+    /// Lage und Breite des Feldes; die Höhe folgt der Trefferzahl.
+    base: Placement,
+    anim: HeightAnimator,
+    _sub: gpui::Subscription,
 }
 
 impl EventEmitter<PaletteEvent> for Palette {}
@@ -245,15 +256,31 @@ impl Palette {
             .unwrap_or_default();
         let vp = window.viewport_size();
         let width = px(PALETTE_W).min(vp.width - px(16.));
-        let height = px(INPUT_H + FOOTER_H + ROW_H * VISIBLE_ROWS as f32 + 2.);
-        let placement = Placement {
+        let base = Placement {
             origin: point((vp.width - width) / 2., px(TOP_MARGIN).min(vp.height / 8.)),
-            size: size(width, height.min(vp.height - px(16.))),
+            size: size(width, px(CHROME_H + adaptive::EMPTY_H)),
             flipped_x: false,
             flipped_y: false,
             scrolls: false,
         };
+        let max_rows = adaptive::max_rows(f32::from(vp.height), CHROME_H, ROW_H);
         let view = cx.new(|cx| {
+            let field = cx.new(|cx| {
+                TextField::new(
+                    "palette-input",
+                    "Befehl, Einstellung oder Notiz suchen …",
+                    cx,
+                )
+                .bare()
+            });
+            field.update(cx, |f, cx| f.set_text(prefill, cx));
+            let sub = cx.subscribe(
+                &field,
+                |this: &mut Palette, field, _: &TextFieldEvent, cx| {
+                    let q = field.read(cx).text().to_string();
+                    this.set_query(q, cx);
+                },
+            );
             let mut p = Palette {
                 items,
                 recent,
@@ -263,16 +290,29 @@ impl Palette {
                 first_visible: 0,
                 focus: cx.focus_handle(),
                 overlay: overlay.downgrade(),
+                field,
+                max_rows,
+                base,
+                anim: HeightAnimator::default(),
+                _sub: sub,
             };
             p.refresh();
             p
         });
+        let height = adaptive::panel_height(CHROME_H, view.read(cx).results.len(), ROW_H, max_rows)
+            .min(f32::from(vp.height) - 16.);
+        let placement = adaptive::with_height(base, height);
         overlay.update(cx, |stack, cx| {
             stack.push_placed(view.clone(), placement, restore_focus, window, cx)
         });
-        let focus = view.read(cx).focus.clone();
+        let focus = view.read(cx).field.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         view
+    }
+
+    /// Zeilen, die gerade gezeigt werden: so viele wie Treffer, höchstens `max_rows`.
+    fn shown_rows(&self) -> usize {
+        adaptive::visible_rows(self.results.len(), self.max_rows)
     }
 
     #[cfg(test)]
@@ -319,8 +359,8 @@ impl Palette {
         self.selected = ix.min(self.results.len() - 1);
         if self.selected < self.first_visible {
             self.first_visible = self.selected;
-        } else if self.selected >= self.first_visible + VISIBLE_ROWS {
-            self.first_visible = self.selected + 1 - VISIBLE_ROWS;
+        } else if self.selected >= self.first_visible + self.shown_rows() {
+            self.first_visible = self.selected + 1 - self.shown_rows();
         }
         cx.notify();
     }
@@ -362,7 +402,7 @@ impl Palette {
     }
 
     fn scroll_by(&mut self, rows: isize, cx: &mut Context<Self>) {
-        let max = self.results.len().saturating_sub(VISIBLE_ROWS) as isize;
+        let max = self.results.len().saturating_sub(self.shown_rows()) as isize;
         self.first_visible = (self.first_visible as isize + rows).clamp(0, max) as usize;
         cx.notify();
     }
@@ -400,50 +440,43 @@ impl Palette {
         }
     }
 
-    fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    /// Strg+Pos1/Ende springen in der Liste (vor dem Eingabefeld, das Pos1/Ende
+    /// allein für den Cursor braucht).
+    fn on_capture_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let m = ev.keystroke.modifiers;
-        // Strg/Cmd-Kombinationen sind Befehle; Alt/AltGr erzeugen Text (@, #).
-        let command = m.platform || (m.control && !m.alt);
-        let typed = ev
-            .keystroke
-            .key_char
-            .as_ref()
-            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
-        if let (false, Some(text)) = (command, typed) {
-            let q = format!("{}{}", self.query, text);
-            self.set_query(q, cx);
-            cx.stop_propagation();
+        if !(m.platform || (m.control && !m.alt)) {
             return;
         }
+        let target = match ev.keystroke.key.as_str() {
+            "home" => self.first_enabled(),
+            "end" => self.last_enabled(),
+            // Mac: Cmd+Pfeil hoch/runter ist dort „Anfang/Ende“.
+            "up" if m.platform => self.first_enabled(),
+            "down" if m.platform => self.last_enabled(),
+            _ => None,
+        };
+        if let Some(p) = target {
+            self.select(p, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let m = ev.keystroke.modifiers;
+        // Text, Cursor, Auswahl und Löschen gehören dem Eingabefeld; hier
+        // bleiben nur die Listen-Tasten.
+        let command = m.platform || (m.control && !m.alt);
         if command || m.alt {
             return;
         }
         match ev.keystroke.key.as_str() {
             "tab" => {
                 let q = cycle_filter(&self.query, m.shift);
+                self.field.update(cx, |f, cx| f.set_text(&q, cx));
                 self.set_query(q, cx);
             }
-            "backspace" => {
-                let mut q = self.query.clone();
-                q.pop();
-                self.set_query(q, cx);
-            }
-            "space" => {
-                let q = format!("{} ", self.query);
-                self.set_query(q, cx);
-            }
-            "pagedown" => self.page(VISIBLE_ROWS as isize, cx),
-            "pageup" => self.page(-(VISIBLE_ROWS as isize), cx),
-            "home" => {
-                if let Some(p) = self.first_enabled() {
-                    self.select(p, cx);
-                }
-            }
-            "end" => {
-                if let Some(p) = self.last_enabled() {
-                    self.select(p, cx);
-                }
-            }
+            "pagedown" => self.page(self.shown_rows() as isize, cx),
+            "pageup" => self.page(-(self.shown_rows() as isize), cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -456,7 +489,7 @@ impl Focusable for Palette {
     }
 }
 
-fn highlights(
+pub(crate) fn highlights(
     label: &str,
     positions: &[usize],
     color: Hsla,
@@ -482,7 +515,7 @@ fn highlights(
 }
 
 impl Render for Palette {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let (ui_size, small, mono) = match cx.try_global::<Fonts>() {
             Some(f) => (f.scale.ui, f.scale.ui_small, Some(f.families.mono.clone())),
@@ -496,19 +529,29 @@ impl Render for Palette {
                 Some(_) => self.query.starts_with(p) && !p.is_empty(),
             })
             .map_or("Alles", |(_, n)| n);
-        let query_line = if self.query.is_empty() {
-            div()
-                .text_color(theme.fg_muted)
-                .child("Befehl, Einstellung oder Notiz suchen …")
-        } else {
-            div().child(self.query.clone())
-        };
+        // Höhe folgt der Trefferzahl; die Eingabezeile bleibt an ihrem Platz.
+        let vp = window.viewport_size();
+        self.max_rows = adaptive::max_rows(f32::from(vp.height), CHROME_H, ROW_H);
+        let shown = self.shown_rows();
+        let want = adaptive::panel_height(CHROME_H, self.results.len(), ROW_H, self.max_rows)
+            .min(f32::from(vp.height) - 16.);
+        let base = self.base;
+        let overlay = self.overlay.clone();
+        let me = cx.entity_id();
+        self.anim.retarget(
+            want,
+            overlay,
+            me,
+            move |h| adaptive::with_height(base, h),
+            window,
+            cx,
+        );
         let rows = self
             .results
             .iter()
             .enumerate()
             .skip(self.first_visible)
-            .take(VISIBLE_ROWS)
+            .take(shown)
             .map(|(pos, (item_ix, hits))| {
                 let item = &self.items[*item_ix];
                 let selected = pos == self.selected;
@@ -562,6 +605,7 @@ impl Render for Palette {
             .collect::<Vec<_>>();
         div()
             .id("palette")
+            .debug_selector(|| "palette".into())
             .track_focus(&self.focus)
             .size_full()
             .flex()
@@ -578,6 +622,9 @@ impl Render for Palette {
                 this.close(window, cx);
                 cx.stop_propagation();
             }))
+            .capture_key_down(
+                cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_capture_key(ev, cx)),
+            )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
             .child(
                 div()
@@ -594,7 +641,7 @@ impl Render for Palette {
                             .size(ICON_MD)
                             .child(icon("magnifying-glass").color(theme.fg_muted)),
                     )
-                    .child(query_line.flex_1())
+                    .child(div().flex_1().child(self.field.clone()))
                     .child(
                         div()
                             .flex_none()
@@ -629,7 +676,7 @@ impl Render for Palette {
                             .when(self.results.is_empty(), |d| {
                                 d.child(
                                     div()
-                                        .h(px(ROW_H))
+                                        .h(px(adaptive::EMPTY_H))
                                         .px_3()
                                         .flex()
                                         .items_center()
@@ -640,13 +687,13 @@ impl Render for Palette {
                     )
                     .child(crate::ui::scrollbar::virtual_scrollbar(
                         "palette-scrollbar",
-                        self.results.len().saturating_sub(VISIBLE_ROWS) as f32 * ROW_H,
+                        self.results.len().saturating_sub(shown) as f32 * ROW_H,
                         self.first_visible as f32 * ROW_H,
                         {
                             let me = cx.entity();
                             std::rc::Rc::new(move |px_from_top, _, cx| {
                                 me.update(cx, |this, cx| {
-                                    let max = this.results.len().saturating_sub(VISIBLE_ROWS);
+                                    let max = this.results.len().saturating_sub(this.shown_rows());
                                     this.first_visible =
                                         ((px_from_top / ROW_H).round() as usize).min(max);
                                     cx.notify();
@@ -947,11 +994,13 @@ mod tests {
             window
                 .update(cx, |h, w, cx| w.focus(&h.dialog, cx))
                 .unwrap();
-            cx.simulate_keystrokes(window.into(), "ctrl-k");
+            cx.simulate_keystrokes(window.into(), &crate::test_keys::keys("ctrl-k"));
             assert_eq!(stack_len(cx, &host), 1);
             let palette = host.read_with(cx, |h, _| h.palette.clone()).unwrap();
             let pf = palette.read_with(cx, |p, _| p.focus.clone());
-            assert!(focused(window, cx, &pf));
+            assert!(window
+                .update(cx, |_, w, cx| pf.contains_focused(w, cx))
+                .unwrap());
 
             // Esc kehrt in den Dialog zurück.
             cx.simulate_keystrokes(window.into(), "escape");
@@ -1052,7 +1101,7 @@ mod tests {
             assert_eq!(p.read_with(cx, |p, _| p.query().to_string()), "@");
             cx.dispatch_keystroke(window.into(), altgr("3", "#"));
             assert_eq!(p.read_with(cx, |p, _| p.query().to_string()), "@#");
-            cx.simulate_keystrokes(window.into(), "ctrl-a");
+            cx.simulate_keystrokes(window.into(), &crate::test_keys::keys("ctrl-a"));
             assert_eq!(p.read_with(cx, |p, _| p.query().to_string()), "@#");
         }
 
@@ -1084,9 +1133,9 @@ mod tests {
             );
             cx.simulate_keystrokes(window.into(), "up");
             assert_eq!(sel(cx).as_deref(), Some("NewTree"));
-            cx.simulate_keystrokes(window.into(), "home");
+            cx.simulate_keystrokes(window.into(), &crate::test_keys::keys("ctrl-home"));
             assert_eq!(sel(cx).as_deref(), Some("NewNote"));
-            cx.simulate_keystrokes(window.into(), "end");
+            cx.simulate_keystrokes(window.into(), &crate::test_keys::keys("ctrl-end"));
             assert_eq!(sel(cx).as_deref(), Some("NewTree"));
             cx.simulate_keystrokes(window.into(), "pageup");
             assert_eq!(
@@ -1109,6 +1158,39 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(stack_len(cx, &host), 1);
             assert_eq!(host.read_with(cx, |h, _| h.ran.get()), 0);
+        }
+
+        #[gpui::test]
+        fn panel_height_follows_the_result_count_while_the_input_stays_put(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (window, host) = setup(cx);
+            let items: Vec<_> = (0..40)
+                .map(|i| mk("NewNote", &format!("Eintrag {i:02}"), None))
+                .collect();
+            let _p = open_items(window, cx, &host, items);
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            vcx.run_until_parked();
+            let full = vcx.debug_bounds("palette").unwrap();
+            let window_h = f32::from(vcx.update(|w, _| w.viewport_size().height));
+            assert!(f32::from(full.size.height) <= window_h * 0.6 + 1.);
+            vcx.simulate_input("Eintrag 3");
+            vcx.run_until_parked();
+            let few = vcx.debug_bounds("palette").unwrap();
+            assert!(
+                few.size.height < full.size.height,
+                "wenige Treffer, kleiner"
+            );
+            assert_eq!(few.origin, full.origin, "Eingabe bleibt an ihrem Platz");
+            vcx.simulate_input("zzz");
+            vcx.run_until_parked();
+            let none = vcx.debug_bounds("palette").unwrap();
+            assert_eq!(
+                f32::from(none.size.height).round(),
+                (CHROME_H - 2. + adaptive::EMPTY_H).round(),
+                "kompakte Zeile „Keine Treffer“"
+            );
+            assert_eq!(none.origin, full.origin);
         }
 
         #[gpui::test]
@@ -1145,7 +1227,7 @@ mod tests {
         ) {
             let (window, host) = setup(cx);
             cx.dispatch_action(window.into(), OpenPalette);
-            cx.simulate_keystrokes(window.into(), "ctrl-k");
+            cx.simulate_keystrokes(window.into(), &crate::test_keys::keys("ctrl-k"));
             assert_eq!(stack_len(cx, &host), 0);
             cx.dispatch_action(window.into(), OpenPalette);
             cx.dispatch_action(window.into(), menu::Close);

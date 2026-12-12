@@ -401,6 +401,69 @@ impl SettingsStore {
         std::mem::take(&mut self.written)
     }
 
+    /// Übernimmt alte Einstellungen in das neue Schema: die einfachen
+    /// Farbüberschreibungen `colors.<token>` und die Akzentwahl
+    /// `appearance.accent` werden zu `appearance.colors.<dark|light>.<token>`
+    /// des gerade aktiven Themes (`active_dark`); die alten Schlüssel
+    /// verschwinden aus der Datei. Liefert, ob etwas migriert wurde.
+    pub fn migrate_legacy_colors(&mut self, active_dark: bool) -> bool {
+        use crate::appearance::{normalize_color, COLOR_TOKENS};
+        let path = self.user_path.clone();
+        let Ok(text) = fs::read_to_string(&path) else {
+            return false;
+        };
+        let Ok(table) = text.parse::<toml::Table>() else {
+            return false;
+        };
+        let has_accent = table
+            .get("appearance")
+            .and_then(|a| a.get("accent"))
+            .is_some();
+        if !has_accent && !table.contains_key("colors") {
+            return false;
+        }
+        let result = edit_file(&path, |t| {
+            let mut found: Vec<(String, String)> = Vec::new();
+            if let Some(name) = t.get_str("appearance.accent") {
+                for (n, h) in crate::appearance::legacy_accent_overrides(&name, active_dark) {
+                    found.push((n.to_string(), h));
+                }
+            }
+            t.remove("appearance.accent");
+            for tok in COLOR_TOKENS {
+                let old = format!("colors.{}", tok.name);
+                if let Some(v) = t.get_str(&old) {
+                    if let Some(hex) = normalize_color(&v) {
+                        // Eine ausdrückliche Farbe schlägt die Akzentwahl.
+                        found.retain(|(n, _)| n != tok.name);
+                        found.push((tok.name.to_string(), hex));
+                    }
+                }
+                t.remove(&old);
+            }
+            t.remove_table_if_empty("colors");
+            for (name, hex) in found {
+                if let Some(tok) = COLOR_TOKENS.iter().find(|tok| tok.name == name) {
+                    let key = tok.key(active_dark);
+                    if t.get_str(key).is_none() {
+                        t.insert(key, to_edit_value(&Value::String(hex)));
+                    }
+                }
+            }
+        });
+        match result {
+            Ok(bytes) => {
+                self.written.push((path.clone(), bytes));
+                let fresh = read_layer(&path, false, &self.user);
+                if fresh.ok {
+                    self.user = fresh.values;
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Richtet die Repo-Schicht auf eine neue Datei (anderer Notizordner) und
     /// liest neu.
     pub fn set_repo_path(&mut self, path: Option<PathBuf>) -> Vec<SettingsNotice> {
@@ -553,35 +616,61 @@ pub(super) struct DocTable<'a> {
 }
 
 impl DocTable<'_> {
+    /// Schreibt `key` (Punkte trennen verschachtelte Tabellen, z. B.
+    /// `appearance.colors.dark.accent`).
     pub(super) fn insert(&mut self, key: &str, item: toml_edit::Item) {
-        let (table, name) = key.split_once('.').unwrap_or(("", key));
-        if table.is_empty() {
-            self.doc.as_table_mut().insert(name, item);
-            return;
+        let mut parts: Vec<&str> = key.split('.').collect();
+        let name = parts.pop().unwrap_or(key);
+        let mut table: &mut dyn toml_edit::TableLike = self.doc.as_table_mut();
+        for part in parts {
+            let entry = table.entry(part).or_insert_with(toml_edit::table);
+            if entry.as_table_like().is_none() {
+                *entry = toml_edit::table();
+            }
+            // Implizite Zwischentabellen schreiben keine eigene Kopfzeile.
+            if let Some(t) = entry.as_table_mut() {
+                t.set_implicit(true);
+            }
+            table = entry
+                .as_table_like_mut()
+                .expect("eben als Tabelle angelegt");
         }
-        let entry = self
+        table.insert(name, item);
+    }
+
+    /// Der Text am Schlüssel, falls dort ein String steht.
+    fn get_str(&self, key: &str) -> Option<String> {
+        let mut item = self.doc.as_item();
+        for part in key.split('.') {
+            item = item.as_table_like()?.get(part)?;
+        }
+        item.as_str().map(str::to_string)
+    }
+
+    /// Entfernt die Tabelle `name` auf oberster Ebene, falls sie leer ist.
+    fn remove_table_if_empty(&mut self, name: &str) {
+        let empty = self
             .doc
-            .as_table_mut()
-            .entry(table)
-            .or_insert_with(toml_edit::table);
-        if entry.as_table_like().is_none() {
-            *entry = toml_edit::table();
-        }
-        if let Some(target) = entry.as_table_like_mut() {
-            target.insert(name, item);
+            .as_table()
+            .get(name)
+            .and_then(|i| i.as_table_like())
+            .is_some_and(|t| t.is_empty());
+        if empty {
+            self.doc.as_table_mut().remove(name);
         }
     }
 
-    fn remove(&mut self, key: &str) {
-        let (table, name) = key.split_once('.').unwrap_or(("", key));
-        if let Some(t) = self
-            .doc
-            .as_table_mut()
-            .get_mut(table)
-            .and_then(|i| i.as_table_like_mut())
-        {
-            t.remove(name);
+    pub(super) fn remove(&mut self, key: &str) {
+        let mut parts: Vec<&str> = key.split('.').collect();
+        let name = parts.pop().unwrap_or(key);
+        let mut table: &mut dyn toml_edit::TableLike = self.doc.as_table_mut();
+        for part in parts {
+            match table.get_mut(part).and_then(|i| i.as_table_like_mut()) {
+                Some(t) => table = t,
+                None => return,
+            }
         }
+        table.remove(name);
     }
 }
 
@@ -671,6 +760,97 @@ mod tests {
         fs::write(&u, "[appearance]\ntheme = \"dark\"\n").unwrap();
         s.reload();
         assert!(s.invalid_files().is_empty());
+    }
+
+    #[test]
+    fn colours_are_stored_per_theme_in_nested_tables() {
+        let d = tempfile::tempdir().unwrap();
+        let p = write(
+            d.path(),
+            "settings.toml",
+            "[appearance]\ntheme = \"dark\"\n",
+        );
+        let (mut s, _) = SettingsStore::load(p.clone(), None);
+        s.set(
+            "appearance.colors.dark.accent",
+            Value::String("#112233".into()),
+        )
+        .unwrap();
+        s.set(
+            "appearance.colors.light.accent",
+            Value::String("#445566".into()),
+        )
+        .unwrap();
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(text.contains("[appearance.colors.dark]"), "{text}");
+        assert!(text.contains("[appearance.colors.light]"), "{text}");
+        let (s2, notices) = SettingsStore::load(p.clone(), None);
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(s2.get_str("appearance.colors.dark.accent"), "#112233");
+        assert_eq!(s2.get_str("appearance.colors.light.accent"), "#445566");
+        assert_eq!(s2.get_str("appearance.theme"), "dark");
+        s.reset("appearance.colors.dark.accent");
+        let (s3, _) = SettingsStore::load(p, None);
+        assert_eq!(s3.get_str("appearance.colors.dark.accent"), "");
+        assert_eq!(s3.get_str("appearance.colors.light.accent"), "#445566");
+    }
+
+    #[test]
+    fn legacy_colours_and_accent_move_to_the_active_theme() {
+        for active_dark in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let p = write(
+                d.path(),
+                "settings.toml",
+                "[appearance]\ntheme = \"dark\"\naccent = \"green\"\nfont_size = 16\n\
+                 [colors]\nbg_canvas = \"#101010\"\ndanger = \"#ABC\"\n",
+            );
+            let (mut s, _) = SettingsStore::load(p.clone(), None);
+            assert!(s.migrate_legacy_colors(active_dark));
+            let (this, other) = if active_dark {
+                ("dark", "light")
+            } else {
+                ("light", "dark")
+            };
+            assert_eq!(
+                s.get_str(&format!("appearance.colors.{this}.bg_canvas")),
+                "#101010"
+            );
+            assert_eq!(
+                s.get_str(&format!("appearance.colors.{this}.danger")),
+                "#aabbcc"
+            );
+            assert!(!s
+                .get_str(&format!("appearance.colors.{this}.accent"))
+                .is_empty());
+            assert_eq!(
+                s.get_str(&format!("appearance.colors.{other}.bg_canvas")),
+                ""
+            );
+            assert_eq!(s.get_str(&format!("appearance.colors.{other}.accent")), "");
+            let text = fs::read_to_string(&p).unwrap();
+            assert!(
+                !text.contains("[colors]") && !text.contains("accent = \"green\""),
+                "{text}"
+            );
+            let (s2, notices) = SettingsStore::load(p, None);
+            assert!(notices.is_empty(), "{notices:?}");
+            assert_eq!(s2.get_i64("appearance.font_size"), 16);
+            assert!(!s.migrate_legacy_colors(active_dark), "nur einmal");
+        }
+    }
+
+    #[test]
+    fn legacy_explicit_accent_colour_beats_the_old_accent_choice() {
+        let d = tempfile::tempdir().unwrap();
+        let p = write(
+            d.path(),
+            "settings.toml",
+            "[appearance]\naccent = \"red\"\n[colors]\naccent = \"#010203\"\n",
+        );
+        let (mut s, _) = SettingsStore::load(p, None);
+        assert!(s.migrate_legacy_colors(true));
+        assert_eq!(s.get_str("appearance.colors.dark.accent"), "#010203");
     }
 
     #[test]

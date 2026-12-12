@@ -1,5 +1,5 @@
-//! Bedienelemente nach Design System: Höhe 30 (`control-h`), 2-px-Fokusring in
-//! `accent` bei Tastaturfokus, Rahmen in `border-strong`. Reine Bausteine ohne
+//! Bedienelemente nach Design System: Höhe 30 (`control-h`), dezente Fokus-
+//! Hervorhebung (Hintergrundton, neutraler Rand) bei Tastaturfokus, Rahmen in `border-strong`. Reine Bausteine ohne
 //! eigenen Zustand; der Aufrufer hängt Handler und Werte an.
 
 use crate::theme::{Theme, ThemeExt};
@@ -17,10 +17,15 @@ pub enum ButtonKind {
     Ghost,
 }
 
-/// Fokusring: 2 px `accent`, nur bei Tastaturbedienung sichtbar.
+/// Fokus-Hervorhebung: anderer Hintergrundton plus neutraler Rand (kein
+/// Akzentblau), nur bei Tastaturbedienung sichtbar.
+pub fn focus_colors(theme: &Theme) -> (gpui::Hsla, gpui::Hsla) {
+    (theme.bg_active, theme.border_strong)
+}
+
 fn ring<E: StatefulInteractiveElement>(el: E, theme: &Theme) -> E {
-    let accent = theme.accent;
-    el.focus_visible(move |s| s.border_2().border_color(accent))
+    let (bg, border) = focus_colors(theme);
+    el.focus_visible(move |s| s.bg(bg).border_color(border))
 }
 
 pub fn button(
@@ -67,7 +72,7 @@ pub fn button(
 /// Fokus, der Ring erscheint auch bei Mausfokus, damit man die Eingabe sieht.
 pub fn field(id: impl Into<ElementId>, focus: &FocusHandle, cx: &App) -> Stateful<Div> {
     let theme = cx.theme();
-    let accent = theme.accent;
+    let (focus_bg, focus_border) = focus_colors(theme);
     div()
         .id(id)
         .track_focus(focus)
@@ -79,7 +84,7 @@ pub fn field(id: impl Into<ElementId>, focus: &FocusHandle, cx: &App) -> Statefu
         .border_color(theme.border_strong)
         .bg(theme.bg_overlay)
         .text_color(theme.fg_default)
-        .focus(move |s| s.border_2().border_color(accent))
+        .focus(move |s| s.bg(focus_bg).border_color(focus_border))
 }
 
 /// Schalter an/aus (36 x 20 px Schiene, Knopf 14 px).
@@ -183,29 +188,8 @@ pub fn segmented_with_disabled(
         }))
 }
 
-struct Tooltip(SharedString);
-
-impl gpui::Render for Tooltip {
-    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        div()
-            .px_2()
-            .py_1()
-            .border_1()
-            .border_color(theme.border_strong)
-            .bg(theme.bg_overlay)
-            .text_color(theme.fg_default)
-            .child(self.0.clone())
-    }
-}
-
-/// Tooltip-Erzeuger für `.tooltip(...)`: kleiner Rahmen mit Text, ohne Radius.
-pub fn text_tooltip(
-    text: impl Into<SharedString>,
-) -> impl Fn(&mut gpui::Window, &mut App) -> gpui::AnyView + 'static {
-    let text: SharedString = text.into();
-    move |_, cx| cx.new(|_| Tooltip(text.clone())).into()
-}
+/// Alias auf den gemeinsamen Tooltip (`ui::tooltip`).
+pub use crate::ui::tooltip::text_tooltip;
 
 /// Kleine Markierung (Tag) wie „Neu“ oder ein Dateityp.
 pub fn tag(label: impl Into<SharedString>, cx: &App) -> Div {
@@ -281,7 +265,7 @@ mod tests {
                 } else if path.extension().is_some_and(|e| e == "rs") {
                     let text = std::fs::read_to_string(&path).unwrap();
                     for (n, line) in text.lines().enumerate() {
-                        let name = path.to_string_lossy().to_string();
+                        let name = path.to_string_lossy().replace('\\', "/");
                         if !needles.iter().any(|n| line.contains(n)) {
                             continue;
                         }

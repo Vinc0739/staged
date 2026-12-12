@@ -10,8 +10,16 @@ mod icon_color;
 pub mod markdown;
 #[path = "../src/notes/mod.rs"]
 mod notes;
+#[path = "../src/editor/tint.rs"]
+pub mod tint;
 mod editor {
     pub use super::markdown;
+    pub use super::tint;
+}
+#[path = "../src/ui/colour.rs"]
+pub mod colour;
+mod ui {
+    pub use super::colour;
 }
 
 use notes::storage::{watch_root, FolderTrash, FsChange};
@@ -157,6 +165,7 @@ fn rename_of_an_open_tree_keeps_ids_and_content() {
 
 // ---------------------------------------------------------------- echter Papierkorb
 
+#[cfg(all(unix, not(target_os = "macos")))]
 mod os_trash {
     use super::*;
     use notes::storage::OsTrash;
@@ -265,6 +274,7 @@ mod os_trash {
     }
 
     #[test]
+    #[cfg(unix)]
     fn restore_works_when_notes_root_is_reached_through_a_symlink() {
         with_os_trash(|base| {
             // Der Notizordner existiert noch nicht (Erststart) und liegt hinter

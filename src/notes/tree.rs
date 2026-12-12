@@ -328,6 +328,7 @@ impl NoteTree {
             by_path: HashMap::new(),
             modified: HashMap::new(),
             sort: self.sort,
+            root: self.root.clone(),
         };
         let root_id = fresh.id_for(&self.root);
         let meta = read_meta(&self.root);
@@ -730,6 +731,7 @@ struct Fresh {
     by_path: HashMap<PathBuf, EntryId>,
     modified: HashMap<EntryId, SystemTime>,
     sort: SortMode,
+    root: PathBuf,
 }
 
 impl Fresh {
@@ -745,7 +747,7 @@ impl Fresh {
         if depth >= MAX_DEPTH {
             return;
         }
-        let Ok(mut items) = read_dir_entries(dir) else {
+        let Ok(mut items) = read_dir_entries(dir, &self.root) else {
             return;
         };
         let meta = read_meta(dir);
@@ -1220,10 +1222,12 @@ mod tests {
         let root = d.path();
         fs::write(root.join("a.md"), "klein").unwrap();
         fs::write(root.join("A.md"), "gross").unwrap();
-        let mut t = NoteTree::load(root).unwrap();
-        if !root.join("a.md").exists() || !root.join("A.md").exists() {
+        // Ohne Groß-/Kleinschreibung im Dateisystem (macOS, Windows) gibt es
+        // nur eine Datei: dann entfällt die Prüfung.
+        if fs::read_dir(root).unwrap().count() < 2 {
             return;
         }
+        let mut t = NoteTree::load(root).unwrap();
         let a = t.find(&t.root().join("a.md")).unwrap();
         t.rename(a, "A").unwrap();
         assert_eq!(fs::read_to_string(root.join("A.md")).unwrap(), "gross");

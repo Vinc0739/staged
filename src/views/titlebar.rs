@@ -44,8 +44,17 @@ pub struct MenuSpec {
 const FORMAT: &[Entry] = &[
     A("editor::ToggleBold"),
     A("editor::ToggleItalic"),
+    A("editor::ToggleStrike"),
+    A("editor::ToggleCode"),
+    A("editor::BulletList"),
+    A("editor::NumberedList"),
+    A("editor::QuoteBlock"),
     A("editor::InsertLink"),
+    A("editor::RemoveLink"),
     A("editor::ToggleCheckbox"),
+    Sep,
+    A("editor::TextColor"),
+    A("editor::TextBackground"),
     Sep,
     A("editor::Heading1"),
     A("editor::Heading2"),
@@ -107,6 +116,7 @@ const GOTO: &[Entry] = &[
     A("GotoLine"),
     A("GotoHeading"),
     A("FollowLink"),
+    A("editor::OpenLinkInNewTab"),
     A("ShowBacklinks"),
     Sep,
     A("RevealInTree"),
@@ -140,6 +150,7 @@ const FILE: &[Entry] = &[
     Sep,
     A("QuickOpen"),
     A("RecentNotes"),
+    A("OpenStart"),
     Sep,
     A("SaveAll"),
     Sep,
@@ -158,6 +169,8 @@ const CHANGES: &[Entry] = &[
     A("editor::PrevChange"),
     A("editor::ShowChange"),
     A("editor::RevertChange"),
+    Sep,
+    A("ToggleInlineDiff"),
 ];
 
 const EDIT: &[Entry] = &[
@@ -248,10 +261,24 @@ const GIT: &[Entry] = &[
     A("RevertCommit"),
     Sep,
     A("ConnectGit"),
+    A("ManageGitFolder"),
+    A("GitSwitchRepo"),
+    Sep,
     A("DisconnectGit"),
+    A("GitLogout"),
+    A("GitSwitchAccount"),
+    Sep,
+    A("GitManageRepoOnGitHub"),
+    A("GitManagePermissions"),
 ];
 
-const HELP: &[Entry] = &[A("OpenPalette"), A("ShowHotkeys"), Sep, A("ShowLicenses")];
+const HELP: &[Entry] = &[
+    A("OpenStart"),
+    A("OpenPalette"),
+    A("ShowHotkeys"),
+    Sep,
+    A("ShowLicenses"),
+];
 
 /// Die Menüs der Leiste in Anzeigereihenfolge.
 pub const MENUS: &[MenuSpec] = &[
@@ -487,6 +514,30 @@ pub fn decorate_sync(items: &mut [MenuItem], g: &crate::gitsvc::GitSettings) {
     }
 }
 
+/// Passt die Verbindungs-Einträge (Verbinden, Trennen, Abmelden, …) dem
+/// Zustand an: ausgegraut mit Grund im Tooltip oder mit neuer Beschriftung.
+pub fn decorate_connection(items: &mut [MenuItem], state: &crate::git::account::Connection) {
+    for item in items.iter_mut() {
+        match item {
+            MenuItem::Submenu { items, .. } => decorate_connection(items, state),
+            MenuItem::Action {
+                action,
+                label,
+                disabled,
+                ..
+            } => {
+                if let Some(a) = crate::git::account::availability(action, state) {
+                    if let Some(l) = a.label {
+                        *label = l.into();
+                    }
+                    *disabled = a.disabled.map(Into::into);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Der Buchstabe des Alt-Kürzels (klein).
 pub fn mnemonic_char(spec: &MenuSpec) -> char {
     spec.title
@@ -609,6 +660,9 @@ pub struct MenuBarState {
     active: Option<usize>,
     open: Option<usize>,
     alt_armed: bool,
+    /// Alt ist gerade gehalten; bis zum Loslassen wird nicht neu scharf gestellt
+    /// (AltGr kommt als Strg+Alt, Strg-Loslassen darf Alt nicht neu scharf stellen).
+    alt_held: bool,
 }
 
 impl MenuBarState {
@@ -619,6 +673,7 @@ impl MenuBarState {
             active: None,
             open: None,
             alt_armed: false,
+            alt_held: false,
         }
     }
 
@@ -665,6 +720,7 @@ impl MenuBarState {
     /// Ein offenes Dropdown bleibt unberührt, es hat selbst den Fokus.
     pub fn reset_input(&mut self) {
         self.alt_armed = false;
+        self.alt_held = false;
         if self.open.is_none() {
             self.keyboard = false;
             self.active = None;
@@ -672,8 +728,11 @@ impl MenuBarState {
     }
 
     pub fn alt_down(&mut self) {
-        if !self.keyboard {
-            self.alt_armed = true;
+        if !self.alt_held {
+            self.alt_held = true;
+            if !self.keyboard {
+                self.alt_armed = true;
+            }
         }
     }
 
@@ -684,6 +743,7 @@ impl MenuBarState {
 
     /// Alt allein gedrückt und losgelassen fokussiert die Leiste.
     pub fn alt_up(&mut self) -> Vec<BarEffect> {
+        self.alt_held = false;
         if !self.alt_armed {
             return Vec::new();
         }
@@ -1035,10 +1095,15 @@ impl TitleBar {
     pub fn modifiers_changed(
         &mut self,
         m: &gpui::Modifiers,
+        enabled: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.platform == Platform::Mac {
+            return;
+        }
+        if !enabled {
+            self.state.reset_input();
             return;
         }
         if !window.is_window_active() {
@@ -1110,6 +1175,11 @@ impl TitleBar {
             if let Some(s) = cx.try_global::<crate::app::AppSettings>() {
                 decorate_sync(&mut items, &crate::gitsvc::GitSettings::of(&s.0));
             }
+            let state = cx
+                .try_global::<crate::gitsvc::AccountSnapshot>()
+                .map(|a| a.connection.clone())
+                .unwrap_or_default();
+            decorate_connection(&mut items, &state);
         }
         let bounds = self.titles.borrow().get(i).copied().unwrap_or_default();
         let restore = match &self.return_focus {
@@ -1216,15 +1286,7 @@ impl TitleBar {
             .child(before)
             .child(div().when(marked, |d| d.underline()).child(mark))
             .child(after)
-            .when(focused, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .inset(px(2.))
-                        .border_2()
-                        .border_color(theme.accent),
-                )
-            })
+            .when(focused, |d| d.bg(theme.bg_active))
             .child(
                 canvas(
                     move |bounds, _, _| {
@@ -1356,7 +1418,22 @@ impl Render for TitleBar {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(img(logo).w(px(18.)).h(px(18.))),
+                    .child(
+                        div()
+                            .id("titlebar-logo")
+                            .occlude()
+                            .size(px(26.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .tooltip(crate::ui::controls::text_tooltip("Startseite öffnen"))
+                            .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
+                                window.dispatch_action(Box::new(crate::actions::OpenStart), cx)
+                            }))
+                            .child(img(logo).w(px(18.)).h(px(18.))),
+                    ),
             )
             .children((0..MENUS.len()).map(|i| self.render_title(i, cx)))
             .child(
@@ -1697,6 +1774,20 @@ mod tests {
         b.other_key();
         assert!(b.alt_up().is_empty());
         assert!(!b.keyboard());
+    }
+
+    #[test]
+    fn ctrl_during_alt_never_counts_as_a_tap() {
+        // AltGr: Alt, Strg dazu (disarmiert), Strg los (Alt weiter gehalten), Alt los.
+        let mut b = bar();
+        b.alt_down();
+        b.other_key();
+        b.alt_down();
+        assert!(b.alt_up().is_empty());
+        assert!(!b.keyboard());
+        // Nach dem Loslassen ist der nächste Alleinklick wieder gültig.
+        b.alt_down();
+        assert_eq!(b.alt_up(), [BarEffect::FocusBar]);
     }
 
     #[test]

@@ -27,6 +27,9 @@ pub enum Block {
     PageLink,
     /// Öffnet die Icon-Auswahl; fügt `:ph-<name>:` ein.
     Icon,
+    /// Öffnet den Farbwähler und färbt Text bzw. setzt eine leere Farbspanne.
+    TextColor,
+    TextBackground,
     /// Öffnet die Emoji-Auswahl des Systems.
     Emoji,
     DateTime,
@@ -234,7 +237,7 @@ pub fn insert(b: &Buffer, range: Range<usize>, block: &Block, now: &Stamp) -> Op
                 inline(&marked)
             }
         }
-        Block::Icon | Block::Emoji => return None,
+        Block::Icon | Block::Emoji | Block::TextColor | Block::TextBackground => return None,
     })
 }
 

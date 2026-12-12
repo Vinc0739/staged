@@ -1,5 +1,9 @@
 Copyright (c) 2023 Vercel, in collaboration with basement.studio
 
+Covers the font families Geist Sans, Geist Mono and Geist Pixel (Square, Grid,
+Circle, Triangle, Line), bundled with Staged. Source:
+https://github.com/vercel/geist-font
+
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:
 http://scripts.sil.org/OFL

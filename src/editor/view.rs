@@ -4,21 +4,23 @@
 //! Fokus und Eingabe.
 
 use crate::actions::editor::{
-    Copy, Cut, DeleteLine, DeleteWordLeft, DeleteWordRight, DuplicateLine, Find, FindNext,
-    FindPrev, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6, Indent, InsertBulletList,
-    InsertCodeBlock, InsertDateTime, InsertDivider, InsertDocumentLink, InsertEmoji, InsertIcon,
-    InsertImage, InsertLink, InsertNumberedList, InsertPageLink, InsertQuote, InsertTable,
-    InsertTaskList, InsertText, MoveDocEnd, MoveDocStart, MoveEnd, MoveHome, MoveLineDown,
-    MoveLineUp, MovePageDown, MovePageUp, MoveWordLeft, MoveWordRight, Outdent, Paste,
-    PasteAsPlainText, Redo, Replace, SelectAll, SelectDocEnd, SelectDocStart, SelectEnd,
-    SelectHome, SelectPageDown, SelectPageUp, SelectWordLeft, SelectWordRight, ToggleBold,
-    ToggleCheckbox, ToggleItalic, Undo,
+    BulletList, Copy, Cut, DeleteLine, DeleteWordLeft, DeleteWordRight, DuplicateLine, Find,
+    FindNext, FindPrev, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6, Indent,
+    InsertBulletList, InsertCodeBlock, InsertDateTime, InsertDivider, InsertDocumentLink,
+    InsertEmoji, InsertIcon, InsertImage, InsertLink, InsertNumberedList, InsertPageLink,
+    InsertQuote, InsertTable, InsertTaskList, InsertText, MoveDocEnd, MoveDocStart, MoveEnd,
+    MoveHome, MoveLineDown, MoveLineUp, MovePageDown, MovePageUp, MoveWordLeft, MoveWordRight,
+    NumberedList, Outdent, Paste, PasteAsPlainText, QuoteBlock, Redo, Replace, SelectAll,
+    SelectDocEnd, SelectDocStart, SelectEnd, SelectHome, SelectPageDown, SelectPageUp,
+    SelectWordLeft, SelectWordRight, TextBackground, TextColor, ToggleBold, ToggleCheckbox,
+    ToggleCode, ToggleItalic, ToggleStrike, Undo,
 };
 use crate::actions::editor::{NextChange, PrevChange, RevertChange, ShowChange};
 use crate::editor::blocks::{self, Block as InsertBlock, Stamp};
 use crate::editor::buffer::{
     DeletedChoice, DiskState, Document, Resolution, SaveOutcome, Selection,
 };
+use crate::editor::colorspan;
 use crate::editor::gutter::{self, GutterBase, GutterOptions, LineBox, Shape};
 use crate::editor::markdown::{
     continue_list, empty_list_marker_len, style_spans, IconSlots, SpanKind, StyledSpan, ICON_SLOT,
@@ -29,6 +31,7 @@ use crate::editor::viewmode::ViewMode;
 use crate::git::linediff::{self, ChangeKind, LineChange};
 use crate::settings::store::SettingsStore;
 use crate::theme::{Fonts, Theme, ThemeExt};
+use crate::ui::color_picker::PopoverResult;
 use crate::ui::context_menu::{with_context_menu, ContextMenuEnv, ContextMenuProvider};
 use crate::ui::controls::{button, ButtonKind};
 use crate::ui::menu::{MenuAnchor, MenuItem};
@@ -72,7 +75,13 @@ pub struct EditorOptions {
     pub tab_width: usize,
     pub wrap: bool,
     pub cursor_blink: bool,
+    /// Schwebende Formatleiste an der Auswahl (`editor.selection_toolbar`).
+    pub selection_toolbar: bool,
+    /// Geschriebene Textfarben dem Theme anpassen (`editor.adapt_text_colors`).
+    pub adapt_text_colors: bool,
     pub cursor_style: CursorShape,
+    /// Einfacher Klick öffnet Links in der Render-Ansicht (`editor.link_click`).
+    pub link_click_plain: bool,
     /// „Weniger Bewegung“: der Cursor blinkt nicht.
     pub reduce_motion: bool,
     /// Änderungsmarken am Rand (`editor.git_gutter*`).
@@ -97,7 +106,10 @@ impl Default for EditorOptions {
             tab_width: 4,
             wrap: true,
             cursor_blink: true,
+            selection_toolbar: true,
+            adapt_text_colors: false,
             cursor_style: CursorShape::Bar,
+            link_click_plain: true,
             reduce_motion: false,
             gutter: GutterOptions::default(),
         }
@@ -114,6 +126,9 @@ impl EditorOptions {
             tab_width: store.get_i64("editor.tab_width").clamp(1, 16) as usize,
             wrap: store.get_bool("editor.wrap"),
             cursor_blink: store.get_bool("editor.cursor_blink"),
+            selection_toolbar: store.get_bool("editor.selection_toolbar"),
+            adapt_text_colors: store.get_bool("editor.adapt_text_colors"),
+            link_click_plain: store.get_str("editor.link_click") != "ctrl_click",
             cursor_style: match store.get_str("editor.cursor_style") {
                 "block" => CursorShape::Block,
                 "underline" => CursorShape::Underline,
@@ -149,6 +164,11 @@ pub struct NoteBuffer {
 }
 
 impl EventEmitter<EditorEvent> for NoteBuffer {}
+
+/// Stand, für den die Spans gelten: Text, Notizliste, Rohansicht.
+type SpanKey = (u64, u64, bool);
+
+mod linkui;
 
 /// Alle offenen Notizen nach Pfad; schwach, damit geschlossene Puffer
 /// freigegeben werden (und beim Freigeben ungespeicherten Text sichern).
@@ -501,6 +521,13 @@ enum Motion {
     PageDown,
 }
 
+/// Was der Farbwähler setzt: Textfarbe oder Texthintergrund.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TintKind {
+    Text,
+    Background,
+}
+
 // ----------------------------------------------------------------- Textfluss
 
 /// Alles, was die Gestaltung des Flusses bestimmt.
@@ -516,8 +543,32 @@ struct FlowStyle {
     code_bg: Hsla,
     /// Markdown-Ansicht: Quelltext in einer Schrift und Größe, nur Farben.
     raw: bool,
+    /// Render-Ansicht: Syntaxzeichen ausblenden, außer in der Zeile ab `reveal`.
+    hide_syntax: bool,
+    reveal: Option<usize>,
     emphasis: Hsla,
     code: Hsla,
+    /// Geschriebene Text- und Hintergrundfarben dem Theme anpassen
+    /// (`Some(dunkles Theme)`); `None`: so zeigen, wie sie dastehen.
+    adapt_tints: Option<bool>,
+    /// Inline-Diff: alter Text über geänderten Zeilen (leer, wenn aus).
+    ghosts: Vec<gutter::GhostBlock>,
+    /// Inline-Diff: neue und geänderte Zeilen mit grünem Streifen.
+    tinted: Vec<Range<usize>>,
+    ghost_bg: Hsla,
+    ghost_fg: Hsla,
+    added_bg: Hsla,
+}
+
+impl FlowStyle {
+    /// Höhe einer Zeile alten Textes.
+    fn ghost_row(&self) -> Pixels {
+        self.body * self.line_spacing * 0.9
+    }
+
+    fn ghost_size(&self) -> Pixels {
+        self.body * 0.85
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -532,6 +583,9 @@ struct FlowLine {
     start: usize,
     end: usize,
     y: Pixels,
+    /// Höhe des alten Textes (Inline-Diff) direkt über der Zeile; `y` liegt
+    /// dahinter.
+    gap: Pixels,
     line_height: Pixels,
     height: Pixels,
     block: Block,
@@ -550,6 +604,8 @@ struct FlowLine {
 /// umbrochen.
 struct Flow {
     lines: Vec<FlowLine>,
+    /// Orte der Blöcke alten Textes: Oberkante und Index in `FlowStyle::ghosts`.
+    ghosts: Vec<(Pixels, usize)>,
     width: Pixels,
     height: Pixels,
 }
@@ -560,8 +616,11 @@ struct Flags {
     italic: bool,
     code: bool,
     link: bool,
+    broken: bool,
     marker: bool,
     muted: bool,
+    /// Textfarbe und Hintergrund aus `<span style="…">` (der innerste gewinnt).
+    tint: crate::editor::colorspan::Tint,
 }
 
 fn flags_for(spans: &[&StyledSpan]) -> (Flags, Block, u8) {
@@ -575,8 +634,13 @@ fn flags_for(spans: &[&StyledSpan]) -> (Flags, Block, u8) {
             SpanKind::Italic => f.italic = true,
             SpanKind::Code => f.code = true,
             SpanKind::Link => f.link = true,
+            SpanKind::LinkBroken => f.broken = true,
             SpanKind::Marker => f.marker = true,
             SpanKind::ListMarker => f.muted = true,
+            SpanKind::Tint(t) => {
+                f.tint.fg = t.fg.or(f.tint.fg);
+                f.tint.bg = t.bg.or(f.tint.bg);
+            }
             SpanKind::CodeBlock => block = Block::Code,
             SpanKind::Quote => {
                 block = Block::Quote;
@@ -602,6 +666,16 @@ fn raw_color(f: &Flags, block: Block, heading: u8, st: &FlowStyle) -> Hsla {
     }
 }
 
+/// Farbe eines Farb-Spans für die Anzeige; mit Anpassung ans Theme, wenn eingeschaltet.
+fn tint_color(c: crate::ui::colour::Rgba, background: bool, adapt: Option<bool>) -> Hsla {
+    let c = match adapt {
+        Some(dark) if background => crate::ui::colour::adapt_background(c, dark),
+        Some(dark) => crate::ui::colour::adapt_foreground(c, dark),
+        None => c,
+    };
+    crate::theme::hsla_of([c.r, c.g, c.b, c.a])
+}
+
 fn build_flow(
     text: &str,
     spans: &[StyledSpan],
@@ -617,7 +691,17 @@ fn build_flow(
     let mut active: Vec<&StyledSpan> = Vec::new();
     let mut widest = px(0.);
     let mut fence = crate::editor::markdown::FenceTracker::default();
-    for raw in text.split('\n') {
+    let mut ghosts: Vec<(Pixels, usize)> = Vec::new();
+    let mut next_ghost = 0;
+    for (line_ix, raw) in text.split('\n').enumerate() {
+        // Alter Text steht über der Zeile; die Zeile rückt entsprechend nach unten.
+        let mut gap = px(0.);
+        while next_ghost < st.ghosts.len() && st.ghosts[next_ghost].before_line <= line_ix {
+            ghosts.push((y + gap, next_ghost));
+            gap += st.ghost_row() * st.ghosts[next_ghost].lines.len() as f32;
+            next_ghost += 1;
+        }
+        y += gap;
         let content = raw.strip_suffix('\r').unwrap_or(raw);
         let end = start + content.len();
         while next < spans.len() && spans[next].range.start < end {
@@ -648,11 +732,22 @@ fn build_flow(
         };
         let line_height = size * st.line_spacing;
         // Im Code-Block bleibt `:ph-name:` Text (dieselbe Regel wie im Puffer).
-        let slots = if fence.feed(content) || st.raw {
+        let in_fence = fence.feed(content);
+        let mut slots = if in_fence || st.raw {
             IconSlots::default()
         } else {
             IconSlots::from_line(content, &crate::assets::icon_exists)
         };
+        if st.hide_syntax && !in_fence && !st.raw && st.reveal != Some(start) {
+            let hidden: Vec<Range<usize>> = covering
+                .iter()
+                .filter(|s| s.kind == SpanKind::Marker)
+                .map(|s| {
+                    s.range.start.clamp(start, end) - start..s.range.end.clamp(start, end) - start
+                })
+                .collect();
+            slots = slots.with_hidden(&hidden);
+        }
         let mut icon_colors: Vec<Hsla> = Vec::new();
         let wrapped = if content.is_empty() {
             None
@@ -682,8 +777,14 @@ fn build_flow(
             cuts.dedup();
             let runs: Vec<TextRun> = cuts
                 .windows(2)
-                .map(|w| {
+                .filter_map(|w| {
                     let (a, b) = (w[0], w[1]);
+                    // Ausgeblendete Syntax hat im gesetzten Text keinen Lauf.
+                    if slots.slots.iter().any(|s| {
+                        s.is_hidden() && start + s.src.start <= a && b <= start + s.src.end
+                    }) {
+                        return None;
+                    }
                     let on: Vec<&StyledSpan> = covering
                         .iter()
                         .copied()
@@ -718,30 +819,39 @@ fn build_flow(
                         st.accent
                     } else if f.marker || f.muted {
                         st.muted
+                    } else if let Some(c) = f.tint.fg {
+                        // (nur außerhalb der Markdown-Ansicht: dort gilt `raw_color`)
+                        tint_color(c, false, st.adapt_tints)
                     } else {
                         st.fg
                     };
+                    // Markdown-Ansicht: Quelltext, ohne Farbe aus den Spans.
+                    let background = f
+                        .tint
+                        .bg
+                        .filter(|_| !st.raw)
+                        .map(|c| tint_color(c, true, st.adapt_tints))
+                        .or_else(|| (f.code && blk != Block::Code).then_some(st.code_bg));
                     let is_marked =
                         marked.is_some_and(|m| m.start <= a && m.end >= b && !m.is_empty());
-                    let in_icon = slots
-                        .slots
-                        .iter()
-                        .any(|s| start + s.src.start == a && start + s.src.end == b);
+                    let in_icon = slots.slots.iter().any(|s| {
+                        !s.is_hidden() && start + s.src.start == a && start + s.src.end == b
+                    });
                     if in_icon {
                         icon_colors.push(color);
                     }
-                    TextRun {
+                    Some(TextRun {
                         len: if in_icon { ICON_SLOT.len() } else { b - a },
                         font,
                         color,
-                        background_color: (f.code && blk != Block::Code).then_some(st.code_bg),
+                        background_color: background,
                         underline: (f.link || is_marked).then_some(UnderlineStyle {
                             thickness: px(1.),
                             color: Some(color),
                             wavy: false,
                         }),
                         strikethrough: None,
-                    }
+                    })
                 })
                 .collect();
             let wrap = width.map(|w| w.max(px(24.)));
@@ -784,6 +894,7 @@ fn build_flow(
             start,
             end,
             y,
+            gap,
             line_height,
             height,
             block,
@@ -796,8 +907,15 @@ fn build_flow(
         y += height;
         start = start + raw.len() + 1;
     }
+    // Blöcke hinter dem letzten Zeilenende (veralteter Vergleich).
+    while next_ghost < st.ghosts.len() {
+        ghosts.push((y, next_ghost));
+        y += st.ghost_row() * st.ghosts[next_ghost].lines.len() as f32;
+        next_ghost += 1;
+    }
     Flow {
         lines,
+        ghosts,
         width: width.unwrap_or(widest),
         height: y,
     }
@@ -1122,6 +1240,7 @@ impl gpui::Element for FlowElement {
         if let Some(g) = &self.gutter {
             paint_gutter(g, flow, origin, window);
         }
+        paint_inline_diff(&self.style, flow, bounds, window, cx);
         // Treffer der Suche; nur die sichtbaren werden gezeichnet.
         let visible = window.content_mask().bounds;
         for (i, range) in self.highlights.iter().enumerate() {
@@ -1186,6 +1305,12 @@ impl gpui::Element for FlowElement {
                 view.update(cx, |v, cx| v.drag_move(ev, window, cx));
             }
         });
+        let view = self.view.clone();
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+            if phase == gpui::DispatchPhase::Bubble {
+                view.update(cx, |v, cx| v.link_hover(ev, cx));
+            }
+        });
         if self.gutter.is_some() {
             let view = self.view.clone();
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
@@ -1218,6 +1343,70 @@ impl gpui::Element for FlowElement {
     }
 }
 
+/// Inline-Diff: grüner Streifen hinter neuen und geänderten Zeilen, roter
+/// Grund mit dem alten Text (Mono, nicht wählbar) in den Lücken über den Zeilen.
+fn paint_inline_diff(
+    st: &FlowStyle,
+    flow: &Flow,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if st.ghosts.is_empty() && st.tinted.is_empty() {
+        return;
+    }
+    let origin = bounds.origin;
+    let full = |y: Pixels, h: Pixels| {
+        Bounds::new(
+            point(origin.x - px(8.), origin.y + y),
+            size(bounds.size.width + px(16.), h),
+        )
+    };
+    for r in &st.tinted {
+        let end = r.end.min(flow.lines.len());
+        for l in flow.lines.get(r.start.min(end)..end).unwrap_or(&[]) {
+            window.paint_quad(fill(full(l.y, l.height), st.added_bg));
+        }
+    }
+    let (row_h, font_size) = (st.ghost_row(), st.ghost_size());
+    for (top, ix) in &flow.ghosts {
+        let block = &st.ghosts[*ix];
+        let area = full(*top, row_h * block.lines.len() as f32);
+        window.paint_quad(fill(area, st.ghost_bg));
+        window.with_content_mask(Some(gpui::ContentMask { bounds: area }), |window| {
+            for (i, line) in block.lines.iter().enumerate() {
+                if line.is_empty() {
+                    continue;
+                }
+                let run = TextRun {
+                    len: line.len(),
+                    font: Font {
+                        family: st.mono.clone(),
+                        features: FontFeatures::default(),
+                        fallbacks: None,
+                        weight: FontWeight::NORMAL,
+                        style: FontStyle::Normal,
+                    },
+                    color: st.ghost_fg,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(line.clone()),
+                    font_size,
+                    &[run],
+                    None,
+                );
+                let at = point(origin.x, origin.y + *top + row_h * i as f32);
+                shaped
+                    .paint(at, row_h, TextAlign::Left, None, window, cx)
+                    .ok();
+            }
+        });
+    }
+}
+
 /// Zeichnet die Marken in den Seitenrand links vom Text: Leisten für neue
 /// und geänderte Zeilen, ein Dreieck (Pfad, keine runde Form) für Lücken.
 fn paint_gutter(g: &GutterPaint, flow: &Flow, origin: Point<Pixels>, window: &mut Window) {
@@ -1228,8 +1417,9 @@ fn paint_gutter(g: &GutterPaint, flow: &Flow, origin: Point<Pixels>, window: &mu
         .lines
         .iter()
         .map(|l| LineBox {
-            y: f32::from(l.y),
-            height: f32::from(l.height),
+            // Der alte Text über der Zeile gehört zur Marke.
+            y: f32::from(l.y - l.gap),
+            height: f32::from(l.height + l.gap),
         })
         .collect();
     let alpha = g.options.mode.opacity();
@@ -1286,13 +1476,26 @@ pub struct EditorView {
     reveal: bool,
     /// Fokus der Schaltflächen der Konfliktleiste.
     banner_focus: [FocusHandle; 3],
-    spans: Option<(u64, SharedString, Rc<Vec<StyledSpan>>)>,
+    spans: Option<(SpanKey, SharedString, Rc<Vec<StyledSpan>>)>,
+    /// Links der Notiz je Stand des Textes.
+    link_list: Option<(u64, Rc<Vec<crate::notes::links::Link>>)>,
+    link_popup: Option<crate::notes::link_suggest::LinkPopup>,
+    link_rows: Option<linkui::LinkRows>,
+    link_headings: Option<(PathBuf, Rc<Vec<crate::notes::headings::OutlineItem>>)>,
+    link_scroll: ScrollHandle,
+    /// Link unter der Maus und Zeigerstelle.
+    hover_link: Option<linkui::HoverLink>,
+    hover_pos: Point<Pixels>,
+    /// Ob ein Klick jetzt dem Link unter der Maus folgen würde.
+    hover_follow: bool,
     _note_sub: Subscription,
     /// Phase des blinkenden Cursors und der Takt dahinter.
     cursor_on: bool,
     blink: Option<Task<()>>,
     /// Ob der Editor beim letzten Zeichnen den Fokus hatte.
     focused: bool,
+    /// Auswahl, für die die Formatleiste mit Esc weggeschickt wurde.
+    toolbar_dismissed: Option<Selection>,
     /// Maus: Stelle des letzten Ereignisses, Ziehen von Text, Auto-Scrollen.
     last_mouse: Point<Pixels>,
     drag_text: Option<DragText>,
@@ -1321,6 +1524,8 @@ pub struct EditorView {
 struct GutterState {
     base: GutterBase,
     changes: Rc<Vec<LineChange>>,
+    /// Alter Text der Änderungen für den Inline-Diff (leer, wenn aus).
+    ghosts: Rc<Vec<gutter::GhostBlock>>,
     /// Revision des Textes, zu der `changes` gehört.
     diffed_rev: Option<u64>,
     /// Zuletzt gesehene Revision (löst den entprellten Vergleich aus).
@@ -1398,10 +1603,19 @@ impl EditorView {
             reveal: false,
             banner_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             spans: None,
+            link_list: None,
+            link_popup: None,
+            link_rows: None,
+            link_headings: None,
+            link_scroll: ScrollHandle::new(),
+            hover_link: None,
+            hover_pos: Point::default(),
+            hover_follow: false,
             _note_sub: sub,
             cursor_on: true,
             blink: None,
             focused: false,
+            toolbar_dismissed: None,
             last_mouse: Point::default(),
             drag_text: None,
             drop_at: None,
@@ -1487,6 +1701,7 @@ impl EditorView {
         self.reveal = true;
         let out = self.note.update(cx, |n, cx| n.edit(cx, f));
         self.slash_sync(cx);
+        self.link_popup_sync(cx);
         self.restart_blink(cx);
         out
     }
@@ -1528,7 +1743,7 @@ impl EditorView {
     fn focus_changed(&mut self, focused: bool, cx: &mut Context<Self>) {
         if self.focused != focused {
             self.focused = focused;
-            if !focused && self.slash.take().is_some() {
+            if !focused && (self.slash.take().is_some() || self.link_popup.take().is_some()) {
                 cx.notify();
             }
             self.restart_blink(cx);
@@ -1548,6 +1763,77 @@ impl EditorView {
         let head = b.selection().head;
         let r = flow.caret_rect(head, b.next_grapheme(head), self.options.cursor_style);
         Some(Bounds::new(self.text_bounds.origin + r.origin, r.size))
+    }
+
+    /// Zeigt die Formatleiste: eingeschaltet, Text markiert, Fokus im Editor,
+    /// nicht mit Esc weggeschickt (für diese Auswahl).
+    fn toolbar_shown(&self, cx: &App) -> bool {
+        if !self.options.selection_toolbar || !self.focused {
+            return false;
+        }
+        let sel = self.note.read(cx).buffer().selection();
+        sel.anchor != sel.head && self.toolbar_dismissed != Some(sel)
+    }
+
+    fn toolbar_element(
+        &mut self,
+        theme: &Theme,
+        text: &str,
+        spans: &[StyledSpan],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.toolbar_shown(cx) {
+            return None;
+        }
+        let flow = self.flow.as_ref()?;
+        let b = self.note.read(cx).buffer();
+        let range = b.selection().range();
+        let r = flow.caret_rect(
+            range.start,
+            b.next_grapheme(range.start),
+            self.options.cursor_style,
+        );
+        let at = Bounds::new(self.text_bounds.origin + r.origin, r.size);
+        let active = ops::active_formats(text, spans, range);
+        let placement =
+            crate::views::selection_toolbar::toolbar_placement(at, window.viewport_size());
+        let weak = cx.weak_entity();
+        let on_action: crate::views::selection_toolbar::OnAction =
+            Rc::new(move |action, window, cx| {
+                weak.update(cx, |t, cx| t.toolbar_action(action, window, cx))
+                    .ok();
+            });
+        Some(
+            crate::views::selection_toolbar::selection_toolbar(active, placement, theme, on_action)
+                .into_any_element(),
+        )
+    }
+
+    fn toolbar_action(
+        &mut self,
+        action: crate::views::selection_toolbar::ToolbarAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::views::selection_toolbar::ToolbarAction as A;
+        match action {
+            A::Bold => self.command(|b, s| Some(ops::toggle_inline(b, s, "**")), window, cx),
+            A::Italic => self.command(|b, s| Some(ops::toggle_inline(b, s, "*")), window, cx),
+            A::Strike => self.command(|b, s| Some(ops::toggle_inline(b, s, "~~")), window, cx),
+            A::Code => self.command(|b, s| Some(ops::toggle_inline(b, s, "`")), window, cx),
+            A::Link => self.command(|b, s| Some(ops::insert_link(b, s)), window, cx),
+            A::TextColor => self.open_tint_picker(TintKind::Text, None, window, cx),
+            A::TextBackground => self.open_tint_picker(TintKind::Background, None, window, cx),
+            A::Heading(l) => self.set_heading(l, window, cx),
+            A::Bullet => self.command(|b, s| Some(ops::toggle_line_prefix(b, s, "- ")), window, cx),
+            A::Numbered => self.command(
+                |b, s| Some(ops::toggle_line_prefix(b, s, "1. ")),
+                window,
+                cx,
+            ),
+            A::Quote => self.command(|b, s| Some(ops::toggle_line_prefix(b, s, "> ")), window, cx),
+        }
     }
 
     fn set_selection(&mut self, sel: Selection, window: &Window, cx: &mut Context<Self>) {
@@ -1584,6 +1870,15 @@ impl EditorView {
             lh + px(1.)
         };
         let y = p.y + dy;
+        // Alter Text (Inline-Diff) ist kein Ziel des Cursors.
+        let y = px(gutter::skip_gap(
+            flow.lines
+                .iter()
+                .filter(|l| l.gap > px(0.))
+                .map(|l| (f32::from(l.y - l.gap), f32::from(l.y))),
+            f32::from(y),
+            rows < 0,
+        ));
         if y < px(0.) {
             return 0;
         }
@@ -1922,6 +2217,7 @@ impl EditorView {
         self.focus.focus(window, cx);
         // Ein Klick in den Text beendet das Menü, auch wenn der Cursor am Befehl bleibt.
         self.slash = None;
+        self.link_popup = None;
         self.gutter.popover = None;
         self.preferred_x = None;
         self.end_composition(cx);
@@ -1929,8 +2225,11 @@ impl EditorView {
         let offset = self.offset_at(ev.position, cx);
         let sel = self.selection(cx);
         // Strg-Klick auf einen Link folgt ihm (wie F12).
+        let plain_follow = self.options.link_click_plain
+            && self.mode.hides_syntax()
+            && !ev.modifiers.secondary(cx);
         if ev.click_count <= 1
-            && ev.modifiers.secondary(cx)
+            && (ev.modifiers.secondary(cx) || plain_follow)
             && !ev.modifiers.shift
             && !ev.modifiers.alt
         {
@@ -2235,14 +2534,29 @@ impl EditorView {
     }
 
     fn spans(&mut self, cx: &App) -> (SharedString, Rc<Vec<StyledSpan>>) {
-        let note = self.note.read(cx);
-        let rev = note.buffer().revision();
+        let rev = self.note.read(cx).buffer().revision();
+        let key = (rev, crate::editor::linkenv::env_rev(cx), self.mode.is_raw());
         match &self.spans {
-            Some((r, t, s)) if *r == rev => (t.clone(), s.clone()),
+            Some((k, t, s)) if *k == key => (t.clone(), s.clone()),
             _ => {
-                let text: SharedString = note.buffer().text().into();
-                let spans = Rc::new(style_spans(&text));
-                self.spans = Some((rev, text.clone(), spans.clone()));
+                let text: SharedString = self.note.read(cx).buffer().text().into();
+                let mut spans = style_spans(&text);
+                if !key.2 {
+                    let list = self.link_list(cx);
+                    let env = cx.try_global::<crate::editor::linkenv::LinkEnv>();
+                    let from = self.note.read(cx).path().to_path_buf();
+                    spans.extend(linkui::decorate(&text, &list, &|l| {
+                        env.map(|e| linkui::is_broken(&e.index, l, &from))
+                    }));
+                    spans.sort_by(|a, b| {
+                        a.range
+                            .start
+                            .cmp(&b.range.start)
+                            .then(b.range.end.cmp(&a.range.end))
+                    });
+                }
+                let spans = Rc::new(spans);
+                self.spans = Some((key, text.clone(), spans.clone()));
                 (text, spans)
             }
         }
@@ -2560,6 +2874,9 @@ impl EditorView {
 
     /// Pfeil im Menü; `false`, wenn keins offen ist (dann bewegt sich der Text).
     fn slash_step(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        if self.link_popup.is_some() {
+            return self.link_step(delta, cx);
+        }
         if self.slash.is_none() {
             return false;
         }
@@ -2577,6 +2894,9 @@ impl EditorView {
     /// Enter/Tab im Menü; `false`, wenn keins offen ist oder nichts passt
     /// (das Menü schließt dann, und die Taste wirkt im Text).
     fn slash_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.link_popup.is_some() {
+            return self.link_confirm(window, cx);
+        }
         let Some(st) = self.slash.as_ref() else {
             return false;
         };
@@ -2632,7 +2952,14 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         match block {
+            InsertBlock::PageLink => self.open_link_popup(range, window, cx),
             InsertBlock::Icon => self.open_icon_picker(range, window, cx),
+            InsertBlock::TextColor => {
+                self.open_tint_picker(TintKind::Text, Some(range), window, cx)
+            }
+            InsertBlock::TextBackground => {
+                self.open_tint_picker(TintKind::Background, Some(range), window, cx)
+            }
             InsertBlock::Emoji => {
                 if !range.is_empty() {
                     self.replace_range(range, "", window, cx);
@@ -2648,6 +2975,159 @@ impl EditorView {
                 }
             }
         }
+    }
+
+    /// Öffnet den Farbwähler für Textfarbe oder Texthintergrund. `slash` ist der
+    /// Bereich des getippten Slash-Befehls, der danach entfällt.
+    fn open_tint_picker(
+        &mut self,
+        kind: TintKind,
+        slash: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(overlay) = cx.try_global::<ContextMenuEnv>().map(|e| e.overlay.clone()) else {
+            return;
+        };
+        let anchor = match self.caret_bounds(cx) {
+            Some(b) => MenuAnchor::AtPoint(point(b.origin.x, b.origin.y + b.size.height)),
+            None => MenuAnchor::AtPoint(Point::default()),
+        };
+        // Die Farbe der Auswahl (falls einheitlich) ist der Ausgangswert.
+        let b = self.note.read(cx).buffer();
+        let range = b.selection().range();
+        let current = colorspan::tint_of_range(&b.text(), range);
+        let initial = match kind {
+            TintKind::Text => current.fg,
+            TintKind::Background => current.bg,
+        };
+        let this = cx.entity().downgrade();
+        crate::ui::color_picker::ColorPopover::open(
+            &overlay,
+            crate::ui::color_picker::PopoverConfig {
+                id: match kind {
+                    TintKind::Text => "text-color",
+                    TintKind::Background => "text-background",
+                },
+                title: match kind {
+                    TintKind::Text => "Textfarbe".into(),
+                    TintKind::Background => "Texthintergrund".into(),
+                },
+                initial,
+                with_alpha: kind == TintKind::Background,
+                allow_none: true,
+            },
+            anchor,
+            self.focus.clone(),
+            window,
+            cx,
+            move |result, window, cx| {
+                this.update(cx, |this, cx| {
+                    this.apply_tint(kind, result, slash.clone(), window, cx)
+                })
+                .ok();
+            },
+        );
+    }
+
+    /// Wendet die gewählte Farbe an: auf die Auswahl, im Span unter dem Cursor
+    /// oder als leere Spanne mit dem Cursor darin (ein Undo-Schritt).
+    fn apply_tint(
+        &mut self,
+        kind: TintKind,
+        result: PopoverResult,
+        slash: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let edit = match (kind, result) {
+            (TintKind::Text, PopoverResult::Color(c)) => colorspan::TintEdit::text_color(c),
+            (TintKind::Background, PopoverResult::Color(c)) => colorspan::TintEdit::background(c),
+            (TintKind::Text, PopoverResult::None) => colorspan::TintEdit::clear_text_color(),
+            (TintKind::Background, PopoverResult::None) => colorspan::TintEdit::clear_background(),
+        };
+        let outcome = self.with_buffer(cx, |b, sel| {
+            if let Some(r) = slash.clone() {
+                // Slash-Befehl: Text des Befehls ersetzen.
+                let start = b.floor(r.start.min(b.len()));
+                let end = b.floor(r.end.min(b.len())).max(start);
+                let tint = match edit {
+                    colorspan::TintEdit {
+                        fg: colorspan::Set::To(c),
+                        ..
+                    } => colorspan::Tint {
+                        fg: Some(c),
+                        bg: None,
+                    },
+                    colorspan::TintEdit {
+                        bg: colorspan::Set::To(c),
+                        ..
+                    } => colorspan::Tint {
+                        fg: None,
+                        bg: Some(c),
+                    },
+                    _ => colorspan::Tint::default(),
+                };
+                let open = tint.open_tag().unwrap_or_default();
+                let text = format!(
+                    "{open}{}",
+                    if open.is_empty() {
+                        ""
+                    } else {
+                        colorspan::CLOSE_TAG
+                    }
+                );
+                return Some(Outcome {
+                    selection: Selection::caret(start + open.len()),
+                    edits: vec![Edit {
+                        range: start..end,
+                        text,
+                    }],
+                });
+            }
+            if let Some(o) = colorspan::apply_to_buffer(b, sel, edit) {
+                return Some(o);
+            }
+            // Cursor ohne Auswahl außerhalb eines Spans: leere Spanne einfügen,
+            // in die man gleich weitertippt.
+            if sel.is_empty() {
+                let tint = match edit {
+                    colorspan::TintEdit {
+                        fg: colorspan::Set::To(c),
+                        ..
+                    } => colorspan::Tint {
+                        fg: Some(c),
+                        bg: None,
+                    },
+                    colorspan::TintEdit {
+                        bg: colorspan::Set::To(c),
+                        ..
+                    } => colorspan::Tint {
+                        fg: None,
+                        bg: Some(c),
+                    },
+                    _ => return None,
+                };
+                let open = tint.open_tag()?;
+                let at = sel.head;
+                return Some(Outcome {
+                    selection: Selection::caret(at + open.len()),
+                    edits: vec![Edit {
+                        range: at..at,
+                        text: format!("{open}{}", colorspan::CLOSE_TAG),
+                    }],
+                });
+            }
+            None
+        });
+        match outcome {
+            Some(o) => {
+                self.apply_outcome(o, window, cx);
+                self.edit(cx, |b| b.seal());
+            }
+            None => window.play_system_bell(),
+        }
+        window.focus(&self.focus, cx);
     }
 
     /// Öffnet die Icon-Auswahl und ersetzt danach `range` durch `:ph-<name>:`.
@@ -2722,6 +3202,7 @@ impl EditorView {
             .map(|c| SlashRow {
                 label: c.label.into(),
                 icon: c.icon,
+                detail: SharedString::default(),
             })
             .collect();
         let placement = slash_placement(at, rows.len(), window.viewport_size());
@@ -2805,7 +3286,9 @@ impl EditorView {
     }
 
     fn gutter_active(&self) -> bool {
-        self.options.gutter.mode != gutter::GutterMode::Off && self.gutter.base != GutterBase::Off
+        (self.options.gutter.mode != gutter::GutterMode::Off
+            || self.options.gutter.inline != gutter::InlineDiff::Off)
+            && self.gutter.base != GutterBase::Off
     }
 
     /// Vergleicht den Text im Hintergrund mit der Basis (nach `delay`); ein
@@ -2815,6 +3298,7 @@ impl EditorView {
         if !self.gutter_active() {
             if !self.gutter.changes.is_empty() {
                 self.gutter.changes = Rc::default();
+                self.gutter.ghosts = Rc::default();
                 cx.notify();
             }
             return;
@@ -2823,22 +3307,37 @@ impl EditorView {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
             }
-            let Ok((base, text, rev)) = this.update(cx, |v, cx| {
+            let Ok((base, text, rev, inline)) = this.update(cx, |v, cx| {
                 let b = v.note.read(cx).buffer();
                 let text = (b.len() <= gutter::MAX_NOTE_BYTES).then(|| b.text());
-                (v.gutter.base.clone(), text, b.revision())
+                (
+                    v.gutter.base.clone(),
+                    text,
+                    b.revision(),
+                    v.options.gutter.inline != gutter::InlineDiff::Off,
+                )
             }) else {
                 return;
             };
-            let changes = match text {
+            // Der alte Text (nur mit Inline-Diff) entsteht mit im Hintergrund.
+            let (changes, ghosts) = match text {
                 Some(t) => {
-                    cx.background_spawn(async move { gutter::compute(&base, &t) })
-                        .await
+                    cx.background_spawn(async move {
+                        let changes = gutter::compute(&base, &t);
+                        let ghosts = if inline {
+                            gutter::ghost_blocks(&base, &changes)
+                        } else {
+                            Vec::new()
+                        };
+                        (changes, ghosts)
+                    })
+                    .await
                 }
-                None => Vec::new(),
+                None => (Vec::new(), Vec::new()),
             };
             this.update(cx, |v, cx| {
                 v.gutter.changes = Rc::new(changes);
+                v.gutter.ghosts = Rc::new(ghosts);
                 v.gutter.diffed_rev = Some(rev);
                 cx.notify();
             })
@@ -2869,7 +3368,8 @@ impl EditorView {
             return None;
         }
         let line = flow.line_at_offset(flow.offset_for_point(point(px(0.), local.y)));
-        let top = flow.lines.get(line).map_or(px(0.), |l| l.y);
+        // Das Dreieck sitzt über dem alten Text, wenn der erscheint.
+        let top = flow.lines.get(line).map_or(px(0.), |l| l.y - l.gap);
         self.gutter.changes.iter().position(|c| {
             c.covers(line)
                 && match c.kind {
@@ -3077,7 +3577,7 @@ impl EditorView {
                 anchored()
                     .position(placement.origin)
                     .child(crate::ui::motion::fade_in(
-                        div()
+                        crate::ui::overlay::panel_surface(theme, false)
                             .id("gutter-popover")
                             .debug_selector(|| "gutter-popover".into())
                             .w(placement.size.width)
@@ -3085,10 +3585,6 @@ impl EditorView {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .bg(theme.bg_overlay)
-                            .border_1()
-                            .border_color(theme.border_default)
-                            .shadow(theme.popover_shadow())
                             .text_size(ui)
                             .text_color(theme.fg_default)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3142,7 +3638,8 @@ impl ContextMenuProvider for EditorView {
             MenuItem::from_action(id, &*overrides, mac)
                 .unwrap_or_else(|| unreachable!("{id} steht in der Aktionstabelle"))
         };
-        vec![
+        let mut menu = self.link_menu_items(&*overrides, mac, cx);
+        menu.extend(vec![
             item("editor::Cut"),
             item("editor::Copy"),
             item("editor::Paste"),
@@ -3155,8 +3652,13 @@ impl ContextMenuProvider for EditorView {
                 items: vec![
                     item("editor::ToggleBold"),
                     item("editor::ToggleItalic"),
+                    item("editor::ToggleStrike"),
+                    item("editor::ToggleCode"),
                     item("editor::InsertLink"),
                     item("editor::ToggleCheckbox"),
+                    MenuItem::Separator,
+                    item("editor::TextColor"),
+                    item("editor::TextBackground"),
                     MenuItem::Separator,
                     item("editor::Heading1"),
                     item("editor::Heading2"),
@@ -3194,7 +3696,8 @@ impl ContextMenuProvider for EditorView {
             MenuItem::Separator,
             item("editor::Find"),
             item("editor::Replace"),
-        ]
+        ]);
+        menu
     }
 }
 
@@ -3267,6 +3770,9 @@ impl EntityInputHandler for EditorView {
                 });
                 if let Some(o) = typed {
                     self.apply_outcome(o, window, cx);
+                    if ch == '[' {
+                        self.link_popup_open(cx);
+                    }
                     return;
                 }
             }
@@ -3276,6 +3782,8 @@ impl EntityInputHandler for EditorView {
             self.edit(cx, |b| b.end_group());
         } else if plain && text == "/" {
             self.slash_open(cx);
+        } else if plain && text == "[" {
+            self.link_popup_open(cx);
         }
     }
 
@@ -3360,7 +3868,7 @@ fn paint_icons(
     window: &mut Window,
     cx: &mut App,
 ) {
-    for (slot, color) in line.slots.slots.iter().zip(&line.icon_colors) {
+    for (slot, color) in line.slots.icons().zip(&line.icon_colors) {
         let Some(pos) = w.position_for_index(slot.shaped, line.line_height) else {
             continue;
         };
@@ -3390,7 +3898,13 @@ fn paint_icons(
 
 // --------------------------------------------------------------------- Render
 
-fn style_for(theme: &Theme, fonts: &Fonts, options: &EditorOptions, mode: ViewMode) -> FlowStyle {
+fn style_for(
+    theme: &Theme,
+    fonts: &Fonts,
+    options: &EditorOptions,
+    mode: ViewMode,
+    reveal: Option<usize>,
+) -> FlowStyle {
     let body = fonts.scale.body;
     FlowStyle {
         editor: fonts.families.editor.clone(),
@@ -3403,24 +3917,45 @@ fn style_for(theme: &Theme, fonts: &Fonts, options: &EditorOptions, mode: ViewMo
         accent: theme.accent,
         code_bg: theme.bg_overlay,
         raw: mode.is_raw(),
+        hide_syntax: mode.hides_syntax(),
+        reveal,
         emphasis: theme.git_modified,
         code: theme.git_added,
+        adapt_tints: (options.adapt_text_colors).then_some(theme.bg_canvas.l < 0.5),
+        ghosts: Vec::new(),
+        tinted: Vec::new(),
+        ghost_bg: theme.git_deleted.opacity(0.12),
+        ghost_fg: Theme::mix(theme.fg_default, theme.git_deleted, 0.55),
+        added_bg: theme.git_added.opacity(0.10),
     }
 }
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let style = Rc::new(style_for(
+        let (text, spans) = self.spans(cx);
+        let text_for_toolbar = text.clone();
+        let spans_for_toolbar = spans.clone();
+        let selection = self.selection(cx);
+        // Render-Ansicht: die Zeile mit dem Cursor zeigt ihre Syntax.
+        let reveal = self.mode.hides_syntax().then(|| {
+            let head = selection.head.min(text.len());
+            text[..head].rfind('\n').map_or(0, |i| i + 1)
+        });
+        let mut style = style_for(
             &theme,
             cx.global::<Fonts>(),
             &self.options,
             self.mode,
-        ));
-        let (text, spans) = self.spans(cx);
-        let selection = self.selection(cx);
+            reveal,
+        );
+        if self.gutter_active() && self.options.gutter.inline != gutter::InlineDiff::Off {
+            let (mode, hover) = (self.options.gutter.inline, self.gutter.hover);
+            style.ghosts = gutter::visible_blocks(&self.gutter.ghosts, mode, hover);
+            style.tinted = gutter::tinted_lines(&self.gutter.changes, mode, hover);
+        }
+        let style = Rc::new(style);
         let page = px(self.options.page_width);
-        let accent = theme.accent;
         let (highlights, current_highlight) = match &self.find {
             Some(f) => {
                 let f = f.read(cx);
@@ -3463,6 +3998,12 @@ impl Render for EditorView {
             }),
         };
         let slash = self.slash_element(&theme, window, cx);
+        let link_popup = self.link_element(&theme, window, cx);
+        let link_hover = self.link_hover_element(window, cx);
+        let toolbar = {
+            let t = text_for_toolbar.clone();
+            self.toolbar_element(&theme, &t, &spans_for_toolbar, window, cx)
+        };
         let gutter_popover = self.gutter_popover_element(&theme, window, cx);
         let banner = self.banner(cx);
         let motion = crate::ui::motion::Motion::of(cx);
@@ -3490,8 +4031,11 @@ impl Render for EditorView {
             .flex_col()
             .border_2()
             .border_color(gpui::transparent_black())
-            .focus_visible(move |s| s.border_color(accent))
-            .cursor(CursorStyle::IBeam)
+            .cursor(if self.hover_follow {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            })
             .on_action(cx.listener(|this, _: &Backspace, w, cx| {
                 if let Some(r) = this.with_buffer(cx, ops::backspace_pair) {
                     this.replace_range(r, "", w, cx);
@@ -3603,6 +4147,27 @@ impl Render for EditorView {
             .on_action(cx.listener(|t, _: &ToggleItalic, w, cx| {
                 t.command(|b, s| Some(ops::toggle_inline(b, s, "*")), w, cx)
             }))
+            .on_action(cx.listener(|t, _: &ToggleStrike, w, cx| {
+                t.command(|b, s| Some(ops::toggle_inline(b, s, "~~")), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TextColor, w, cx| {
+                t.open_tint_picker(TintKind::Text, None, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TextBackground, w, cx| {
+                t.open_tint_picker(TintKind::Background, None, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &ToggleCode, w, cx| {
+                t.command(|b, s| Some(ops::toggle_inline(b, s, "`")), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &BulletList, w, cx| {
+                t.command(|b, s| Some(ops::toggle_line_prefix(b, s, "- ")), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &NumberedList, w, cx| {
+                t.command(|b, s| Some(ops::toggle_line_prefix(b, s, "1. ")), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &QuoteBlock, w, cx| {
+                t.command(|b, s| Some(ops::toggle_line_prefix(b, s, "> ")), w, cx)
+            }))
             .on_action(cx.listener(|t, _: &InsertLink, w, cx| {
                 t.command(|b, s| Some(ops::insert_link(b, s)), w, cx)
             }))
@@ -3641,8 +4206,12 @@ impl Render for EditorView {
                 }
             }))
             .on_action(cx.listener(|t, _: &SlashClose, _, cx| {
-                if t.slash.is_some() {
+                if t.slash.is_some() || t.link_popup.is_some() {
                     t.slash = None;
+                    t.link_popup = None;
+                    cx.notify();
+                } else if t.toolbar_shown(cx) {
+                    t.toolbar_dismissed = Some(t.note.read(cx).buffer().selection());
                     cx.notify();
                 } else if t.gutter.popover.take().is_some() {
                     cx.notify();
@@ -3668,7 +4237,20 @@ impl Render for EditorView {
             .on_action(
                 cx.listener(|t, _: &InsertDocumentLink, w, cx| t.insert_command("document", w, cx)),
             )
-            .on_action(cx.listener(|t, _: &InsertPageLink, w, cx| t.insert_command("page", w, cx)))
+            .on_action(cx.listener(|t, _: &InsertPageLink, w, cx| {
+                let at = t.selection(cx).range().end;
+                t.open_link_popup(at..at, w, cx)
+            }))
+            .on_action(
+                cx.listener(|t, _: &crate::actions::editor::OpenLinkInNewTab, _, cx| {
+                    t.follow_link_event(true, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|t, _: &crate::actions::editor::RemoveLink, w, cx| {
+                    t.remove_link(w, cx)
+                }),
+            )
             .on_action(cx.listener(|t, _: &InsertIcon, w, cx| t.insert_command("icon", w, cx)))
             .on_action(cx.listener(|t, _: &InsertEmoji, w, cx| t.insert_command("emoji", w, cx)))
             .on_action(
@@ -3689,6 +4271,7 @@ impl Render for EditorView {
                         .when(!wrap, |d| d.overflow_scroll().flex().items_start())
                         .track_scroll(&self.scroll)
                         .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                        .on_mouse_down(MouseButton::Right, cx.listener(Self::right_down))
                         .child(
                             div()
                                 .flex()
@@ -3726,6 +4309,9 @@ impl Render for EditorView {
             .children(find_bar)
             .child(editor)
             .children(slash)
+            .children(link_popup)
+            .children(link_hover)
+            .children(toolbar)
             .children(gutter_popover)
     }
 }
@@ -3891,13 +4477,13 @@ mod tests {
         assert_eq!(text(&w, cx), "hallo");
         cx.simulate_keystrokes(w.into(), "backspace");
         assert_eq!(text(&w, cx), "hall");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "hallo", "Rückwärtslöschen ist eigene Gruppe");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "");
-        cx.simulate_keystrokes(w.into(), "ctrl-y");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-y"));
         assert_eq!(text(&w, cx), "hallo");
-        cx.simulate_keystrokes(w.into(), "ctrl-y ctrl-y");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-y ctrl-y"));
         assert_eq!(text(&w, cx), "hall", "Redo bis zum Ende, dann nichts mehr");
     }
 
@@ -3908,19 +4494,19 @@ mod tests {
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "ein zwei\ndrei äö", cx);
         let head = |cx: &mut TestAppContext| selection(&w, cx).head;
-        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home"));
         assert_eq!(head(cx), 0);
-        cx.simulate_keystrokes(w.into(), "ctrl-right");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-right"));
         assert_eq!(head(cx), 4);
-        cx.simulate_keystrokes(w.into(), "ctrl-right ctrl-left");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-right ctrl-left"));
         assert_eq!(head(cx), 4);
-        cx.simulate_keystrokes(w.into(), "end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("end"));
         assert_eq!(head(cx), 8);
         cx.simulate_keystrokes(w.into(), "right");
         assert_eq!(head(cx), 9, "über den Zeilenumbruch");
-        cx.simulate_keystrokes(w.into(), "ctrl-end left");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end left"));
         assert_eq!(head(cx), "ein zwei\ndrei ä".len());
-        cx.simulate_keystrokes(w.into(), "home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("home"));
         assert_eq!(head(cx), 9);
         cx.simulate_keystrokes(w.into(), "shift-right shift-right");
         assert_eq!(
@@ -3936,7 +4522,7 @@ mod tests {
             Selection::caret(9),
             "Links löst die Auswahl am Anfang"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-right");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-right"));
         assert_eq!(selection(&w, cx).range(), 9..14);
     }
 
@@ -3946,7 +4532,10 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "abcd\nx\nefgh", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home right right right");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-home right right right"),
+        );
         assert_eq!(selection(&w, cx).head, 3);
         cx.simulate_keystrokes(w.into(), "down");
         assert_eq!(selection(&w, cx).head, 6, "kurze Zeile: ans Ende");
@@ -3964,13 +4553,13 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "eins zwei drei", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-backspace");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-backspace"));
         assert_eq!(text(&w, cx), "eins zwei ");
-        cx.simulate_keystrokes(w.into(), "ctrl-left ctrl-delete");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-left ctrl-delete"));
         assert_eq!(text(&w, cx), "eins ");
-        cx.simulate_keystrokes(w.into(), "ctrl-home delete");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home delete"));
         assert_eq!(text(&w, cx), "ins ");
-        cx.simulate_keystrokes(w.into(), "ctrl-a backspace");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a backspace"));
         assert_eq!(text(&w, cx), "");
         cx.simulate_keystrokes(w.into(), "backspace delete");
         assert_eq!(text(&w, cx), "");
@@ -3982,21 +4571,21 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "alpha beta", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-a ctrl-c");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a ctrl-c"));
         assert_eq!(
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
             Some("alpha beta")
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-x");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-x"));
         assert_eq!(text(&w, cx), "");
         cx.write_to_clipboard(ClipboardItem::new_string("a\r\nb".into()));
-        cx.simulate_keystrokes(w.into(), "ctrl-v");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-v"));
         assert_eq!(
             text(&w, cx),
             "a\nb",
             "Windows-Zeilenenden werden normalisiert"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "", "Einfügen ist eine Gruppe");
     }
 
@@ -4043,16 +4632,16 @@ mod tests {
         put(&w, "text", cx);
         cx.simulate_keystrokes(w.into(), "tab");
         assert_eq!(text(&w, cx), "text    ");
-        cx.simulate_keystrokes(w.into(), "ctrl-a backspace");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a backspace"));
         put(&w, "- a\nb", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-a tab");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a tab"));
         assert_eq!(text(&w, cx), "    - a\n    b");
         cx.simulate_keystrokes(w.into(), "shift-tab");
         assert_eq!(text(&w, cx), "- a\nb");
         assert_eq!(selection(&w, cx).range(), 0..5, "Auswahl wandert mit");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "    - a\n    b", "Ausrücken war eine Gruppe");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "- a\nb");
     }
 
@@ -4242,8 +4831,16 @@ mod tests {
             accent: gpui::hsla(0.6, 1., 0.5, 1.),
             code_bg: gpui::hsla(0., 0., 0.1, 1.),
             raw: true,
+            hide_syntax: false,
+            reveal: None,
             emphasis: gpui::hsla(0.1, 1., 0.5, 1.),
             code: gpui::hsla(0.3, 1., 0.5, 1.),
+            adapt_tints: None,
+            ghosts: Vec::new(),
+            tinted: Vec::new(),
+            ghost_bg: gpui::hsla(0., 1., 0.5, 0.1),
+            ghost_fg: gpui::hsla(0., 1., 0.7, 1.),
+            added_bg: gpui::hsla(0.3, 1., 0.5, 0.1),
         };
         let none = Flags::default();
         assert_eq!(raw_color(&none, Block::Plain, 0, &st), st.fg);
@@ -4298,6 +4895,85 @@ mod tests {
     }
 
     #[gpui::test]
+    fn render_mode_hides_syntax_except_on_the_cursor_line(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("# Titel\nText **fett** und `code`\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        // Vorschau: alle Zeichen sichtbar.
+        let hidden = |w: &WindowHandle<EditorView>, cx: &mut TestAppContext| {
+            w.read_with(cx, |v, _| {
+                v.flow
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .map(|l| l.slots.slots.iter().filter(|s| s.is_hidden()).count())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+        };
+        assert_eq!(hidden(&w, cx), [0, 0, 0]);
+        w.update(cx, |v, _, cx| v.set_view_mode(ViewMode::Render, cx))
+            .unwrap();
+        draw(&w, cx);
+        // Der Cursor steht in Zeile 0 (Überschrift): sie bleibt Quelltext.
+        let counts = hidden(&w, cx);
+        assert_eq!(counts[0], 0, "Cursorzeile zeigt ihre Syntax");
+        assert_eq!(counts[1], 4, "fett (2) und Code (2) ausgeblendet");
+        w.update(cx, |v, _, cx| v.set_view_mode(ViewMode::Markdown, cx))
+            .unwrap();
+        draw(&w, cx);
+        assert_eq!(hidden(&w, cx), [0, 0, 0]);
+    }
+
+    #[gpui::test]
+    fn selection_toolbar_shows_for_a_selection_applies_formats_and_hides_with_escape(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("Hallo Welt\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            vcx.debug_bounds("selection-toolbar").is_none(),
+            "ohne Auswahl keine Leiste"
+        );
+        vcx.simulate_keystrokes("shift-right shift-right shift-right shift-right shift-right");
+        vcx.run_until_parked();
+        let bar = vcx
+            .debug_bounds("selection-toolbar")
+            .expect("Leiste bei Auswahl");
+        let vp = vcx.update(|window, _| window.viewport_size());
+        assert!(bar.origin.x >= px(0.) && bar.origin.x + bar.size.width <= vp.width);
+        // Fett über die Leiste; der Fokus bleibt im Text.
+        let b = vcx.debug_bounds("sel-tool-0").unwrap();
+        vcx.simulate_click(b.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(text(&w, &mut vcx), "**Hallo** Welt\n");
+        vcx.simulate_keystrokes("shift-right");
+        assert_eq!(
+            selection(&w, &mut vcx).range().len(),
+            6,
+            "Tastatur geht weiter im Text"
+        );
+        // Esc blendet sie aus, solange die Auswahl gleich bleibt.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("selection-toolbar").is_none());
+        // Ausgeschaltet in den Einstellungen: nie.
+        w.update(&mut vcx, |v, _, cx| {
+            v.toolbar_dismissed = None;
+            v.options.selection_toolbar = false;
+            cx.notify();
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("selection-toolbar").is_none());
+    }
+
+    #[gpui::test]
     fn style_uses_the_editor_family_and_scale_from_fonts(cx: &mut TestAppContext) {
         setup(cx);
         let st = cx.update(|cx| {
@@ -4306,6 +4982,7 @@ mod tests {
                 cx.global::<Fonts>(),
                 &EditorOptions::default(),
                 ViewMode::Preview,
+                None,
             )
         });
         let fonts = cx.update(|cx| cx.global::<Fonts>().families.clone());
@@ -4325,7 +5002,9 @@ mod tests {
         assert_eq!(flow_lines, Some(1), "leere Datei hat eine Zeile");
         cx.simulate_keystrokes(
             w.into(),
-            "up down left right home end pageup pagedown backspace delete enter ctrl-z ctrl-y",
+            &crate::test_keys::editor_keys(
+                "up down left right home end pageup pagedown backspace delete enter ctrl-z ctrl-y",
+            ),
         );
         let (_d2, p2) = note_file(&format!("{}\n# ä😀 **x**", "wort ".repeat(8_000)));
         let w2 = open_view(cx, &p2, EditorOptions::default());
@@ -4333,7 +5012,10 @@ mod tests {
             .read_with(cx, |v, _| v.flow.as_ref().unwrap().lines[0].rows.len())
             .unwrap();
         assert!(rows > 100, "lange Zeile bricht um: {rows}");
-        cx.simulate_keystrokes(w2.into(), "ctrl-end up pageup ctrl-home pagedown");
+        cx.simulate_keystrokes(
+            w2.into(),
+            &crate::test_keys::keys("ctrl-end up pageup ctrl-home pagedown"),
+        );
         assert!(selection(&w2, cx).head > 0);
     }
 
@@ -4352,13 +5034,16 @@ mod tests {
             .read_with(cx, |v, _| v.flow.as_ref().unwrap().lines[0].rows.clone())
             .unwrap();
         assert!(rows.len() > 2, "bricht um: {rows:?}");
-        cx.simulate_keystrokes(w.into(), "ctrl-home down home");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::editor_keys("ctrl-home down home"),
+        );
         assert_eq!(
             selection(&w, cx).head,
             rows[1],
             "Pos1 der zweiten sichtbaren Zeile"
         );
-        cx.simulate_keystrokes(w.into(), "end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("end"));
         assert!(selection(&w, cx).head < rows[2], "Ende bleibt in der Zeile");
         cx.simulate_keystrokes(w.into(), "up");
         assert!(selection(&w, cx).head < rows[1]);
@@ -4592,7 +5277,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         cx.simulate_input(w.into(), "a");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "");
         cx.simulate_input(w.into(), "a");
         w.update(cx, |v, window, cx| {
@@ -4603,9 +5288,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!(text(&w, cx), "aké");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "a", "Eingabe und Bestätigung zusammen");
-        cx.simulate_keystrokes(w.into(), "ctrl-y");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-y"));
         assert_eq!(text(&w, cx), "aké");
     }
 
@@ -4633,11 +5318,11 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, &"zeile\n".repeat(300), cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end"));
         cx.run_until_parked();
         let offset = w.read_with(cx, |v, _| v.scroll.offset()).unwrap();
         assert!(offset.y < px(-100.), "nach unten gescrollt: {offset:?}");
-        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home"));
         cx.run_until_parked();
         let offset = w.read_with(cx, |v, _| v.scroll.offset()).unwrap();
         assert_eq!(offset.y, px(0.), "und wieder nach oben");
@@ -4797,7 +5482,7 @@ mod tests {
         let lh = w
             .read_with(cx, |v, _| v.flow.as_ref().unwrap().lines[0].line_height)
             .unwrap();
-        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home"));
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
         let m = gpui::Modifiers::default();
         mouse(&mut vcx, "down", origin + point(px(10.), lh * 0.5), 1, m);
@@ -4807,7 +5492,7 @@ mod tests {
         assert_eq!(sel.anchor, 1);
         assert!(sel.head > 20, "bis in die dritte Zeile: {sel:?}");
         // Ziehen weit außerhalb des Fensters behält die Auswahl bei.
-        vcx.simulate_keystrokes("ctrl-home");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-home"));
         let len = text(&w, &mut vcx).len();
         mouse(&mut vcx, "down", origin + point(px(10.), lh * 0.5), 1, m);
         mouse(&mut vcx, "move", point(px(5000.), px(5000.)), 1, m);
@@ -4885,7 +5570,7 @@ mod tests {
         mouse(&mut vcx, "move", drop, 1, none);
         mouse(&mut vcx, "up", drop, 1, none);
         assert_eq!(text(&w, &mut vcx), "eins  dreizwei");
-        vcx.simulate_keystrokes("ctrl-z");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, &mut vcx), "eins zwei drei", "ein Undo-Schritt");
         w.update(&mut vcx, |v, _, cx| {
             v.edit(cx, |b| b.set_selection(Selection { anchor: 5, head: 9 }))
@@ -4935,15 +5620,15 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "eins\nzwei\ndrei", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home down ctrl-c");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home down ctrl-c"));
         assert_eq!(
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
             Some("zwei\n")
         );
         assert_eq!(text(&w, cx), "eins\nzwei\ndrei");
-        cx.simulate_keystrokes(w.into(), "ctrl-x");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-x"));
         assert_eq!(text(&w, cx), "eins\ndrei");
-        cx.simulate_keystrokes(w.into(), "ctrl-v");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-v"));
         assert_eq!(
             text(&w, cx),
             "eins\nzwei\ndrei",
@@ -4957,17 +5642,20 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "eins\nzwei\ndrei", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home down right alt-up");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-home down right alt-up"),
+        );
         assert_eq!(text(&w, cx), "zwei\neins\ndrei");
         assert_eq!(selection(&w, cx), Selection::caret(1));
         cx.simulate_keystrokes(w.into(), "alt-down alt-down");
         assert_eq!(text(&w, cx), "eins\ndrei\nzwei");
         assert_eq!(selection(&w, cx), Selection::caret(11));
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-d");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-d"));
         assert_eq!(text(&w, cx), "eins\ndrei\nzwei\nzwei");
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-k");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-k"));
         assert_eq!(text(&w, cx), "eins\ndrei\nzwei");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(
             text(&w, cx),
             "eins\ndrei\nzwei\nzwei",
@@ -4983,7 +5671,7 @@ mod tests {
         put(&w, "ein wort", cx);
         cx.simulate_keystrokes(
             w.into(),
-            "ctrl-end shift-left shift-left shift-left shift-left",
+            &crate::test_keys::keys("ctrl-end shift-left shift-left shift-left shift-left"),
         );
         cx.simulate_input(w.into(), "[");
         assert_eq!(text(&w, cx), "ein [wort]");
@@ -4993,7 +5681,7 @@ mod tests {
             "ein [*wort*]",
             "Auswahl bleibt für die nächste Hülle"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-z ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z ctrl-z"));
         assert_eq!(text(&w, cx), "ein wort");
     }
 
@@ -5028,12 +5716,12 @@ mod tests {
         cx.write_to_clipboard(ClipboardItem::new_string("https://example.org/a".into()));
         cx.simulate_keystrokes(
             w.into(),
-            "ctrl-end shift-left shift-left shift-left shift-left ctrl-v",
+            &crate::test_keys::keys("ctrl-end shift-left shift-left shift-left shift-left ctrl-v"),
         );
         assert_eq!(text(&w, cx), "siehe [Doku](https://example.org/a)");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "siehe Doku");
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-v");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-v"));
         assert_eq!(
             text(&w, cx),
             "siehe https://example.org/a",
@@ -5047,9 +5735,9 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "- [ ] eins\n- [x] zwei", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home ctrl-enter");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home ctrl-enter"));
         assert_eq!(text(&w, cx), "- [x] eins\n- [x] zwei");
-        cx.simulate_keystrokes(w.into(), "down ctrl-enter");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("down ctrl-enter"));
         assert_eq!(text(&w, cx), "- [x] eins\n- [ ] zwei");
         // Klick auf das Kästchen schaltet ebenfalls um.
         let origin = w.read_with(cx, |v, _| v.text_bounds.origin).unwrap();
@@ -5073,11 +5761,11 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "wort", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-a ctrl-shift-b");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a ctrl-b"));
         assert_eq!(text(&w, cx), "**wort**");
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-b ctrl-i");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-b ctrl-i"));
         assert_eq!(text(&w, cx), "*wort*");
-        cx.simulate_keystrokes(w.into(), "ctrl-i ctrl-shift-l");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-i ctrl-shift-l"));
         assert_eq!(text(&w, cx), "[wort]()");
         assert_eq!(selection(&w, cx), Selection::caret(7));
         let action = crate::actions::action_by_id("editor::Heading2").unwrap();
@@ -5128,10 +5816,13 @@ mod tests {
             src.as_bytes(),
             "unverändert gespeichert"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-end up end enter");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::editor_keys("ctrl-end up end enter"),
+        );
         cx.simulate_input(w.into(), "drei");
         cx.write_to_clipboard(ClipboardItem::new_string("a\nb".into()));
-        cx.simulate_keystrokes(w.into(), "ctrl-end ctrl-v");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end ctrl-v"));
         let t = text(&w, cx);
         assert_eq!(
             t.matches('\n').count(),
@@ -5140,7 +5831,7 @@ mod tests {
         );
         assert!(t.contains("- drei\r\n"));
         // Cursor-Bewegung über CRLF zählt ein Zeichen.
-        cx.simulate_keystrokes(w.into(), "ctrl-home down right");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home down right"));
         assert_eq!(
             selection(&w, cx),
             Selection::caret(9 + 2),
@@ -5174,7 +5865,7 @@ mod tests {
             ]);
         });
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end"));
         // Windows meldet AltGr als Strg+Alt und bevorzugt die Zeicheneingabe;
         // die Plattform reicht das Zeichen danach an den Eingabe-Handler.
         for (keys, ch) in [
@@ -5221,7 +5912,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "Haus und haus und HAUS", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-f"));
         cx.simulate_input(w.into(), "haus");
         cx.run_until_parked();
         let (count, label, hl) = w
@@ -5259,7 +5950,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "a b a b a", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-h");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-h"));
         cx.simulate_input(w.into(), "a");
         w.update(cx, |v, _, cx| {
             let fb = v.find.clone().unwrap();
@@ -5271,7 +5962,7 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert_eq!(text(&w, cx), "xyz b xyz b xyz");
-        cx.simulate_keystrokes(w.into(), "escape ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("escape ctrl-z"));
         assert_eq!(text(&w, cx), "a b a b a", "ein einziger Undo-Schritt");
     }
 
@@ -5281,7 +5972,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "a(b", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-f"));
         w.update(cx, |v, _, cx| {
             let fb = v.find.clone().unwrap();
             fb.update(cx, |fb, cx| {
@@ -5337,7 +6028,10 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "ab ab ab", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home right right right right ctrl-f");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-home right right right right ctrl-f"),
+        );
         cx.simulate_input(w.into(), "ab");
         assert_eq!(
             selection(&w, cx).range(),
@@ -5351,7 +6045,7 @@ mod tests {
         // Ein Suchwort ohne Treffer: Esc stellt den alten Cursor wieder her.
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(selection(&w, cx).range(), 0..2, "mit Treffer bleibt er");
-        cx.simulate_keystrokes(w.into(), "ctrl-end ctrl-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end ctrl-f"));
         cx.simulate_input(w.into(), "zzz");
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(
@@ -5374,9 +6068,15 @@ mod tests {
             })
             .unwrap()
         };
-        cx.simulate_keystrokes(w.into(), "ctrl-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-f"));
         cx.simulate_input(w.into(), "hello wor");
-        cx.simulate_keystrokes(w.into(), "ctrl-backspace");
+        // Textfelder löschen ein Wort mit Strg (auf dem Mac mit Alt) + Rücktaste.
+        let word_back = if cfg!(target_os = "macos") {
+            "alt-backspace"
+        } else {
+            "ctrl-backspace"
+        };
+        cx.simulate_keystrokes(w.into(), word_back);
         assert_eq!(
             query(&w, cx),
             "hello ",
@@ -5391,12 +6091,15 @@ mod tests {
         cx.simulate_input(w.into(), "!");
         assert_eq!(query(&w, cx), "ellX!");
         cx.write_to_clipboard(ClipboardItem::new_string("AB\nCD".into()));
-        cx.simulate_keystrokes(w.into(), "home right ctrl-v");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("home right ctrl-v"));
         assert_eq!(query(&w, cx), "eABllX!", "erste Zeile, am Cursor");
-        cx.simulate_keystrokes(w.into(), "ctrl-a");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a"));
         cx.simulate_input(w.into(), "ü");
         assert_eq!(query(&w, cx), "ü");
-        cx.simulate_keystrokes(w.into(), "ctrl-left ctrl-right ctrl-a ctrl-x");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-left ctrl-right ctrl-a ctrl-x"),
+        );
         assert_eq!(query(&w, cx), "");
         assert_eq!(
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
@@ -5410,7 +6113,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, options(|o| o.wrap = false));
         put(&w, &"wort ".repeat(80), cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end"));
         cx.run_until_parked();
         let x = w.read_with(cx, |v, _| v.scroll.offset().x).unwrap();
         assert!(x < px(-200.), "seitlich gescrollt: {x:?}");
@@ -5421,7 +6124,7 @@ mod tests {
             x2 < x,
             "tippen über den rechten Rand hinaus folgt dem Cursor"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home"));
         cx.run_until_parked();
         assert_eq!(w.read_with(cx, |v, _| v.scroll.offset().x).unwrap(), px(0.));
         // Umschalt+Mausrad und waagerechtes Rad scrollen seitwärts.
@@ -5485,7 +6188,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "äx\r\nüx€\r\nx", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-h");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-h"));
         w.update(cx, |v, _, cx| {
             let fb = v.find.clone().unwrap();
             fb.update(cx, |fb, cx| {
@@ -5504,7 +6207,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(text(&w, cx), "ä1\r\n2\r\nü1\r\n2€\r\n1\r\n2");
         assert_eq!(selection(&w, cx), Selection::caret(text(&w, cx).len()));
-        cx.simulate_keystrokes(w.into(), "escape ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("escape ctrl-z"));
         assert_eq!(text(&w, cx), "äx\r\nüx€\r\nx");
     }
 
@@ -5514,7 +6217,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, &"zeile\n".repeat(300), cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home"));
         let (view_h, lh) = w
             .read_with(cx, |v, _| {
                 (
@@ -5569,6 +6272,77 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "enter");
         cx.simulate_input(w.into(), "```\n/");
         assert!(!slash_open(&w, cx), "nicht im Code-Block");
+    }
+
+    fn link_env(cx: &mut TestAppContext, root: &Path, names: &[&str]) {
+        let notes: Vec<PathBuf> = names.iter().map(|n| root.join(format!("{n}.md"))).collect();
+        let index = std::sync::Arc::new(crate::notes::links::NoteIndex::new(root, notes));
+        let entries = std::sync::Arc::new(crate::notes::link_suggest::entries(&index));
+        cx.update(|cx| {
+            cx.set_global(crate::editor::linkenv::LinkEnv {
+                index,
+                entries,
+                recent: Vec::new(),
+                rev: 1,
+            })
+        });
+    }
+
+    fn link_labels(w: &WindowHandle<EditorView>, cx: &mut TestAppContext) -> Vec<String> {
+        w.update(cx, |v, _, cx| {
+            v.link_rows(cx).iter().map(|s| s.label()).collect()
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn typing_double_bracket_opens_the_link_popup_and_enter_inserts(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p) = note_file("");
+        for n in ["Plan", "Planung", "Küche"] {
+            std::fs::write(d.path().join(format!("{n}.md")), "# Ziele\n## Rückblick").unwrap();
+        }
+        link_env(cx, d.path(), &["n", "Plan", "Planung", "Küche"]);
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "[");
+        assert!(
+            w.read_with(cx, |v, _| v.link_popup.is_none()).unwrap(),
+            "ein [ genügt nicht"
+        );
+        cx.simulate_input(w.into(), "[");
+        assert_eq!(text(&w, cx), "[[]]");
+        assert!(w.read_with(cx, |v, _| v.link_popup.is_some()).unwrap());
+        assert_eq!(link_labels(&w, cx), ["Küche", "Plan", "Planung"]);
+        cx.simulate_input(w.into(), "plan");
+        assert_eq!(link_labels(&w, cx)[0], "Plan");
+        cx.simulate_keystrokes(w.into(), "down enter");
+        assert_eq!(text(&w, cx), "[[Planung]]");
+        assert!(w.read_with(cx, |v, _| v.link_popup.is_none()).unwrap());
+        assert_eq!(selection(&w, cx).head, "[[Planung]]".len());
+    }
+
+    #[gpui::test]
+    fn link_popup_switches_to_headings_stops_at_pipe_and_escape_closes(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p) = note_file("");
+        std::fs::write(d.path().join("Plan.md"), "# Ziele\n## Rückblick\n").unwrap();
+        link_env(cx, d.path(), &["n", "Plan"]);
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "[[Plan#");
+        assert_eq!(link_labels(&w, cx), ["Ziele", "Rückblick"]);
+        cx.simulate_input(w.into(), "rück");
+        cx.simulate_keystrokes(w.into(), "tab");
+        assert_eq!(text(&w, cx), "[[Plan#Rückblick]]");
+        cx.simulate_input(w.into(), " [[Plan|");
+        assert!(
+            w.read_with(cx, |v, _| v.link_popup.is_none()).unwrap(),
+            "| stoppt"
+        );
+        cx.simulate_input(w.into(), " [[x");
+        assert!(w.read_with(cx, |v, _| v.link_popup.is_some()).unwrap());
+        assert_eq!(link_labels(&w, cx), ["Neue Notiz „x“ anlegen"]);
+        cx.simulate_keystrokes(w.into(), "escape");
+        assert!(w.read_with(cx, |v, _| v.link_popup.is_none()).unwrap());
     }
 
     #[gpui::test]
@@ -5635,13 +6409,13 @@ mod tests {
         cx.simulate_input(w.into(), "/code");
         cx.simulate_keystrokes(w.into(), "enter");
         assert_eq!(text(&w, cx), "```\n\n```");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(
             text(&w, cx),
             "/code",
             "ein Schritt macht das Einfügen rückgängig"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-y");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-y"));
         assert_eq!(text(&w, cx), "```\n\n```");
     }
 
@@ -5722,7 +6496,7 @@ mod tests {
         // Im Code-Block.
         let (_d, p) = note_file("```\n");
         let w = open_view(cx, &p, EditorOptions::default());
-        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end"));
         cx.simulate_input(w.into(), "/");
         assert!(!slash_open(&w, cx), "Code-Block");
         // Ein normaler Fall bleibt ein Menü: Befehl, dann Text dahinter.
@@ -5802,7 +6576,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(n, 0, "im Code-Block kein Icon");
-        cx.simulate_keystrokes(w.into(), "ctrl-home down end backspace");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::editor_keys("ctrl-home down end backspace"),
+        );
         assert_eq!(text(&w, cx), "```\n:ph-star\n```", "nur ein Zeichen");
     }
 
@@ -5856,13 +6633,13 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "Text", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end"));
         let action = crate::actions::action_by_id("editor::InsertTable").unwrap();
         w.update(cx, |_, window, cx| window.dispatch_action(action, cx))
             .unwrap();
         let t = text(&w, cx);
         assert!(t.starts_with("Text\n| Spalte 1 |"), "{t}");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "Text");
         let action = crate::actions::action_by_id("editor::InsertDateTime").unwrap();
         w.update(cx, |_, window, cx| window.dispatch_action(action, cx))
@@ -5939,7 +6716,7 @@ mod tests {
             shaped, "\u{2003} Stern",
             "der Platzhalter ersetzt die Syntax"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-home right");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home right"));
         assert_eq!(selection(&w, cx), Selection::caret(9), "ein Zeichen");
         cx.simulate_keystrokes(w.into(), "left");
         assert_eq!(selection(&w, cx), Selection::caret(0));
@@ -5973,13 +6750,16 @@ mod tests {
         setup(cx);
         let (_d, p) = note_file("x :ph-star: y");
         let w = open_view(cx, &p, EditorOptions::default());
-        cx.simulate_keystrokes(w.into(), "ctrl-home right right shift-right");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-home right right shift-right"),
+        );
         assert_eq!(
             selection(&w, cx).range(),
             2..11,
             "Umschalt+Rechts wählt das Icon"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-c");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-c"));
         assert_eq!(
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
             Some(":ph-star:")
@@ -5994,7 +6774,7 @@ mod tests {
         let (n, shaped) = line_slots(&w, cx);
         assert_eq!(n, 0);
         assert_eq!(shaped, ":ph-gibtesnicht: x");
-        cx.simulate_keystrokes(w.into(), "ctrl-home right");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home right"));
         assert_eq!(selection(&w, cx), Selection::caret(1));
     }
 
@@ -6136,6 +6916,94 @@ mod tests {
         assert_eq!(caret_on, caret_off);
     }
 
+    fn gaps(w: &WindowHandle<EditorView>, cx: &mut TestAppContext) -> Vec<Pixels> {
+        w.read_with(cx, |v, _| {
+            v.flow
+                .clone()
+                .unwrap()
+                .lines
+                .iter()
+                .map(|l| l.gap)
+                .collect()
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn inline_diff_inserts_old_text_above_the_changed_line_only(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\nNEU\nc\n");
+        let inline = |m| options(move |o| o.gutter.inline = m);
+        // Aus: keine Lücke.
+        let off = open_view(&mut *cx, &p, inline(gutter::InlineDiff::Off));
+        set_base(&off, GutterBase::Text("a\nALT\nc\n".into()), cx);
+        draw(&off, cx);
+        assert!(gaps(&off, cx).iter().all(|g| *g == px(0.)));
+        // Immer: eine Zeile alten Textes über Zeile 1, der Text selbst bleibt.
+        let on = open_view(&mut *cx, &p, inline(gutter::InlineDiff::Always));
+        set_base(&on, GutterBase::Text("a\nALT\nc\n".into()), cx);
+        draw(&on, cx);
+        let g = gaps(&on, cx);
+        assert_eq!(g[0], px(0.));
+        assert!(g[1] > px(0.), "Platz für den alten Text: {g:?}");
+        assert_eq!(g[2], px(0.));
+        assert_eq!(text(&on, cx), "a\nNEU\nc\n", "der Text bleibt unberührt");
+        let (y0, y1) = on
+            .read_with(cx, |v, _| {
+                let f = v.flow.clone().unwrap();
+                (f.lines[0].y, f.lines[1].y)
+            })
+            .unwrap();
+        assert_eq!(
+            y1 - y0,
+            px(15.) * 1.6 + g[1],
+            "Zeile 1 rückt um die Lücke nach unten"
+        );
+        // Bei Hover ohne Zeiger im Streifen: nichts.
+        let hover = open_view(&mut *cx, &p, inline(gutter::InlineDiff::Hover));
+        set_base(&hover, GutterBase::Text("a\nALT\nc\n".into()), cx);
+        draw(&hover, cx);
+        assert!(gaps(&hover, cx).iter().all(|g| *g == px(0.)));
+        // Ohne Zeilenmarken (Aus) funktioniert der Inline-Diff trotzdem.
+        let only = open_view(
+            &mut *cx,
+            &p,
+            options(|o| {
+                o.gutter.mode = gutter::GutterMode::Off;
+                o.gutter.inline = gutter::InlineDiff::Always;
+            }),
+        );
+        set_base(&only, GutterBase::Text("a\nALT\nc\n".into()), cx);
+        draw(&only, cx);
+        assert!(gaps(&only, cx)[1] > px(0.));
+    }
+
+    #[gpui::test]
+    fn cursor_skips_the_old_text_when_moving_up_and_down(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\nNEU\nc\n");
+        let w = open_view(
+            &mut *cx,
+            &p,
+            options(|o| o.gutter.inline = gutter::InlineDiff::Always),
+        );
+        set_base(&w, GutterBase::Text("a\nALT\nc\n".into()), cx);
+        draw(&w, cx);
+        w.update(cx, |v, _, cx| {
+            v.note.update(cx, |n, cx| {
+                n.edit(cx, |b| b.set_selection(Selection::caret(2)))
+            })
+        })
+        .unwrap();
+        draw(&w, cx);
+        cx.simulate_keystrokes(w.into(), "up");
+        assert_eq!(selection(&w, cx), Selection::caret(0), "Zeile davor");
+        cx.simulate_keystrokes(w.into(), "down");
+        assert_eq!(selection(&w, cx), Selection::caret(2), "wieder Zeile 1");
+        cx.simulate_keystrokes(w.into(), "down");
+        assert_eq!(selection(&w, cx), Selection::caret(6), "Zeile 2");
+    }
+
     #[gpui::test]
     fn next_change_jumps(cx: &mut TestAppContext) {
         setup(cx);
@@ -6226,5 +7094,158 @@ mod tests {
         // alt-F3 öffnet es an der Cursorzeile ohne Zeiger.
         vcx.simulate_keystrokes("down alt-f3");
         assert!(w.read_with(&vcx, |v, _| v.gutter_popover_open()).unwrap());
+    }
+
+    // ------------------------------------------------ Textfarbe (Task 39)
+
+    fn red() -> crate::ui::colour::Rgba {
+        crate::ui::colour::Rgba::rgb(255, 0, 0)
+    }
+
+    fn select(w: &WindowHandle<EditorView>, a: usize, b: usize, cx: &mut TestAppContext) {
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection { anchor: a, head: b }, window, cx)
+        })
+        .unwrap();
+    }
+
+    fn tint(
+        w: &WindowHandle<EditorView>,
+        kind: TintKind,
+        r: PopoverResult,
+        slash: Option<Range<usize>>,
+        cx: &mut TestAppContext,
+    ) {
+        w.update(cx, |v, window, cx| v.apply_tint(kind, r, slash, window, cx))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn text_colour_wraps_the_selection_and_undo_is_one_step(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("hallo welt\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        select(&w, 6, 10, cx);
+        tint(&w, TintKind::Text, PopoverResult::Color(red()), None, cx);
+        assert_eq!(
+            text(&w, cx),
+            "hallo <span style=\"color:#FF0000\">welt</span>\n"
+        );
+        assert_eq!(
+            selection(&w, cx).range().len(),
+            4,
+            "Auswahl bleibt auf dem Text"
+        );
+        // Hintergrund kommt in dieselbe Spanne.
+        tint(
+            &w,
+            TintKind::Background,
+            PopoverResult::Color(crate::ui::colour::Rgba::rgb(255, 255, 0)),
+            None,
+            cx,
+        );
+        assert_eq!(
+            text(&w, cx),
+            "hallo <span style=\"color:#FF0000;background:#FFFF00\">welt</span>\n"
+        );
+        // Ein Undo nimmt genau den letzten Schritt zurück.
+        w.update(cx, |v, window, cx| v.undo(false, window, cx))
+            .unwrap();
+        assert_eq!(
+            text(&w, cx),
+            "hallo <span style=\"color:#FF0000\">welt</span>\n"
+        );
+        w.update(cx, |v, window, cx| v.undo(false, window, cx))
+            .unwrap();
+        assert_eq!(text(&w, cx), "hallo welt\n");
+    }
+
+    #[gpui::test]
+    fn keine_removes_the_colour_and_a_caret_alone_opens_an_empty_span(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a <span style=\"color:#FF0000\">b</span> c\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        select(&w, 30, 31, cx);
+        tint(&w, TintKind::Text, PopoverResult::None, None, cx);
+        assert_eq!(text(&w, cx), "a b c\n");
+        // Cursor ohne Auswahl: leere Spanne, der Cursor steht darin.
+        select(&w, 5, 5, cx);
+        tint(&w, TintKind::Text, PopoverResult::Color(red()), None, cx);
+        assert_eq!(text(&w, cx), "a b c<span style=\"color:#FF0000\"></span>\n");
+        let open = "<span style=\"color:#FF0000\">".len();
+        assert_eq!(selection(&w, cx), Selection::caret(5 + open));
+        cx.simulate_input(w.into(), "x");
+        assert!(text(&w, cx).contains("\">x</span>"));
+    }
+
+    #[gpui::test]
+    fn the_slash_command_text_is_replaced_by_an_empty_coloured_span(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("/farbe\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        select(&w, 6, 6, cx);
+        tint(
+            &w,
+            TintKind::Background,
+            PopoverResult::Color(red()),
+            Some(0..6),
+            cx,
+        );
+        assert_eq!(text(&w, cx), "<span style=\"background:#FF0000\"></span>\n");
+        // „Keine“ über Slash entfernt nur den Befehlstext.
+        let (_d2, p2) = note_file("/farbe\n");
+        let w2 = open_view(cx, &p2, EditorOptions::default());
+        select(&w2, 6, 6, cx);
+        tint(&w2, TintKind::Text, PopoverResult::None, Some(0..6), cx);
+        assert_eq!(text(&w2, cx), "\n");
+    }
+
+    #[gpui::test]
+    fn the_toolbar_offers_colour_buttons_and_shows_the_active_colour(cx: &mut TestAppContext) {
+        use crate::views::selection_toolbar::{is_active, ToolbarAction, ITEMS};
+        assert!(ITEMS.iter().any(|i| i.0 == ToolbarAction::TextColor));
+        assert!(ITEMS.iter().any(|i| i.0 == ToolbarAction::TextBackground));
+        let src = "<span style=\"color:#FF0000\">ab</span>";
+        let at = src.find("ab").unwrap();
+        let spans = style_spans(src);
+        let f = ops::active_formats(src, &spans, at..at + 2);
+        assert!(is_active(ToolbarAction::TextColor, &f));
+        assert!(!is_active(ToolbarAction::TextBackground, &f));
+        let _ = cx;
+    }
+
+    #[gpui::test]
+    fn coloured_text_lays_out_in_all_three_modes_with_the_tags_as_syntax(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a <span style=\"color:#FF0000\">**b**</span> c\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        for mode in [ViewMode::Preview, ViewMode::Markdown, ViewMode::Render] {
+            w.update(cx, |v, _, cx| v.set_view_mode(mode, cx)).unwrap();
+            let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+            let shaped = w
+                .read_with(&vcx, |v, _| {
+                    v.flow.as_ref().map(|f| {
+                        f.lines[0]
+                            .wrapped
+                            .as_ref()
+                            .map(|w| w.text.to_string())
+                            .unwrap_or_default()
+                    })
+                })
+                .unwrap()
+                .unwrap_or_default();
+            match mode {
+                // Quelltext bleibt vollständig lesbar.
+                ViewMode::Markdown | ViewMode::Preview => {
+                    assert!(
+                        shaped.contains("<span style=\"color:#FF0000\">"),
+                        "{mode:?}"
+                    )
+                }
+                // Render blendet die Tags aus (Cursor steht in Zeile 0, dort ist sie offen).
+                ViewMode::Render => {}
+            }
+        }
     }
 }

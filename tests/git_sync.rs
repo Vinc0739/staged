@@ -35,6 +35,28 @@ fn plain(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// Ein Merge „im Terminal“. Die Identität kommt per `-c`: neuere git-Versionen
+/// verlangen sie schon beim Start, und CI-Runner haben keine globale.
+fn external_merge(dir: &Path) -> std::process::Output {
+    Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=Extern",
+            "-c",
+            "user.email=extern@example.com",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "commit.gpgsign=false",
+            "merge",
+            "origin/main",
+        ])
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap()
+}
+
 fn bare(root: &Path, default_branch: &str) -> String {
     let dir = root.join("remote.git");
     fs::create_dir_all(&dir).unwrap();
@@ -282,11 +304,7 @@ fn externally_started_conflicted_merge_stays_untouched() {
     plain(&a_dir, &["add", "-A"]);
     plain(&a_dir, &["commit", "-q", "-m", "lokal"]);
     plain(&a_dir, &["fetch", "-q", "origin"]);
-    let o = Command::new("git")
-        .current_dir(&a_dir)
-        .args(["merge", "origin/main"])
-        .output()
-        .unwrap();
+    let o = external_merge(&a_dir);
     assert!(!o.status.success(), "der Merge soll Konflikte haben");
     let on_disk = read(&a_dir, "n.md");
     assert!(on_disk.contains("<<<<<<<"));
@@ -318,11 +336,7 @@ fn externally_resolved_but_uncommitted_merge_is_not_committed_by_staged() {
     plain(&a_dir, &["add", "-A"]);
     plain(&a_dir, &["commit", "-q", "-m", "lokal"]);
     plain(&a_dir, &["fetch", "-q", "origin"]);
-    let _ = Command::new("git")
-        .current_dir(&a_dir)
-        .args(["merge", "origin/main"])
-        .output()
-        .unwrap();
+    let _ = external_merge(&a_dir);
     write(&a_dir, "n.md", "Von Hand gelöst\n");
     plain(&a_dir, &["add", "n.md"]);
     let head = plain(&a_dir, &["rev-parse", "HEAD"]);
@@ -805,6 +819,8 @@ fn manual_commit_commits_only_the_chosen_files_with_description() {
     assert!(rep.pushed, "{rep:?}");
 }
 
+// `*` ist in Dateinamen unter Windows nicht erlaubt.
+#[cfg(unix)]
 #[test]
 fn file_names_with_glob_characters_are_literal() {
     let d = tempfile::tempdir().unwrap();
@@ -860,4 +876,66 @@ fn changes_panel_data_lists_files_with_counts_diff_and_history() {
         log.iter().any(|l| l.auto),
         "die erste automatische Sicherung steht auch im Verlauf"
     );
+}
+
+#[test]
+fn connecting_with_another_spelling_of_the_same_remote_is_not_a_conflict() {
+    let d = tempfile::tempdir().unwrap();
+    let remote = bare(d.path(), "main");
+    let (dir, g, _) = device(d.path(), "a", &remote);
+    // Gleiches Repo mit Schrägstrich am Ende und `.git` hinten: kein Fehler.
+    let again = format!("{remote}/");
+    sync::connect(&g, &again, &auto()).expect("gleiches Repo");
+    assert_eq!(g.remote_url().as_deref(), Some(remote.as_str()));
+    drop(dir);
+}
+
+#[test]
+fn a_different_remote_is_refused_unless_the_user_chose_keep_or_replace() {
+    use git::remote::RemotePolicy;
+    let d = tempfile::tempdir().unwrap();
+    let remote_a = bare(d.path(), "main");
+    let other = d.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    let remote_b = bare(&other, "main");
+    let (dir, g, _) = device(d.path(), "a", &remote_a);
+    write(&dir, "n.md", "Text\n");
+    // Standard: nichts wird überschrieben.
+    let err = sync::connect(&g, &remote_b, &auto())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("schon mit einem anderen Remote"), "{err}");
+    assert_eq!(g.remote_url().as_deref(), Some(remote_a.as_str()));
+    // Vorhandenes behalten: das neue wird nicht angefasst.
+    sync::connect_with(&g, &remote_b, &auto(), RemotePolicy::KeepExisting).unwrap();
+    assert_eq!(g.remote_url().as_deref(), Some(remote_a.as_str()));
+    // Ersetzen: Historie bleibt, die Commits gehen ins neue Repo.
+    let before = plain(&dir, &["rev-list", "--count", "HEAD"]);
+    sync::connect_with(&g, &remote_b, &auto(), RemotePolicy::Replace).unwrap();
+    assert_eq!(g.remote_url().as_deref(), Some(remote_b.as_str()));
+    let after = plain(&dir, &["rev-list", "--count", "HEAD"]);
+    assert!(after.trim().parse::<u32>().unwrap() >= before.trim().parse::<u32>().unwrap());
+    let in_b = plain(Path::new(&remote_b), &["rev-list", "--count", "--all"]);
+    assert!(
+        in_b.trim().parse::<u32>().unwrap() >= 1,
+        "Historie liegt im neuen Remote"
+    );
+}
+
+#[test]
+fn a_failed_first_connect_leaves_no_origin_behind() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("a");
+    fs::create_dir_all(&dir).unwrap();
+    write(&dir, "n.md", "Text\n");
+    let g = sync::open_or_init(&dir).unwrap();
+    let missing = d.path().join("gibt-es-nicht.git");
+    let res = sync::connect(&g, &missing.to_string_lossy(), &auto());
+    if res.is_err() {
+        assert_eq!(
+            g.remote_url(),
+            None,
+            "ein gescheiterter Versuch darf keinen origin zurücklassen"
+        );
+    }
 }

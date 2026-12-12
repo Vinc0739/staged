@@ -166,6 +166,22 @@ pub static SLASH_COMMANDS: &[SlashCommand] = &[
         "editor::InsertEmoji"
     ),
     cmd!(
+        "text-color",
+        "Textfarbe",
+        &["farbe", "schrift", "color", "bunt"],
+        "text-a-underline",
+        Block::TextColor,
+        "editor::TextColor"
+    ),
+    cmd!(
+        "text-background",
+        "Texthintergrund",
+        &["hintergrund", "markieren", "highlight", "background"],
+        "highlighter",
+        Block::TextBackground,
+        "editor::TextBackground"
+    ),
+    cmd!(
         "datetime",
         "Datum/Uhrzeit",
         &["datum", "uhrzeit", "zeit", "heute", "jetzt", "date", "time"],

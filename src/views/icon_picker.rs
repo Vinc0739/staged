@@ -11,12 +11,14 @@ use crate::icon_index::{
 };
 use crate::icons::icon;
 use crate::theme::{Fonts, ThemeExt};
+use crate::ui::adaptive::HeightAnimator;
 use crate::ui::menu::MenuAnchor;
-use crate::ui::overlay::{place, place_at_point, OverlayStack, Side};
+use crate::ui::overlay::{place, place_at_point, OverlayStack, Placement, Side};
+use crate::ui::text_field::{TextField, TextFieldEvent};
 use gpui::{
     canvas, div, point, prelude::*, px, size, App, Bounds, ClickEvent, Context, Entity,
     FocusHandle, Focusable, Global, KeyDownEvent, MouseMoveEvent, Render, ScrollEvent,
-    ScrollHandle, SharedString, WeakEntity, Window,
+    ScrollHandle, SharedString, Subscription, WeakEntity, Window,
 };
 
 /// Größte Zahl an Spalten und Zeilen; kleinere Flächen zeigen weniger.
@@ -36,6 +38,18 @@ const PANEL_H: f32 = CHROME_H + VISIBLE_ROWS as f32 * CELL;
 const CAT_ROW_H: f32 = 26.;
 const MARGIN: f32 = 8.;
 const MAX_RECENT: usize = 27;
+/// Weniger Zeilen als diese zeigt das Feld nie (die Kategorien brauchen Platz).
+const MIN_ROWS: usize = 3;
+
+/// Platzierung mit Höhe `h`; war das Feld nach oben geklappt, bleibt die
+/// Unterkante am Anker.
+fn shrink_placement(base: Placement, h: f32) -> Placement {
+    let mut p = crate::ui::adaptive::with_height(base, h);
+    if base.flipped_y {
+        p.origin.y = base.origin.y + base.size.height - px(h);
+    }
+    p
+}
 
 /// Datei neben den Einstellungen, in der „Zuletzt verwendet“ gespeichert wird.
 fn recent_path(cx: &App) -> Option<std::path::PathBuf> {
@@ -112,10 +126,16 @@ pub struct IconPicker {
     cols: usize,
     rows: usize,
     show_side: bool,
+    /// Platzierung in voller Höhe; die Höhe folgt der Trefferzahl.
+    base: Placement,
+    anim: HeightAnimator,
     color: Option<String>,
     color_hook: Option<ColorOptions>,
     typing: Typing,
     hex: String,
+    search: Entity<TextField>,
+    hex_field: Entity<TextField>,
+    _subs: Vec<Subscription>,
 }
 
 impl IconPicker {
@@ -150,6 +170,34 @@ impl IconPicker {
         let recent = cx.global::<RecentIcons>().0.clone();
         let current = current.map(str::to_string);
         let view = cx.new(|cx| {
+            let search = cx.new(|cx| {
+                TextField::new("icon-search-field", "Icon suchen, z. B. Stern, Haus …", cx)
+            });
+            let hex_field = cx.new(|cx| TextField::new("icon-hex-field", "#rrggbb", cx));
+            let start_hex = color
+                .as_ref()
+                .and_then(|c| c.current.clone())
+                .unwrap_or_default();
+            hex_field.update(cx, |f, cx| f.set_text(&start_hex, cx));
+            let subs = vec![
+                cx.subscribe(&search, |this: &mut Self, f, _: &TextFieldEvent, cx| {
+                    let q = f.read(cx).text().to_string();
+                    this.set_query(q, cx);
+                }),
+                cx.subscribe(&hex_field, |this: &mut Self, f, _: &TextFieldEvent, cx| {
+                    let raw = f.read(cx).text().to_string();
+                    let kept: String = raw
+                        .chars()
+                        .filter(|c| c.is_ascii_hexdigit() || *c == '#')
+                        .take(7)
+                        .collect();
+                    if kept != raw {
+                        f.update(cx, |f, cx| f.set_text(&kept, cx));
+                    }
+                    this.hex = kept;
+                    cx.notify();
+                }),
+            ];
             let mut p = IconPicker {
                 mode: Mode::Icons,
                 query: String::new(),
@@ -173,6 +221,8 @@ impl IconPicker {
                 cols: COLS,
                 rows: VISIBLE_ROWS,
                 show_side: true,
+                base: placement,
+                anim: HeightAnimator::default(),
                 color: color.as_ref().and_then(|c| c.current.clone()),
                 hex: color
                     .as_ref()
@@ -180,6 +230,9 @@ impl IconPicker {
                     .unwrap_or_default(),
                 color_hook: color,
                 typing: Typing::Search,
+                search,
+                hex_field,
+                _subs: subs,
             };
             p.refresh();
             p.select_current();
@@ -188,7 +241,7 @@ impl IconPicker {
         overlay.update(cx, |stack, cx| {
             stack.push_placed_surface(view.clone(), placement, restore_focus, window, cx)
         });
-        let focus = view.read(cx).focus.clone();
+        let focus = view.read(cx).search.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         view
     }
@@ -226,6 +279,23 @@ impl IconPicker {
         self.first_row = scroll_to(self.first_row, self.selected, self.cols, self.rows);
     }
 
+    fn clear_query(&mut self, cx: &mut Context<Self>) {
+        self.query.clear();
+        self.search.update(cx, |f, cx| f.set_text("", cx));
+    }
+
+    /// Wechselt zwischen Suche und Hex-Feld und gibt dem Feld den Fokus.
+    fn set_typing(&mut self, typing: Typing, window: &mut Window, cx: &mut Context<Self>) {
+        self.typing = typing;
+        let field = match typing {
+            Typing::Search => &self.search,
+            Typing::Hex => &self.hex_field,
+        };
+        let focus = field.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
     fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
         self.query = query;
         self.refresh();
@@ -235,7 +305,7 @@ impl IconPicker {
     fn set_cat(&mut self, cat: Cat, cx: &mut Context<Self>) {
         self.mode = Mode::Icons;
         self.cat = cat;
-        self.query.clear();
+        self.clear_query(cx);
         self.refresh();
         if let Some(pos) = self.category_order().iter().position(|c| *c == cat) {
             self.cat_scroll.scroll_to_item(pos);
@@ -260,7 +330,7 @@ impl IconPicker {
 
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
-        self.query.clear();
+        self.clear_query(cx);
         self.refresh();
         if mode == Mode::Icons {
             self.select_current();
@@ -324,6 +394,8 @@ impl IconPicker {
     /// Setzt die Icon-Farbe (`None` = Standard) und meldet sie dem Aufrufer.
     fn set_color(&mut self, color: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.hex = color.clone().unwrap_or_default();
+        let hex = self.hex.clone();
+        self.hex_field.update(cx, |f, cx| f.set_text(&hex, cx));
         self.color = color.clone();
         if let Some(hook) = &self.color_hook {
             (hook.on_change)(color, window, cx);
@@ -335,12 +407,55 @@ impl IconPicker {
     fn apply_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.hex.trim().is_empty() {
             self.set_color(None, window, cx);
-            self.typing = Typing::Search;
+            self.set_typing(Typing::Search, window, cx);
         } else if let Some(c) = icon_color::normalize(&self.hex) {
             self.set_color(Some(c), window, cx);
-            self.typing = Typing::Search;
+            self.set_typing(Typing::Search, window, cx);
         }
         cx.notify();
+    }
+
+    /// Öffnet den gemeinsamen Farbwähler für eine eigene Icon-Farbe.
+    fn open_color_popover(
+        &mut self,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::color_picker::{ColorPopover, PopoverConfig, PopoverResult};
+        let Some(overlay) = self.overlay.upgrade() else {
+            return;
+        };
+        let initial = self
+            .color
+            .as_deref()
+            .and_then(icon_color::parse_hex)
+            .map(|[r, g, b]| crate::ui::colour::Rgba::rgb(r, g, b));
+        let this = cx.entity().downgrade();
+        ColorPopover::open(
+            &overlay,
+            PopoverConfig {
+                id: "icon-color-picker",
+                title: "Icon-Farbe".into(),
+                initial,
+                with_alpha: false,
+                allow_none: true,
+            },
+            MenuAnchor::AtPoint(at),
+            self.focus.clone(),
+            window,
+            cx,
+            move |result, window, cx| {
+                this.update(cx, |this, cx| {
+                    let color = match result {
+                        PopoverResult::Color(c) => Some(crate::ui::colour::to_hex(c, false)),
+                        PopoverResult::None => None,
+                    };
+                    this.set_color(color.and_then(|c| icon_color::normalize(&c)), window, cx);
+                })
+                .ok();
+            },
+        );
     }
 
     fn pick_value(&mut self, pick: IconPick, window: &mut Window, cx: &mut Context<Self>) {
@@ -402,7 +517,7 @@ impl IconPicker {
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
-        if m.control && !m.alt && key == "e" {
+        if (m.control || m.platform) && !m.alt && key == "e" {
             let to = match self.mode {
                 Mode::Icons => Mode::Emoji,
                 Mode::Emoji => Mode::Icons,
@@ -416,60 +531,41 @@ impl IconPicker {
             return;
         }
         if self.typing == Typing::Hex {
-            match key {
-                "backspace" => {
-                    self.hex.pop();
-                }
-                "tab" => self.typing = Typing::Search,
-                _ => match ev.keystroke.key_char.as_deref() {
-                    Some(t) if !t.is_empty() && !t.chars().any(char::is_control) => {
-                        let kept: String = t
-                            .chars()
-                            .filter(|c| c.is_ascii_hexdigit() || *c == '#')
-                            .collect();
-                        if self.hex.chars().count() + kept.chars().count() <= 7 {
-                            self.hex.push_str(&kept);
-                        }
-                    }
-                    _ => return,
-                },
+            // Das Feld nimmt Eingabe und Cursor; nur Tab geht zurück zur Suche.
+            if key == "tab" {
+                self.set_typing(Typing::Search, window, cx);
+                cx.stop_propagation();
             }
-            cx.notify();
-            cx.stop_propagation();
-            return;
-        }
-        let typed = ev
-            .keystroke
-            .key_char
-            .as_ref()
-            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
-        if let Some(text) = typed {
-            let q = format!("{}{}", self.query, text);
-            self.set_query(q, cx);
-            cx.stop_propagation();
             return;
         }
         match key {
             "left" => self.move_sel(Dir::Left, cx),
             "right" => self.move_sel(Dir::Right, cx),
+            "home" if self.query.is_empty() => self.move_sel(Dir::Home, cx),
+            "end" if self.query.is_empty() => self.move_sel(Dir::End, cx),
             "up" => self.move_sel(Dir::Up, cx),
             "down" => self.move_sel(Dir::Down, cx),
             "pageup" => self.move_sel(Dir::PageUp, cx),
             "pagedown" => self.move_sel(Dir::PageDown, cx),
-            "home" => self.move_sel(Dir::Home, cx),
-            "end" => self.move_sel(Dir::End, cx),
             "tab" if self.mode == Mode::Icons => self.cycle_cat(m.shift, cx),
-            "backspace" => {
-                let mut q = self.query.clone();
-                q.pop();
-                self.set_query(q, cx);
-            }
             "delete" if self.query.is_empty() && self.allow_none => {
                 self.pick_none(window, cx);
             }
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    /// Höhe des Feldes für die aktuelle Trefferzahl.
+    fn wanted_height(&self) -> f32 {
+        let chrome = if self.color_hook.is_some() {
+            CHROME_H
+        } else {
+            CHROME_H - COLOR_H
+        };
+        let rows = self.cells.len().div_ceil(self.cols.max(1));
+        let shown = rows.clamp(MIN_ROWS, self.rows.max(MIN_ROWS));
+        (chrome + shown as f32 * CELL).min(f32::from(self.base.size.height))
     }
 
     /// Anzahl der tatsächlich gezeichneten Zellen (für den Virtualisierungstest).
@@ -497,6 +593,20 @@ impl Focusable for IconPicker {
 impl Render for IconPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_layout(window.viewport_size());
+        // Wenige Treffer, niedriges Feld: die Höhe folgt der Zeilenzahl der
+        // Ergebnisse (mindestens `MIN_ROWS`, höchstens was ins Fenster passt).
+        let want = self.wanted_height();
+        let base = self.base;
+        let me = cx.entity_id();
+        let overlay = self.overlay.clone();
+        self.anim.retarget(
+            want,
+            overlay,
+            me,
+            move |h| shrink_placement(base, h),
+            window,
+            cx,
+        );
         let theme = cx.theme().clone();
         let (ui_size, small, mono) = match cx.try_global::<Fonts>() {
             Some(f) => (f.scale.ui, f.scale.ui_small, Some(f.families.mono.clone())),
@@ -534,9 +644,18 @@ impl Render for IconPicker {
                     false,
                 ),
             };
+            let cell_name: SharedString = match self.mode {
+                Mode::Icons => match idx.entries()[ix].german.first() {
+                    Some(de) => format!("{}  ·  {}", idx.entries()[ix].name, de).into(),
+                    None => idx.entries()[ix].name.into(),
+                },
+                Mode::Emoji => EMOJIS[ix].1.into(),
+            };
             row.push(
                 div()
                     .id(("icon-cell", pos))
+                    .tooltip_show_delay(std::time::Duration::from_millis(300))
+                    .tooltip(crate::ui::controls::text_tooltip(cell_name))
                     .debug_selector(move || format!("icon-cell-{pos}"))
                     .relative()
                     .size(px(CELL))
@@ -558,15 +677,7 @@ impl Render for IconPicker {
                         this.pick_cell(pos, window, cx)
                     }))
                     .child(glyph)
-                    .when(selected && self.keyboard, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .inset(px(1.))
-                                .border_2()
-                                .border_color(theme.accent),
-                        )
-                    })
+                    .when(selected && self.keyboard, |d| d.bg(theme.bg_active))
                     .into_any_element(),
             );
             if row.len() == self.cols {
@@ -650,41 +761,17 @@ impl Render for IconPicker {
                 .child(label)
         };
         let searching = self.typing == Typing::Search;
-        let query_line = if self.query.is_empty() {
-            div().text_color(theme.fg_muted).child(match self.mode {
-                Mode::Icons => "Icon suchen, z. B. Stern, Haus, calendar …",
-                Mode::Emoji => "Emoji suchen oder einfügen …",
-            })
-        } else {
-            div().child(self.query.clone())
-        };
-        // Suchfeld: Rahmen, Fokus-Rand und Textmarke, solange die Eingabe hier landet.
+        // Suchfeld: das gemeinsame Textfeld (Cursor an der Eingabestelle, blinkt).
         let search_field = div()
             .id("icon-search")
             .flex_1()
             .min_w_0()
-            .h(px(28.))
-            .px_2()
             .flex()
             .items_center()
             .gap_2()
-            .border_1()
-            .border_color(if searching {
-                theme.accent
-            } else {
-                theme.border_strong
-            })
-            .bg(theme.bg_canvas)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.typing = Typing::Search;
-                cx.notify();
-            }))
             .child(icon("magnifying-glass").size(px(14.)).color(theme.fg_muted))
-            .child(div().flex_1().min_w_0().truncate().child(query_line))
-            .children(
-                (searching && !self.query.is_empty())
-                    .then(|| div().w(px(2.)).h(px(16.)).flex_none().bg(theme.fg_default)),
-            );
+            .child(self.search.clone());
+        let _ = searching;
         let none_button = self.allow_none.then(|| {
             div()
                 .id("icon-none")
@@ -753,7 +840,6 @@ impl Render for IconPicker {
             };
             let hex_valid =
                 self.hex.trim().is_empty() || icon_color::parse_hex(&self.hex).is_some();
-            let editing = self.typing == Typing::Hex;
             div()
                 .id("icon-colors")
                 .flex()
@@ -784,35 +870,47 @@ impl Render for IconPicker {
                 )
                 .child(
                     div()
+                        .id("icon-color-custom")
+                        .debug_selector(|| "icon-color-custom".to_string())
+                        .size(px(20.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .hover({
+                            let h = theme.fg_muted;
+                            move |s| s.border_color(h)
+                        })
+                        .tooltip(crate::ui::controls::text_tooltip("Eigene Farbe…"))
+                        .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                            this.open_color_popover(ev.position(), window, cx)
+                        }))
+                        .child(icon("palette").size(px(12.)).color(theme.accent)),
+                )
+                .child(
+                    div()
                         .id("icon-hex")
                         .debug_selector(|| "icon-hex".to_string())
                         .flex_1()
                         .min_w(px(64.))
-                        .h(px(24.))
                         .ml_1()
-                        .px_2()
                         .flex()
-                        .items_center()
                         .border_1()
-                        .border_color(if !hex_valid {
+                        .border_color(if hex_valid {
+                            gpui::transparent_black()
+                        } else {
                             theme.danger
-                        } else if editing {
-                            theme.accent
-                        } else {
-                            theme.border_strong
                         })
-                        .bg(theme.bg_canvas)
-                        .text_size(small)
-                        .cursor_text()
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.typing = Typing::Hex;
-                            cx.notify();
-                        }))
-                        .child(if self.hex.is_empty() {
-                            div().text_color(theme.fg_muted).child("#rrggbb")
-                        } else {
-                            div().child(self.hex.clone())
-                        }),
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                                this.set_typing(Typing::Hex, window, cx)
+                            }),
+                        )
+                        .child(self.hex_field.clone()),
                 )
         });
         div()
@@ -838,14 +936,13 @@ impl Render for IconPicker {
             .on_action(cx.listener(|this, _: &menu::Close, window, cx| {
                 // Esc verlässt zuerst das Hex-Feld, erst dann die Auswahl.
                 if this.typing == Typing::Hex {
-                    this.typing = Typing::Search;
-                    cx.notify();
+                    this.set_typing(Typing::Search, window, cx);
                 } else {
                     this.close(window, cx);
                 }
                 cx.stop_propagation();
             }))
-            .on_key_down(
+            .capture_key_down(
                 cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)),
             )
             .child(
@@ -1079,6 +1176,32 @@ mod tests {
     }
 
     #[gpui::test]
+    fn picker_height_follows_the_number_of_result_rows(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        let (w, _) = setup(cx, None, &[]);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let height = |vcx: &mut VisualTestContext| {
+            w.update(vcx, |h, _, cx| {
+                h.picker.as_ref().unwrap().read(cx).wanted_height()
+            })
+            .unwrap()
+        };
+        let full = height(&mut vcx);
+        w.update(&mut vcx, |h, _, cx| {
+            h.picker
+                .as_ref()
+                .unwrap()
+                .update(cx, |p, cx| p.set_query("zzzzzzzz".into(), cx))
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        let none = height(&mut vcx);
+        assert!(none < full, "{none} < {full}");
+        assert!(none >= CHROME_H - COLOR_H + MIN_ROWS as f32 * CELL);
+    }
+
+    #[gpui::test]
     fn picker_virtualized_renders_only_the_visible_cells(cx: &mut TestAppContext) {
         use gpui::VisualTestContext;
         let (w, _) = setup(cx, None, &[]);
@@ -1188,22 +1311,18 @@ mod tests {
         let p = picker(&w, cx);
         // In das Hex-Feld wechseln, tippen, mit Eingabe übernehmen.
         w.update(cx, |_, window, cx| {
-            p.update(cx, |p, cx| {
-                p.typing = Typing::Hex;
-                cx.notify();
-            });
-            let _ = window;
+            p.update(cx, |p, cx| p.set_typing(Typing::Hex, window, cx));
         })
         .unwrap();
         cx.simulate_input(w.into(), "F80");
         cx.simulate_keystrokes(w.into(), "enter");
         assert_eq!(*colors.borrow(), [Some("#ff8800".to_string())]);
         // Ungültig (zwei Stellen): kein Rückruf, das Feld bleibt aktiv.
-        w.update(cx, |_, _, cx| {
+        w.update(cx, |_, window, cx| {
             p.update(cx, |p, cx| {
-                p.typing = Typing::Hex;
+                p.set_typing(Typing::Hex, window, cx);
+                p.hex_field.update(cx, |f, cx| f.set_text("", cx));
                 p.hex = String::new();
-                cx.notify();
             })
         })
         .unwrap();
@@ -1215,6 +1334,27 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(p.read_with(cx, |p, _| p.typing), Typing::Search);
         assert_eq!(open_count(&w, cx), 1);
+    }
+
+    #[gpui::test]
+    fn the_custom_color_button_opens_the_shared_color_picker(cx: &mut TestAppContext) {
+        let (w, colors) = setup_with_color(cx);
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let b = vcx.debug_bounds("icon-color-custom").expect("Knopf da");
+        vcx.simulate_click(b.center(), Default::default());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("color-popover").is_some());
+        // Voreinstellung „Rot“ wählen: gilt sofort und schließt den Farbwähler.
+        let red = vcx
+            .debug_bounds("icon-color-picker-Voreinstellungen-1")
+            .expect("Voreinstellung da");
+        vcx.simulate_click(red.center(), Default::default());
+        vcx.run_until_parked();
+        assert_eq!(*colors.borrow(), [Some("#f85149".to_string())]);
+        assert!(vcx.debug_bounds("color-popover").is_none());
+        // Die Icon-Auswahl bleibt offen.
+        assert_eq!(open_count(&w, &mut vcx), 1);
     }
 
     #[gpui::test]
@@ -1252,7 +1392,7 @@ mod tests {
     #[gpui::test]
     fn emoji_tab_picks_an_emoji(cx: &mut TestAppContext) {
         let (w, picks) = setup(cx, None, &[]);
-        cx.simulate_keystrokes(w.into(), "ctrl-e");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-e"));
         cx.simulate_input(w.into(), "stern");
         cx.simulate_keystrokes(w.into(), "enter");
         assert_eq!(*picks.borrow(), [IconPick::Emoji("⭐".into())]);

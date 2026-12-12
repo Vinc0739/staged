@@ -14,17 +14,27 @@ use serde_json::Value;
 
 // ----------------------------------------------------------------- Konstanten
 
-/// OAuth-App-IDs. GitHub: die öffentliche Staged-App (Device Flow, Recht `repo`);
-/// die Umgebung (`STAGED_GITHUB_CLIENT_ID`) überschreibt sie. GitLab ist in der
-/// Oberfläche vorerst gesperrt; seine ID bleibt leer (siehe README, Abschnitt
-/// „Git-Anmeldung einrichten“). Leer heißt: kein Browser-Login, nur „Personal
-/// Access Token einfügen“.
-pub const GITHUB_CLIENT_ID: &str = "Ov23liXrbSembQANoOv9";
+/// App-IDs. GitHub: die öffentliche GitHub App „Staged“ (Device Flow, Token
+/// „user-to-server“); die Umgebung (`STAGED_GITHUB_CLIENT_ID`) überschreibt
+/// sie. GitLab ist in der Oberfläche vorerst gesperrt; seine ID bleibt leer
+/// (siehe README, Abschnitt „Git-Anmeldung einrichten“). Leer heißt: kein
+/// Browser-Login, nur „Personal Access Token einfügen“.
+pub const GITHUB_CLIENT_ID: &str = "Iv23liKIdmEm0Yg9umh6";
 pub const GITLAB_CLIENT_ID: &str = "";
 
-/// Minimale Rechte: GitHub `repo` (private Repos anlegen und pushen),
-/// GitLab `api` (Projekte anlegen; `write_repository` allein kann das nicht).
-pub const GITHUB_SCOPE: &str = "repo";
+/// Kurzname der GitHub App (Teil der Installationsadresse
+/// `https://github.com/apps/<slug>/installations/new`). Die Umgebung
+/// (`STAGED_GITHUB_APP_SLUG`) oder die Einstellung `git.github_app_slug`
+/// überschreibt ihn.
+pub const GITHUB_APP_SLUG: &str = "staged-notes";
+pub const GITHUB_APP_SLUG_ENV: &str = "STAGED_GITHUB_APP_SLUG";
+
+/// Rechte beim Anbieter. GitHub: keiner. Eine GitHub App bekommt ihre Rechte
+/// von der App selbst (Contents: Lesen und Schreiben, Metadata: Lesen) und nur
+/// für die Repos, die die Nutzerin bei der Installation wählt; ein `scope`-
+/// Parameter wäre wirkungslos. GitLab `api` (Projekte anlegen;
+/// `write_repository` allein kann das nicht).
+pub const GITHUB_SCOPE: &str = "";
 pub const GITLAB_SCOPE: &str = "api";
 
 /// Zeitlimit jedes Netzwerkaufrufs.
@@ -86,7 +96,8 @@ impl Provider {
         }
     }
 
-    /// Wo man einen Token selbst erzeugt (Weg ohne OAuth-App).
+    /// Wo man einen Token selbst erzeugt (Weg ohne App). Nur dieser Ausweichweg
+    /// über einen klassischen Token braucht bei GitHub das Recht `repo`.
     pub fn token_page(self) -> &'static str {
         match self {
             Provider::GitHub => {
@@ -98,6 +109,15 @@ impl Provider {
         }
     }
 
+    /// Recht für den Token-Ausweichweg (Personal Access Token).
+    pub fn pat_scope(self) -> &'static str {
+        match self {
+            Provider::GitHub => "repo",
+            Provider::GitLab => GITLAB_SCOPE,
+        }
+    }
+
+    /// `scope` der Anmeldung im Browser (leer: keiner senden).
     pub fn scope(self) -> &'static str {
         match self {
             Provider::GitHub => GITHUB_SCOPE,
@@ -205,6 +225,22 @@ pub struct Token {
     refresh: Option<String>,
     /// Unix-Sekunden, ab denen der Zugangstoken nicht mehr gilt.
     expires_at: Option<u64>,
+    /// Unix-Sekunden, ab denen auch der Erneuerungs-Token nicht mehr gilt
+    /// (GitHub: 6 Monate); danach hilft nur eine neue Anmeldung.
+    refresh_expires_at: Option<u64>,
+}
+
+/// Zustand eines Tokens für die Anzeige („gültig“, „läuft in 5 h ab“, …).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenState {
+    /// Kein Ablauf bekannt (Personal Access Token).
+    Permanent,
+    /// Gültig, noch so viele Sekunden.
+    Valid { expires_in_s: u64 },
+    /// Der Zugangstoken ist abgelaufen, lässt sich aber still erneuern.
+    Renewable,
+    /// Abgelaufen und nicht erneuerbar: erneut anmelden.
+    Expired,
 }
 
 /// So früh vor Ablauf wird erneuert.
@@ -223,6 +259,36 @@ impl Token {
             access: value.into(),
             refresh: None,
             expires_at: None,
+            refresh_expires_at: None,
+        }
+    }
+
+    /// Mit Ablaufzeit des Erneuerungs-Tokens (Unix-Sekunden).
+    pub fn with_refresh_expiry(mut self, at: Option<u64>) -> Token {
+        self.refresh_expires_at = at;
+        self
+    }
+
+    /// Ein ablaufender App-Token (GitHub App: `ghu_`, 8 Stunden, mit
+    /// Erneuerungs-Token) und kein klassischer Personal Access Token.
+    pub fn is_app_token(&self) -> bool {
+        self.access.starts_with("ghu_") || self.refresh.is_some()
+    }
+
+    pub fn state(&self, now: u64) -> TokenState {
+        let Some(e) = self.expires_at else {
+            return TokenState::Permanent;
+        };
+        if now < e {
+            return TokenState::Valid {
+                expires_in_s: e - now,
+            };
+        }
+        let refresh_ok = self.refresh.is_some() && self.refresh_expires_at.is_none_or(|r| now < r);
+        if refresh_ok {
+            TokenState::Renewable
+        } else {
+            TokenState::Expired
         }
     }
 
@@ -235,6 +301,7 @@ impl Token {
             access: access.into(),
             refresh: refresh.filter(|r| !r.is_empty()),
             expires_at,
+            refresh_expires_at: None,
         }
     }
 
@@ -267,7 +334,8 @@ impl Token {
         if self.refresh.is_none() && self.expires_at.is_none() {
             return self.access.clone();
         }
-        serde_json::json!({"a": self.access, "r": self.refresh, "e": self.expires_at}).to_string()
+        serde_json::json!({"a": self.access, "r": self.refresh, "e": self.expires_at, "x": self.refresh_expires_at})
+            .to_string()
     }
 
     pub fn from_stored(s: &str) -> Token {
@@ -278,7 +346,8 @@ impl Token {
                         a,
                         v.get("r").and_then(Value::as_str).map(str::to_string),
                         v.get("e").and_then(Value::as_u64),
-                    );
+                    )
+                    .with_refresh_expiry(v.get("x").and_then(Value::as_u64));
                 }
             }
         }
@@ -354,13 +423,20 @@ pub fn parse_device_code(body: &str) -> Result<DeviceCode, ApiError> {
 /// Liest Zugangs- und Erneuerungs-Token samt Laufzeit aus einer Antwort.
 fn token_from_json(v: &Value, now: u64) -> Option<Token> {
     let access = v.get("access_token").and_then(Value::as_str)?;
-    Some(Token::with_refresh(
-        access,
-        v.get("refresh_token")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        v.get("expires_in").and_then(Value::as_u64).map(|s| now + s),
-    ))
+    Some(
+        Token::with_refresh(
+            access,
+            v.get("refresh_token")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            v.get("expires_in").and_then(Value::as_u64).map(|s| now + s),
+        )
+        .with_refresh_expiry(
+            v.get("refresh_token_expires_in")
+                .and_then(Value::as_u64)
+                .map(|s| now + s),
+        ),
+    )
 }
 
 /// Antwort auf eine Abfrage des Token-Endpunkts.
@@ -487,6 +563,111 @@ pub fn parse_repo_list(p: Provider, body: &str) -> Result<Vec<RemoteRepo>, ApiEr
         .as_array()
         .ok_or_else(|| ApiError::Parse("Liste erwartet".into()))?;
     Ok(arr.iter().filter_map(|r| parse_repo(p, r)).collect())
+}
+
+// ----------------------------------------------- GitHub App: Installationen
+
+/// Eine Installation der GitHub App auf einem Konto oder einer Organisation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installation {
+    pub id: u64,
+    /// Konto oder Organisation, auf der die App installiert ist.
+    pub account: String,
+    /// `true`: alle Repos des Kontos; `false`: nur ausgewählte.
+    pub all_repos: bool,
+}
+
+/// `GET /user/installations`: `{"total_count":1,"installations":[{...}]}`.
+pub fn parse_installations(body: &str) -> Result<Vec<Installation>, ApiError> {
+    let v: Value = serde_json::from_str(body).map_err(|e| ApiError::Parse(e.to_string()))?;
+    let arr = v
+        .get("installations")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::Parse("Feld installations fehlt".into()))?;
+    Ok(arr
+        .iter()
+        .filter_map(|i| {
+            Some(Installation {
+                id: i.get("id")?.as_u64()?,
+                account: i.get("account")?.get("login")?.as_str()?.to_string(),
+                all_repos: i.get("repository_selection").and_then(Value::as_str) == Some("all"),
+            })
+        })
+        .collect())
+}
+
+/// `GET /user/installations/{id}/repositories`:
+/// `{"total_count":2,"repositories":[{...}]}`.
+pub fn parse_installation_repos(body: &str) -> Result<Vec<RemoteRepo>, ApiError> {
+    let v: Value = serde_json::from_str(body).map_err(|e| ApiError::Parse(e.to_string()))?;
+    let arr = v
+        .get("repositories")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::Parse("Feld repositories fehlt".into()))?;
+    Ok(arr
+        .iter()
+        .filter_map(|r| parse_repo(Provider::GitHub, r))
+        .collect())
+}
+
+/// Was der App-Token sehen darf: die Installationen und ihre Repos.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppAccess {
+    /// Der Token gehört einer GitHub App (Installationen zählen).
+    pub app: bool,
+    pub installations: Vec<Installation>,
+    pub repos: Vec<RemoteRepo>,
+}
+
+impl AppAccess {
+    /// Die App ist auf keinem Konto installiert: „Staged auf GitHub installieren“.
+    pub fn not_installed(&self) -> bool {
+        self.app && self.installations.is_empty()
+    }
+}
+
+/// Kurzname der App: Umgebung vor Einstellung vor Vorgabe; nur sichere Zeichen
+/// (`a-z 0-9 -`), damit er sich nie in eine fremde Adresse verwandelt.
+pub fn app_slug_with(env: &dyn Fn(&str) -> Option<String>, setting: &str) -> String {
+    let ok = |s: &str| {
+        let t = s.trim();
+        (!t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+            .then(|| t.to_string())
+    };
+    env(GITHUB_APP_SLUG_ENV)
+        .as_deref()
+        .and_then(ok)
+        .or_else(|| ok(setting))
+        .unwrap_or_else(|| GITHUB_APP_SLUG.to_string())
+}
+
+/// Seite, auf der die App installiert wird (Konto und Repos wählen).
+pub fn install_url(slug: &str) -> String {
+    format!("https://github.com/apps/{slug}/installations/new")
+}
+
+/// Seite „Neues Repo“ mit Namensvorschlag; die Nutzerin legt es selbst an
+/// (eine GitHub App darf keine Repos anlegen).
+pub fn new_repo_url(name: &str, private: bool) -> String {
+    format!(
+        "https://github.com/new?name={}&visibility={}",
+        percent_encode(name),
+        if private { "private" } else { "public" }
+    )
+}
+
+/// Verwaltung der Installation: die einzelne, wenn bekannt, sonst die Liste.
+pub fn installation_settings_url(id: Option<u64>) -> String {
+    match id {
+        Some(id) => format!("https://github.com/settings/installations/{id}"),
+        None => "https://github.com/settings/installations".to_string(),
+    }
+}
+
+/// Einstellungsseite eines Repos beim Anbieter (aus der Web-Adresse).
+pub fn repo_settings_url(web_url: &str) -> Option<String> {
+    let u = web_url.trim_end_matches('/').trim_end_matches(".git");
+    is_https(u).then(|| format!("{u}/settings"))
 }
 
 fn percent_encode(s: &str) -> String {
@@ -682,6 +863,72 @@ impl Api {
         Ok(all)
     }
 
+    /// Die Installationen der App, die dieser Token sieht.
+    pub fn list_installations(&self, token: &Token) -> Result<Vec<Installation>, ApiError> {
+        let mut all = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let path = format!("/user/installations?per_page={PER_PAGE}&page={page}");
+            let r = Self::checked(self.get(&path, token)?)?;
+            let batch = parse_installations(&r.body)?;
+            let n = batch.len();
+            all.extend(batch);
+            if n < PER_PAGE {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    pub fn list_installation_repos(
+        &self,
+        token: &Token,
+        installation: u64,
+    ) -> Result<Vec<RemoteRepo>, ApiError> {
+        let mut all = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let path = format!(
+                "/user/installations/{installation}/repositories?per_page={PER_PAGE}&page={page}"
+            );
+            let r = Self::checked(self.get(&path, token)?)?;
+            let batch = parse_installation_repos(&r.body)?;
+            let n = batch.len();
+            all.extend(batch);
+            if n < PER_PAGE {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// Alle Repos, die die App für diese Nutzerin sehen darf.
+    pub fn app_access(&self, token: &Token) -> Result<AppAccess, ApiError> {
+        let installations = self.list_installations(token)?;
+        let mut repos = Vec::new();
+        for i in &installations {
+            repos.extend(self.list_installation_repos(token, i.id)?);
+        }
+        repos.sort_by(|a, b| (&a.owner, &a.name).cmp(&(&b.owner, &b.name)));
+        repos.dedup_by(|a, b| a.clone_url == b.clone_url);
+        Ok(AppAccess {
+            app: true,
+            installations,
+            repos,
+        })
+    }
+
+    /// Eigene Repos für die Auswahl: mit einem App-Token (nur die Repos der
+    /// Installationen), sonst alle eigenen (Personal Access Token, GitLab).
+    pub fn accessible_repos(&self, token: &Token) -> Result<AppAccess, ApiError> {
+        if self.provider == Provider::GitHub && token.is_app_token() {
+            return self.app_access(token);
+        }
+        Ok(AppAccess {
+            app: false,
+            installations: Vec::new(),
+            repos: self.list_repos(token)?,
+        })
+    }
+
     /// Ob unter `owner` schon ein Repo `name` existiert.
     pub fn is_name_taken(&self, token: &Token, owner: &str, name: &str) -> Result<bool, ApiError> {
         let path = match self.provider {
@@ -706,8 +953,12 @@ impl Api {
         let req = agent()
             .post(&self.ep.device_code_url)
             .set("Accept", "application/json");
-        let r =
-            finish(req.send_form(&[("client_id", client_id), ("scope", self.provider.scope())]))?;
+        // GitHub Apps bekommen ihre Rechte von der App: kein `scope`.
+        let mut form = vec![("client_id", client_id)];
+        if !self.provider.scope().is_empty() {
+            form.push(("scope", self.provider.scope()));
+        }
+        let r = finish(req.send_form(&form))?;
         if !(200..=299).contains(&r.status) {
             return Err(ApiError::Http {
                 status: r.status,
@@ -718,7 +969,11 @@ impl Api {
     }
 
     /// Tauscht den Erneuerungs-Token gegen einen neuen Zugangstoken. Der
-    /// Anbieter dreht den Erneuerungs-Token dabei meist weiter: den neuen speichern.
+    /// Anbieter dreht den Erneuerungs-Token dabei meist weiter (GitHub: jeder
+    /// Erneuerungs-Token gilt genau einmal): den neuen speichern. Ein
+    /// `client_secret` ist nur nötig, wenn der Token nicht aus dem Device Flow
+    /// stammt (GitHub-Doku „Refreshing user access tokens“); Staged nutzt nur
+    /// den Device Flow und sendet nie ein Geheimnis.
     pub fn refresh(&self, client_id: &str, token: &Token) -> Result<Token, ApiError> {
         let Some(rt) = token.refresh_token() else {
             return Err(ApiError::Unauthorized);
@@ -735,6 +990,7 @@ impl Api {
         if let Some(mut t) = token_from_json(&v, now_unix()) {
             if t.refresh.is_none() {
                 t.refresh = Some(rt.to_string()); // Anbieter ohne Rotation
+                t.refresh_expires_at = token.refresh_expires_at;
             }
             return Ok(t);
         }
@@ -971,7 +1227,7 @@ mod tests {
         let none = |_: &str| None;
         assert_eq!(
             Provider::GitHub.client_id_with(&none).as_deref(),
-            Some("Ov23liXrbSembQANoOv9")
+            Some("Iv23liKIdmEm0Yg9umh6")
         );
         let env = |k: &str| (k == "STAGED_GITHUB_CLIENT_ID").then(|| " Iv1.abc ".to_string());
         assert_eq!(
@@ -1033,7 +1289,12 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let seen = seen.lock().unwrap();
-        assert!(seen[0].2.contains("client_id=CID") && seen[0].2.contains("scope=repo"));
+        assert!(seen[0].2.contains("client_id=CID"));
+        assert!(
+            !seen[0].2.contains("scope"),
+            "GitHub Apps senden keinen scope: {}",
+            seen[0].2
+        );
         assert!(seen[2]
             .2
             .contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"));
@@ -1267,5 +1528,185 @@ mod tests {
             message: "bad token ghp_abcdefghij1234567890 here".into(),
         };
         assert!(!e.to_string().contains("ghp_abcdefghij"), "{e}");
+    }
+
+    // ---- GitHub App
+
+    #[test]
+    fn installations_and_their_repos_parse() {
+        let body = r#"{"total_count":2,"installations":[
+            {"id":11,"account":{"login":"vinc"},"repository_selection":"selected","app_id":1},
+            {"id":12,"account":{"login":"team"},"repository_selection":"all"},
+            {"id":"kaputt"}]}"#;
+        let i = parse_installations(body).unwrap();
+        assert_eq!(i.len(), 2);
+        assert_eq!(
+            i[0],
+            Installation {
+                id: 11,
+                account: "vinc".into(),
+                all_repos: false
+            }
+        );
+        assert!(i[1].all_repos);
+        assert!(
+            parse_installations(r#"{"total_count":0,"installations":[]}"#)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_installations("[]").is_err());
+        let repos = r#"{"total_count":1,"repository_selection":"selected","repositories":[{"name":"notizen","owner":{"login":"vinc"},"clone_url":"https://github.com/vinc/notizen.git","html_url":"https://github.com/vinc/notizen","private":true}]}"#;
+        let r = parse_installation_repos(repos).unwrap();
+        assert_eq!(r[0].owner, "vinc");
+        assert!(parse_installation_repos("[]").is_err());
+    }
+
+    #[test]
+    fn github_urls_are_built_from_the_slug_and_stay_https() {
+        assert_eq!(
+            install_url("staged-notes"),
+            "https://github.com/apps/staged-notes/installations/new"
+        );
+        assert_eq!(
+            new_repo_url("notizen", true),
+            "https://github.com/new?name=notizen&visibility=private"
+        );
+        assert_eq!(
+            new_repo_url("mein repo", false),
+            "https://github.com/new?name=mein%20repo&visibility=public"
+        );
+        assert_eq!(
+            installation_settings_url(Some(7)),
+            "https://github.com/settings/installations/7"
+        );
+        assert_eq!(
+            installation_settings_url(None),
+            "https://github.com/settings/installations"
+        );
+        assert_eq!(
+            repo_settings_url("https://github.com/vinc/notizen/").as_deref(),
+            Some("https://github.com/vinc/notizen/settings")
+        );
+        assert_eq!(repo_settings_url("git@github.com:v/n.git"), None);
+    }
+
+    #[test]
+    fn app_slug_prefers_env_then_setting_then_default_and_rejects_odd_values() {
+        let none = |_: &str| None;
+        assert_eq!(app_slug_with(&none, ""), "staged-notes");
+        assert_eq!(app_slug_with(&none, " mein-app "), "mein-app");
+        let env = |k: &str| (k == GITHUB_APP_SLUG_ENV).then(|| "von-env".to_string());
+        assert_eq!(app_slug_with(&env, "setting"), "von-env");
+        assert_eq!(app_slug_with(&none, "../evil?x=1"), "staged-notes");
+        let bad_env = |_: &str| Some("a/b".to_string());
+        assert_eq!(app_slug_with(&bad_env, "ok"), "ok");
+    }
+
+    #[test]
+    fn app_access_lists_installations_then_repos_and_detects_a_missing_install() {
+        let (base, seen) = mock(vec![
+            (
+                200,
+                r#"{"total_count":1,"installations":[{"id":5,"account":{"login":"vinc"},"repository_selection":"selected"}]}"#,
+            ),
+            (
+                200,
+                r#"{"total_count":1,"repositories":[{"name":"notizen","owner":{"login":"vinc"},"clone_url":"c","html_url":"h","private":true}]}"#,
+            ),
+            (200, r#"{"total_count":0,"installations":[]}"#),
+        ]);
+        let a = api(Provider::GitHub, &base);
+        let t = Token::with_refresh("ghu_x", Some("ghr_y".into()), Some(10));
+        let acc = a.accessible_repos(&t).unwrap();
+        assert!(!acc.not_installed());
+        assert_eq!(acc.repos.len(), 1);
+        {
+            let seen = seen.lock().unwrap();
+            assert!(seen[0].0.starts_with("GET /user/installations?"));
+            assert!(seen[1]
+                .0
+                .starts_with("GET /user/installations/5/repositories?"));
+        }
+        let none = a.accessible_repos(&t).unwrap();
+        assert!(
+            none.not_installed(),
+            "keine Installation: Installieren anbieten"
+        );
+    }
+
+    #[test]
+    fn classic_tokens_list_all_own_repos_and_never_report_a_missing_install() {
+        let (base, seen) = mock(vec![(200, r#"[]"#)]);
+        let a = api(Provider::GitHub, &base);
+        let acc = a.accessible_repos(&Token::new("ghp_classic")).unwrap();
+        assert!(!acc.not_installed());
+        assert!(seen.lock().unwrap()[0].0.starts_with("GET /user/repos?"));
+    }
+
+    #[test]
+    fn token_state_covers_permanent_valid_renewable_and_expired() {
+        assert_eq!(Token::new("pat").state(100), TokenState::Permanent);
+        let t =
+            Token::with_refresh("a", Some("r".into()), Some(1000)).with_refresh_expiry(Some(5000));
+        assert_eq!(t.state(400), TokenState::Valid { expires_in_s: 600 });
+        assert_eq!(t.state(1000), TokenState::Renewable);
+        assert_eq!(t.state(4999), TokenState::Renewable);
+        assert_eq!(
+            t.state(5000),
+            TokenState::Expired,
+            "Erneuerungs-Token abgelaufen"
+        );
+        let no_refresh = Token::with_refresh("a", None, Some(1000));
+        assert_eq!(no_refresh.state(1000), TokenState::Expired);
+        // Ohne bekannte Ablaufzeit des Erneuerungs-Tokens gilt er als nutzbar.
+        let t = Token::with_refresh("a", Some("r".into()), Some(10));
+        assert_eq!(t.state(99), TokenState::Renewable);
+    }
+
+    #[test]
+    fn refresh_expiry_survives_storage_and_rotation() {
+        let t = Token::with_refresh("a", Some("r".into()), Some(10)).with_refresh_expiry(Some(99));
+        assert_eq!(Token::from_stored(&t.to_stored()), t);
+        let body = r#"{"access_token":"ghu_n","refresh_token":"ghr_n","expires_in":28800,"refresh_token_expires_in":15897600,"token_type":"bearer","scope":""}"#;
+        let PollOutcome::Done(t) = parse_poll(body, 5).unwrap() else {
+            panic!()
+        };
+        assert!(t.is_app_token());
+        assert!(matches!(
+            t.state(now_unix() + 100),
+            TokenState::Valid { .. }
+        ));
+        assert_eq!(t.state(now_unix() + 28801), TokenState::Renewable);
+        assert_eq!(t.state(now_unix() + 15_897_700), TokenState::Expired);
+    }
+
+    #[test]
+    fn github_refresh_needs_no_client_secret_and_handles_a_used_refresh_token() {
+        let (base, seen) = mock(vec![
+            (
+                200,
+                r#"{"access_token":"ghu_2","refresh_token":"ghr_2","expires_in":28800,"refresh_token_expires_in":15897600,"token_type":"bearer","scope":""}"#,
+            ),
+            (
+                200,
+                r#"{"error":"bad_refresh_token","error_description":"The refresh token passed is incorrect or expired."}"#,
+            ),
+        ]);
+        let a = api(Provider::GitHub, &base);
+        let store = MemoryStore::default();
+        store
+            .save(
+                Provider::GitHub,
+                &Token::with_refresh("ghu_1", Some("ghr_1".into()), Some(10)),
+            )
+            .unwrap();
+        let fresh = ensure_fresh(&store, &a, Some("CID"), 5000, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.expose(), "ghu_2");
+        assert!(!seen.lock().unwrap()[0].2.contains("client_secret"));
+        // Der alte Erneuerungs-Token gilt nur einmal: ein zweiter Versuch mit ihm scheitert.
+        let old = Token::with_refresh("ghu_1", Some("ghr_1".into()), Some(10));
+        assert_eq!(a.refresh("CID", &old), Err(ApiError::Unauthorized));
     }
 }

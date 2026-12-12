@@ -4,8 +4,8 @@ Phosphor Icons (Gewicht "Regular"), Version 2.1.1, Paket @phosphor-icons/core
   Copyright (c) 2023 Phosphor Icons, Lizenz: MIT
   https://phosphoricons.com
 
-Geist und Geist Mono
-  Copyright (c) The Geist Project Authors, Lizenz: SIL Open Font License 1.1
+Geist Sans, Geist Mono und Geist Pixel (Square, Grid, Circle, Triangle, Line)
+  Copyright (c) 2023 Vercel, in collaboration with basement.studio, Lizenz: SIL Open Font License 1.1
 
 JetBrains Mono
   Copyright (c) JetBrains s.r.o., Lizenz: SIL Open Font License 1.1

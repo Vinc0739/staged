@@ -6,15 +6,23 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, prelude::*, px, Bounds, ClickEvent, Context, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, Pixels, Render, SharedString, Window,
+    canvas, div, prelude::*, px, Bounds, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, KeyDownEvent, Pixels, Render, SharedString, Window,
 };
 
 use crate::icon_color;
-use crate::icons::{icon, ICON_MD};
-use crate::notes::outline::LineEdit;
+use crate::icons::icon;
 use crate::notes::tree::{EntryId, IconChoice};
 use crate::theme::{Fonts, ThemeExt};
+use crate::ui::text_field::TextField;
+
+/// Kante des Icon-Feldes (Klickfläche) neben dem Titel von 38 px.
+pub const ICON_BOX: f32 = 44.;
+/// Größe des Symbols darin: etwa Versalhöhe des Titels mal 1,2.
+pub const ICON_GLYPH: f32 = 32.;
+/// Innenabstand der Icon-Fläche, so dass Symbol und Rand in `ICON_BOX` passen
+/// (Rand 2 px je Seite).
+const ICON_PAD: f32 = (ICON_BOX - ICON_GLYPH) / 2. - 2.;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum NoteHeaderEvent {
@@ -34,7 +42,8 @@ pub struct NoteHeader {
     title: String,
     icon: Option<IconChoice>,
     icon_color: Option<String>,
-    edit: Option<LineEdit>,
+    edit: Option<Entity<TextField>>,
+    edit_blur: Option<gpui::Subscription>,
     icon_bounds: Rc<Cell<Bounds<Pixels>>>,
     _blur: gpui::Subscription,
 }
@@ -57,6 +66,7 @@ impl NoteHeader {
             icon: None,
             icon_color: None,
             edit: None,
+            edit_blur: None,
             icon_bounds: Rc::default(),
             _blur: blur,
         }
@@ -89,15 +99,26 @@ impl NoteHeader {
         if self.entry.is_none() {
             return;
         }
-        self.edit = Some(LineEdit::new(&self.title));
-        window.focus(&self.focus, cx);
+        let title = self.title.clone();
+        let field = cx.new(|cx| {
+            let mut f = TextField::new("note-header-field", "", cx).bare();
+            f.set_text(&title, cx);
+            f.select_all(cx);
+            f
+        });
+        let focus = field.read(cx).focus_handle(cx);
+        // Verlässt der Fokus das Feld (Klick daneben), gilt die Eingabe.
+        self.edit_blur = Some(cx.on_focus_out(&focus, window, |this, _, _, cx| this.commit(cx)));
+        window.focus(&focus, cx);
+        self.edit = Some(field);
         cx.notify();
     }
 
     /// Übernimmt den Text (leer oder unverändert: nichts tun).
     pub fn commit(&mut self, cx: &mut Context<Self>) {
         let Some(edit) = self.edit.take() else { return };
-        let text = edit.text().trim().to_string();
+        self.edit_blur = None;
+        let text = edit.read(cx).text().trim().to_string();
         if let Some(id) = self.entry {
             if !text.is_empty() && text != self.title {
                 cx.emit(NoteHeaderEvent::Rename(id, text));
@@ -108,6 +129,7 @@ impl NoteHeader {
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         if self.edit.take().is_some() {
+            self.edit_blur = None;
             cx.notify();
         }
     }
@@ -121,25 +143,11 @@ impl NoteHeader {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        let m = ev.keystroke.modifiers;
-        let key = ev.keystroke.key.as_str();
         if self.edit.is_none() {
-            // Tastatur: Eingabe oder F2 auf dem Titel bearbeitet ihn.
             return;
         }
-        let command = m.platform || (m.control && !m.alt);
-        let typed = ev
-            .keystroke
-            .key_char
-            .as_ref()
-            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
-        if let (false, Some(text), Some(ed)) = (command, typed, self.edit.as_mut()) {
-            ed.insert(text);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        match key {
+        // Eingabe, Cursor und Auswahl gehören dem Textfeld; hier nur Ende.
+        match ev.keystroke.key.as_str() {
             "enter" => {
                 self.commit(cx);
                 cx.emit(NoteHeaderEvent::Done);
@@ -148,19 +156,7 @@ impl NoteHeader {
                 self.cancel(cx);
                 cx.emit(NoteHeaderEvent::Done);
             }
-            _ => {
-                let Some(ed) = &mut self.edit else { return };
-                match key {
-                    "backspace" => ed.backspace(),
-                    "delete" => ed.delete(),
-                    "left" => ed.left(),
-                    "right" => ed.right(),
-                    "home" => ed.home(),
-                    "end" => ed.end(),
-                    _ => {}
-                }
-                cx.notify();
-            }
+            _ => return,
         }
         cx.stop_propagation();
     }
@@ -171,9 +167,9 @@ impl Render for NoteHeader {
         let theme = cx.theme().clone();
         let fonts = cx.global::<Fonts>();
         let display_font = fonts.families.display.clone();
-        let display_weight = fonts.display_weight(gpui::FontWeight::BOLD);
-        let h2 = fonts.scale.h2;
-        let accent = theme.accent;
+        let display_weight = fonts.display_weight(gpui::FontWeight::NORMAL);
+        let title_size = fonts.scale.doc_title;
+        let (focus_bg, focus_border) = crate::ui::controls::focus_colors(&theme);
         let focused = self.focus.is_focused(window);
         let color = self
             .icon_color
@@ -185,7 +181,8 @@ impl Render for NoteHeader {
             .unwrap_or(theme.fg_muted);
         let measure = self.icon_bounds.clone();
         let glyph = div()
-            .size(ICON_MD)
+            .size(px(ICON_GLYPH))
+            .text_size(px(ICON_GLYPH * 0.8))
             .flex()
             .items_center()
             .justify_center()
@@ -193,21 +190,30 @@ impl Render for NoteHeader {
                 Some(IconChoice::Emoji(e)) => div().child(e.clone()).into_any_element(),
                 Some(IconChoice::Phosphor(n)) => {
                     match crate::icon_index::index().get(n).map(|e| e.name) {
-                        Some(name) => icon(name).color(color).into_any_element(),
-                        None => icon("smiley").color(theme.fg_muted).into_any_element(),
+                        Some(name) => icon(name)
+                            .size(px(ICON_GLYPH))
+                            .color(color)
+                            .into_any_element(),
+                        None => icon("smiley")
+                            .size(px(ICON_GLYPH))
+                            .color(theme.fg_muted)
+                            .into_any_element(),
                     }
                 }
-                None => icon("smiley").color(theme.fg_muted).into_any_element(),
+                None => icon("smiley")
+                    .size(px(ICON_GLYPH))
+                    .color(theme.fg_muted)
+                    .into_any_element(),
             });
         let icon_button = div()
             .id("note-header-icon")
             .debug_selector(|| "note-header-icon".into())
             .relative()
             .flex_none()
-            .p(px(4.))
+            .p(px(ICON_PAD))
             .border_2()
             .border_color(gpui::transparent_black())
-            .focus_visible(move |s| s.border_color(accent))
+            .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
             .tab_stop(true)
             .cursor_pointer()
             .hover(|s| s.bg(theme.bg_hover))
@@ -218,31 +224,30 @@ impl Render for NoteHeader {
                     .size_full(),
             )
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_icon(cx)));
-        let title: gpui::AnyElement = match &self.edit {
-            Some(ed) => {
-                let (before, after) = ed.split();
-                div()
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .when(ed.all_selected(), |d| d.bg(theme.selection))
-                            .child(SharedString::from(before.to_string())),
-                    )
-                    .child(div().w(px(2.)).h(h2).bg(theme.accent))
-                    .child(SharedString::from(after.to_string()))
-                    .into_any_element()
-            }
+        // Anzeige und Bearbeiten teilen sich dieselbe Hülle (gleiche Höhe,
+        // Mittellinie und Ränder); nur Cursor und Auswahl kommen hinzu.
+        let inner: gpui::AnyElement = match &self.edit {
+            Some(field) => field.clone().into_any_element(),
             None => div()
+                .w_full()
                 .truncate()
                 .child(SharedString::from(self.title.clone()))
                 .into_any_element(),
         };
+        let title = div()
+            .id("note-header-text")
+            .debug_selector(|| "note-header-text".into())
+            .h(px(ICON_BOX - 4.))
+            .w_full()
+            .flex()
+            .items_center()
+            .child(inner);
         let editing = self.edit.is_some();
         div()
             .flex()
             .items_center()
             .gap_2()
+            .mt_2()
             .child(icon_button)
             .child(
                 div()
@@ -252,18 +257,21 @@ impl Render for NoteHeader {
                     .tab_stop(true)
                     .flex_1()
                     .min_w_0()
+                    .h(px(ICON_BOX))
                     .border_2()
                     .border_color(if editing {
-                        theme.accent
+                        theme.border_strong
                     } else {
                         gpui::transparent_black()
                     })
-                    .focus_visible(move |s| s.border_color(accent))
-                    .when(focused && !editing, |d| d.border_color(accent))
+                    .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
+                    .when(focused && !editing, |d| {
+                        d.bg(focus_bg).border_color(focus_border)
+                    })
                     .cursor_text()
                     .font_family(display_font)
                     .font_weight(display_weight)
-                    .text_size(h2)
+                    .text_size(title_size)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         if !this.is_editing() {
                             this.begin_edit(window, cx)

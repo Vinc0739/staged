@@ -5,7 +5,7 @@ Dieses System beschreibt eine native Notizen-App für den Desktop, gebaut mit gp
 - Die Oberfläche tritt zurück. Inhalt ist `fg-default` auf `bg-canvas`, alles andere ist `fg-muted`.
 - Struktur entsteht durch 1-px-Linien in `border-default` und durch Flächenwechsel (`bg-sidebar` gegen `bg-canvas`), nie durch Schatten. Nur Menüs, Picker und Dialoge tragen `shadow-popover`.
 - Es gibt nirgends einen Border-Radius. Jede Ecke ist rechtwinklig: Zeilen, Buttons, Felder, Tags, Schalter, Menüs, Dialoge, Statusmarken. Die einzige runde Form ist der Kreis eines Nodes im Baum, und er ist ein gezeichneter SVG-Kreis, keine gerundete Box. Das Token `radius-none` ist 0 und der einzige Radius.
-- Es gibt genau einen Akzent: `accent`. Er markiert die geöffnete Notiz, den Fokus und Links. Kein zweiter Markenfarbton.
+- Es gibt genau einen Akzent: `accent`. Er markiert die geöffnete Notiz, Auswahlzustände und Links. Kein zweiter Markenfarbton.
 - Zustände aus Git (`git-modified`, `git-added`, `git-deleted`) sind Signalfarben. Sie tragen immer einen Buchstaben (M, A, D) oder ein Wort, nie nur einen farbigen Punkt, und `git-added` und `git-deleted` dürfen nie nur durch Rot gegen Grün unterschieden werden.
 - Alle Übergänge dauern höchstens 100 ms und haben keine Bewegung außer Aufklappen. Bei aktivierter Systemeinstellung „Bewegung reduzieren“ entfallen sie ganz.
 
@@ -25,7 +25,7 @@ Der Inhalt ist ein Baum unter einem Root (zum Beispiel „Studium“). Es gibt z
 - Fläche: `bg-canvas` für Editor und Statusleiste, `bg-sidebar` für Sidebar und Codeblöcke, `bg-overlay` für alles, was darüber schwebt.
 - Hover ist `bg-hover`, die geöffnete Zeile `bg-active` mit `fg-default` und Gewicht 500. Auf `bg-active` steht kein `fg-muted`.
 - Ränder von Feldern, Checkboxen und Kreisen sind `border-strong`, damit sie 3:1 erreichen. Reine Trennlinien sind `border-default`.
-- Der Fokusring ist 2 px `accent` mit 1 px Abstand, auf jedem Element sichtbar, das per Tastatur erreicht wird.
+- Der Fokus ist kein blauer Ring: Ein per Tastatur erreichtes Element bekommt einen anderen Hintergrundton (`bg-active`) und, wo ein Rand sinnvoll ist, 1 px `border-strong`. In Menüs und Listen ist die Zeile unter dem Zeiger oder die per Tastatur gewählte Zeile hervorgehoben, sonst keine; verlässt der Zeiger das Menü, verschwindet die Zeigerhervorhebung.
 - Primäre Buttons sind `fg-default` als Fläche mit `bg-canvas` als Text. `accent` als Flächenfarbe ist Auswahlzuständen vorbehalten.
 - Hell und Dunkel sind gleichwertige Themes. Die App folgt dem System, solange nichts anderes eingestellt ist.
 
@@ -43,7 +43,7 @@ Regeln für Schrift:
 - Der Text der App ist durchgehend eine Festbreitenschrift. Setze Fließtext in `body`, Seitentitel in `doc-title`, Überschriften in `h1` und `h2` (`display`) und `h3` (`editor`), Oberfläche in `ui`, `ui-strong` und `ui-small`, Code in `code`.
 - Die Größen folgen als Richtlinie einer Skala mit Faktor 1,333 über 16 px: 12, 16, 21, 28, 38, 51, 67 px (small, Basis, h5 bis h1). Die App nutzt davon 21, 28 und 38 px für `h2`, `h1` und `doc-title`. Fließtext und Oberfläche sind dichter (15 und 13 px), weil eine Festbreitenschrift sonst zu breit läuft. Weiche von der Skala ab, wenn der Platz es verlangt.
 - Lies Schrift nie fest aus dem Code. Jede Textfläche zieht ihre Familie aus der Einstellung (`ui_font_family`, `editor_font_family`, `display_font_family`, `mono_font_family`).
-- Die Einstellung nimmt jede installierte Schrift an. Geist Mono, Geist Pixel und JetBrains Mono werden mit der App ausgeliefert, damit der erste Start ohne Installation gleich aussieht.
+- Die Einstellung nimmt jede installierte Schrift an. Geist Sans, Geist Mono, Geist Pixel (mit den Stilen Square, Grid, Circle, Triangle, Line) und JetBrains Mono werden mit der App ausgeliefert, damit der erste Start ohne Installation gleich aussieht.
 - Die Stapel in `tokens.json` enden auf Systemschriften, damit die App nie ohne Text dasteht, wenn eine gewählte Schrift fehlt.
 - Eine Größenstufe wirkt nur auf Editor und Oberfläche gemeinsam (Einstellung „Schriftgröße“, 12 bis 18 px für `body`), alle anderen Größen folgen proportional.
 

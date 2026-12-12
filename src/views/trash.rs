@@ -9,6 +9,7 @@ use crate::editor::buffer::format_timestamp;
 use crate::icons::{icon, ICON_SM};
 use crate::notes::trash::{InternalTrash, TrashListing};
 use crate::theme::{Fonts, ThemeExt};
+use crate::ui::confirm::{ConfirmDialog, ConfirmEvent};
 use crate::ui::overlay::{OverlayStack, Placement, CLOSE_RESERVE};
 use crate::ui::scrollbar::scrollbar;
 use gpui::{
@@ -21,7 +22,6 @@ const VIEW_W: f32 = 640.;
 const ROW_H: f32 = 44.;
 const HEADER_H: f32 = 40.;
 const FOOTER_H: f32 = 28.;
-const CONFIRM_H: f32 = 56.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrashEvent {
@@ -47,6 +47,7 @@ pub struct TrashView {
     confirm: Option<Confirm>,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    overlay: gpui::WeakEntity<OverlayStack>,
 }
 
 impl EventEmitter<TrashEvent> for TrashView {}
@@ -86,11 +87,9 @@ impl TrashView {
                 confirm: None,
                 focus: cx.focus_handle(),
                 scroll: ScrollHandle::new(),
+                overlay: overlay.downgrade(),
             };
             v.reload();
-            if ask_empty {
-                v.ask_empty();
-            }
             v
         });
         overlay.update(cx, |stack, cx| {
@@ -98,6 +97,10 @@ impl TrashView {
         });
         let focus = view.read(cx).focus.clone();
         window.focus(&focus, cx);
+        // Die Rückfrage kommt zuletzt, damit sie den Fokus behält.
+        if ask_empty {
+            view.update(cx, |v, cx| v.ask_empty(window, cx));
+        }
         view
     }
 
@@ -148,23 +151,71 @@ impl TrashView {
     }
 
     /// Fragt vor dem endgültigen Löschen des gewählten Eintrags nach.
-    pub fn ask_purge(&mut self, cx: &mut Context<Self>) {
+    pub fn ask_purge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(item) = self.items.get(self.selected) {
             self.confirm = Some(Confirm::One(item.dir_name.clone()));
-            cx.notify();
+            self.open_confirm(window, cx);
         }
     }
 
-    pub fn ask_empty(&mut self) {
+    pub fn ask_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.items.is_empty() {
             self.confirm = Some(Confirm::All);
+            self.open_confirm(window, cx);
         }
     }
 
-    pub fn cancel(&mut self, cx: &mut Context<Self>) {
-        if self.confirm.take().is_some() {
-            cx.notify();
-        }
+    /// Zeigt die gemeinsame Rückfrage; Abbrechen (Esc, Knopf) lässt die
+    /// Anfrage fallen, „Endgültig löschen“ führt sie aus.
+    fn open_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(overlay) = self.overlay.upgrade() else {
+            return;
+        };
+        let (title, text, yes) = match &self.confirm {
+            Some(Confirm::One(dir)) => {
+                let name = self
+                    .items
+                    .iter()
+                    .find(|i| &i.dir_name == dir)
+                    .map(|i| i.meta.title.clone())
+                    .unwrap_or_default();
+                (
+                    format!("„{name}“ endgültig löschen?"),
+                    "Das lässt sich nicht rückgängig machen.".to_string(),
+                    "Endgültig löschen",
+                )
+            }
+            Some(Confirm::All) => (
+                "Papierkorb leeren?".to_string(),
+                format!(
+                    "{} Einträge werden endgültig gelöscht. Das lässt sich nicht rückgängig machen.",
+                    self.items.len()
+                ),
+                "Papierkorb leeren",
+            ),
+            None => return,
+        };
+        let dialog = ConfirmDialog::open(
+            &overlay,
+            title,
+            text,
+            yes,
+            true,
+            self.focus.clone(),
+            window,
+            cx,
+        );
+        cx.subscribe(&dialog, |this, _, _: &ConfirmEvent, cx| {
+            this.confirm_yes(cx)
+        })
+        .detach();
+        cx.observe_release(&dialog, |this, _, cx| {
+            if this.confirm.take().is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Führt die offene Rückfrage aus: der einzige nicht umkehrbare Schritt.
@@ -184,23 +235,17 @@ impl TrashView {
         cx.notify();
     }
 
-    fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = ev.keystroke.modifiers;
-        if m.alt || m.platform {
+        if m.alt {
             return;
         }
-        match (ev.keystroke.key.as_str(), m.control) {
-            ("enter", false) => {
-                if self.confirm.is_some() {
-                    self.confirm_yes(cx)
-                } else {
-                    self.restore_selected(cx)
-                }
-            }
-            ("delete" | "backspace", false) if self.confirm.is_none() => self.ask_purge(cx),
+        // Haupttaste der Plattform: Strg, auf dem Mac Cmd.
+        match (ev.keystroke.key.as_str(), m.control || m.platform) {
+            ("enter", false) => self.restore_selected(cx),
+            ("delete" | "backspace", false) if self.confirm.is_none() => self.ask_purge(window, cx),
             ("delete" | "backspace", true) if self.confirm.is_none() => {
-                self.ask_empty();
-                cx.notify();
+                self.ask_empty(window, cx);
             }
             ("home", false) => {
                 self.selected = 0;
@@ -283,62 +328,6 @@ impl Render for TrashView {
                     .into_any_element()
             })
             .collect::<Vec<_>>();
-        let confirm_text = self.confirm.as_ref().map(|c| match c {
-            Confirm::One(dir) => {
-                let title = self
-                    .items
-                    .iter()
-                    .find(|i| &i.dir_name == dir)
-                    .map(|i| i.meta.title.clone())
-                    .unwrap_or_default();
-                format!("„{title}“ endgültig löschen? Das lässt sich nicht rückgängig machen.")
-            }
-            Confirm::All => format!(
-                "Papierkorb leeren? {} Einträge werden endgültig gelöscht. Das lässt sich nicht rückgängig machen.",
-                self.items.len()
-            ),
-        });
-        let confirm_bar = confirm_text.map(|text| {
-            let hover = theme.bg_hover;
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap_2()
-                .min_h(px(CONFIRM_H))
-                .px_3()
-                .border_t_1()
-                .border_color(theme.danger)
-                .child(div().flex_1().text_color(theme.danger).child(text))
-                .child(
-                    div()
-                        .id("trash-confirm-yes")
-                        .px_2()
-                        .h(px(30.))
-                        .flex()
-                        .items_center()
-                        .border_1()
-                        .border_color(theme.danger)
-                        .text_color(theme.danger)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm_yes(cx)))
-                        .child("Endgültig löschen (Eingabe)"),
-                )
-                .child(
-                    div()
-                        .id("trash-confirm-no")
-                        .px_2()
-                        .h(px(30.))
-                        .flex()
-                        .items_center()
-                        .border_1()
-                        .border_color(theme.border_strong)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)))
-                        .child("Abbrechen (Esc)"),
-                )
-        });
         div()
             .id("trash-view")
             .track_focus(&self.focus)
@@ -349,22 +338,10 @@ impl Render for TrashView {
             .text_color(theme.fg_default)
             .on_action(cx.listener(|this, _: &menu::SelectNext, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &menu::SelectPrev, _, cx| this.step(-1, cx)))
-            .on_action(cx.listener(|this, _: &menu::Confirm, _, cx| {
-                if this.confirm.is_some() {
-                    this.confirm_yes(cx)
-                } else {
-                    this.restore_selected(cx)
-                }
+            .on_action(cx.listener(|this, _: &menu::Confirm, _, cx| this.restore_selected(cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.on_key(ev, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &menu::Close, _, cx| {
-                // Esc bricht zuerst die Rückfrage ab, erst dann schließt es.
-                if this.confirm.is_some() {
-                    this.cancel(cx);
-                } else {
-                    cx.propagate();
-                }
-            }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
             .child(
                 div()
                     .flex()
@@ -411,7 +388,6 @@ impl Render for TrashView {
                     )
                     .child(scrollbar("trash-scrollbar", &self.scroll)),
             )
-            .children(confirm_bar)
             .child(
                 div()
                     .h(px(FOOTER_H))
@@ -503,7 +479,7 @@ mod tests {
     #[gpui::test]
     fn keyboard_restores_the_selected_entry(cx: &mut TestAppContext) {
         let (_d, root, w) = setup(cx, &["a.md", "b.md"]);
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-delete");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-delete"));
         let view = w.read_with(cx, |h, _| h.view.clone().unwrap()).unwrap();
         assert_eq!(view.read_with(cx, |v, _| v.items().len()), 2);
         cx.simulate_keystrokes(w.into(), "down enter");
@@ -516,7 +492,7 @@ mod tests {
     #[gpui::test]
     fn permanent_delete_needs_a_confirmation(cx: &mut TestAppContext) {
         let (_d, root, w) = setup(cx, &["a.md", "b.md"]);
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-delete");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-delete"));
         let view = w.read_with(cx, |h, _| h.view.clone().unwrap()).unwrap();
         cx.simulate_keystrokes(w.into(), "delete");
         assert!(matches!(
@@ -533,17 +509,22 @@ mod tests {
         assert!(view.read_with(cx, |v, _| v.confirm().is_none()));
         let stack = w.read_with(cx, |h, _| h.stack.clone()).unwrap();
         assert_eq!(stack.read_with(cx, |s, _| s.len()), 1);
-        cx.simulate_keystrokes(w.into(), "delete enter");
+        cx.simulate_keystrokes(w.into(), "delete tab enter");
         assert_eq!(view.read_with(cx, |v, _| v.items().len()), 1);
         assert!(!root.join("a.md").exists() && !root.join("b.md").exists());
         // Leeren: ebenfalls mit Rückfrage.
-        cx.simulate_keystrokes(w.into(), "ctrl-delete");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-delete"));
         assert_eq!(
             view.read_with(cx, |v, _| v.confirm().cloned()),
             Some(Confirm::All)
         );
         assert_eq!(view.read_with(cx, |v, _| v.items().len()), 1);
+        // Enter allein bricht ab (Abbrechen ist vorgewählt), Tab + Enter löscht.
         cx.simulate_keystrokes(w.into(), "enter");
+        assert_eq!(view.read_with(cx, |v, _| v.items().len()), 1);
+        assert!(view.read_with(cx, |v, _| v.confirm().is_none()));
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-delete"));
+        cx.simulate_keystrokes(w.into(), "tab enter");
         assert!(view.read_with(cx, |v, _| v.items().is_empty()));
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(

@@ -5,7 +5,6 @@
 use toml::Value;
 
 use super::schema::{Kind, SettingDef, REGISTRY};
-use super::store::Source;
 use crate::action_table::{ActionInfo, ACTIONS};
 
 /// Reiter ohne Einstellungen aus der Registry: Version, Links, Lizenzen.
@@ -56,6 +55,55 @@ pub fn keymap_rows(
                 keys_of(a)
             ));
             words.iter().all(|w| hay.contains(w.as_str()))
+        })
+        .collect()
+}
+
+/// Eine Zeile der Kürzel-Tabelle, fertig berechnet (die Tabelle zeichnet nur
+/// sichtbare Zeilen und rechnet nichts pro Bild).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyRow {
+    pub action: &'static ActionInfo,
+    pub primary: Option<String>,
+    pub secondary: Option<String>,
+    /// Ein Kürzel weicht vom Standard ab (dann gibt es „Zurücksetzen“).
+    pub changed: bool,
+    /// Mindestens eines der Kürzel gehört auch einer anderen Aktion.
+    pub conflict: bool,
+}
+
+/// Berechnet die Zeilen für `actions`. `keys_of(id, slot)` liefert den
+/// Anzeigetext des Kürzels, `changed(id)` ob es vom Standard abweicht. Konflikte
+/// entstehen in einem Durchlauf über alle Aktionen (nicht je Zeile neu).
+pub fn build_key_rows(
+    actions: &[&'static ActionInfo],
+    keys_of: &dyn Fn(&str, usize) -> Option<String>,
+    changed: &dyn Fn(&str) -> bool,
+) -> Vec<KeyRow> {
+    let mut count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for a in ACTIONS.iter().filter(|a| !a.id.starts_with("menu::")) {
+        for slot in 0..2 {
+            if let Some(k) = keys_of(a.id, slot) {
+                *count.entry(k).or_default() += 1;
+            }
+        }
+    }
+    actions
+        .iter()
+        .map(|a| {
+            let primary = keys_of(a.id, 0);
+            let secondary = keys_of(a.id, 1);
+            let clash = |k: &Option<String>| {
+                k.as_ref()
+                    .is_some_and(|k| count.get(k).copied().unwrap_or(0) > 1)
+            };
+            KeyRow {
+                action: a,
+                conflict: clash(&primary) || clash(&secondary),
+                primary,
+                secondary,
+                changed: changed(a.id),
+            }
         })
         .collect()
 }
@@ -142,13 +190,17 @@ pub fn deferred(key: &str) -> Option<&'static str> {
     }
 }
 
-/// Marke der Herkunft eines Werts.
-pub fn origin_label(source: Source) -> &'static str {
-    match source {
-        Source::Default => "Standard",
-        Source::User => "Meine",
-        Source::Repo => "Aus Repo",
+/// Auswahlwerte, die der Dialog zeigt, aber noch nicht wählbar macht.
+pub fn disabled_choices(key: &str) -> &'static [&'static str] {
+    match key {
+        "git.provider" => &["gitlab"],
+        _ => &[],
     }
+}
+
+/// Ob der Wert vom Standard abweicht; nur dann gibt es „Zurücksetzen“.
+pub fn differs_from_default(value: &Value, def: &SettingDef) -> bool {
+    value != &def.default
 }
 
 /// Die Einstellungen der automatischen Sicherung, die im Dialog (wie im
@@ -309,7 +361,11 @@ mod tests {
         assert_eq!(&seen[1..], crate::appearance::COLOR_GROUPS);
         // Jedes Token steht im Reiter, mit Zurücksetzen je Farbe.
         for t in crate::appearance::COLOR_TOKENS {
-            assert!(keys.contains(&t.key), "{}", t.key);
+            assert!(
+                keys.contains(&t.key_dark) && keys.contains(&t.key_light),
+                "{}",
+                t.name
+            );
         }
     }
 
@@ -410,10 +466,13 @@ mod tests {
     }
 
     #[test]
-    fn origin_marks_use_the_german_names() {
-        assert_eq!(origin_label(Source::Default), "Standard");
-        assert_eq!(origin_label(Source::User), "Meine");
-        assert_eq!(origin_label(Source::Repo), "Aus Repo");
+    fn reset_is_only_offered_when_the_value_differs_from_the_default() {
+        let def = crate::settings::schema::find("editor.wrap").unwrap();
+        assert!(!differs_from_default(&def.default, def));
+        assert!(differs_from_default(&Value::Boolean(false), def));
+        // Ein ausdrücklich geschriebener Standardwert ist kein Grund zum Zurücksetzen.
+        let text = crate::settings::schema::find("appearance.theme").unwrap();
+        assert!(!differs_from_default(&text.default.clone(), text));
     }
 
     #[test]
@@ -473,7 +532,41 @@ mod tests {
             step_value(spacing, &Value::Float(1.6), 1),
             Some(Value::Float(1.7))
         );
-        let text = find("git.provider").unwrap();
+        let text = find("git.repo_name").unwrap();
         assert_eq!(step_value(text, &Value::String(String::new()), 1), None);
+    }
+
+    #[test]
+    fn the_provider_is_a_choice_and_gitlab_is_not_selectable_yet() {
+        let def = find("git.provider").unwrap();
+        let Kind::Choice(options) = def.kind else {
+            panic!("Anbieter ist eine Auswahl, kein Textfeld");
+        };
+        assert!(options
+            .iter()
+            .any(|(v, l)| *v == "github" && *l == "GitHub"));
+        assert!(options
+            .iter()
+            .any(|(v, l)| *v == "gitlab" && l.contains("kommt später")));
+        assert_eq!(disabled_choices("git.provider"), ["gitlab"]);
+        assert!(disabled_choices("git.mode").is_empty());
+    }
+
+    #[test]
+    fn key_rows_flag_clashes_and_changes_in_one_pass() {
+        let rows = keymap_rows("", &|_| String::new());
+        let two: Vec<&'static ActionInfo> = rows.iter().take(2).copied().collect();
+        let (a, b) = (two[0].id, two[1].id);
+        let keys = |id: &str, slot: usize| match (slot, id) {
+            (0, x) if x == a || x == b => Some("ctrl-q".to_string()),
+            _ => None,
+        };
+        let built = build_key_rows(&two, &keys, &|id| id == a);
+        assert!(built.iter().all(|r| r.conflict), "gleiches Kürzel doppelt");
+        assert!(built[0].changed && !built[1].changed);
+        let unique = |id: &str, slot: usize| (slot == 0 && id == a).then(|| "ctrl-q".to_string());
+        let built = build_key_rows(&two, &unique, &|_| false);
+        assert!(built.iter().all(|r| !r.conflict));
+        assert_eq!(built[1].primary, None);
     }
 }

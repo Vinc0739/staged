@@ -3,6 +3,8 @@
 //! `window.*`, `keymap.*`).
 
 mod git;
+mod links;
+mod manage;
 use self::git::BranchPick;
 use crate::appearance::Pattern;
 
@@ -11,16 +13,17 @@ use crate::actions::{
     CloseAllTabs, CloseOtherTabs, CloseTab, CloseTabsToRight, ConnectGit, CopyBreadcrumb, CopyPath,
     DeleteBranch, DisconnectGit, EditorZoomIn, EditorZoomOut, EditorZoomReset, EmptyTrash,
     FocusEditor, FocusMenuBar, FocusNextRegion, FocusPrevRegion, FocusSidebar, FollowLink,
-    GitCommit, GitFetch, GitPull, GitPush, GlobalSearch, GoBack, GoForward, GotoHeading, GotoLine,
+    GitCommit, GitFetch, GitLogout, GitManagePermissions, GitManageRepoOnGitHub, GitPull, GitPush,
+    GitSwitchAccount, GitSwitchRepo, GlobalSearch, GoBack, GoForward, GotoHeading, GotoLine,
     GotoTab1, GotoTab2, GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7, GotoTab8, GotoTab9,
-    MoveTabLeft, MoveTabRight, NewBranch, NewNote, NewTree, NextTab, OpenFileDiff, OpenPalette,
-    OpenRepoInBrowser, OpenSettings, PageBackgroundCrosses, PageBackgroundDefault,
-    PageBackgroundDots, PageBackgroundGrid, PageBackgroundLines, PageBackgroundNone, PinTab,
-    PrevTab, QuickOpen, RecentNotes, RenameBranch, ReopenClosedTab, RestoreFileVersion,
-    RestoreFromTrash, RevealInTree, RevertCommit, SaveAll, ShowAllTabs, ShowBacklinks, ShowHistory,
-    ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash, SwitchBranch, SyncNow, TabLeft,
-    TabRight, ToggleChanges, ToggleFullscreen, ToggleOutline, ToggleSidebar, ToggleViewMode,
-    ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
+    ManageGitFolder, MoveTabLeft, MoveTabRight, NewBranch, NewNote, NewTree, NextTab, OpenFileDiff,
+    OpenPalette, OpenRepoInBrowser, OpenSettings, OpenStart, PageBackgroundCrosses,
+    PageBackgroundDefault, PageBackgroundDots, PageBackgroundGrid, PageBackgroundLines,
+    PageBackgroundNone, PinTab, PrevTab, QuickOpen, RecentNotes, RenameBranch, ReopenClosedTab,
+    RestoreFileVersion, RestoreFromTrash, RevealInTree, RevertCommit, SaveAll, ShowAllTabs,
+    ShowBacklinks, ShowHistory, ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash,
+    SwitchBranch, SyncNow, TabLeft, TabRight, ToggleChanges, ToggleFullscreen, ToggleInlineDiff,
+    ToggleOutline, ToggleSidebar, ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
 };
 use crate::actions::{
     SetSyncInterval, SyncModeAuto, SyncModeManual, SyncTriggerInterval, SyncTriggerOnClose,
@@ -33,10 +36,13 @@ use crate::editor::view::{
 use crate::editor::viewmode::ViewMode;
 use crate::gitsvc::GitSettings;
 use crate::notes::headings::{current_heading, outline};
-use crate::notes::links::{backlinks_in, link_at, resolve, LinkTarget};
+use crate::notes::links::link_at;
 use crate::notes::search::collect_notes;
 use crate::notes::storage::write_atomic;
-use crate::notes::tabs::{OpenMode, SessionFile, TabModel, WindowSession};
+use crate::notes::tabs::{
+    is_start, recent_from_rel, recent_to_rel, start_path, OpenMode, SessionFile, TabModel,
+    WindowSession,
+};
 use crate::notes::trash::InternalTrash;
 use crate::notes::tree::{EntryId, NodeKind};
 use crate::settings::repo_sync::{watch, Watcher};
@@ -49,14 +55,15 @@ use crate::ui::palette::{
     registry_items, take_prefill, take_prefill_for, Palette, PaletteEvent, PaletteItem, PaletteKind,
 };
 use crate::ui::picker::{ListPicker, PickItem};
-use crate::views::changes::{ChangesPanel, PANEL_W};
+use crate::views::changes::{clamp_panel_width, panel_width_for_pointer, ChangesPanel, PANEL_W};
 use crate::views::goto::{GotoEvent, GotoLine as GotoLineView};
 use crate::views::hotkeys::{HotkeyEvent, HotkeySheet};
 use crate::views::note_header::{NoteHeader, NoteHeaderEvent};
 use crate::views::outline::{OutlineEvent, OutlineView};
 use crate::views::search::{SearchEvent, SearchView};
 use crate::views::settings::{SettingsEvent, SettingsView};
-use crate::views::sidebar::{breadcrumb, SidebarEvent, SidebarOptions, SidebarView};
+use crate::views::sidebar::{breadcrumb, SidebarEvent, SidebarOptions, SidebarView, ToastUndo};
+use crate::views::start::{StartData, StartEvent, StartView};
 use crate::views::statusbar::{
     char_count, take_reported, word_count, Notice, NoticeAction, NoticeActionKind, NoticeQueue,
     StatusBar, StatusBarEvent, SyncState,
@@ -86,20 +93,17 @@ pub struct AppSettings(pub SettingsStore);
 impl Global for AppSettings {}
 
 /// Ordner der Notizen: die Einstellung `files.root` (`configured`, leer =
-/// Standard), sonst `STAGED_NOTES_DIR`, sonst `Notizen` im Home-Verzeichnis.
-/// Der Ordner wird nur bestimmt, nicht angelegt.
+/// Standard), sonst `STAGED_NOTES_DIR`, sonst ein schon vorhandener alter
+/// Ordner `~/Notizen`. Gibt es nichts davon, ist es der erste Start (`None`):
+/// die App fragt zuerst, statt etwas anzulegen. Der Ordner wird nur bestimmt.
 pub fn resolve_notes_root(
     configured: &str,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<PathBuf> {
-    if !configured.trim().is_empty() {
-        return Some(PathBuf::from(configured.trim()));
+    match crate::folders::start_root(configured, env, &|p| p.is_dir()) {
+        crate::folders::StartRoot::Folder(p) => Some(p),
+        crate::folders::StartRoot::FirstRun => None,
     }
-    if let Some(dir) = env("STAGED_NOTES_DIR").filter(|d| !d.trim().is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
-    let home = env("HOME").or_else(|| env("USERPROFILE"))?;
-    Some(Path::new(&home).join("Notizen"))
 }
 
 /// Die Einstellungsdatei des Nutzers im Konfigurationsordner der Plattform.
@@ -239,14 +243,17 @@ struct Snapshot {
     sidebar_width: f32,
     files_root: String,
     reduce_motion: String,
-    accent: String,
-    colors: Vec<(String, String)>,
+    colors_dark: Vec<(String, String)>,
+    colors_light: Vec<(String, String)>,
     background: crate::views::background::BackgroundSettings,
     fonts: crate::theme::FontFamilies,
     font_size: f32,
     ui_zoom: i64,
     editor_zoom: i64,
     show_outline: bool,
+    update_links_on_rename: bool,
+    show_start_view: bool,
+    alt_opens_menu: bool,
     /// Fenstergröße und -zustand beim nächsten Start.
     window: (i64, i64, bool),
     trash_days: i64,
@@ -265,14 +272,17 @@ impl Snapshot {
             sidebar_width: store.get_i64("appearance.sidebar_width") as f32,
             reduce_motion: store.get_str("appearance.reduce_motion").to_string(),
             files_root: store.get_str("files.root").to_string(),
-            accent: store.get_str("appearance.accent").to_string(),
-            colors: crate::theme::color_overrides(store),
+            colors_dark: crate::theme::color_overrides(store, true),
+            colors_light: crate::theme::color_overrides(store, false),
             background: crate::views::background::BackgroundSettings::of(store),
             fonts: crate::theme::FontFamilies::from_store(store),
             font_size: store.get_i64("appearance.font_size") as f32,
             ui_zoom: store.get_i64("appearance.ui_zoom"),
             editor_zoom: store.get_i64("appearance.editor_zoom"),
             show_outline: store.get_bool("appearance.show_outline"),
+            update_links_on_rename: store.get_bool("notes.update_links_on_rename"),
+            show_start_view: store.get_bool("general.show_start_view"),
+            alt_opens_menu: store.get_bool("general.alt_opens_menu"),
             window: (
                 store.get_i64("window.width"),
                 store.get_i64("window.height"),
@@ -389,6 +399,22 @@ impl NavHistory {
 
     /// Eine neu geöffnete Notiz. Dieselbe Notiz zweimal zählt einmal; ein
     /// neuer Weg verwirft das „Vor“.
+    /// Wie `visit`, auch für dieselbe Notiz (Sprung zu einer Überschrift),
+    /// damit Zurück an die Stelle davor führt.
+    pub fn visit_again(&mut self, path: &Path) {
+        if !self.entries.is_empty() {
+            self.entries.truncate(self.pos + 1);
+        }
+        self.entries.push(NavEntry {
+            path: path.to_path_buf(),
+            cursor: 0,
+        });
+        if self.entries.len() > Self::MAX {
+            self.entries.remove(0);
+        }
+        self.pos = self.entries.len() - 1;
+    }
+
     pub fn visit(&mut self, path: &Path) {
         if self.current().is_some_and(|e| e.path == path) {
             return;
@@ -472,6 +498,8 @@ pub fn next_region(current: Option<Region>, available: &[Region], back: bool) ->
 const MAX_RECENT: usize = 10;
 /// Entprellzeit, bevor die Fenstergröße gespeichert wird.
 /// Höhe des Gliederungs-Abschnitts in der Seitenleiste.
+/// Breite des Ziehgriffs zwischen Editor und Git-Panel.
+const CHANGES_HANDLE_W: f32 = 5.;
 const OUTLINE_H: f32 = 220.;
 const WINDOW_SAVE_DELAY: Duration = Duration::from_millis(500);
 /// So lange bleibt die Tab-Liste nach dem letzten Strg Tab, falls das Loslassen
@@ -518,6 +546,10 @@ pub struct Workspace {
     sidebar_visible: bool,
     sidebar_width: f32,
     resizing: bool,
+    /// Breite des Git-Panels rechts (`None`: Standard); in `session.toml`.
+    changes_width: Option<f32>,
+    /// Der Griff des Git-Panels wird gerade gezogen.
+    changes_resizing: bool,
     focus: FocusHandle,
     overlay: Entity<OverlayStack>,
     sidebar: Option<Entity<SidebarView>>,
@@ -539,10 +571,14 @@ pub struct Workspace {
     titlebar: Entity<TitleBar>,
     /// Icon und bearbeitbarer Titel über dem Text.
     note_header: Entity<NoteHeader>,
+    /// Startansicht ohne offene Notiz.
+    start: Entity<StartView>,
     /// Wie die nächste Seitenleisten-Öffnung als Tab erscheint.
     pending_mode: Option<OpenMode>,
     session_path: Option<PathBuf>,
     cycle_task: Option<Task<()>>,
+    /// Die Startseite wurde gerade gezeigt: beim nächsten Zeichnen den Fokus holen.
+    focus_start: bool,
     editor_options: EditorOptions,
     sidebar_options: SidebarOptions,
     statusbar: Entity<StatusBar>,
@@ -553,6 +589,7 @@ pub struct Workspace {
     sync_base: SyncState,
     /// Hintergrund (Einstellungen) und das zuletzt gelesene Seitenmuster.
     background: crate::views::background::BackgroundSettings,
+    bg_image: crate::views::background::ImageTracker,
     page_bg: Option<PageBg>,
     last_save_error: Option<String>,
     /// Die Meldung „Tabs nicht gemerkt“ kam schon.
@@ -570,7 +607,7 @@ pub struct Workspace {
     zen: bool,
     ui_zoom: i64,
     editor_zoom: i64,
-    backlinks_task: Option<Task<()>>,
+    links: links::LinkState,
     /// Trefferstelle, die die nächste Öffnung der Notiz markiert.
     pending_jump: Option<PendingJump>,
     trash_view: Option<Entity<TrashView>>,
@@ -590,6 +627,7 @@ pub struct Workspace {
 /// Ein offener Tab: die Ansicht und das Beobachten ihres Puffers.
 struct OpenTab {
     view: Entity<EditorView>,
+    _link_events: Subscription,
     _sub: Subscription,
     _events: Subscription,
 }
@@ -623,6 +661,7 @@ impl Workspace {
         });
         let outline = cx.new(OutlineView::new);
         let note_header = cx.new(|cx| NoteHeader::new(window, cx));
+        let start = cx.new(StartView::new);
         let outline_visible = cx
             .try_global::<AppSettings>()
             .is_some_and(|s| s.0.get_bool("appearance.show_outline"));
@@ -630,9 +669,11 @@ impl Workspace {
         subs.push(cx.subscribe_in(
             &outline,
             window,
-            |this, _, ev: &OutlineEvent, window, cx| {
-                let OutlineEvent::Jump { line, .. } = *ev;
-                this.goto_line(line, 0, window, cx);
+            |this, _, ev: &OutlineEvent, window, cx| match ev {
+                OutlineEvent::Jump { line, .. } => this.goto_line(*line, 0, window, cx),
+                OutlineEvent::OpenBacklink { path, line } => {
+                    this.open_backlink(path, *line, window, cx)
+                }
             },
         ));
         subs.push(
@@ -640,6 +681,10 @@ impl Workspace {
                 this.on_tab_bar_event(ev, window, cx)
             }),
         );
+        subs.push(cx.subscribe(&start, |this, _, ev: &StartEvent, cx| {
+            let StartEvent::OpenNote(path) = ev;
+            this.open_path(path, None, cx);
+        }));
         subs.push(cx.subscribe_in(
             &note_header,
             window,
@@ -683,6 +728,12 @@ impl Workspace {
         subs.push(
             cx.observe_global_in::<NoticeQueue>(window, |this, _, cx| this.drain_reported(cx)),
         );
+        // Wer im Terminal committet hat, sieht beim Zurückkehren die neuen Marken.
+        subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.gutter_refresh_bases(None, cx);
+            }
+        }));
         let (menu, overrides, editor_options, sidebar_options, width, files_root) = match &snap {
             Some(s) => (
                 s.menu.clone(),
@@ -716,6 +767,8 @@ impl Workspace {
             sidebar_visible: true,
             sidebar_width: width,
             resizing: false,
+            changes_width: None,
+            changes_resizing: false,
             focus,
             overlay,
             sidebar: None,
@@ -730,9 +783,11 @@ impl Workspace {
             tab_bar,
             titlebar,
             note_header,
+            start,
             pending_mode: None,
             session_path: session_path(cx),
             cycle_task: None,
+            focus_start: false,
             editor_options,
             sidebar_options,
             statusbar,
@@ -744,6 +799,13 @@ impl Workspace {
                 .as_ref()
                 .map(|s| s.background.clone())
                 .unwrap_or_default(),
+            bg_image: {
+                let mut t = crate::views::background::ImageTracker::default();
+                if let Some(s) = &snap {
+                    t.observe(&s.background.image);
+                }
+                t
+            },
             page_bg: None,
             last_save_error: None,
             session_warned: false,
@@ -758,7 +820,7 @@ impl Workspace {
             zen: false,
             ui_zoom: zoom_setting(cx, "appearance.ui_zoom"),
             editor_zoom: zoom_setting(cx, "appearance.editor_zoom"),
-            backlinks_task: None,
+            links: links::LinkState::default(),
             pending_jump: None,
             trash_view: None,
             shown_conflicts: Default::default(),
@@ -782,19 +844,12 @@ impl Workspace {
     pub fn start(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut ws = Self::new(window, cx);
         let configured = ws.files_root_setting.clone();
-        match resolve_notes_root(&configured, &|k| std::env::var(k).ok()) {
-            Some(root) => ws.open_root(&root, window, cx),
-            None => ws.say(
-                Notice::new(
-                    "Es wurde kein Notizordner gefunden.",
-                    vec![NoticeAction::new(
-                        "Einstellung öffnen",
-                        NoticeActionKind::OpenSetting(Some("files.root".into())),
-                    )],
-                ),
-                cx,
-            ),
+        match manage::startup_root(&configured) {
+            crate::folders::StartRoot::Folder(root) => ws.open_root(&root, window, cx),
+            // Erster Start: erst fragen, nichts wird still angelegt.
+            crate::folders::StartRoot::FirstRun => ws.open_first_run(window, cx),
         }
+        ws.refresh_account(cx);
         ws
     }
 
@@ -831,16 +886,27 @@ impl Workspace {
                 self.editor = None;
                 self.shown = None;
                 self.tabs = TabModel::default();
+                // Zuletzt geöffnet überlebt den Neustart; fehlende Dateien fallen weg.
+                self.recent = stored.as_ref().map_or_else(Vec::new, |s| {
+                    recent_from_rel(&s.recent, root, MAX_RECENT, &|p| p.is_file())
+                });
                 self.tab_views.clear();
                 self.saved_cursors.clear();
                 self.tab_bar
                     .update(cx, |bar, _| bar.set_root(Some(root.to_path_buf())));
+                self.view_modes.clear();
                 self.history = NavHistory::default();
                 self.refresh_status(cx);
+                self.refresh_outline(cx);
                 self.attach_sidebar(sidebar, window, cx);
+                self.links_root_changed(cx);
                 self.purge_old_trash(cx);
                 self.restore_tabs(stored, cx);
+                self.open_default_start(cx);
+                self.registry_touch(root, cx);
+                self.git_root_changed(cx);
                 self.git_restart(cx);
+                self.refresh_account(cx);
             }
             Err(err) => self.say(
                 Notice::new(
@@ -895,6 +961,7 @@ impl Workspace {
                     SidebarEvent::Closed => this.prune_tabs(cx),
                     SidebarEvent::FilesChanged(paths) => {
                         notify_disk_changed(paths, cx);
+                        this.links_files_changed(paths, cx);
                         this.prune_tabs(cx);
                         this.git_note_written(cx);
                     }
@@ -909,8 +976,22 @@ impl Workspace {
                             }
                         }
                         notes_moved(moves, cx);
+                        this.links_paths_moved(moves, cx);
                         this.tabs_changed(cx);
                         this.git_note_written(cx);
+                    }
+                    SidebarEvent::Toast { text, undo } => {
+                        let actions = undo
+                            .map(|u| {
+                                let kind = match u {
+                                    ToastUndo::Delete => NoticeActionKind::UndoDelete,
+                                    ToastUndo::Move => NoticeActionKind::UndoMove,
+                                    ToastUndo::Rename => NoticeActionKind::UndoRename,
+                                };
+                                vec![NoticeAction::new("Rückgängig", kind)]
+                            })
+                            .unwrap_or_default();
+                        this.say(Notice::info(text.clone(), actions), cx);
                     }
                     SidebarEvent::Failed(text) => {
                         let root = this.root.clone().unwrap_or_default();
@@ -974,10 +1055,17 @@ impl Workspace {
         self.recent.retain(|r| r != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(MAX_RECENT);
+        self.links_recent_changed(cx);
+        // Auch von der Startseite aus wandert der Fokus in die Notiz.
         let had_focus = self
             .editor
             .as_ref()
-            .is_some_and(|e| e.focus_handle(cx).contains_focused(window, cx));
+            .is_some_and(|e| e.focus_handle(cx).contains_focused(window, cx))
+            || self
+                .start
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx);
         let mut probe = self.tabs.clone();
         if let Some(old) = probe.open(path, mode).replaced {
             if !self.flush_ok(&old, cx) {
@@ -989,7 +1077,7 @@ impl Workspace {
         if let Some(old) = replaced {
             self.drop_view(&old, cx);
         }
-        let Some(view) = self.ensure_view(path, cx) else {
+        let Some(view) = self.ensure_view(path, window, cx) else {
             // Die Meldung steht schon in der Statusleiste.
             self.tabs.forget(path);
             self.tabs_changed(cx);
@@ -1016,6 +1104,7 @@ impl Workspace {
         self.tabs_changed(cx);
         self.refresh_status(cx);
         self.refresh_outline(cx);
+        self.refresh_backlinks(cx);
         if self.pending_jump.as_ref().is_some_and(|j| j.path == path) {
             if let Some(j) = self.pending_jump.take() {
                 self.apply_jump(&j, window, cx);
@@ -1064,6 +1153,11 @@ impl Workspace {
         cursor: Option<usize>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if is_start(path) {
+            self.tabs.open(path, OpenMode::Permanent);
+            self.show_start_tab(cx);
+            return true;
+        }
         let Some(sidebar) = self.sidebar.clone() else {
             return false;
         };
@@ -1287,6 +1381,19 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match kind {
+            NoticeActionKind::UndoDelete
+            | NoticeActionKind::UndoMove
+            | NoticeActionKind::UndoRename => {
+                if let Some(sb) = self.sidebar.clone() {
+                    let kind = kind.clone();
+                    sb.update(cx, |sb, cx| match kind {
+                        NoticeActionKind::UndoDelete => sb.undo_last_delete(cx),
+                        NoticeActionKind::UndoMove => sb.undo_last_move(cx),
+                        _ => sb.undo_last_rename(cx),
+                    });
+                }
+            }
+            NoticeActionKind::UndoLinkUpdate => self.undo_link_update(cx),
             NoticeActionKind::RetrySave(path) => {
                 // Scheitert der neue Versuch mit demselben Fehler, soll die
                 // Meldung wieder erscheinen.
@@ -1356,6 +1463,7 @@ impl Workspace {
             }
             NoticeActionKind::OpenSetting(key) => self.open_settings_at(key.clone(), window, cx),
             NoticeActionKind::ConnectGit => self.open_onboarding(window, cx),
+            NoticeActionKind::ManageGit => self.open_manage(window, cx),
             NoticeActionKind::ShowChanges => self.show_changes(window, cx),
             NoticeActionKind::SyncAgain => self.git_request(crate::gitsvc::Op::Sync, true, cx),
             NoticeActionKind::SwitchBranchTo(name) => self.git_request(
@@ -1459,6 +1567,19 @@ impl Workspace {
                 }
                 self.apply_settings(window, cx);
             }
+            SettingsEvent::Preview { key, value } => {
+                // Nur Vorschau: kein Schreiben, kein Theme-Neuaufbau, das Bild
+                // behält seinen Pfad (und damit seinen gepufferten Decode).
+                match *key {
+                    "background.opacity" => self.background.image_opacity = *value,
+                    "background.pattern_opacity" => self.background.pattern_opacity = *value,
+                    "background.pattern_spacing" => {
+                        self.background.spacing = (*value).max(0) as u32
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            }
             SettingsEvent::Reload => self.reload_settings(window, cx),
             SettingsEvent::ShowLicenses => self.open_licenses(window, cx),
         }
@@ -1531,10 +1652,13 @@ impl Workspace {
         let conflicts = install_keymap(&snap.overrides, cx);
         self.say_conflicts(conflicts, cx);
         let dark = system_dark(cx);
-        set_theme(
-            Theme::from_settings(snap.theme, dark, &snap.accent).with_overrides(&snap.colors),
-            cx,
-        );
+        let colors = if Theme::is_dark(snap.theme, dark) {
+            &snap.colors_dark
+        } else {
+            &snap.colors_light
+        };
+        set_theme(Theme::from_settings(snap.theme, dark, colors), cx);
+        self.bg_image.observe(&snap.background.image);
         self.background = snap.background.clone();
         install_fonts(&snap, cx);
         crate::ui::motion::Motion::install_from_setting(&snap.reduce_motion, cx);
@@ -1587,18 +1711,25 @@ impl Workspace {
             ),
             (false, false) => format!("Notizordner gewechselt: {}.", root.display()),
         };
-        self.open_root(root, window, cx);
+        // Die Repo-Schicht der Einstellungen gehört zum neuen Ordner; sie gilt
+        // schon beim Aufbau (Git-Einstellungen) und wird danach angewendet.
+        let mut layer_changed = false;
         if cx.try_global::<AppSettings>().is_some() {
             let repo = root.join(".staged").join("settings.toml");
             let (notices, file) = cx.update_global::<AppSettings, _>(|s, _| {
                 (s.0.set_repo_path(Some(repo)), s.0.user_path().to_path_buf())
             });
+            layer_changed = true;
             for n in notices {
                 self.say(settings_notice(&n, &file), cx);
             }
             if self.watching_settings {
                 self.start_settings_watch(window, cx);
             }
+        }
+        self.open_root(root, window, cx);
+        if layer_changed {
+            self.apply_settings(window, cx);
         }
         self.say(Notice::info(text, vec![]), cx);
     }
@@ -1702,6 +1833,26 @@ impl Workspace {
         self.sidebar_width
     }
 
+    /// Breite des Git-Panels im Fenster der Breite `window_w` (Pixel).
+    fn changes_panel_width(&self, window_w: f32) -> f32 {
+        clamp_panel_width(self.changes_width.unwrap_or(PANEL_W), window_w)
+    }
+
+    /// Setzt die Breite des Git-Panels (`None`: Standard); `persist` merkt sie
+    /// in `session.toml`.
+    pub fn set_changes_width(&mut self, width: Option<f32>, persist: bool, cx: &mut Context<Self>) {
+        self.changes_width = width.map(|w| w.max(crate::views::changes::PANEL_MIN_W));
+        if persist {
+            self.save_session(cx);
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn changes_width(&self) -> Option<f32> {
+        self.changes_width
+    }
+
     /// Setzt die Breite der Seitenleiste (200 bis 480 px); `persist` merkt sie
     /// in `appearance.sidebar_width`. Aus- und Einblenden behält sie.
     pub fn set_sidebar_width(&mut self, width: f32, persist: bool, cx: &mut Context<Self>) {
@@ -1746,7 +1897,14 @@ impl Workspace {
                 .then_some(())
                 .filter(|_| self.sidebar_visible)
                 .map(|_| self.outline.read(cx).focus_handle(cx)),
-            Region::Editor => self.editor.as_ref().map(|e| e.focus_handle(cx)),
+            Region::Editor => self
+                .editor
+                .as_ref()
+                .map(|e| e.focus_handle(cx))
+                .or_else(|| {
+                    self.start_visible(cx)
+                        .then(|| self.start.read(cx).focus_handle(cx))
+                }),
             Region::StatusBar => Some(self.statusbar.focus_handle(cx)),
         }
     }
@@ -1782,6 +1940,123 @@ impl Workspace {
     }
 
     // ------------------------------------------------------------- Overlays
+
+    /// Schlichter Leerzustand, wenn gar kein Tab offen ist (etwa nach dem
+    /// Schließen der Startseite): nie eine leere Fläche ohne Ausweg.
+    fn empty_state(&self, theme: &crate::theme::Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        div()
+            .id("empty-state")
+            .debug_selector(|| "empty-state".into())
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .text_color(theme.fg_muted)
+            .child("Keine Notiz geöffnet")
+            .child(
+                crate::ui::controls::button(
+                    "empty-open-start",
+                    "Startseite öffnen",
+                    crate::ui::controls::ButtonKind::Secondary,
+                    cx,
+                )
+                .on_click(cx.listener(|_, _: &gpui::ClickEvent, window, cx| {
+                    window.dispatch_action(Box::new(OpenStart), cx)
+                })),
+            )
+            .into_any_element()
+    }
+
+    /// Ob statt der Notiz die Startansicht zu sehen ist.
+    fn start_visible(&self, cx: &App) -> bool {
+        match self.tabs.active_path() {
+            Some(p) => is_start(&p),
+            // Ohne Notizordner gibt es keine Tabs: die Startseite führt hinein.
+            None => self.root.is_none() && self.editor.is_none() && self.show_start_setting(cx),
+        }
+    }
+
+    fn show_start_setting(&self, cx: &App) -> bool {
+        snapshot(cx).is_none_or(|s| s.show_start_view)
+    }
+
+    /// Die aktive Notiz (nicht die Startseite).
+    fn active_note(&self) -> Option<PathBuf> {
+        self.tabs.active_path().filter(|p| !is_start(p))
+    }
+
+    /// Zeigt den Start-Tab (er ist schon im Modell): keine Notiz, keine Seite.
+    fn show_start_tab(&mut self, cx: &mut Context<Self>) {
+        self.remember_cursor(cx);
+        self.editor = None;
+        self.page = None;
+        self.shown = Some(start_path());
+        self.focus_start = true;
+        self.refresh_status(cx);
+        self.refresh_outline(cx);
+        self.tabs_changed(cx);
+    }
+
+    /// Aktion „Startseite öffnen“: genau ein Start-Tab, der in der Tab-Folge
+    /// mitläuft; ist er schon offen, wird er nur aktiv.
+    pub(crate) fn open_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.open(&start_path(), OpenMode::Permanent);
+        self.show_start_tab(cx);
+        let focus = self.start.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
+    /// Ohne offenen Tab erscheint die Startseite als Tab (Einstellung
+    /// `general.show_start_view`). Geschlossen bleibt sie zu: dann gilt der
+    /// schlichte Leerzustand.
+    fn open_default_start(&mut self, cx: &mut Context<Self>) {
+        if self.root.is_some() && self.tabs.is_empty() && self.show_start_setting(cx) {
+            // Wie ein Vorschau-Tab: die nächste Notiz, die man anklickt, ersetzt ihn.
+            self.tabs.open(&start_path(), OpenMode::Preview);
+            self.show_start_tab(cx);
+        }
+    }
+
+    /// Was die Startansicht zeigt: zuletzt geöffnete Notizen, Kürzel, Git-Stand.
+    fn start_data(&self, cx: &App) -> StartData {
+        let overrides = snapshot(cx).map(|s| s.overrides).unwrap_or_default();
+        let lookup = |id: &str| overrides.get(id).cloned();
+        let mac = cfg!(target_os = "macos");
+        let recent = match (&self.sidebar, &self.root) {
+            (Some(sb), Some(root)) => {
+                let tree = sb.read(cx).tree();
+                crate::views::start::recent_list(
+                    &self.recent,
+                    root,
+                    |p| {
+                        let e = tree.get(tree.find(p)?)?;
+                        (e.kind == NodeKind::Node).then(|| e.title.clone())
+                    },
+                    crate::views::start::RECENT_MAX,
+                )
+            }
+            _ => Vec::new(),
+        };
+        let git = self.git.settings.as_ref().map(|_| {
+            let bar = self.statusbar.read(cx);
+            let sync = bar.sync();
+            crate::views::start::GitSummary {
+                health: crate::git_status::Health::of(sync, self.git.behind),
+                branch: bar.branch().map(str::to_string),
+                sync_text: crate::views::statusbar::sync_text(sync, bar.branch().is_some()),
+            }
+        });
+        StartData {
+            root: self.root.clone(),
+            recent,
+            start: crate::views::start::rows_for(crate::views::start::START_ACTIONS, &lookup, mac),
+            shortcuts: crate::views::start::shortcut_rows(&lookup, mac),
+            git,
+        }
+    }
 
     fn key_lookup(cx: &App) -> KeyOverrides {
         overrides_fn(snapshot(cx).map(|s| s.overrides).unwrap_or_default())
@@ -1841,6 +2116,14 @@ impl Workspace {
         let restore = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let lookup = Self::key_lookup(cx);
         let mut items = registry_items(&*lookup, cfg!(target_os = "macos"));
+        for item in items.iter_mut().filter(|i| i.kind == PaletteKind::Action) {
+            if let Some(a) = crate::gitsvc::account_availability(cx, &item.id) {
+                if let Some(l) = a.label {
+                    item.label = l;
+                }
+                item.disabled = a.disabled;
+            }
+        }
         let (recent, rest) = self.note_items(cx);
         let at = items
             .iter()
@@ -2038,6 +2321,9 @@ impl Workspace {
     // ----------------------------------------------------------------- Tabs
 
     fn tab_title(&self, path: &Path, cx: &App) -> String {
+        if is_start(path) {
+            return "Start".to_string();
+        }
         self.sidebar
             .as_ref()
             .and_then(|sb| {
@@ -2075,6 +2361,7 @@ impl Workspace {
                     preview: t.preview,
                     pinned: t.pinned,
                     deleted: note.is_some_and(|n| n.is_deleted()),
+                    logo: is_start(&t.path),
                 }
             })
             .collect()
@@ -2101,6 +2388,8 @@ impl Workspace {
             return;
         };
         let mut state = self.tabs.session(&root, &|p| self.cursor_of(p, cx));
+        state.recent = recent_to_rel(&self.recent, &root, MAX_RECENT);
+        state.panel_width = self.changes_width.map(|w| w.round().max(0.) as u32);
         for (path, mode) in &self.view_modes {
             let rel = path.strip_prefix(&root).ok().map(|r| {
                 r.components()
@@ -2154,6 +2443,7 @@ impl Workspace {
             return;
         };
         let (model, cursors) = TabModel::restore(&state, &root, &|p| p.is_file());
+        self.changes_width = state.panel_width.map(|w| w as f32);
         self.view_modes = state
             .modes
             .iter()
@@ -2168,7 +2458,12 @@ impl Workspace {
 
     /// Ansicht des Tabs; sie entsteht beim ersten Zeigen. Ein Fehler beim
     /// Öffnen wird zur Meldung.
-    fn ensure_view(&mut self, path: &Path, cx: &mut Context<Self>) -> Option<Entity<EditorView>> {
+    fn ensure_view(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<EditorView>> {
         if let Some(t) = self.tab_views.get(path) {
             return Some(t.view.clone());
         }
@@ -2191,10 +2486,18 @@ impl Workspace {
             &note,
             |this, _, _: &crate::editor::view::EditorEvent, cx| this.git_note_written(cx),
         );
+        let _link_events = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, ev: &crate::editor::linkenv::LinkEvent, window, cx| {
+                this.on_link_event(ev, window, cx)
+            },
+        );
         self.tab_views.insert(
             path.to_path_buf(),
             OpenTab {
                 view: view.clone(),
+                _link_events,
                 _sub: sub,
                 _events: events,
             },
@@ -2264,7 +2567,8 @@ impl Workspace {
         if self.tabs.get(path).is_none() {
             return false;
         }
-        if !self.flush_ok(path, cx) {
+        let was_start = is_start(path);
+        if !was_start && !self.flush_ok(path, cx) {
             return false;
         }
         let cursor = self.cursor_of(path, cx);
@@ -2274,7 +2578,12 @@ impl Workspace {
         self.drop_view(path, cx);
         self.saved_cursors.remove(path);
         self.after_close(cx);
-        self.git_note_closed(cx);
+        if !was_start {
+            // Der letzte Notiz-Tab fiel weg: die Startseite springt ein. Eine
+            // selbst geschlossene Startseite bleibt zu (Leerzustand).
+            self.open_default_start(cx);
+            self.git_note_closed(cx);
+        }
         true
     }
 
@@ -2289,6 +2598,10 @@ impl Workspace {
     fn show_active_tab(&mut self, cx: &mut Context<Self>) {
         loop {
             match self.tabs.active_path() {
+                Some(path) if is_start(&path) => {
+                    self.show_start_tab(cx);
+                    break;
+                }
                 Some(path) => {
                     let cursor = self.saved_cursors.get(&path).copied();
                     if self.open_path(&path, cursor, cx) {
@@ -2302,6 +2615,7 @@ impl Workspace {
                     self.shown = None;
                     self.page = None;
                     self.refresh_status(cx);
+                    self.refresh_outline(cx);
                     break;
                 }
             }
@@ -2311,6 +2625,9 @@ impl Workspace {
     /// Ob die Notiz des Tabs weg ist: nicht im Baum, nicht auf der Platte und
     /// kein ungespeicherter Text. Wartet Text, bleibt der Tab (mit Hinweis).
     fn is_gone(&self, path: &Path, cx: &App) -> bool {
+        if is_start(path) {
+            return false;
+        }
         let Some(sidebar) = &self.sidebar else {
             return false;
         };
@@ -2333,10 +2650,11 @@ impl Workspace {
             if self.is_gone(&path, cx) {
                 self.close_tab(&path, cx);
                 closed = true;
-            } else if self
-                .sidebar
-                .as_ref()
-                .is_some_and(|sb| sb.read(cx).tree().find(&path).is_none() && !path.exists())
+            } else if !is_start(&path)
+                && self
+                    .sidebar
+                    .as_ref()
+                    .is_some_and(|sb| sb.read(cx).tree().find(&path).is_none() && !path.exists())
             {
                 if let Some(t) = self.tab_views.get(&path) {
                     let note = t.view.read(cx).note().clone();
@@ -2548,6 +2866,9 @@ impl Workspace {
                 } else {
                     t.title.clone()
                 };
+                if t.logo {
+                    return PickItem::new(label).icon("house").detail("Startseite");
+                }
                 let detail = self
                     .root
                     .as_deref()
@@ -2749,6 +3070,8 @@ impl Workspace {
         if !self.outline_visible {
             return;
         }
+        let open = self.editor.is_some();
+        self.outline.update(cx, |o, cx| o.set_note_open(open, cx));
         let (items, current) = match &self.editor {
             Some(editor) => {
                 let buf = editor.read(cx).note().read(cx).buffer();
@@ -2761,6 +3084,24 @@ impl Workspace {
         };
         self.outline
             .update(cx, |o, cx| o.set_items(items, current, cx));
+    }
+
+    /// „Inline-Diff umschalten“: Aus wird „Immer“, alles andere wird „Aus“; die
+    /// Wahl steht in `editor.inline_diff`.
+    fn toggle_inline_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = cx
+            .try_global::<AppSettings>()
+            .map(|s| {
+                crate::editor::gutter::InlineDiff::from_setting(s.0.get_str("editor.inline_diff"))
+            })
+            .unwrap_or(crate::editor::gutter::InlineDiff::Off);
+        let next = now.toggled();
+        self.persist(
+            "editor.inline_diff",
+            Value::String(next.id().to_string()),
+            cx,
+        );
+        self.apply_settings(window, cx);
     }
 
     fn toggle_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2872,95 +3213,6 @@ impl Workspace {
         self.pick_notes(entries, window, cx);
     }
 
-    /// Folgt dem Link unter dem Cursor: Notiz im Tab, Adresse im Browser.
-    fn follow_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(editor), Some(root), Some(from)) =
-            (self.editor.clone(), self.root.clone(), self.shown.clone())
-        else {
-            return;
-        };
-        let (text, head) = {
-            let buf = editor.read(cx).note().read(cx).buffer();
-            (buf.text(), buf.selection().head)
-        };
-        let Some(link) = link_at(&text, head) else {
-            self.say(
-                Notice::info("Unter dem Cursor steht kein Link.", vec![]),
-                cx,
-            );
-            return;
-        };
-        let dir = from.parent().unwrap_or(&root).to_path_buf();
-        match resolve(&link.target, &dir, &root, &|p| p.is_file()) {
-            LinkTarget::Note(path) => {
-                if self.shown.as_deref() != Some(path.as_path()) {
-                    self.open_path_as(&path, None, OpenMode::Permanent, cx);
-                }
-            }
-            LinkTarget::External(url) => cx.open_url(&url),
-            LinkTarget::Missing(target) => self.say(
-                Notice::new(
-                    format!("Das Ziel „{target}“ gibt es nicht."),
-                    vec![NoticeAction::new(
-                        "Ordner öffnen",
-                        NoticeActionKind::RevealPath(dir),
-                    )],
-                ),
-                cx,
-            ),
-        }
-        let _ = window;
-    }
-
-    /// Sucht im Hintergrund alle Notizen, die auf die angezeigte verweisen.
-    fn show_backlinks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(root), Some(target)) = (self.root.clone(), self.shown.clone()) else {
-            self.say(Notice::info("Es ist keine Notiz geöffnet.", vec![]), cx);
-            return;
-        };
-        self.backlinks_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let scan_root = root.clone();
-            let scan_target = target.clone();
-            let found = cx
-                .background_executor()
-                .spawn(async move {
-                    let never = std::sync::atomic::AtomicBool::new(false);
-                    let mut out: Vec<(PathBuf, usize, String)> = Vec::new();
-                    for file in collect_notes(&scan_root, None, 20_000, &never) {
-                        let small = std::fs::metadata(&file).is_ok_and(|m| m.len() <= 4 << 20);
-                        let Some(text) =
-                            small.then(|| std::fs::read_to_string(&file).ok()).flatten()
-                        else {
-                            continue;
-                        };
-                        for b in
-                            backlinks_in(&text, &file, &scan_root, &scan_target, &|p| p.is_file())
-                        {
-                            out.push((file.clone(), b.line, b.snippet));
-                        }
-                    }
-                    out
-                })
-                .await;
-            this.update_in(cx, |this, window, cx| {
-                this.backlinks_task = None;
-                if found.is_empty() {
-                    this.say(
-                        Notice::info("Keine andere Notiz verweist auf diese Seite.", vec![]),
-                        cx,
-                    );
-                    return;
-                }
-                let entries = found
-                    .into_iter()
-                    .map(|(path, line, snippet)| (path, Some(line), snippet))
-                    .collect();
-                this.pick_notes(entries, window, cx);
-            })
-            .ok();
-        }));
-    }
-
     /// Kopiert „Ordner › Unterordner › Notiz“ der angezeigten Notiz.
     fn copy_breadcrumb(&mut self, cx: &mut Context<Self>) {
         let (Some(sidebar), Some(path)) = (self.sidebar.clone(), self.shown.clone()) else {
@@ -3039,7 +3291,7 @@ impl Workspace {
 
     /// Zeigt die aktive Notiz im Baum und gibt ihm den Fokus.
     fn reveal_in_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(sidebar), Some(path)) = (self.sidebar.clone(), self.tabs.active_path()) else {
+        let (Some(sidebar), Some(path)) = (self.sidebar.clone(), self.active_note()) else {
             return;
         };
         self.sidebar_visible = true;
@@ -3053,7 +3305,7 @@ impl Workspace {
     }
 
     fn copy_active_path(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.tabs.active_path() else {
+        let Some(path) = self.active_note() else {
             return;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
@@ -3202,6 +3454,18 @@ impl Render for Workspace {
             let title = sb.read(cx).tree().get(id)?.title.clone();
             Some((sb.clone(), id, title))
         });
+        let show_start = self.start_visible(cx);
+        if show_start {
+            let data = self.start_data(cx);
+            self.start.update(cx, |v, cx| v.set_data(data, cx));
+        }
+        if std::mem::take(&mut self.focus_start)
+            && show_start
+            && matches!(self.focused_region(window, cx), None | Some(Region::Editor))
+        {
+            let focus = self.start.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
         let header = match page {
             Some((sb, id, title)) => {
                 let (icon, color) = sb
@@ -3273,8 +3537,7 @@ impl Render for Workspace {
                     .update(cx, |bar, cx| bar.toggle_focus(window, cx))
             }))
             .on_action(cx.listener(|this, _: &FocusEditor, window, cx| {
-                if let Some(editor) = &this.editor {
-                    let focus = editor.read(cx).focus_handle(cx);
+                if let Some(focus) = this.region_handle(Region::Editor, cx) {
                     window.focus(&focus, cx);
                 }
             }))
@@ -3297,10 +3560,28 @@ impl Render for Workspace {
                 cx.listener(|this, _, _, cx| this.go_history(false, cx)),
             )
             .on_action(cx.listener(|this, _: &SyncNow, window, cx| this.sync_now(window, cx)))
+            .on_action(cx.listener(|this, _: &ConnectGit, window, cx| this.run_connect(window, cx)))
             .on_action(
-                cx.listener(|this, _: &ConnectGit, window, cx| this.open_onboarding(window, cx)),
+                cx.listener(|this, _: &DisconnectGit, window, cx| this.ask_detach(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &DisconnectGit, _, cx| this.git_disconnect(cx)))
+            .on_action(
+                cx.listener(|this, _: &ManageGitFolder, window, cx| this.open_manage(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &GitSwitchRepo, window, cx| this.open_manage(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &GitLogout, window, cx| this.ask_logout(window, cx)))
+            .on_action(cx.listener(|this, _: &GitSwitchAccount, window, cx| {
+                this.git_switch_account(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &GitManageRepoOnGitHub, _, cx| {
+                this.git_manage_repo_on_github(cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &GitManagePermissions, _, cx| {
+                    this.git_manage_permissions(cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &GitPull, _, cx| {
                 this.git_request(crate::gitsvc::Op::Pull, true, cx)
             }))
@@ -3347,7 +3628,7 @@ impl Render for Workspace {
                 this.branch_pick(BranchPick::Delete, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ShowHistory, window, cx| {
-                let note = this.tabs.active_path();
+                let note = this.active_note();
                 this.show_history(note, false, window, cx)
             }))
             .on_action(cx.listener(|this, _: &RestoreFileVersion, window, cx| {
@@ -3357,7 +3638,7 @@ impl Render for Workspace {
                 this.history_action(false, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ShowNoteHistory, window, cx| {
-                let note = this.tabs.active_path();
+                let note = this.active_note();
                 this.show_history(note.clone(), note.is_some(), window, cx)
             }))
             .on_action(
@@ -3366,6 +3647,10 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &OpenFileDiff, window, cx| this.open_file_diff(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ToggleInlineDiff, window, cx| {
+                this.toggle_inline_diff(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenStart, window, cx| this.open_start(window, cx)))
             .on_action(cx.listener(|this, _: &SyncModeAuto, _, cx| {
                 this.set_sync_option("git.mode", "auto", cx)
             }))
@@ -3462,17 +3747,27 @@ impl Render for Workspace {
             }),
         )
         .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
+            let enabled = snapshot(cx).is_some_and(|s| s.alt_opens_menu);
             this.titlebar.update(cx, |bar, cx| {
-                bar.modifiers_changed(&ev.modifiers, window, cx)
+                bar.modifiers_changed(&ev.modifiers, enabled, window, cx)
             });
             if this.tabs.cycle_list().is_some() && !(ev.modifiers.control || ev.modifiers.platform)
             {
                 this.commit_cycle(cx);
             }
         }))
-        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+        .child(crate::ui::pointer::exit_guard())
+        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+            if ev.position == crate::ui::pointer::parked() {
+                return;
+            }
             if this.resizing {
                 this.set_sidebar_width(f32::from(ev.position.x), false, cx);
+            }
+            if this.changes_resizing {
+                let win = f32::from(window.viewport_size().width);
+                let w = panel_width_for_pointer(f32::from(ev.position.x), win);
+                this.set_changes_width(Some(w), false, cx);
             }
         }))
         .on_mouse_up(
@@ -3482,6 +3777,11 @@ impl Render for Workspace {
                     this.resizing = false;
                     let w = this.sidebar_width;
                     this.set_sidebar_width(w, true, cx);
+                }
+                if this.changes_resizing {
+                    this.changes_resizing = false;
+                    this.save_session(cx);
+                    cx.notify();
                 }
             }),
         )
@@ -3555,25 +3855,69 @@ impl Render for Workspace {
                         .children(
                             (!self.tabs.is_empty() && !self.zen).then(|| self.tab_bar.clone()),
                         )
-                        .child(
+                        .children((!show_start).then(|| {
                             div().w_full().flex().justify_center().px_6().pt_6().child(
                                 div()
                                     .w_full()
                                     .max_w(px(self.editor_options.page_width))
                                     .child(header),
-                            ),
-                        )
+                            )
+                        }))
                         .children(
                             self.editor
                                 .clone()
                                 .map(|e| div().flex_1().min_h_0().child(e)),
+                        )
+                        .children(
+                            show_start.then(|| div().flex_1().min_h_0().child(self.start.clone())),
+                        )
+                        .children(
+                            (!show_start && self.editor.is_none())
+                                .then(|| self.empty_state(&theme, cx)),
                         ),
                 )
-                .children(
-                    self.changes
-                        .clone()
-                        .filter(|_| self.changes_visible && !self.zen)
-                        .map(|p| div().h_full().w(px(PANEL_W)).flex_none().child(p)),
+                .when(
+                    self.changes.is_some() && self.changes_visible && !self.zen,
+                    |d| {
+                        let win = f32::from(window.viewport_size().width);
+                        let width = self.changes_panel_width(win);
+                        let active = self.changes_resizing;
+                        d.child(
+                            div()
+                                .id("changes-resize")
+                                .w(px(CHANGES_HANDLE_W))
+                                .h_full()
+                                .flex_none()
+                                .cursor_col_resize()
+                                .bg(if active {
+                                    theme.accent
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .hover(|s| s.bg(theme.accent))
+                                .tooltip(crate::ui::controls::text_tooltip(
+                                    "Breite ziehen, Doppelklick setzt zurück",
+                                ))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                        if ev.click_count >= 2 {
+                                            this.changes_resizing = false;
+                                            this.set_changes_width(None, true, cx);
+                                        } else {
+                                            this.changes_resizing = true;
+                                        }
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .children(
+                            self.changes
+                                .clone()
+                                .map(|p| div().h_full().w(px(width)).flex_none().child(p)),
+                        )
+                    },
                 ),
         )
         .children(
@@ -3605,6 +3949,12 @@ pub fn open_main_window(cx: &mut App) {
     let mut store = None;
     match user_settings_path(&env) {
         Some(user) => {
+            // Alte Farbeinstellungen und Akzentwahl ins Schema pro Theme holen.
+            {
+                let (mut old, _) = SettingsStore::load(user.clone(), None);
+                let dark = Theme::is_dark(theme_mode(&old), system_dark(cx));
+                old.migrate_legacy_colors(dark);
+            }
             let (first, mut notices) = SettingsStore::load(user.clone(), None);
             let root = resolve_notes_root(first.get_str("files.root"), &env);
             let loaded = match root {
@@ -3631,17 +3981,11 @@ pub fn open_main_window(cx: &mut App) {
     let dark = system_dark(cx);
     init_fonts(cx);
     let mode = store.as_ref().map_or(ThemeMode::System, theme_mode);
-    let accent = store
-        .as_ref()
-        .map_or("blue", |s| s.get_str("appearance.accent"));
     let colors = store
         .as_ref()
-        .map(crate::theme::color_overrides)
+        .map(|s| crate::theme::color_overrides(s, Theme::is_dark(mode, dark)))
         .unwrap_or_default();
-    set_theme(
-        Theme::from_settings(mode, dark, accent).with_overrides(&colors),
-        cx,
-    );
+    set_theme(Theme::from_settings(mode, dark, &colors), cx);
     if let Some(store) = &store {
         install_fonts(&Snapshot::of(store), cx);
     }
@@ -3698,7 +4042,17 @@ mod tests {
         let home = env(&[("STAGED_NOTES_DIR", " "), ("HOME", "/h")]);
         assert_eq!(
             resolve_notes_root("", &home),
-            Some(PathBuf::from("/h/Notizen"))
+            None,
+            "ohne alten Ordner ist es der erste Start: nichts wird still angelegt"
+        );
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("Notizen")).unwrap();
+        let h = d.path().to_string_lossy().into_owned();
+        let real_home = move |k: &str| (k == "HOME").then(|| h.clone());
+        assert_eq!(
+            resolve_notes_root("", &real_home),
+            Some(d.path().join("Notizen")),
+            "ein vorhandener alter Ordner bleibt in Gebrauch"
         );
         assert_eq!(resolve_notes_root("", &env(&[])), None);
         assert_eq!(
@@ -3840,6 +4194,10 @@ mod tests {
         cx.update(|cx| {
             cx.set_global(crate::theme::ActiveTheme(Theme::dark()));
             init_fonts(cx);
+            // Kein Git-Prozess im Hintergrund der Startansicht: fester, leerer Verlauf.
+            cx.set_global(crate::views::start::StartHistory(std::sync::Arc::new(
+                |_| Some(Vec::new()),
+            )));
             let (bindings, _) = crate::keymap::build_keymap(&|_| None, cx);
             cx.bind_keys(bindings);
             cx.bind_keys(editor_bindings());
@@ -3847,7 +4205,8 @@ mod tests {
     }
 
     fn open_window(cx: &mut TestAppContext, root: &Path) -> WindowHandle<Workspace> {
-        let r = root.to_path_buf();
+        // Kanonisch (macOS: `/var` -> `/private/var`), wie es die App speichert.
+        let r = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         cx.add_window(move |window, cx| Workspace::with_root(&r, window, cx))
     }
 
@@ -3891,11 +4250,11 @@ mod tests {
     #[gpui::test]
     fn f6_cycles_focus_sidebar_editor_statusbar(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
         let w = open_window(cx, d.path());
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-0");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0"));
         assert_eq!(focused_region(cx, w), Some(Region::Sidebar));
         cx.simulate_keystrokes(w.into(), "f6");
         assert_eq!(focused_region(cx, w), Some(Region::Editor));
@@ -3906,32 +4265,194 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "shift-f6");
         assert_eq!(focused_region(cx, w), Some(Region::StatusBar));
         // Ohne Seitenleiste fällt sie aus dem Ring.
-        cx.simulate_keystrokes(w.into(), "ctrl-b");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-b"));
         assert!(!w.read_with(cx, |s, _| s.sidebar_visible()).unwrap());
         cx.simulate_keystrokes(w.into(), "f6");
         assert_eq!(focused_region(cx, w), Some(Region::Editor));
     }
 
+    fn start_is_drawn(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> bool {
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.debug_bounds("start-view").is_some()
+    }
+
+    #[gpui::test]
+    fn start_view_replaces_the_empty_page_and_opens_recent_notes_by_keyboard(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
+        let w = open_window(cx, d.path());
+        cx.run_until_parked();
+        assert!(
+            start_is_drawn(cx, w),
+            "ohne Notiz erscheint die Startansicht"
+        );
+        open_note(cx, w, "Eins");
+        assert!(!start_is_drawn(cx, w), "mit Notiz ist sie weg");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
+        cx.run_until_parked();
+        assert!(
+            start_is_drawn(cx, w),
+            "nach dem Schließen ist sie wieder da"
+        );
+        // Fokus per Ring, Pfeiltasten wählen, Eingabe öffnet die letzte Notiz.
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
+        let start = w.read_with(cx, |s, _| s.start.clone()).unwrap();
+        // Start: Neue Notiz, Neuer Ordner, Notiz öffnen, Repo verbinden, Ordner verwalten, dann die Notiz.
+        cx.simulate_keystrokes(w.into(), "down down down down down down");
+        assert!(matches!(
+            start.read_with(cx, |v, _| v.selected_item().cloned()),
+            Some(crate::views::start::StartItem::Note(p)) if p.ends_with("Eins.md")
+        ));
+        cx.simulate_keystrokes(w.into(), "enter");
+        cx.run_until_parked();
+        assert!(note_path(cx, w).ends_with("Eins.md"));
+        assert!(!start_is_drawn(cx, w));
+    }
+
+    #[gpui::test]
+    fn start_view_can_be_turned_off_in_the_settings(cx: &mut TestAppContext) {
+        init(cx);
+        let cfg = crate::test_keys::tempdir();
+        settings_store(cfg.path(), "[general]\nshow_start_view = false\n");
+        install_settings(cx, cfg.path());
+        let d = crate::test_keys::tempdir();
+        let w = open_window(cx, d.path());
+        cx.run_until_parked();
+        assert!(!start_is_drawn(cx, w), "aus: einfache leere Seite");
+    }
+
+    fn start_tabs(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> usize {
+        w.read_with(cx, |s, _| {
+            s.tabs.tabs().iter().filter(|t| is_start(&t.path)).count()
+        })
+        .unwrap()
+    }
+
+    fn start_active(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> bool {
+        w.read_with(cx, |s, _| {
+            s.tabs.active_path().is_some_and(|p| is_start(&p))
+        })
+        .unwrap()
+    }
+
+    fn empty_state_drawn(cx: &mut TestAppContext, w: WindowHandle<Workspace>) -> bool {
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        vcx.debug_bounds("empty-state").is_some()
+    }
+
+    #[gpui::test]
+    fn start_is_a_tab_by_default_single_instance_and_replaced_by_a_clicked_note(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        cx.run_until_parked();
+        assert_eq!(start_tabs(cx, w), 1);
+        assert!(start_active(cx, w) && start_is_drawn(cx, w));
+        let title = w
+            .read_with(cx, |s, cx| s.tab_title(&start_path(), cx))
+            .unwrap();
+        assert_eq!(title, "Start");
+        // Wie ein Vorschau-Tab: ein angeklickter Eintrag ersetzt ihn.
+        open_note(cx, w, "Eins");
+        assert_eq!(start_tabs(cx, w), 0);
+        assert!(!start_is_drawn(cx, w));
+        // Die Aktion öffnet ihn wieder, ein zweites Mal nur noch aktiv.
+        w.update(cx, |s, window, cx| s.open_start(window, cx))
+            .unwrap();
+        w.update(cx, |s, window, cx| s.open_start(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(start_tabs(cx, w), 1);
+        assert!(start_active(cx, w) && start_is_drawn(cx, w));
+        assert_eq!(tab_state(cx, w), ["~Eins"], "Notizen bleiben offen");
+    }
+
+    #[gpui::test]
+    fn start_tab_takes_part_in_mru_cycling_and_closes_without_a_void(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Eins", 2);
+        w.update(cx, |s, window, cx| s.open_start(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(start_active(cx, w));
+        // Zurück zur zuletzt benutzten Notiz per Tab-Wechsel.
+        w.update(cx, |s, _, cx| {
+            s.cycle_tabs(false, cx);
+            s.commit_cycle(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!start_active(cx, w));
+        assert_eq!(shown_note(cx, w).as_deref(), Some("Eins"));
+        w.update(cx, |s, _, cx| {
+            s.cycle_tabs(false, cx);
+            s.commit_cycle(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(start_active(cx, w), "MRU führt zur Startseite zurück");
+        // Schließen: die Notiz kommt zurück.
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
+        cx.run_until_parked();
+        assert_eq!(start_tabs(cx, w), 0);
+        assert_eq!(shown_note(cx, w).as_deref(), Some("Eins"));
+        // Letzten Tab schließen: Startseite springt ein; schließt man sie selbst, folgt
+        // der schlichte Leerzustand statt einer leeren Fläche.
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
+        cx.run_until_parked();
+        assert!(start_active(cx, w));
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
+        cx.run_until_parked();
+        assert!(w.read_with(cx, |s, _| s.tabs.is_empty()).unwrap());
+        assert!(!start_is_drawn(cx, w));
+        assert!(empty_state_drawn(cx, w), "kein leerer Bereich");
+    }
+
+    #[gpui::test]
+    fn start_tab_is_restored_with_the_session(cx: &mut TestAppContext) {
+        init(cx);
+        let cfg = crate::test_keys::tempdir();
+        install_settings(cx, cfg.path());
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Eins", 2);
+        w.update(cx, |s, window, cx| s.open_start(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let w2 = open_window(cx, d.path());
+        cx.run_until_parked();
+        assert_eq!(start_tabs(cx, w2), 1, "Start-Tab wiederhergestellt");
+        assert!(start_active(cx, w2) && start_is_drawn(cx, w2));
+    }
+
     #[gpui::test]
     fn alt_left_returns_to_previous_note_and_cursor(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("Eins.md"), "Hallo Welt").unwrap();
         std::fs::write(d.path().join("Zwei.md"), "Zwei").unwrap();
         let w = open_window(cx, d.path());
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-1 end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("ctrl-1 end"));
         let ed = w.read_with(cx, |s, _| s.editor.clone().unwrap()).unwrap();
         let cursor = ed.read_with(cx, |e, cx| e.note().read(cx).buffer().selection());
         assert_eq!(cursor, Selection::caret(10));
         open_note(cx, w, "Zwei");
         assert!(note_path(cx, w).ends_with("Zwei.md"));
-        cx.simulate_keystrokes(w.into(), "alt-left");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("alt-left"));
         assert!(note_path(cx, w).ends_with("Eins.md"));
         let ed = w.read_with(cx, |s, _| s.editor.clone().unwrap()).unwrap();
         let cursor = ed.read_with(cx, |e, cx| e.note().read(cx).buffer().selection());
         assert_eq!(cursor, Selection::caret(10), "Cursor wie vorher");
-        cx.simulate_keystrokes(w.into(), "alt-right");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("alt-right"));
         assert!(note_path(cx, w).ends_with("Zwei.md"));
         // Zurück, obwohl die Notiz inzwischen fehlt: sie wird übersprungen.
         std::fs::remove_file(d.path().join("Eins.md")).unwrap();
@@ -3946,7 +4467,7 @@ mod tests {
                 cx,
             )
         });
-        cx.simulate_keystrokes(w.into(), "alt-left");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("alt-left"));
         assert!(
             note_path(cx, w).ends_with("Zwei.md"),
             "nichts zum Zurückgehen"
@@ -3956,7 +4477,7 @@ mod tests {
     #[gpui::test]
     fn recent_notes_come_first_in_the_palette_and_open_by_path(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         for n in ["Alpha", "Beta", "Gamma"] {
             std::fs::write(d.path().join(format!("{n}.md")), n).unwrap();
         }
@@ -3965,7 +4486,7 @@ mod tests {
         open_note(cx, w, "Alpha");
         let recent = w.read_with(cx, |s, _| s.recent().to_vec()).unwrap();
         assert!(recent[0].ends_with("Alpha.md") && recent[1].ends_with("Gamma.md"));
-        cx.simulate_keystrokes(w.into(), "ctrl-k");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-k"));
         cx.simulate_keystrokes(w.into(), "/");
         let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
@@ -3976,7 +4497,7 @@ mod tests {
             note_path(cx, w)
         );
         // Strg P ist die Schnellsuche: Palette mit Notizfilter.
-        cx.simulate_keystrokes(w.into(), "ctrl-p");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-p"));
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
         cx.simulate_keystrokes(w.into(), "escape");
     }
@@ -3987,19 +4508,19 @@ mod tests {
             cx.set_global(crate::theme::ActiveTheme(Theme::dark()));
             init_fonts(cx);
         });
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         settings_store(cfg.path(), "[keymap]\nOpenPalette = \"ctrl-shift-p\"\n");
         install_settings(cx, cfg.path());
         let w = cx.add_window(Workspace::new);
         // Der Override gilt auch für die Tasten selbst.
-        cx.simulate_keystrokes(w.into(), "ctrl-k");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-k"));
         let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
         assert_eq!(
             overlay.read_with(cx, |o, _| o.len()),
             0,
             "altes Kürzel frei"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-/");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-/"));
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
         let sheet = w
             .read_with(cx, |s, _| s.hotkey_sheet().cloned().unwrap())
@@ -4041,7 +4562,7 @@ mod tests {
         );
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 0);
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-p");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-p"));
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1, "neues Kürzel");
     }
 
@@ -4064,6 +4585,30 @@ mod tests {
         (
             "DisconnectGit",
             "per Menü Git und Befehlspalette; Tests in app::git_tests",
+        ),
+        (
+            "ManageGitFolder",
+            "per Menü Git, Startansicht, Statusleiste und Befehlspalette; Tests in app::git::tests",
+        ),
+        (
+            "GitLogout",
+            "per Menü Git, Einstellungen und Befehlspalette; Tests in app::git::tests",
+        ),
+        (
+            "GitSwitchAccount",
+            "per Menü Git und Befehlspalette; Tests in app::git::tests",
+        ),
+        (
+            "GitSwitchRepo",
+            "per Menü Git und Befehlspalette; Tests in app::git::tests",
+        ),
+        (
+            "GitManageRepoOnGitHub",
+            "per Menü Git und Befehlspalette (öffnet den Browser)",
+        ),
+        (
+            "GitManagePermissions",
+            "per Menü Git und Befehlspalette (öffnet den Browser)",
         ),
         (
             "GitPull",
@@ -4166,6 +4711,10 @@ mod tests {
             "per Menü Git, Statusleiste und Befehlspalette; Tests in app::git::tests",
         ),
         (
+            "ToggleInlineDiff",
+            "per Menü Git und Befehlspalette; Test toggle_inline_diff_flips_the_setting_and_the_editors",
+        ),
+        (
             "OpenFileDiff",
             "per Menü Git, Befehlspalette und das Popover der Änderungsmarken; Tests in app::git::tests",
         ),
@@ -4241,19 +4790,19 @@ mod tests {
     #[gpui::test]
     fn every_workspace_action_has_a_keyboard_path_without_mouse(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let root = d.path().join("Notizen");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("Eins.md"), "Eins").unwrap();
         std::fs::write(root.join("Zwei.md"), "Zwei").unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, &root);
         let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
         let press = |cx: &mut TestAppContext, id: &str| {
             let keys = crate::action_table::find(id).unwrap().default_keys;
             assert!(!keys.is_empty(), "{id} ohne Kürzel");
-            cx.simulate_keystrokes(w.into(), keys[0]);
+            cx.simulate_keystrokes(w.into(), &crate::test_keys::default_keys(keys[0]));
         };
         let overlays = |cx: &mut TestAppContext| overlay.read_with(cx, |o, _| o.len());
         open_note(cx, w, "Eins");
@@ -4274,6 +4823,8 @@ mod tests {
                     };
                     press(cx, id);
                     assert_eq!(mode(cx), ViewMode::Markdown);
+                    press(cx, id);
+                    assert_eq!(mode(cx), ViewMode::Render);
                     press(cx, id);
                     assert_eq!(mode(cx), ViewMode::Preview);
                 }
@@ -4305,13 +4856,23 @@ mod tests {
                 "SyncNow" => {
                     let file = note_path(cx, w);
                     let before = std::fs::read_to_string(&file).unwrap();
-                    cx.simulate_keystrokes(w.into(), "ctrl-1");
+                    cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
                     cx.simulate_input(w.into(), "z");
                     press(cx, id);
                     assert_eq!(
                         std::fs::read_to_string(&file).unwrap(),
                         format!("z{before}"),
                         "sofort geschrieben, ohne Wartezeit"
+                    );
+                }
+                "OpenStart" => {
+                    press(cx, id);
+                    assert!(w.read_with(cx, |s, _| s.tabs.active_path().is_some_and(|p| is_start(&p))).unwrap());
+                    press(cx, id);
+                    assert_eq!(
+                        w.read_with(cx, |s, _| s.tabs.tabs().iter().filter(|t| is_start(&t.path)).count()).unwrap(),
+                        1,
+                        "genau ein Start-Tab"
                     );
                 }
                 "OpenPalette" | "ShowHotkeys" | "ShowLicenses" | "QuickOpen" | "ShowTrash" => {
@@ -4374,19 +4935,25 @@ mod tests {
     #[gpui::test]
     fn tree_and_statusbar_work_by_keyboard_with_real_outcomes(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let root = d.path().join("Notizen");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("Eins.md"), "Hallo").unwrap();
         let w = open_window(cx, &root);
         open_note(cx, w, "Eins");
         // Umbenennen per F2 im Baum.
-        cx.simulate_keystrokes(w.into(), "ctrl-0 f2");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0 f2"));
         cx.simulate_input(w.into(), "Neu");
         cx.simulate_keystrokes(w.into(), "enter");
         assert!(root.join("Neu.md").exists() && !root.join("Eins.md").exists());
+        // Das Umbenennen meldet sich mit „Rückgängig“.
+        let bar0 = w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        assert!(bar0.read_with(cx, |b, _| b.notices().iter().any(|n| n
+            .actions
+            .iter()
+            .any(|a| a.kind == NoticeActionKind::UndoRename))));
         // Statusleiste: Enter löst „Jetzt sichern“ aus, Esc kehrt zurück.
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "q");
         assert_eq!(
             std::fs::read_to_string(root.join("Neu.md")).unwrap(),
@@ -4402,8 +4969,13 @@ mod tests {
         let bar = w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
         bar.update(cx, |b, cx| b.push_notice(Notice::new("Test", vec![]), cx));
         cx.simulate_keystrokes(w.into(), "escape");
-        assert!(bar.read_with(cx, |b, _| b.notices().is_empty()));
+        assert!(bar.read_with(cx, |b, _| b.notices().iter().all(|n| n.text != "Test")));
         assert_eq!(focused_region(cx, w), Some(Region::StatusBar));
+        bar.update(cx, |b, cx| {
+            while !b.notices().is_empty() {
+                b.dismiss(0, cx);
+            }
+        });
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(focused_region(cx, w), Some(Region::Editor));
         cx.simulate_keystrokes(w.into(), "shift-f6");
@@ -4413,11 +4985,11 @@ mod tests {
     #[gpui::test]
     fn a_save_that_fails_again_shows_its_notice_again(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
         let w = open_window(cx, d.path());
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "x");
         let path = d.path().join("Eins.md");
         std::fs::remove_file(&path).unwrap();
@@ -4442,7 +5014,7 @@ mod tests {
     #[gpui::test]
     fn flush_errors_and_backup_copies_on_release_become_notices(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let p = d.path().join("Eins.md");
         std::fs::write(&p, "Hallo").unwrap();
         let note = cx
@@ -4469,8 +5041,8 @@ mod tests {
     #[gpui::test]
     fn own_settings_writes_are_acknowledged_and_drained(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         w.update(cx, |s, _, cx| s.set_sidebar_width(300., true, cx))
@@ -4485,7 +5057,7 @@ mod tests {
             cx.set_global(crate::theme::ActiveTheme(Theme::dark()));
             init_fonts(cx);
         });
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         settings_store(cfg.path(), "[keymap]\nNewNote = \"ctrl-k\"\n");
         install_settings(cx, cfg.path());
         let w = cx.add_window(Workspace::new);
@@ -4516,8 +5088,8 @@ mod tests {
     #[gpui::test]
     fn reload_does_not_reset_the_sidebar_width_during_a_drag(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         w.update(cx, |s, _, cx| {
@@ -4533,10 +5105,10 @@ mod tests {
     #[gpui::test]
     fn changing_the_root_with_a_dirty_note_loses_nothing(cx: &mut TestAppContext) {
         init(cx);
-        let a = tempfile::tempdir().unwrap();
-        let b = tempfile::tempdir().unwrap();
+        let a = crate::test_keys::tempdir();
+        let b = crate::test_keys::tempdir();
         std::fs::write(a.path().join("Eins.md"), "Hallo").unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         settings_store(
             cfg.path(),
             &format!("[files]\nroot = {:?}\n", a.path().display().to_string()),
@@ -4544,7 +5116,7 @@ mod tests {
         install_settings(cx, cfg.path());
         let w = cx.add_window(Workspace::start);
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "neu ");
         settings_store(
             cfg.path(),
@@ -4601,7 +5173,7 @@ mod tests {
     #[test]
     fn every_non_deferred_setting_changes_what_the_app_reads() {
         for def in crate::settings::REGISTRY.iter() {
-            let d = tempfile::tempdir().unwrap();
+            let d = crate::test_keys::tempdir();
             let (mut store, _) = SettingsStore::load(
                 d.path().join("settings.toml"),
                 Some(d.path().join("notes/.staged/settings.toml")),
@@ -4630,18 +5202,18 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
-        cx.simulate_keystrokes(w.into(), "ctrl-,");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-,"));
         assert_eq!(overlay_len(cx, w), 1, "Strg Komma öffnet den Dialog");
         // Noch einmal: springt nicht in einen zweiten Dialog, sondern schließt.
-        cx.simulate_keystrokes(w.into(), "ctrl-,");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-,"));
         cx.run_until_parked();
         assert_eq!(overlay_len(cx, w), 0);
-        cx.simulate_keystrokes(w.into(), "ctrl-,");
-        cx.simulate_keystrokes(w.into(), "ctrl-k");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-,"));
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-k"));
         assert_eq!(overlay_len(cx, w), 2, "die Palette liegt über dem Dialog");
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(overlay_len(cx, w), 1, "Esc schließt nur die Palette");
@@ -4654,14 +5226,14 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         settings_store(cfg.path(), "[appearance]\ntheme = \"dark\"\n");
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         let blue = cx.update(|cx| cx.theme().accent);
-        cx.simulate_keystrokes(w.into(), "ctrl-k");
-        cx.simulate_input(w.into(), "Akzentfarbe");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-k"));
+        cx.simulate_input(w.into(), "Akzent");
         cx.simulate_keystrokes(w.into(), "enter");
         cx.run_until_parked();
         let dialog = w
@@ -4669,11 +5241,15 @@ mod tests {
             .unwrap();
         assert_eq!(
             dialog.read_with(cx, |d, _| (d.category(), d.highlighted())),
-            ("Aussehen", Some("appearance.accent"))
+            ("Aussehen", Some("appearance.colors.dark.accent"))
         );
         // Eine Änderung im Dialog wirkt im selben Augenblick auf die App.
         dialog.update(cx, |d, cx| {
-            d.set_value("appearance.accent", Value::String("green".into()), cx)
+            d.set_value(
+                "appearance.colors.dark.accent",
+                Value::String("#3fb950".into()),
+                cx,
+            )
         });
         cx.run_until_parked();
         assert_ne!(cx.update(|cx| cx.theme().accent), blue);
@@ -4692,8 +5268,8 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         settings_store(cfg.path(), "[background]\npattern = \"dots\"\n");
         install_settings(cx, cfg.path());
         std::fs::write(d.path().join("Eins.md"), "---\ntitle: \"Eins\"\n---\nHallo").unwrap();
@@ -4732,16 +5308,19 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         settings_store(cfg.path(), "[appearance]\ntheme = \"dark\"\n");
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         let base = cx.update(|cx| cx.theme().clone());
         cx.update(|cx| {
             cx.update_global::<AppSettings, _>(|s, _| {
-                s.0.set("colors.bg_canvas", Value::String("#102030".into()))
-                    .unwrap();
+                s.0.set(
+                    "appearance.colors.dark.bg_canvas",
+                    Value::String("#102030".into()),
+                )
+                .unwrap();
                 s.0.set("background.pattern", Value::String("lines".into()))
                     .unwrap();
             })
@@ -4758,7 +5337,9 @@ mod tests {
             w.read_with(cx, |s, _| s.background.pattern).unwrap(),
             Pattern::Lines
         );
-        cx.update(|cx| cx.update_global::<AppSettings, _>(|s, _| s.0.reset("colors.bg_canvas")));
+        cx.update(|cx| {
+            cx.update_global::<AppSettings, _>(|s, _| s.0.reset("appearance.colors.dark.bg_canvas"))
+        });
         w.update(cx, |s, window, cx| s.reload_settings(window, cx))
             .unwrap();
         assert_eq!(cx.update(|cx| cx.theme().bg_canvas), base.bg_canvas);
@@ -4767,8 +5348,8 @@ mod tests {
     #[gpui::test]
     fn outline_setting_applies_live(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         assert!(!w.read_with(cx, |s, _| s.outline_visible).unwrap());
@@ -4781,8 +5362,8 @@ mod tests {
     #[gpui::test]
     fn font_size_families_and_accent_settings_apply_live(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         settings_store(cfg.path(), "[appearance]\ntheme = \"dark\"\n");
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
@@ -4791,8 +5372,9 @@ mod tests {
         assert_eq!(body, px(15.));
         settings_store(
             cfg.path(),
-            "[appearance]\ntheme = \"dark\"\naccent = \"green\"\nfont_size = 18\n\
-             font_editor = \"monospace\"\nfont_ui = \"Gibt Es Nicht\"\n",
+            "[appearance]\ntheme = \"dark\"\nfont_size = 18\n\
+             font_editor = \"monospace\"\nfont_ui = \"Gibt Es Nicht\"\n\
+             [appearance.colors.dark]\naccent = \"#3fb950\"\n",
         );
         w.update(cx, |s, window, cx| s.reload_settings(window, cx))
             .unwrap();
@@ -4808,14 +5390,17 @@ mod tests {
     #[gpui::test]
     fn going_back_keeps_the_cursor_of_the_note_you_return_to(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("Eins.md"), "Hallo Welt").unwrap();
         std::fs::write(d.path().join("Zwei.md"), "Zwei").unwrap();
         let w = open_window(cx, d.path());
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-1 end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("ctrl-1 end"));
         open_note(cx, w, "Zwei");
-        cx.simulate_keystrokes(w.into(), "alt-left alt-right alt-left");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("alt-left alt-right alt-left"),
+        );
         let cursor = w
             .read_with(cx, |s, _| s.history().current().unwrap().cursor)
             .unwrap();
@@ -4825,12 +5410,12 @@ mod tests {
     fn trash_fixture(
         cx: &mut TestAppContext,
         retention: Option<i64>,
-    ) -> (tempfile::TempDir, PathBuf, tempfile::TempDir) {
+    ) -> (crate::test_keys::Tmp, PathBuf, crate::test_keys::Tmp) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let root = d.path().canonicalize().unwrap();
         std::fs::write(root.join("Eins.md"), "Hallo").unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         let ret = retention.map_or(String::new(), |r| {
             format!("[files]\ntrash_retention_days = {r}\n")
         });
@@ -4847,7 +5432,7 @@ mod tests {
         let (_d, root, _cfg) = trash_fixture(cx, None);
         let w = open_window(cx, &root);
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-0 delete");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0 delete"));
         assert!(!root.join("Eins.md").exists());
         assert_eq!(
             InternalTrash::new(root.clone()).list().len(),
@@ -4856,7 +5441,7 @@ mod tests {
         );
         let sb = sidebar_of(cx, w);
         assert!(sb.read_with(cx, |s, _| s.tree().children(s.tree().root_id()).is_empty()));
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(
             std::fs::read_to_string(root.join("Eins.md")).unwrap(),
             "Hallo"
@@ -4869,10 +5454,13 @@ mod tests {
         let (_d, root, _cfg) = trash_fixture(cx, None);
         let w = open_window(cx, &root);
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-0 delete");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0 delete"));
         let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
         // Zuletzt Gelöschtes wiederherstellen.
-        cx.simulate_keystrokes(w.into(), "ctrl-k z u l e t z t enter");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-k z u l e t z t enter"),
+        );
         assert!(root.join("Eins.md").exists(), "wiederhergestellt");
         let sb = sidebar_of(cx, w);
         assert_eq!(
@@ -4880,8 +5468,11 @@ mod tests {
             1
         );
         // Papierkorb leeren: Rückfrage, erst Eingabe löscht endgültig.
-        cx.simulate_keystrokes(w.into(), "ctrl-0 delete");
-        cx.simulate_keystrokes(w.into(), "ctrl-k l e e r e n enter");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0 delete"));
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-k l e e r e n enter"),
+        );
         let view = w
             .read_with(cx, |s, _| s.trash_view.clone().unwrap())
             .unwrap();
@@ -4890,7 +5481,7 @@ mod tests {
             Some(crate::views::trash::Confirm::All)
         );
         assert_eq!(InternalTrash::new(root.clone()).list().len(), 1, "noch da");
-        cx.simulate_keystrokes(w.into(), "enter");
+        cx.simulate_keystrokes(w.into(), "tab enter");
         assert!(InternalTrash::new(root.clone()).list().is_empty());
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 0);
@@ -4931,7 +5522,7 @@ mod tests {
 
     #[test]
     fn delete_mode_setting_selects_the_system_trash() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let path = d.path().join("s.toml");
         let (mut store, _) = SettingsStore::load(path, None);
         assert!(!SidebarOptions::from_settings(&store).system_trash);
@@ -4943,13 +5534,16 @@ mod tests {
     #[gpui::test]
     fn sidebar_toggle_keeps_its_width_and_width_is_persisted(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         w.update(cx, |s, _, cx| s.set_sidebar_width(360., true, cx))
             .unwrap();
-        cx.simulate_keystrokes(w.into(), "ctrl-b ctrl-b");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-shift-b ctrl-shift-b"),
+        );
         assert_eq!(w.read_with(cx, |s, _| s.sidebar_width()).unwrap(), 360.);
         let text = std::fs::read_to_string(cfg.path().join("settings.toml")).unwrap();
         assert!(text.contains("sidebar_width = 360"), "{text}");
@@ -4961,8 +5555,8 @@ mod tests {
     #[gpui::test]
     fn window_size_and_state_are_saved_to_window_settings(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         cx.simulate_window_resize(w.into(), gpui::size(px(901.), px(555.)));
@@ -4980,9 +5574,9 @@ mod tests {
     #[gpui::test]
     fn changed_settings_reach_menus_editor_and_root(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         settings_store(
             cfg.path(),
             "[menus]\nclose_on_leave = true\nleave_grace_ms = 500\n[appearance]\npage_width = 900\n",
@@ -5027,10 +5621,10 @@ mod tests {
     #[gpui::test]
     fn files_root_setting_decides_the_notes_folder(cx: &mut TestAppContext) {
         init(cx);
-        let a = tempfile::tempdir().unwrap();
-        let b = tempfile::tempdir().unwrap();
+        let a = crate::test_keys::tempdir();
+        let b = crate::test_keys::tempdir();
         std::fs::write(b.path().join("InB.md"), "x").unwrap();
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         settings_store(
             cfg.path(),
             &format!("[files]\nroot = {:?}\n", b.path().display().to_string()),
@@ -5061,7 +5655,7 @@ mod tests {
     #[gpui::test]
     fn unreadable_root_surfaces_a_notice_with_actions(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let file = d.path().join("keinordner");
         std::fs::write(&file, "x").unwrap();
         let w = open_window(cx, &file);
@@ -5077,11 +5671,11 @@ mod tests {
     #[gpui::test]
     fn a_failed_save_shows_a_notice_and_retry_saves_again(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
         let w = open_window(cx, d.path());
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "x");
         // Die Datei wird zum Ordner: Speichern schlägt fehl.
         let path = d.path().join("Eins.md");
@@ -5110,7 +5704,7 @@ mod tests {
     #[gpui::test]
     fn sidebar_failures_and_queued_reports_reach_the_statusbar(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         cx.update(|cx| {
             crate::views::statusbar::report(
                 crate::views::statusbar::Notice::new("Vorab gemeldet.", vec![]),
@@ -5150,14 +5744,14 @@ mod tests {
     #[gpui::test]
     fn statusbar_shows_words_and_conflict_in_words(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("Eins.md"), "eins zwei drei").unwrap();
         let w = open_window(cx, d.path());
         let bar = w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
         assert_eq!(bar.read_with(cx, |b, _| b.words()), None);
         open_note(cx, w, "Eins");
         assert_eq!(bar.read_with(cx, |b, _| b.words()), Some(3));
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "vier ");
         assert_eq!(bar.read_with(cx, |b, _| b.words()), Some(4));
         assert!(
@@ -5190,14 +5784,60 @@ mod tests {
     #[gpui::test]
     fn startup_with_a_missing_notes_root_does_not_touch_the_disk(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let root = d.path().join("Notizen");
         let w = open_window(cx, &root);
         assert!(!root.exists(), "Start legt nichts an");
         let sidebar = sidebar_of(cx, w);
         assert!(sidebar.read_with(cx, |s, _| s.tree().children(s.tree().root_id()).is_empty()));
-        cx.simulate_keystrokes(w.into(), "ctrl-0 ctrl-n p enter");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0 ctrl-n p enter"));
         assert!(root.join("p.md").exists());
+    }
+
+    #[gpui::test]
+    fn first_run_asks_before_creating_anything_and_then_opens_the_chosen_folder(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        let (store, _) = SettingsStore::load(d.path().join("cfg").join("settings.toml"), None);
+        cx.update(|cx| cx.set_global(AppSettings(store)));
+        let w = cx.add_window(|window, cx| {
+            let mut ws = Workspace::new(window, cx);
+            ws.open_first_run(window, cx);
+            ws
+        });
+        cx.run_until_parked();
+        let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
+        assert_eq!(
+            overlay.read_with(cx, |o, _| o.len()),
+            1,
+            "Willkommensschritt offen"
+        );
+        assert!(
+            w.read_with(cx, |s, _| s.root.is_none()).unwrap(),
+            "noch kein Ordner"
+        );
+        assert!(!d.path().join("Dokumente").exists());
+        // Gewählt: der Ordner wird angelegt und geöffnet.
+        let chosen = d.path().join("Dokumente").join("Staged");
+        w.update(cx, |ws, window, cx| {
+            std::fs::create_dir_all(&chosen).unwrap();
+            ws.change_notes_folder(&chosen, window, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            w.read_with(cx, |s, _| s.root.clone()).unwrap(),
+            Some(chosen.clone())
+        );
+        let saved = cx.update(|cx| {
+            cx.try_global::<AppSettings>()
+                .map(|s| s.0.get_str("files.root").to_string())
+        });
+        if let Some(saved) = saved {
+            assert_eq!(saved, chosen.to_string_lossy());
+        }
     }
 
     #[gpui::test]
@@ -5215,7 +5855,7 @@ mod tests {
     #[gpui::test]
     fn opening_a_note_shows_the_editor_and_typing_autosaves(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let root = d.path().to_path_buf();
         std::fs::write(root.join("Eins.md"), "Hallo").unwrap();
         let w = open_window(cx, &root);
@@ -5223,7 +5863,7 @@ mod tests {
         assert!(w.read_with(cx, |s, _| s.editor.is_none()).unwrap());
         open_note(cx, w, "Eins");
         assert!(w.read_with(cx, |s, _| s.editor.is_some()).unwrap());
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "x");
         cx.executor().advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
@@ -5250,14 +5890,14 @@ mod tests {
     #[gpui::test]
     fn renaming_the_open_note_in_the_tree_redirects_the_editor(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         let root = d.path().to_path_buf();
         std::fs::write(root.join("Eins.md"), "Hallo").unwrap();
         let w = open_window(cx, &root);
         open_note(cx, w, "Eins");
-        cx.simulate_keystrokes(w.into(), "ctrl-0 f2");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0 f2"));
         cx.simulate_input(w.into(), "Neu");
-        cx.simulate_keystrokes(w.into(), "enter ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("enter ctrl-1"));
         cx.simulate_input(w.into(), "x");
         cx.executor().advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
@@ -5280,7 +5920,7 @@ mod tests {
     fn ctrl_k_opens_the_palette_in_the_real_root_view(cx: &mut TestAppContext) {
         init(cx);
         let window = cx.add_window(Workspace::new);
-        cx.simulate_keystrokes(window.into(), "ctrl-k");
+        cx.simulate_keystrokes(window.into(), &crate::test_keys::keys("ctrl-k"));
         let overlay = window.read_with(cx, |s, _| s.overlay.clone()).unwrap();
         assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
         cx.simulate_keystrokes(window.into(), "escape");
@@ -5322,6 +5962,7 @@ mod tests {
             s.tabs
                 .tabs()
                 .iter()
+                .filter(|t| !is_start(&t.path))
                 .map(|t| {
                     let name = t.path.file_stem().unwrap().to_string_lossy().into_owned();
                     format!(
@@ -5370,8 +6011,8 @@ mod tests {
         .unwrap()
     }
 
-    fn notes_fixture(names: &[&str]) -> tempfile::TempDir {
-        let d = tempfile::tempdir().unwrap();
+    fn notes_fixture(names: &[&str]) -> crate::test_keys::Tmp {
+        let d = crate::test_keys::tempdir();
         for n in names {
             std::fs::write(d.path().join(format!("{n}.md")), format!("Text {n}")).unwrap();
         }
@@ -5393,11 +6034,11 @@ mod tests {
         click_note(cx, w, "Drei", 1);
         assert_eq!(tab_state(cx, w), ["Zwei", "~Drei"]);
         // Bearbeiten macht die Vorschau fest.
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "x");
         assert_eq!(tab_state(cx, w), ["Zwei", "Drei"]);
         // Enter im Baum öffnet fest.
-        cx.simulate_keystrokes(w.into(), "ctrl-0 home down enter");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0 home down enter"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["Zwei", "Drei", "Eins"]);
     }
@@ -5411,7 +6052,7 @@ mod tests {
             click_note(cx, w, n, 2);
         }
         assert_eq!(active_tab(cx, w).as_deref(), Some("C"));
-        cx.simulate_keystrokes(w.into(), "ctrl-tab");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-tab"));
         let list = w
             .read_with(cx, |s, _| s.tabs.cycle_list())
             .unwrap()
@@ -5424,18 +6065,18 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(shown_note(cx, w).as_deref(), Some("B"));
         // Zwei Drücke gehen zwei Schritte in der MRU-Liste weiter: B, C, A.
-        cx.simulate_keystrokes(w.into(), "ctrl-tab ctrl-tab");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-tab ctrl-tab"));
         cx.executor()
             .advance_clock(CYCLE_COMMIT + Duration::from_millis(10));
         cx.run_until_parked();
         assert_eq!(shown_note(cx, w).as_deref(), Some("A"));
         // Rückwärts beginnt beim am längsten nicht benutzten (MRU: A, B, C).
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-tab");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-tab"));
         w.update(cx, |s, _, cx| s.commit_cycle(cx)).unwrap();
         cx.run_until_parked();
         assert_eq!(shown_note(cx, w).as_deref(), Some("C"));
         // Das Loslassen von Strg beendet den Wechsel sofort (MRU: C, A, B).
-        cx.simulate_keystrokes(w.into(), "ctrl-tab");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-tab"));
         let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
         vcx.simulate_modifiers_change(gpui::Modifiers::default());
         vcx.run_until_parked();
@@ -5459,19 +6100,25 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "alt-9");
         cx.run_until_parked();
         assert_eq!(shown_note(cx, w).as_deref(), Some("C"), "9 = letzter Tab");
-        cx.simulate_keystrokes(w.into(), "ctrl-pageup");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-pageup"));
         cx.run_until_parked();
         assert_eq!(shown_note(cx, w).as_deref(), Some("B"));
-        cx.simulate_keystrokes(w.into(), "ctrl-pagedown ctrl-pagedown");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-pagedown ctrl-pagedown"),
+        );
         cx.run_until_parked();
         assert_eq!(shown_note(cx, w).as_deref(), Some("A"), "umlaufend");
         // Umsortieren per Tastatur.
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-pagedown");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-pagedown"));
         assert_eq!(tab_state(cx, w), ["B", "A", "C"]);
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-pageup ctrl-shift-pageup");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-shift-pageup ctrl-shift-pageup"),
+        );
         assert_eq!(tab_state(cx, w), ["A", "B", "C"]);
         // Anheften: der Tab wandert nach vorn und bleibt dort.
-        cx.simulate_keystrokes(w.into(), "alt-3 ctrl-alt-p");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("alt-3 ctrl-alt-p"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["*C", "A", "B"]);
     }
@@ -5483,16 +6130,16 @@ mod tests {
         let w = open_window(cx, d.path());
         click_note(cx, w, "Eins", 2);
         click_note(cx, w, "Zwei", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-1 end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("ctrl-1 end"));
         let at = w
             .read_with(cx, |s, cx| s.cursor_of(&s.tabs.active_path().unwrap(), cx))
             .unwrap();
         assert!(at > 0);
-        cx.simulate_keystrokes(w.into(), "ctrl-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["Eins"]);
         assert_eq!(shown_note(cx, w).as_deref(), Some("Eins"));
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-t");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-t"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["Eins", "Zwei"]);
         assert_eq!(shown_note(cx, w).as_deref(), Some("Zwei"));
@@ -5501,7 +6148,7 @@ mod tests {
             .unwrap();
         assert_eq!(back, at, "Cursor wie beim Schließen");
         // Nichts mehr zum Wiederöffnen: eine Meldung statt eines Fehlers.
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-t");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-t"));
         let bar = w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
         assert!(bar.read_with(cx, |b, _| b
             .notices()
@@ -5515,13 +6162,13 @@ mod tests {
         let d = notes_fixture(&["Eins"]);
         let w = open_window(cx, d.path());
         click_note(cx, w, "Eins", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
         cx.run_until_parked();
         assert!(tab_state(cx, w).is_empty());
         assert!(w
             .read_with(cx, |s, _| s.editor.is_none() && s.page.is_none())
             .unwrap());
-        cx.simulate_keystrokes(w.into(), "ctrl-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
     }
 
     #[gpui::test]
@@ -5532,17 +6179,17 @@ mod tests {
         for n in ["A", "B", "C", "D"] {
             click_note(cx, w, n, 2);
         }
-        cx.simulate_keystrokes(w.into(), "alt-1 ctrl-alt-p alt-3");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("alt-1 ctrl-alt-p alt-3"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["*A", "B", "C", "D"]);
-        cx.simulate_keystrokes(w.into(), "ctrl-alt-r");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-alt-r"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["*A", "B", "C"]);
-        cx.simulate_keystrokes(w.into(), "ctrl-alt-t");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-alt-t"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["*A", "C"]);
         assert_eq!(shown_note(cx, w).as_deref(), Some("C"));
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-w"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["*A"]);
         assert_eq!(shown_note(cx, w).as_deref(), Some("A"));
@@ -5554,10 +6201,10 @@ mod tests {
         let d = notes_fixture(&["Eins", "Zwei"]);
         let w = open_window(cx, d.path());
         click_note(cx, w, "Eins", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "z");
         // Schließen vor dem Autospeichern schreibt zuerst.
-        cx.simulate_keystrokes(w.into(), "ctrl-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
         cx.run_until_parked();
         assert_eq!(
             std::fs::read_to_string(d.path().join("Eins.md")).unwrap(),
@@ -5565,10 +6212,10 @@ mod tests {
         );
         // Ein Tab im Hintergrund mit ungespeichertem Text: „Andere schließen“.
         click_note(cx, w, "Eins", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "y");
         click_note(cx, w, "Zwei", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-alt-t");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-alt-t"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["Zwei"]);
         assert_eq!(
@@ -5577,12 +6224,12 @@ mod tests {
         );
         // Datei verschwunden, Text wartet: Kopie daneben, nichts geht verloren.
         click_note(cx, w, "Zwei", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "q");
         std::fs::remove_file(d.path().join("Zwei.md")).unwrap();
         let dirty = w.read_with(cx, |s, cx| s.any_dirty(cx)).unwrap();
         assert!(dirty, "der Text steht im Puffer");
-        cx.simulate_keystrokes(w.into(), "ctrl-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
         cx.run_until_parked();
         let st = w
             .read_with(cx, |s, _| (s.tab_views.len(), s.editor.is_some()))
@@ -5610,7 +6257,7 @@ mod tests {
         let d = notes_fixture(&["A", "B"]);
         let w = open_window(cx, d.path());
         click_note(cx, w, "A", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "z");
         click_note(cx, w, "B", 2);
         // Das Ziel lässt sich nicht beschreiben: statt der Datei steht ein Ordner.
@@ -5626,7 +6273,7 @@ mod tests {
         };
         assert!(a_dirty(cx));
         // Andere schließen hört beim Tab mit ungesichertem Text auf.
-        cx.simulate_keystrokes(w.into(), "ctrl-alt-t");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-alt-t"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["A", "B"]);
         assert!(a_dirty(cx), "der Text bleibt im Puffer");
@@ -5645,7 +6292,7 @@ mod tests {
             "{notices:?}"
         );
         // Alle schließen und Ordnerwechsel ebenso.
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-w"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["A", "B"]);
         w.update(cx, |s, window, cx| s.open_root(d.path(), window, cx))
@@ -5666,7 +6313,7 @@ mod tests {
             .find(|p| p.to_string_lossy().contains("A.konflikt-"))
             .expect("Kopie");
         assert_eq!(std::fs::read_to_string(copy).unwrap(), "zText A");
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-w"));
         cx.run_until_parked();
         assert!(tab_state(cx, w).is_empty());
     }
@@ -5674,13 +6321,13 @@ mod tests {
     #[gpui::test]
     fn search_sees_unsaved_text_and_the_jump_survives_changes(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(d.path().join("A.md"), "eins\nzwei\n").unwrap();
         let w = open_window(cx, d.path());
         click_note(cx, w, "A", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "nur im Puffer ");
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-f"));
         cx.simulate_input(w.into(), "im Puffer");
         cx.executor()
             .advance_clock(crate::views::search::DEBOUNCE * 2);
@@ -5712,7 +6359,7 @@ mod tests {
         init(cx);
         let a = notes_fixture(&["A1", "A2"]);
         let b = notes_fixture(&["B1"]);
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, a.path());
         click_note(cx, w, "A1", 2);
@@ -5737,7 +6384,7 @@ mod tests {
         init(cx);
         let d = many_notes(300);
         let w = open_window(cx, d.path());
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-f"));
         let search = search_of(cx, w);
         search.update(cx, |s, _| s.cancel_after_batches(1));
         cx.simulate_input(w.into(), "needle");
@@ -5759,13 +6406,16 @@ mod tests {
     fn tabs_restore_after_restart(cx: &mut TestAppContext) {
         init(cx);
         let d = notes_fixture(&["A", "B", "C"]);
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         for n in ["A", "B", "C"] {
             click_note(cx, w, n, 2);
         }
-        cx.simulate_keystrokes(w.into(), "alt-2 ctrl-1 end ctrl-alt-p");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::editor_keys("alt-2 ctrl-1 end ctrl-alt-p"),
+        );
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["*B", "A", "C"]);
         assert!(cfg.path().join("session.toml").exists());
@@ -5786,6 +6436,101 @@ mod tests {
     }
 
     #[gpui::test]
+    fn changes_panel_width_is_remembered_in_the_session_and_resets_to_default(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let d = notes_fixture(&["A"]);
+        let cfg = crate::test_keys::tempdir();
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "A", 2);
+        assert_eq!(w.read_with(cx, |s, _| s.changes_width()).unwrap(), None);
+        w.update(cx, |s, _, cx| s.set_changes_width(Some(420.), true, cx))
+            .unwrap();
+        let text = std::fs::read_to_string(cfg.path().join("session.toml")).unwrap();
+        assert!(text.contains("panel_width = 420"), "{text}");
+        let w2 = open_window(cx, d.path());
+        cx.run_until_parked();
+        assert_eq!(
+            w2.read_with(cx, |s, _| s.changes_width()).unwrap(),
+            Some(420.),
+            "nach dem Neustart"
+        );
+        // Doppelklick auf den Griff: zurück auf die Standardbreite.
+        w2.update(cx, |s, _, cx| s.set_changes_width(None, true, cx))
+            .unwrap();
+        let text = std::fs::read_to_string(cfg.path().join("session.toml")).unwrap();
+        assert!(!text.contains("panel_width"), "{text}");
+    }
+
+    #[gpui::test]
+    fn toggle_inline_diff_flips_the_setting_and_the_editors(cx: &mut TestAppContext) {
+        use crate::editor::gutter::InlineDiff;
+        init(cx);
+        let d = notes_fixture(&["A"]);
+        let cfg = crate::test_keys::tempdir();
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        let inline = |cx: &mut TestAppContext| {
+            w.read_with(cx, |s, _| s.editor_options.gutter.inline)
+                .unwrap()
+        };
+        assert_eq!(inline(cx), InlineDiff::Off);
+        w.update(cx, |s, window, cx| s.toggle_inline_diff(window, cx))
+            .unwrap();
+        assert_eq!(inline(cx), InlineDiff::Always);
+        let text = std::fs::read_to_string(cfg.path().join("settings.toml")).unwrap();
+        assert!(text.contains("inline_diff = \"always\""), "{text}");
+        w.update(cx, |s, window, cx| s.toggle_inline_diff(window, cx))
+            .unwrap();
+        assert_eq!(inline(cx), InlineDiff::Off);
+    }
+
+    #[gpui::test]
+    fn recent_notes_survive_a_restart_bounded_and_without_missing_files(cx: &mut TestAppContext) {
+        init(cx);
+        let names: Vec<String> = (0..MAX_RECENT + 3).map(|i| format!("N{i:02}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let d = notes_fixture(&refs);
+        let cfg = tempfile::tempdir().unwrap();
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        for n in &names {
+            click_note(cx, w, n, 2);
+        }
+        cx.run_until_parked();
+        let before = w.read_with(cx, |s, _| s.recent().to_vec()).unwrap();
+        assert_eq!(before.len(), MAX_RECENT, "begrenzt");
+        // Neustart; die zweitneueste Notiz ist inzwischen weg.
+        let gone = names[names.len() - 2].clone();
+        std::fs::remove_file(d.path().join(format!("{gone}.md"))).unwrap();
+        let w2 = open_window(cx, d.path());
+        cx.run_until_parked();
+        let after = w2.read_with(cx, |s, _| s.recent().to_vec()).unwrap();
+        let stems = |v: &[PathBuf]| -> Vec<String> {
+            v.iter()
+                .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        let mut expect = stems(&before);
+        expect.retain(|n| *n != gone);
+        assert_eq!(
+            stems(&after),
+            expect,
+            "gleiche Reihenfolge, Fehlendes fällt weg"
+        );
+        assert_eq!(
+            after[0].file_stem().unwrap().to_string_lossy(),
+            *names.last().unwrap()
+        );
+        // Ein anderer Notizordner übernimmt nichts.
+        let other = notes_fixture(&["X"]);
+        let w3 = open_window(cx, other.path());
+        assert!(w3.read_with(cx, |s, _| s.recent().is_empty()).unwrap());
+    }
+
+    #[gpui::test]
     fn deleted_notes_close_their_tab_but_waiting_text_keeps_it(cx: &mut TestAppContext) {
         init(cx);
         let d = notes_fixture(&["A", "B"]);
@@ -5803,7 +6548,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["B"]);
         // B hat ungespeicherten Text: der Tab bleibt, die Notiz fragt.
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "x");
         std::fs::remove_file(d.path().join("B.md")).unwrap();
         sb.update(cx, |s, cx| s.apply_fs_changes(&[removed("B.md")], cx));
@@ -5831,15 +6576,15 @@ mod tests {
         let w = open_window(cx, d.path());
         click_note(cx, w, "Eins", 2);
         click_note(cx, w, "Zwei", 2);
-        cx.simulate_keystrokes(w.into(), "alt-1 ctrl-0 f2");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("alt-1 ctrl-0 f2"));
         cx.simulate_input(w.into(), "Neu");
         cx.simulate_keystrokes(w.into(), "enter");
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["Neu", "Zwei"]);
         assert_eq!(shown_note(cx, w).as_deref(), Some("Neu"));
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "x");
-        cx.simulate_keystrokes(w.into(), "ctrl-w");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
         cx.run_until_parked();
         assert_eq!(
             std::fs::read_to_string(d.path().join("Neu.md")).unwrap(),
@@ -5876,9 +6621,9 @@ mod tests {
         assert!(!d.path().join("Eins.md").exists());
         assert_eq!(tab_state(&mut vcx, w), ["Eins"], "der Tab bleibt offen");
         // Der Puffer folgt der Datei: Speichern landet am neuen Ort.
-        vcx.simulate_keystrokes("ctrl-1");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-1"));
         vcx.simulate_input("x");
-        vcx.simulate_keystrokes("ctrl-w");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-w"));
         vcx.run_until_parked();
         assert_eq!(
             std::fs::read_to_string(d.path().join("Ordner/Eins.md")).unwrap(),
@@ -5950,7 +6695,7 @@ mod tests {
             }
             let keys = crate::action_table::find(id).unwrap().default_keys[0];
             let press = |cx: &mut TestAppContext| {
-                cx.simulate_keystrokes(w.into(), keys);
+                cx.simulate_keystrokes(w.into(), &crate::test_keys::default_keys(keys));
                 cx.run_until_parked();
             };
             let state = |cx: &mut TestAppContext| tab_state(cx, w);
@@ -5960,7 +6705,7 @@ mod tests {
                     assert_eq!(state(cx), ["A", "B", "C"]);
                 }
                 "ReopenClosedTab" => {
-                    cx.simulate_keystrokes(w.into(), "ctrl-w");
+                    cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
                     assert_eq!(state(cx).len(), 3);
                     press(cx);
                     assert_eq!(state(cx), ["A", "B", "C", "D"]);
@@ -6035,7 +6780,7 @@ mod tests {
                     assert!(text.ends_with("D.md"), "{text}");
                 }
                 "RevealInTree" => {
-                    cx.simulate_keystrokes(w.into(), "ctrl-1");
+                    cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
                     press(cx);
                     assert_eq!(focused_region(cx, w), Some(Region::Sidebar));
                 }
@@ -6097,13 +6842,15 @@ mod tests {
                     assert_eq!(shown_note(cx, w).as_deref(), Some("A"));
                 }
                 "ShowBacklinks" => {
-                    let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
+                    let outline = w.read_with(cx, |s, _| s.outline.clone()).unwrap();
                     cx.simulate_keystrokes(w.into(), "alt-1");
                     cx.run_until_parked();
                     press(cx);
                     cx.executor().advance_clock(Duration::from_millis(50));
                     cx.run_until_parked();
-                    assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
+                    assert!(w.read_with(cx, |s, _| s.outline_visible).unwrap());
+                    assert_eq!(focused_region(cx, w), Some(Region::Outline));
+                    assert!(outline.read_with(cx, |o, _| !o.backlink_rows().is_empty()));
                     cx.simulate_keystrokes(w.into(), "enter");
                     cx.run_until_parked();
                     assert_ne!(shown_note(cx, w).as_deref(), Some("A"));
@@ -6138,7 +6885,7 @@ mod tests {
                     assert!(!w.read_with(cx, |s, _| s.zen).unwrap());
                 }
                 "EditorZoomIn" | "EditorZoomOut" | "EditorZoomReset" => {
-                    cx.simulate_keystrokes(w.into(), "ctrl-1");
+                    cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
                     let body =
                         |cx: &mut TestAppContext| cx.update(|cx| cx.global::<Fonts>().scale.body);
                     let base = body(cx);
@@ -6149,7 +6896,7 @@ mod tests {
                         "EditorZoomOut" => assert!(zoom == 90 && now < base),
                         _ => {
                             assert_eq!(zoom, 100);
-                            cx.simulate_keystrokes(w.into(), "ctrl-=");
+                            cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-="));
                             assert_eq!(w.read_with(cx, |s, _| s.editor_zoom).unwrap(), 110);
                             press(cx);
                             assert_eq!(body(cx), base);
@@ -6158,9 +6905,12 @@ mod tests {
                 }
                 "UiZoomIn" | "UiZoomOut" | "UiZoomReset" => {
                     // US-Layout: Strg und + ist Strg Umschalt =; im Editor zoomt es den Text.
-                    cx.simulate_keystrokes(w.into(), "ctrl-1 ctrl-shift-=");
+                    cx.simulate_keystrokes(
+                        w.into(),
+                        &crate::test_keys::keys("ctrl-1 ctrl-shift-="),
+                    );
                     assert_eq!(w.read_with(cx, |s, _| s.editor_zoom).unwrap(), 110);
-                    cx.simulate_keystrokes(w.into(), "ctrl-alt-z");
+                    cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-alt-z"));
                     assert_eq!(w.read_with(cx, |s, _| s.editor_zoom).unwrap(), 100);
                     let ui =
                         |cx: &mut TestAppContext| cx.update(|cx| cx.global::<Fonts>().scale.ui);
@@ -6172,7 +6922,10 @@ mod tests {
                         "UiZoomOut" => assert!(zoom == 90 && now < base),
                         _ => {
                             assert_eq!(zoom, 100);
-                            cx.simulate_keystrokes(w.into(), "ctrl-alt-pageup");
+                            cx.simulate_keystrokes(
+                                w.into(),
+                                &crate::test_keys::keys("ctrl-alt-pageup"),
+                            );
                             assert_eq!(w.read_with(cx, |s, _| s.ui_zoom).unwrap(), 110);
                             press(cx);
                             assert_eq!(ui(cx), base);
@@ -6187,7 +6940,7 @@ mod tests {
         let w = open_window(cx, d.path());
         click_note(cx, w, "A", 2);
         click_note(cx, w, "B", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-k");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-k"));
         cx.simulate_input(w.into(), "> Andere Tabs schließen");
         cx.simulate_keystrokes(w.into(), "enter");
         cx.run_until_parked();
@@ -6198,8 +6951,8 @@ mod tests {
         w.read_with(cx, |s, _| s.search.clone().unwrap()).unwrap()
     }
 
-    fn many_notes(count: usize) -> tempfile::TempDir {
-        let d = tempfile::tempdir().unwrap();
+    fn many_notes(count: usize) -> crate::test_keys::Tmp {
+        let d = crate::test_keys::tempdir();
         for i in 0..count {
             std::fs::write(
                 d.path().join(format!("n{i:04}.md")),
@@ -6215,7 +6968,7 @@ mod tests {
         init(cx);
         let d = many_notes(700);
         let w = open_window(cx, d.path());
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-f"));
         let search = search_of(cx, w);
         cx.simulate_input(w.into(), "needle");
         // `run` kehrt sofort zurück: die Arbeit läuft im Hintergrund.
@@ -6241,7 +6994,7 @@ mod tests {
         init(cx);
         let d = many_notes(300);
         let w = open_window(cx, d.path());
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-f"));
         let search = search_of(cx, w);
         cx.simulate_input(w.into(), "needle");
         w.update(cx, |_, _, cx| {
@@ -6265,7 +7018,7 @@ mod tests {
         init(cx);
         let d = notes_fixture(&["A"]);
         let w = open_window(cx, d.path());
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-f"));
         let search = search_of(cx, w);
         cx.simulate_input(w.into(), "(unclosed");
         cx.simulate_keystrokes(w.into(), "alt-r");
@@ -6282,9 +7035,34 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_outline_clears_when_the_last_note_closes_and_on_the_start_tab(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        std::fs::write(d.path().join("N.md"), "# Eins\ntext\n## Zwei\n").unwrap();
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "N", 2);
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-alt-o"));
+        let outline = w.read_with(cx, |s, _| s.outline.clone()).unwrap();
+        assert_eq!(outline.read_with(cx, |o, _| o.items().len()), 2);
+        // Startseite: keine Notiz, leerer Zustand.
+        cx.dispatch_action(w.into(), OpenStart);
+        cx.run_until_parked();
+        assert_eq!(outline.read_with(cx, |o, _| o.items().len()), 0);
+        assert!(!outline.read_with(cx, |o, _| o.note_open()));
+        // Zurück zur Notiz, dann Tab schließen: die Gliederung folgt.
+        click_note(cx, w, "N", 2);
+        assert_eq!(outline.read_with(cx, |o, _| o.items().len()), 2);
+        assert!(outline.read_with(cx, |o, _| o.note_open()));
+        cx.dispatch_action(w.into(), CloseTab);
+        cx.run_until_parked();
+        assert_eq!(outline.read_with(cx, |o, _| o.items().len()), 0);
+        assert!(!outline.read_with(cx, |o, _| o.note_open()));
+    }
+
+    #[gpui::test]
     fn the_outline_follows_headings_and_jumps(cx: &mut TestAppContext) {
         init(cx);
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::test_keys::tempdir();
         std::fs::write(
             d.path().join("N.md"),
             "# Eins\ntext\n## Zwei\ntext\ntext\n# Drei\nende",
@@ -6292,7 +7070,7 @@ mod tests {
         .unwrap();
         let w = open_window(cx, d.path());
         click_note(cx, w, "N", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-alt-o");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-alt-o"));
         let outline = w.read_with(cx, |s, _| s.outline.clone()).unwrap();
         let titles = outline.read_with(cx, |o, _| {
             o.items()
@@ -6308,11 +7086,74 @@ mod tests {
         assert_eq!(caret_line(cx, w), 5);
         assert_eq!(outline.read_with(cx, |o, _| o.current()), Some(2));
         // Der Cursor wandert: die aktuelle Überschrift folgt.
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         w.update(cx, |s, window, cx| s.goto_line(3, 0, window, cx))
             .unwrap();
         cx.run_until_parked();
         assert_eq!(outline.read_with(cx, |o, _| o.current()), Some(1));
+    }
+
+    #[gpui::test]
+    fn backlinks_panel_lists_linking_notes_and_jumps(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        std::fs::write(d.path().join("Ziel.md"), "# Ziel\ntext").unwrap();
+        std::fs::write(d.path().join("A.md"), "eins\nSiehe [[ziel]] hier").unwrap();
+        std::fs::write(d.path().join("B.md"), "[x](Ziel.md) und [[Anderes]]").unwrap();
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Ziel", 2);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        w.update(cx, |s, window, cx| s.show_backlinks(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let outline = w.read_with(cx, |s, _| s.outline.clone()).unwrap();
+        let rows = outline.read_with(cx, |o, _| o.backlink_rows().to_vec());
+        let got: Vec<(String, usize)> = rows.iter().map(|r| (r.title.clone(), r.line)).collect();
+        assert_eq!(got, [("A".to_string(), 1), ("B".to_string(), 0)]);
+        assert_eq!(rows[0].snippet, "Siehe [[ziel]] hier");
+        assert_eq!(
+            outline.read_with(cx, |o, _| o.tab()),
+            crate::views::outline::PanelTab::Backlinks
+        );
+        // Ein Klick springt an die Stelle.
+        outline.update(cx, |o, cx| o.open_backlink(0, cx));
+        cx.run_until_parked();
+        assert_eq!(shown_note(cx, w).as_deref(), Some("A"));
+        assert_eq!(caret_line(cx, w), 1);
+    }
+
+    #[gpui::test]
+    fn renaming_a_note_updates_links_and_can_be_undone(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        std::fs::write(d.path().join("Alt.md"), "text").unwrap();
+        std::fs::write(d.path().join("A.md"), "[[Alt]] und [x](Alt.md#K)").unwrap();
+        let w = open_window(cx, d.path());
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        click_note(cx, w, "Alt", 2);
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("alt-1 ctrl-0 f2"));
+        cx.simulate_input(w.into(), "Neu");
+        cx.simulate_keystrokes(w.into(), "enter");
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let read = || std::fs::read_to_string(d.path().join("A.md")).unwrap();
+        assert_eq!(read(), "[[Neu]] und [x](Neu.md#K)");
+        let bar = w.read_with(cx, |s, _| s.statusbar.clone()).unwrap();
+        let notice: Vec<String> = bar.read_with(cx, |b, _| {
+            b.notices().iter().map(|n| n.text.clone()).collect()
+        });
+        assert!(
+            notice.iter().any(|t| t == "2 Links aktualisiert"),
+            "{notice:?}"
+        );
+        w.update(cx, |s, _, cx| s.undo_link_update(cx)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(read(), "[[Alt]] und [x](Alt.md#K)");
     }
 
     #[gpui::test]
@@ -6321,7 +7162,7 @@ mod tests {
         let d = notes_fixture(&["A"]);
         let w = open_window(cx, d.path());
         click_note(cx, w, "A", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-g backspace");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-g backspace"));
         cx.simulate_input(w.into(), "abc");
         cx.simulate_keystrokes(w.into(), "enter");
         cx.run_until_parked();
@@ -6407,8 +7248,15 @@ mod tests {
 
     #[gpui::test]
     fn alt_letter_and_alt_tap_drive_the_menubar(cx: &mut TestAppContext) {
+        // macOS hat die Menüleiste im System: keine Alt-gesteuerte Leiste im Fenster.
+        if cfg!(target_os = "macos") {
+            return;
+        }
         use gpui::VisualTestContext;
         init(cx);
+        let cfg = crate::test_keys::tempdir();
+        settings_store(cfg.path(), "[general]\nalt_opens_menu = true\n");
+        install_settings(cx, cfg.path());
         let d = notes_fixture(&["Eins"]);
         let w = open_window(cx, d.path());
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
@@ -6431,12 +7279,45 @@ mod tests {
         vcx.simulate_keystrokes("alt-left");
         vcx.simulate_modifiers_change(gpui::Modifiers::default());
         assert_eq!(bar_state(&mut vcx, w), (None, false));
+        // AltGr (Strg+Alt): erst Alt, dann Strg, Strg zuerst los, dann Alt: kein Alleinklick.
+        let ctrl_alt = gpui::Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        vcx.simulate_modifiers_change(gpui::Modifiers::alt());
+        vcx.simulate_modifiers_change(ctrl_alt);
+        vcx.simulate_modifiers_change(gpui::Modifiers::alt());
+        vcx.simulate_modifiers_change(gpui::Modifiers::default());
+        assert_eq!(bar_state(&mut vcx, w), (None, false));
+    }
+
+    #[gpui::test]
+    fn alt_tap_does_nothing_unless_enabled(cx: &mut TestAppContext) {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        use gpui::VisualTestContext;
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+        vcx.simulate_modifiers_change(gpui::Modifiers::alt());
+        vcx.simulate_modifiers_change(gpui::Modifiers::default());
+        assert_eq!(bar_state(&mut vcx, w), (None, false), "Standard: aus");
     }
 
     #[gpui::test]
     fn menu_entry_runs_its_registered_action_and_page_title_follows_the_note(
         cx: &mut TestAppContext,
     ) {
+        // macOS hat die Menüleiste im System: keine Alt-gesteuerte Leiste im Fenster.
+        if cfg!(target_os = "macos") {
+            return;
+        }
         use gpui::VisualTestContext;
         init(cx);
         let d = notes_fixture(&["Eins"]);
@@ -6479,7 +7360,7 @@ mod tests {
         let d = notes_fixture(&["A"]);
         let w = open_window(cx, d.path());
         click_note(cx, w, "A", 2);
-        cx.simulate_keystrokes(w.into(), "ctrl-1");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         cx.simulate_input(w.into(), "z");
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
         // Das Ziel lässt sich nicht beschreiben: statt der Datei steht ein Ordner.
@@ -6525,6 +7406,10 @@ mod tests {
 
     #[gpui::test]
     fn window_activation_and_focus_loss_end_the_keyboard_mode(cx: &mut TestAppContext) {
+        // macOS hat die Menüleiste im System: keine Alt-gesteuerte Leiste im Fenster.
+        if cfg!(target_os = "macos") {
+            return;
+        }
         use gpui::VisualTestContext;
         init(cx);
         let d = notes_fixture(&["Eins"]);
@@ -6543,7 +7428,7 @@ mod tests {
         // F10, dann Fokus woandershin: Tastaturmodus endet, ein späteres F10 aktiviert normal.
         vcx.simulate_keystrokes("f10");
         assert_eq!(bar_state(&mut vcx, w), (None, true));
-        vcx.simulate_keystrokes("ctrl-1");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-1"));
         assert_eq!(
             bar_state(&mut vcx, w),
             (None, false),
@@ -6556,7 +7441,7 @@ mod tests {
         vcx.simulate_keystrokes("f10");
         assert_eq!(bar_state(&mut vcx, w), (None, true));
         // Strg+Pfeil in der Leiste wirkt nicht wie ein einfacher Pfeil.
-        vcx.simulate_keystrokes("ctrl-down");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-down"));
         assert_eq!(bar_state(&mut vcx, w).0, None);
     }
 
@@ -6603,6 +7488,57 @@ mod tests {
     }
 
     #[gpui::test]
+    fn page_header_has_the_same_bounds_in_display_and_edit_state_and_a_large_icon(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{Modifiers, VisualTestContext};
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Eins", 2);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let title = vcx.debug_bounds("note-header-title").expect("Titel");
+        let text = vcx.debug_bounds("note-header-text").expect("Text");
+        let icon = vcx.debug_bounds("note-header-icon").expect("Icon");
+        assert_eq!(
+            f32::from(icon.size.width),
+            crate::views::note_header::ICON_BOX
+        );
+        assert_eq!(
+            f32::from(icon.size.height),
+            crate::views::note_header::ICON_BOX
+        );
+        assert!((40.0..=44.0).contains(&f32::from(icon.size.height)));
+        // Icon und Titel teilen die Mittellinie.
+        assert!((icon.center().y - title.center().y).abs() < px(0.5));
+        vcx.simulate_click(title.center(), Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(vcx.debug_bounds("note-header-title"), Some(title));
+        assert_eq!(vcx.debug_bounds("note-header-text"), Some(text));
+        assert_eq!(vcx.debug_bounds("note-header-icon"), Some(icon));
+    }
+
+    #[gpui::test]
+    fn clicking_away_commits_the_page_title(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, VisualTestContext};
+        init(cx);
+        let d = notes_fixture(&["Eins"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "Eins", 2);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let title = vcx.debug_bounds("note-header-title").expect("Titel");
+        vcx.simulate_click(title.center(), Modifiers::none());
+        vcx.simulate_input("Zwei");
+        // Klick auf das Icon (außerhalb des Feldes) übernimmt die Eingabe.
+        let icon = vcx.debug_bounds("note-header-icon").expect("Icon");
+        vcx.simulate_click(icon.center(), Modifiers::none());
+        vcx.run_until_parked();
+        assert!(d.path().join("Zwei.md").exists());
+    }
+
+    #[gpui::test]
     fn double_click_on_a_tree_row_starts_the_inline_rename(cx: &mut TestAppContext) {
         init(cx);
         let d = notes_fixture(&["Eins"]);
@@ -6618,7 +7554,7 @@ mod tests {
                 })
             })
             .unwrap();
-            cx.simulate_keystrokes(w.into(), "ctrl-a");
+            cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a"));
             cx.simulate_input(w.into(), new);
             cx.simulate_keystrokes(w.into(), "enter");
             cx.run_until_parked();
@@ -6634,7 +7570,7 @@ mod tests {
         use gpui::{Modifiers, VisualTestContext};
         init(cx);
         let d = notes_fixture(&["Eins", "Zwei"]);
-        let cfg = tempfile::tempdir().unwrap();
+        let cfg = crate::test_keys::tempdir();
         install_settings(cx, cfg.path());
         let w = open_window(cx, d.path());
         click_note(cx, w, "Eins", 2);

@@ -31,6 +31,10 @@ pub struct Theme {
     pub git_added: Hsla,
     pub git_deleted: Hsla,
     pub danger: Hsla,
+    /// Erfolg, gesichert (Statuspunkt, Häkchen).
+    pub success: Hsla,
+    /// Hinweise und Informationen (Toasts, Statuspunkt „Info“).
+    pub info: Hsla,
     /// Farbe von `shadow-popover` (Versatz und Unschärfe sind fest).
     pub shadow_popover: Hsla,
 }
@@ -45,11 +49,15 @@ pub fn hsla_of(c: [u8; 4]) -> Hsla {
 }
 
 /// Die gesetzten Farben aus den Einstellungen als (Token-Name, Hex).
-pub fn color_overrides(store: &crate::settings::SettingsStore) -> Vec<(String, String)> {
+/// Die Farben des dunklen (`dark`) oder hellen Themes.
+pub fn color_overrides(
+    store: &crate::settings::SettingsStore,
+    dark: bool,
+) -> Vec<(String, String)> {
     crate::appearance::COLOR_TOKENS
         .iter()
         .filter_map(|t| {
-            let v = store.get_str(t.key);
+            let v = store.get_str(t.key(dark));
             (!v.is_empty()).then(|| (t.name.to_string(), v.to_string()))
         })
         .collect()
@@ -86,6 +94,8 @@ impl Theme {
             git_added: c(0x1a7f37),
             git_deleted: c(0xcf222e),
             danger: c(0xcf222e),
+            success: c(0x1a7f37),
+            info: c(0x0b7285),
             shadow_popover: rgba_f(31, 35, 40, 0.12),
         }
     }
@@ -114,6 +124,8 @@ impl Theme {
             git_added: c(0x3fb950),
             git_deleted: c(0xf85149),
             danger: c(0xf85149),
+            success: c(0x3fb950),
+            info: c(0x2dba9f),
             shadow_popover: rgba_f(1, 4, 9, 0.6),
         }
     }
@@ -140,27 +152,22 @@ impl Theme {
         }
     }
 
-    /// Wie `from_mode`, mit der gewählten Akzentfarbe (`appearance.accent`).
-    /// Es bleibt genau ein Akzent; „blue“ ist der Standard aus den Tokens.
-    pub fn from_settings(mode: ThemeMode, system_dark: bool, accent: &str) -> Theme {
-        let dark = match mode {
+    /// Ob der Modus mit dem Systemzustand `system_dark` das dunkle Theme meint.
+    pub fn is_dark(mode: ThemeMode, system_dark: bool) -> bool {
+        match mode {
             ThemeMode::Light => false,
             ThemeMode::Dark => true,
             ThemeMode::System => system_dark,
-        };
-        Theme::from_mode(mode, system_dark).with_accent(accent, dark)
+        }
     }
 
-    /// Tauscht den Akzent (samt `accent-subtle` und `on-accent`); unbekannte
-    /// Namen und „blue“ lassen das Theme unverändert.
-    pub fn with_accent(mut self, name: &str, dark: bool) -> Theme {
-        let Some(accent) = accent_color(name, dark) else {
-            return self;
-        };
-        self.accent = accent;
-        self.accent_subtle = Theme::mix(self.bg_canvas, accent, if dark { 0.14 } else { 0.12 });
-        self.on_accent = if dark { c(0x121212) } else { c(0xffffff) };
-        self
+    /// Das Theme für Modus und eigene Farben (Token-Name, Hex) dieses Themes.
+    pub fn from_settings(
+        mode: ThemeMode,
+        system_dark: bool,
+        overrides: &[(String, String)],
+    ) -> Theme {
+        Theme::from_mode(mode, system_dark).with_overrides(overrides)
     }
 
     fn slot_mut(&mut self, name: &str) -> Option<&mut Hsla> {
@@ -183,6 +190,8 @@ impl Theme {
             "git_added" => &mut self.git_added,
             "git_deleted" => &mut self.git_deleted,
             "danger" => &mut self.danger,
+            "success" => &mut self.success,
+            "info" => &mut self.info,
             _ => return None,
         })
     }
@@ -239,20 +248,10 @@ impl Theme {
             ("git-added", self.git_added),
             ("git-deleted", self.git_deleted),
             ("danger", self.danger),
+            ("success", self.success),
+            ("info", self.info),
         ]
     }
-}
-
-/// Akzentfarbe zum Namen aus `appearance.accent`; `blue` kommt aus den Tokens.
-fn accent_color(name: &str, dark: bool) -> Option<Hsla> {
-    let (light, dark_) = match name {
-        "green" => (0x1a7f37, 0x3fb950),
-        "purple" => (0x8250df, 0xa371f7),
-        "orange" => (0xbc4c00, 0xdb6d28),
-        "red" => (0xcf222e, 0xf85149),
-        _ => return None,
-    };
-    Some(c(if dark { dark_ } else { light }))
 }
 
 /// Aktives Theme als Global.
@@ -305,6 +304,32 @@ pub struct FontFamilies {
 pub const GEIST_MONO: &str = "Geist Mono";
 pub const GEIST_PIXEL: &str = "Geist Pixel";
 pub const JETBRAINS_MONO: &str = "JetBrains Mono";
+/// Geist Sans heißt in der Schriftdatei nur „Geist“.
+pub const GEIST_SANS: &str = "Geist";
+/// Weitere Geist-Pixel-Stile (je eine eigene Familie, nur Gewicht 400).
+pub const GEIST_PIXEL_SQUARE: &str = "Geist Pixel Square";
+pub const GEIST_PIXEL_GRID: &str = "Geist Pixel Grid";
+pub const GEIST_PIXEL_CIRCLE: &str = "Geist Pixel Circle";
+pub const GEIST_PIXEL_TRIANGLE: &str = "Geist Pixel Triangle";
+pub const GEIST_PIXEL_LINE: &str = "Geist Pixel Line";
+
+/// Alle mit der App gelieferten Familien, in der Reihenfolge der Schriftliste.
+pub const BUNDLED_FAMILIES: &[&str] = &[
+    GEIST_MONO,
+    GEIST_SANS,
+    GEIST_PIXEL,
+    GEIST_PIXEL_SQUARE,
+    GEIST_PIXEL_GRID,
+    GEIST_PIXEL_CIRCLE,
+    GEIST_PIXEL_TRIANGLE,
+    GEIST_PIXEL_LINE,
+    JETBRAINS_MONO,
+];
+
+/// Ob die Familie nur im Gewicht 400 vorliegt (alle Geist-Pixel-Stile).
+pub fn is_pixel_family(name: &str) -> bool {
+    name == GEIST_PIXEL || name.starts_with("Geist Pixel ")
+}
 /// Letzte Stufe jedes Stapels: Systemschrift.
 pub const SYSTEM_MONO: &str = "monospace";
 
@@ -425,6 +450,8 @@ impl Fonts {
 }
 
 /// Löst die Standardfamilien gegen das Textsystem auf und setzt `Fonts`.
+/// Die gelieferten Schriften (`BUNDLED_FAMILIES`) sind danach registriert,
+/// falls `register_fonts` schon lief; fehlt eine, greift der Standardstapel.
 pub fn init_fonts(cx: &mut App) {
     let fonts = {
         let names = cx.text_system().all_font_names();
@@ -438,7 +465,7 @@ pub fn init_fonts(cx: &mut App) {
 /// Geist Pixel gibt es nur in Gewicht 400; jede andere Anforderung wird
 /// darauf gesetzt, damit nie ein verzerrtes Fett entsteht.
 pub fn clamp_weight(family: &str, weight: FontWeight) -> FontWeight {
-    if family == GEIST_PIXEL {
+    if is_pixel_family(family) {
         FontWeight::NORMAL
     } else {
         weight
@@ -552,13 +579,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn accent_choice_then_override_keeps_the_override() {
-        let t = Theme::from_settings(ThemeMode::Dark, true, "green")
-            .with_overrides(&[("accent".into(), "#112233".into())]);
-        assert_eq!(t.accent, hsla_of([0x11, 0x22, 0x33, 255]));
-    }
-
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -582,33 +602,30 @@ mod tests {
     }
 
     #[test]
-    fn accent_setting_swaps_only_the_accent_family_and_stays_readable() {
+    fn legacy_accent_names_become_readable_token_overrides() {
         for dark in [true, false] {
             let base = if dark { Theme::dark() } else { Theme::light() };
-            assert_eq!(base.clone().with_accent("blue", dark), base);
-            assert_eq!(base.clone().with_accent("nonsense", dark), base);
+            assert!(crate::appearance::legacy_accent_overrides("blue", dark).is_empty());
+            assert!(crate::appearance::legacy_accent_overrides("nonsense", dark).is_empty());
             for name in ["green", "purple", "orange", "red"] {
-                let t = base.clone().with_accent(name, dark);
+                let ov: Vec<(String, String)> =
+                    crate::appearance::legacy_accent_overrides(name, dark)
+                        .into_iter()
+                        .map(|(n, h)| (n.to_string(), h))
+                        .collect();
+                assert_eq!(ov.len(), 3);
+                let t = base.clone().with_overrides(&ov);
                 assert_ne!(t.accent, base.accent, "{name}");
-                assert_ne!(t.accent_subtle, base.accent_subtle, "{name}");
-                // Alles außer dem Akzent bleibt neutral wie zuvor.
-                let mut back = t.clone();
-                back.accent = base.accent;
-                back.accent_subtle = base.accent_subtle;
-                back.on_accent = base.on_accent;
-                assert_eq!(back, base, "{name}");
                 assert!(contrast(t.accent, t.bg_canvas) >= 3., "{name} dark={dark}");
                 assert!(contrast(t.on_accent, t.accent) >= 3., "{name} dark={dark}");
             }
         }
         assert_eq!(
-            Theme::from_settings(ThemeMode::System, true, "green"),
-            Theme::dark().with_accent("green", true)
+            Theme::from_settings(ThemeMode::System, true, &[]),
+            Theme::dark()
         );
-        assert_eq!(
-            Theme::from_settings(ThemeMode::Light, true, "green"),
-            Theme::light().with_accent("green", false)
-        );
+        assert!(!Theme::is_dark(ThemeMode::Light, true));
+        assert!(Theme::is_dark(ThemeMode::System, true));
     }
 
     fn hex(s: &str) -> Hsla {
@@ -673,6 +690,8 @@ mod tests {
             "git-added",
             "git-deleted",
             "danger",
+            "success",
+            "info",
         ];
         for (name, col) in Theme::dark().named_colors() {
             if colored.contains(&name) {
@@ -811,9 +830,72 @@ mod tests {
             }
             seen.insert(family);
         }
-        for f in [GEIST_MONO, GEIST_PIXEL, JETBRAINS_MONO] {
-            assert!(seen.contains(f), "{f} missing, have {seen:?}");
+        for f in BUNDLED_FAMILIES {
+            assert!(seen.contains(*f), "{f} missing, have {seen:?}");
         }
+    }
+
+    /// Jede Pixel-Familie hat Gewicht 400, Geist Sans gibt es in vier Gewichten.
+    #[test]
+    fn geist_sans_weights_and_pixel_styles_are_embedded() {
+        let mut weights = BTreeSet::new();
+        for p in Assets::iter().filter(|p| p.starts_with("fonts/") && p.ends_with(".ttf")) {
+            let data = Assets::get(&p).unwrap().data;
+            let face = ttf_parser::Face::parse(&data, 0).unwrap();
+            let family = face
+                .names()
+                .into_iter()
+                .find(|n| n.name_id == ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
+                .or_else(|| {
+                    face.names()
+                        .into_iter()
+                        .find(|n| n.name_id == ttf_parser::name_id::FAMILY)
+                })
+                .and_then(|n| n.to_string())
+                .unwrap();
+            if family == GEIST_SANS {
+                weights.insert(face.weight().to_number());
+            }
+        }
+        assert_eq!(
+            weights.into_iter().collect::<Vec<_>>(),
+            [400, 500, 600, 700]
+        );
+        for p in ["Square", "Grid", "Circle", "Triangle", "Line"] {
+            assert!(Assets::get(&format!("fonts/GeistPixel-{p}.ttf")).is_some());
+        }
+        assert!(is_pixel_family(GEIST_PIXEL_LINE) && !is_pixel_family(GEIST_SANS));
+        assert_eq!(
+            clamp_weight(GEIST_PIXEL_GRID, FontWeight::BOLD),
+            FontWeight::NORMAL
+        );
+        assert_eq!(clamp_weight(GEIST_SANS, FontWeight::BOLD), FontWeight::BOLD);
+    }
+
+    #[test]
+    fn defaults_stay_geist_mono_and_geist_pixel_and_sans_is_selectable() {
+        let d = FontFamilies::default();
+        assert_eq!(
+            (
+                d.ui.as_ref(),
+                d.editor.as_ref(),
+                d.display.as_ref(),
+                d.mono.as_ref()
+            ),
+            (GEIST_MONO, GEIST_MONO, GEIST_PIXEL, GEIST_MONO)
+        );
+        let all = |n: &str| BUNDLED_FAMILIES.contains(&n);
+        let sans = FontFamilies {
+            ui: GEIST_SANS.into(),
+            ..FontFamilies::default()
+        };
+        let (resolved, missing) = sans.resolve(&all);
+        assert!(missing.is_empty());
+        assert_eq!(resolved.ui.as_ref(), GEIST_SANS);
+        // Fehlt Geist Sans, greift der Standardstapel.
+        let (resolved, missing) = sans.resolve(&|n| n != GEIST_SANS && all(n));
+        assert_eq!(missing.len(), 1);
+        assert_eq!(resolved.ui.as_ref(), GEIST_MONO);
     }
 
     #[test]

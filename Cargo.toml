@@ -2,7 +2,7 @@
 name = "staged"
 version = "0.1.0"
 edition = "2021"
-description = "Staged: Notiz-Desktop-App mit Git-Integration"
+description = "Staged: Stage your thoughts. Commit your work."
 license = "Apache-2.0"
 repository = "https://github.com/Vinc0739/staged"
 
@@ -39,7 +39,20 @@ keyring = { version = "3", features = ["apple-native"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["linux-native"] }
 
+[build-dependencies]
+embed-resource = "3"
+
 [dev-dependencies]
 ttf-parser = "0.25"
 gpui = { git = "https://github.com/zed-industries/zed", rev = "9ad6cc90cd3f943561d02b7221e1ccd1321a97a6", features = ["test-support"] }
 tempfile = "3"
+
+# CI only (`--profile ci`): same as dev, but with minimal debug info so compiling and
+# linking are faster and the cache is smaller. Local builds keep the normal dev profile.
+[profile.ci]
+inherits = "dev"
+debug = "line-tables-only"
+split-debuginfo = "off"
+
+[profile.ci.package."*"]
+debug = false

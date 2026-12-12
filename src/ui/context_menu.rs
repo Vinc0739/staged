@@ -250,7 +250,7 @@ mod tests {
         let (window, host) = setup(cx);
         let row = host.read_with(cx, |h, _| h.row.clone());
         window.update(cx, |_, w, cx| w.focus(&row, cx)).unwrap();
-        cx.simulate_keystrokes(window.into(), "shift-f10 ctrl-k");
+        cx.simulate_keystrokes(window.into(), &crate::test_keys::keys("shift-f10 ctrl-k"));
         let palette = host.read_with(cx, |h, _| h.palette.clone()).unwrap();
         assert_eq!(palette.read_with(cx, |p, _| p.query().to_string()), "");
     }
@@ -279,7 +279,7 @@ mod tests {
         window.update(cx, |_, w, cx| w.focus(&row, cx)).unwrap();
         cx.simulate_keystrokes(window.into(), "shift-f10");
         // Letzter Eintrag ist „Einstellungen dazu…“, davor „Befehle durchsuchen…“.
-        cx.simulate_keystrokes(window.into(), "end up enter");
+        cx.simulate_keystrokes(window.into(), &crate::test_keys::keys("end up enter"));
         cx.run_until_parked();
         assert_eq!(stack_len(cx, &host), 1, "Palette ist offen, Menü zu");
         let palette = host.read_with(cx, |h, _| h.palette.clone()).unwrap();
@@ -292,7 +292,7 @@ mod tests {
         cx.simulate_keystrokes(window.into(), "escape");
         cx.simulate_keystrokes(window.into(), "shift-f10 escape");
         cx.run_until_parked();
-        cx.simulate_keystrokes(window.into(), "ctrl-k");
+        cx.simulate_keystrokes(window.into(), &crate::test_keys::keys("ctrl-k"));
         let palette = host.read_with(cx, |h, _| h.palette.clone()).unwrap();
         assert_eq!(palette.read_with(cx, |p, _| p.query().to_string()), "");
     }

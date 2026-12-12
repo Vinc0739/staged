@@ -18,10 +18,36 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  RUST_BACKTRACE: "1"
+  CARGO_NET_RETRY: "10"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  RUSTUP_MAX_RETRIES: "10"
+  RUST_BACKTRACE: short
 
 jobs:
-  # Fast fail: formatting needs no dependencies and finishes in seconds.
+  # Docs-only changes skip the heavy jobs. The gate job below always reports.
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          predicate-quantifier: every
+          filters: |
+            code:
+              - "**"
+              - "!docs/**"
+              - "!**/*.md"
+              - "!LICENSE"
+
   fmt:
     name: fmt
     runs-on: ubuntu-latest
@@ -33,34 +59,13 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - run: cargo fmt --all --check
 
-  clippy:
-    name: clippy
-    needs: fmt
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Linux system packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            gcc g++ clang cmake pkg-config libasound2-dev libfontconfig-dev \
-            libwayland-dev libxkbcommon-x11-dev libxkbcommon-dev libssl-dev \
-            libzstd-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
-            libdrm-dev libgbm-dev libglib2.0-dev libgit2-dev
-      - name: Install pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      # The cache key includes Cargo.lock and the rustc version (rust-toolchain.toml).
-      # The test job on Linux uses the same shared-key, so dependencies are built once.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ci-linux
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --locked --all-targets -- -D warnings
-
+  # One job per OS: one build, one cache (shared-key per OS, saved by this job only).
+  # Linux additionally runs clippy first; the test run then reuses the dependency
+  # builds from the same target directory.
   test:
     name: test (${{ matrix.os }})
-    needs: fmt
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -74,45 +79,89 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc g++ clang cmake pkg-config libasound2-dev libfontconfig-dev \
+            gcc g++ clang cmake pkg-config mold libasound2-dev libfontconfig-dev \
             libwayland-dev libxkbcommon-x11-dev libxkbcommon-dev libssl-dev \
             libzstd-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
             libdrm-dev libgbm-dev libglib2.0-dev libgit2-dev
+      # Faster linkers, CI only (local builds are unaffected): mold on Linux,
+      # rust-lld (lld-link) on Windows, the default ld64 on macOS.
+      - name: Linker flags (Linux)
+        if: runner.os == 'Linux'
+        run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+      - name: Linker flags (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "RUSTFLAGS=-C linker=rust-lld -C linker-flavor=lld-link" >> "$GITHUB_ENV"
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-${{ runner.os == 'Linux' && 'linux' || matrix.os }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: ci-${{ runner.os }}
+          # Only this job writes the per-OS cache; later runs restore it.
+          save-if: ${{ github.event_name != 'workflow_dispatch' }}
+          cache-on-failure: "true"
+      - name: Clippy
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked --all-targets --profile ci -- -D warnings
       # Tests run without a window or GPU (gpui test-support).
-      - run: cargo test --locked --all-targets
-      - run: cargo test --locked --doc
+      # The crate has no library target, so there are no doc tests to run.
+      - name: Tests
+        run: cargo nextest run --locked --all-targets --cargo-profile ci --no-fail-fast
 
   # Licenses, bans, sources and known vulnerabilities (config: deny.toml).
   deny:
     name: cargo-deny
-    needs: fmt
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: taiki-e/install-action@v2
         with:
-          command: check
-          arguments: --locked
+          tool: cargo-deny
+      # Restore only the cargo registry/git checkouts (Zed git dependency).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-deny
+          cache-targets: "false"
+          save-if: ${{ github.event_name != 'workflow_dispatch' }}
+          cache-on-failure: "true"
+      - run: cargo deny --locked check
 
   audit:
     name: cargo-audit
-    needs: fmt
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Advisory database changes daily; do not block unrelated PRs on a new advisory.
     continue-on-error: true
-    permissions:
-      contents: read
-      checks: write
     steps:
       - uses: actions/checkout@v7
-      - uses: rustsec/audit-check@v2
+      - uses: taiki-e/install-action@v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+      - run: cargo audit
+
+  # Single always-running result for the whole workflow.
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [changes, fmt, test, deny, audit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check results
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          case " $RESULTS " in
+            *" failure "*|*" cancelled "*) exit 1 ;;
+          esac

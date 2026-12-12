@@ -1,3 +1,8 @@
+pub mod action_row;
+pub mod adaptive;
+pub mod color_picker;
+pub mod colour;
+pub mod confirm;
 pub mod context_menu;
 pub mod controls;
 pub mod measure;
@@ -6,6 +11,9 @@ pub mod motion;
 pub mod overlay;
 pub mod palette;
 pub mod picker;
+pub mod pointer;
 pub mod scrollbar;
+pub mod select_popup;
 pub mod spinner;
 pub mod text_field;
+pub mod tooltip;

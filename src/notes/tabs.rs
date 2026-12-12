@@ -6,6 +6,23 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 
+/// Pfad des Start-Tabs: kein echter Dateipfad (außerhalb jedes Notizordners),
+/// damit der Tab im Modell wie jeder andere mitläuft (Reihenfolge, MRU,
+/// Wechsel), aber nie als Notiz geladen wird.
+pub const START_TAB: &str = "<staged:start>";
+
+/// Name des Start-Tabs in der Sitzungsdatei (kein gültiger Notizpfad, weil
+/// Notizen `.md`-Dateien sind; `restore` kennt ihn).
+pub const START_REL: &str = ":start";
+
+pub fn start_path() -> PathBuf {
+    PathBuf::from(START_TAB)
+}
+
+pub fn is_start(path: &Path) -> bool {
+    path == Path::new(START_TAB)
+}
+
 /// Wie eine Notiz geöffnet wird.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenMode {
@@ -153,6 +170,14 @@ impl TabModel {
     }
 
     fn remember_closed(&mut self, tab: &Tab, cursor: usize) -> ClosedTab {
+        if is_start(&tab.path) {
+            // Die Startseite öffnet man über ihre Aktion, nicht über „Wiederöffnen“.
+            return ClosedTab {
+                path: tab.path.clone(),
+                cursor,
+                pinned: tab.pinned,
+            };
+        }
         let closed = ClosedTab {
             path: tab.path.clone(),
             cursor,
@@ -403,6 +428,9 @@ impl TabModel {
     /// Der Zustand für die Sitzungsdatei; Pfade relativ zum Notizordner.
     pub fn session(&self, root: &Path, cursor_of: &dyn Fn(&Path) -> usize) -> WindowSession {
         let rel = |p: &Path| -> Option<String> {
+            if is_start(p) {
+                return Some(START_REL.to_string());
+            }
             let rest = p.strip_prefix(root).ok()?;
             Some(
                 rest.components()
@@ -430,6 +458,8 @@ impl TabModel {
             active: self.active.as_deref().and_then(index),
             mru: self.mru.iter().filter_map(|p| index(p)).collect(),
             modes: BTreeMap::new(),
+            recent: Vec::new(),
+            panel_width: None,
         }
     }
 
@@ -448,6 +478,20 @@ impl TabModel {
         // Gespeicherter Index -> Pfad, nur für gültige und vorhandene Tabs.
         let mut by_index: Vec<Option<PathBuf>> = Vec::new();
         for saved in &state.tabs {
+            if saved.path == START_REL {
+                let full = start_path();
+                if model.index_of(&full).is_some() {
+                    by_index.push(None);
+                    continue;
+                }
+                model.tabs.push(Tab {
+                    path: full.clone(),
+                    preview: false,
+                    pinned: saved.pinned,
+                });
+                by_index.push(Some(full));
+                continue;
+            }
             let rel = Path::new(&saved.path);
             let safe = !saved.path.is_empty()
                 && Path::new(&saved.path)
@@ -518,6 +562,52 @@ pub struct WindowSession {
     /// Modus); Vorschau ist der Standard und steht nicht darin.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub modes: BTreeMap<String, String>,
+    /// Zuletzt geöffnete Notizen (Pfad relativ zum Notizordner, neueste
+    /// zuerst, begrenzt) für die Startseite.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<String>,
+    /// Breite des Git-Panels rechts in Pixeln; fehlt sie, gilt die Standardbreite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_width: Option<u32>,
+}
+
+/// Die zuletzt geöffneten Notizen als Pfade relativ zu `root` (höchstens
+/// `max`); Pfade außerhalb des Ordners fallen weg.
+pub fn recent_to_rel(recent: &[PathBuf], root: &Path, max: usize) -> Vec<String> {
+    recent
+        .iter()
+        .filter_map(|p| {
+            let rest = p.strip_prefix(root).ok()?;
+            Some(
+                rest.components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            )
+        })
+        .take(max)
+        .collect()
+}
+
+/// Gegenstück zu `recent_to_rel`: absolute Pfade, ohne Doppelte und ohne
+/// Dateien, die es nicht mehr gibt (`exists`); höchstens `max`.
+pub fn recent_from_rel(
+    rel: &[String],
+    root: &Path,
+    max: usize,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for r in rel {
+        let p = root.join(r);
+        if exists(&p) && !out.contains(&p) {
+            out.push(p);
+        }
+        if out.len() == max {
+            break;
+        }
+    }
+    out
 }
 
 /// Inhalt von `session.toml`: je Fenster ein Abschnitt.
@@ -928,5 +1018,59 @@ mod tests {
         m.open(&p("v"), OpenMode::Preview);
         let (r, _) = TabModel::restore(&m.session(root, &|_| 0), root, &|_| true);
         assert!(!r.tabs()[0].preview);
+    }
+
+    // ---------------------------------------------------- Start als Tab
+
+    #[test]
+    fn the_start_tab_is_a_single_instance_that_takes_part_in_mru_and_cycling() {
+        let mut m = TabModel::default();
+        open_all(&mut m, &["a", "b"]);
+        m.open(&start_path(), OpenMode::Permanent);
+        m.open(&start_path(), OpenMode::Permanent);
+        assert_eq!(m.tabs().len(), 3, "genau eine Startseite");
+        assert_eq!(m.active_path(), Some(start_path()));
+        m.open(&p("a"), OpenMode::Permanent);
+        // MRU: a, Start, b.
+        assert_eq!(m.cycle_step(false), Some(start_path()));
+        assert_eq!(m.cycle_commit(), Some(start_path()));
+        assert_eq!(m.adjacent(true), Some(p("b")));
+    }
+
+    #[test]
+    fn closing_the_start_tab_falls_back_to_the_last_used_and_is_not_reopened_as_a_note() {
+        let mut m = TabModel::default();
+        open_all(&mut m, &["a"]);
+        m.open(&start_path(), OpenMode::Permanent);
+        m.close(&start_path(), 0);
+        assert_eq!(m.active_path(), Some(p("a")));
+        assert_eq!(m.reopen(&|_| true), None, "Start steht nicht in der Liste");
+        m.close(&p("a"), 0);
+        assert!(m.is_empty() && m.active_path().is_none());
+    }
+
+    #[test]
+    fn the_start_tab_round_trips_through_the_session_without_a_file_check() {
+        let root = Path::new("/n");
+        let mut m = TabModel::default();
+        open_all(&mut m, &["a"]);
+        m.open(&start_path(), OpenMode::Permanent);
+        let state = m.session(root, &|_| 0);
+        let text = SessionFile::with_window("w", state).to_toml();
+        let back = SessionFile::parse(&text);
+        let (r, _) = TabModel::restore(back.window("w").unwrap(), root, &|q| q == p("a"));
+        assert_eq!(r.tabs().len(), 2);
+        assert_eq!(r.active_path(), Some(start_path()));
+        assert!(is_start(&r.tabs()[1].path));
+        // Ohne die Datei der Notiz bleibt nur die Startseite.
+        let (r, _) = TabModel::restore(back.window("w").unwrap(), root, &|_| false);
+        assert_eq!(r.tabs().len(), 1);
+        assert_eq!(r.active_path(), Some(start_path()));
+    }
+
+    #[test]
+    fn the_start_path_is_never_inside_a_notes_folder() {
+        assert!(!start_path().starts_with("/n"));
+        assert!(is_start(&start_path()) && !is_start(&p("a")));
     }
 }

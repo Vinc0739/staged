@@ -1,17 +1,37 @@
-//! Verweise zwischen Notizen: Markdown-Links lesen, Ziele auflösen und
-//! Rückwärts-Links („Verweise auf diese Seite“) finden. Reine Logik ohne GPUI.
+//! Verweise zwischen Notizen: Wiki-Links (`[[Notiz]]`), Markdown-Links und
+//! `<Pfad.md>` lesen, Ziele auflösen und Überschriften finden. Reine Logik
+//! ohne GPUI. Rückwärts-Links und das Umschreiben beim Umbenennen stehen in
+//! `link_index`, die Vorschläge beim Tippen in `link_suggest`.
 
 use crate::editor::markdown::FenceTracker;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
-/// Ein Link `[Text](Ziel)` im Text.
+/// Wie ein Link geschrieben ist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    /// `[Text](Ziel)`
+    Markdown,
+    /// `[[Notiz]]`, `[[Notiz#Überschrift]]`, `[[Notiz|Anzeige]]`
+    Wiki,
+    /// `<Pfad.md>` oder `<https://…>`
+    Auto,
+}
+
+/// Ein Link im Text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
     /// Bytebereich des ganzen Links.
     pub range: Range<usize>,
+    /// Bytebereich des Ziels (bei Wiki-Links ohne Anzeigetext), also der Teil,
+    /// der beim Umbenennen ersetzt wird.
+    pub target_range: Range<usize>,
+    /// Anzeigetext (bei Wiki-Links der Alias oder das Ziel).
     pub text: String,
+    /// Ziel wie geschrieben, mit `#Überschrift`.
     pub target: String,
+    pub kind: LinkKind,
 }
 
 /// Wohin ein Link zeigt.
@@ -19,8 +39,12 @@ pub struct Link {
 pub enum LinkTarget {
     /// Eine Notiz im Notizordner.
     Note(PathBuf),
-    /// Eine Adresse für den Browser oder das Mailprogramm.
+    /// Eine Adresse für Browser oder Mailprogramm (nur http, https, mailto).
     External(String),
+    /// Ein anderes Schema, das Staged nie öffnet.
+    Unsupported(String),
+    /// Mehrere Notizen passen gleich gut.
+    Ambiguous(Vec<PathBuf>),
     /// Nichts Passendes gefunden (das Ziel, wie geschrieben).
     Missing(String),
 }
@@ -61,18 +85,20 @@ fn code_spans(line: &str) -> Vec<Range<usize>> {
     spans
 }
 
-/// Liest ein Linkziel ab `from` (hinter der öffnenden Klammer); liefert Ziel
-/// und das Ende hinter der schließenden Klammer.
-fn parse_target(line: &str, from: usize) -> Option<(String, usize)> {
+/// Liest ein Linkziel ab `from` (hinter der öffnenden Klammer); liefert Ziel,
+/// dessen Anfang und das Ende hinter der schließenden Klammer.
+fn parse_target(line: &str, from: usize) -> Option<(String, usize, usize)> {
     let b = line.as_bytes();
     let mut i = from;
     while b.get(i) == Some(&b' ') {
         i += 1;
     }
     let target;
+    let target_start;
     if b.get(i) == Some(&b'<') {
         let end = line[i + 1..].find('>')? + i + 1;
         target = line[i + 1..end].to_string();
+        target_start = i + 1;
         i = end + 1;
     } else {
         let start = i;
@@ -88,6 +114,7 @@ fn parse_target(line: &str, from: usize) -> Option<(String, usize)> {
             i += 1;
         }
         target = line[start..i].to_string();
+        target_start = start;
     }
     // Optionaler Titel in Anführungszeichen.
     while b.get(i) == Some(&b' ') {
@@ -101,7 +128,99 @@ fn parse_target(line: &str, from: usize) -> Option<(String, usize)> {
             i += 1;
         }
     }
-    (b.get(i) == Some(&b')') && !target.is_empty()).then_some((target, i + 1))
+    (b.get(i) == Some(&b')') && !target.is_empty()).then_some((target, target_start, i + 1))
+}
+
+/// Teilt `a|b` am ersten `|`. Auch `a\|b` trennt (so steht es in
+/// Tabellenzellen); der Backslash gehört dann nicht zum Ziel.
+fn split_alias(inner: &str) -> (&str, Option<&str>) {
+    let b = inner.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if b.get(i + 1) == Some(&b'|') => {
+                return (&inner[..i], Some(&inner[i + 2..]));
+            }
+            b'\\' => i += 2,
+            b'|' => return (&inner[..i], Some(&inner[i + 1..])),
+            _ => i += 1,
+        }
+    }
+    (inner, None)
+}
+
+/// Byte-Abstand des Anzeigetextes in `inner` (dem Teil zwischen `[[` und
+/// `]]`), wenn es einen gibt.
+pub fn wiki_alias_start(inner: &str) -> Option<usize> {
+    let (_, alias) = split_alias(inner);
+    alias.map(|a| inner.len() - a.len())
+}
+
+/// Ob das Ziel eine Notiz meint (ohne oder mit `.md`), nicht etwa ein PDF.
+pub fn is_note_target(target: &str) -> bool {
+    let path = target.split(['#', '?']).next().unwrap_or_default();
+    Path::new(path)
+        .extension()
+        .is_none_or(|e| e.eq_ignore_ascii_case("md"))
+}
+
+/// Ein Wiki-Link ab `[[` bei `i`: Link und Ende.
+fn parse_wiki(line: &str, i: usize, line_start: usize) -> Option<(Link, usize)> {
+    let rest = &line[i + 2..];
+    let close = rest.find("]]")?;
+    let inner = &rest[..close];
+    if inner.contains(['[', ']']) {
+        return None;
+    }
+    let (target_raw, alias) = split_alias(inner);
+    let target = target_raw.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let lead = target_raw.len() - target_raw.trim_start().len();
+    let t_start = i + 2 + lead;
+    let end = i + 2 + close + 2;
+    let text = alias
+        .map(|a| a.trim().replace("\\|", "|"))
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(|| target.to_string());
+    Some((
+        Link {
+            range: line_start + i..line_start + end,
+            target_range: line_start + t_start..line_start + t_start + target.len(),
+            text,
+            target: target.replace("\\|", "|"),
+            kind: LinkKind::Wiki,
+        },
+        end,
+    ))
+}
+
+/// Ein `<…>`-Link bei `i`: nur Adressen (http, https, mailto) und `.md`-Pfade.
+fn parse_auto(line: &str, i: usize, line_start: usize) -> Option<(Link, usize)> {
+    let close = line[i + 1..].find('>')? + i + 1;
+    let inner = &line[i + 1..close];
+    if inner.is_empty() || inner.starts_with('/') || inner.contains(char::is_whitespace) {
+        return None;
+    }
+    let path = inner.split(['#', '?']).next().unwrap_or_default();
+    let ok = if has_scheme(inner) {
+        is_openable(inner)
+    } else {
+        path.len() > 3 && path.to_ascii_lowercase().ends_with(".md")
+    };
+    ok.then(|| {
+        (
+            Link {
+                range: line_start + i..line_start + close + 1,
+                target_range: line_start + i + 1..line_start + close,
+                text: inner.to_string(),
+                target: inner.to_string(),
+                kind: LinkKind::Auto,
+            },
+            close + 1,
+        )
+    })
 }
 
 /// Alle Links im Text (ohne Bilder, Code und Code-Blöcke).
@@ -121,39 +240,71 @@ pub fn links(text: &str) -> Vec<Link> {
         let b = line.as_bytes();
         let mut i = 0;
         while i < b.len() {
-            if b[i] != b'[' || in_code(i) || (i > 0 && b[i - 1] == b'!') {
+            if b[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if in_code(i) || !matches!(b[i], b'[' | b'<') {
                 i += 1;
                 continue;
+            }
+            if b[i] == b'<' {
+                match parse_auto(line, i, line_start) {
+                    Some((link, end)) => {
+                        out.push(link);
+                        i = end;
+                    }
+                    None => i += 1,
+                }
+                continue;
+            }
+            if i > 0 && b[i - 1] == b'!' {
+                i += 1;
+                continue;
+            }
+            if b.get(i + 1) == Some(&b'[') {
+                if let Some((link, end)) = parse_wiki(line, i, line_start) {
+                    out.push(link);
+                    i = end;
+                    continue;
+                }
             }
             // Passende schließende eckige Klammer (verschachtelt erlaubt).
             let mut depth = 0usize;
             let mut close = None;
-            for (k, c) in b.iter().enumerate().skip(i) {
-                if in_code(k) {
+            let mut k = i;
+            while k < b.len() {
+                if b[k] == b'\\' {
+                    k += 2;
                     continue;
                 }
-                match c {
-                    b'[' => depth += 1,
-                    b']' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            close = Some(k);
-                            break;
+                if !in_code(k) {
+                    match b[k] {
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some(k);
+                                break;
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                k += 1;
             }
             let Some(close) = close.filter(|c| b.get(c + 1) == Some(&b'(')) else {
                 i += 1;
                 continue;
             };
             match parse_target(line, close + 2) {
-                Some((target, end)) => {
+                Some((target, t_start, end)) => {
                     out.push(Link {
                         range: line_start + i..line_start + end,
+                        target_range: line_start + t_start..line_start + t_start + target.len(),
                         text: line[i + 1..close].to_string(),
                         target,
+                        kind: LinkKind::Markdown,
                     });
                     i = end;
                 }
@@ -217,8 +368,24 @@ fn has_scheme(target: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
 }
 
-/// Löst ein Linkziel auf: Adresse, Notiz (relativ zur Notiz, dann zum
-/// Notizordner, mit oder ohne `.md`) oder nichts. Ziele außerhalb des
+/// Ob die Adresse einem der erlaubten Schemas gehört.
+fn is_openable(target: &str) -> bool {
+    let scheme = target.split(':').next().unwrap_or_default();
+    ["http", "https", "mailto"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+}
+
+/// Teilt `Pfad#Überschrift`; die Überschrift ohne `#`.
+pub fn split_anchor(target: &str) -> (&str, Option<&str>) {
+    match target.split_once('#') {
+        Some((path, anchor)) => (path, Some(anchor)),
+        None => (target, None),
+    }
+}
+
+/// Löst ein Markdown-Linkziel auf: Adresse, Notiz (relativ zur Notiz, dann
+/// zum Notizordner, mit oder ohne `.md`) oder nichts. Ziele außerhalb des
 /// Notizordners werden nie aufgelöst.
 pub fn resolve(
     target: &str,
@@ -228,7 +395,11 @@ pub fn resolve(
 ) -> LinkTarget {
     let target = target.trim();
     if has_scheme(target) {
-        return LinkTarget::External(target.to_string());
+        return if is_openable(target) {
+            LinkTarget::External(target.to_string())
+        } else {
+            LinkTarget::Unsupported(target.to_string())
+        };
     }
     let path_part = target.split(['#', '?']).next().unwrap_or_default();
     if path_part.is_empty() {
@@ -256,41 +427,222 @@ pub fn resolve(
     LinkTarget::Missing(target.to_string())
 }
 
-/// Eine Stelle, an der eine Notiz auf eine andere verweist.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Backlink {
-    /// Zeile im Text, ab 0.
-    pub line: usize,
-    pub snippet: String,
+// ------------------------------------------------------------- Notizliste
+
+/// Alle Notizen des Notizordners, durchsuchbar nach Namen und Pfad.
+#[derive(Clone, Debug, Default)]
+pub struct NoteIndex {
+    root: PathBuf,
+    /// Sortiert.
+    notes: Vec<PathBuf>,
+    set: HashSet<PathBuf>,
+    /// Kleingeschriebener Dateiname ohne `.md`.
+    by_stem: HashMap<String, Vec<usize>>,
+    /// Kleingeschriebener Pfad ab Wurzel mit `/` und `.md`.
+    by_rel: HashMap<String, Vec<usize>>,
 }
 
-/// Links in `text` (Inhalt der Notiz `from`), die auf `target` zeigen.
-pub fn backlinks_in(
-    text: &str,
-    from: &Path,
-    root: &Path,
-    target: &Path,
-    exists: &dyn Fn(&Path) -> bool,
-) -> Vec<Backlink> {
-    if from == target {
-        return Vec::new();
-    }
-    let dir = from.parent().unwrap_or(root);
-    let lines: Vec<&str> = text.split('\n').collect();
-    links(text)
-        .into_iter()
-        .filter(|l| resolve(&l.target, dir, root, exists) == LinkTarget::Note(target.to_path_buf()))
-        .map(|l| {
-            let line = text[..l.range.start].matches('\n').count();
-            Backlink {
-                line,
-                snippet: lines
-                    .get(line)
-                    .map(|s| s.trim_end_matches('\r').trim().to_string())
-                    .unwrap_or_default(),
+impl NoteIndex {
+    pub fn new(root: &Path, notes: impl IntoIterator<Item = PathBuf>) -> NoteIndex {
+        let mut notes: Vec<PathBuf> = notes.into_iter().collect();
+        notes.sort();
+        notes.dedup();
+        let mut idx = NoteIndex {
+            root: root.to_path_buf(),
+            set: notes.iter().cloned().collect(),
+            ..NoteIndex::default()
+        };
+        for (i, n) in notes.iter().enumerate() {
+            let stem = n
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            idx.by_stem.entry(stem).or_default().push(i);
+            if let Some(rel) = idx.rel_key(n) {
+                idx.by_rel.entry(rel).or_default().push(i);
             }
-        })
-        .collect()
+        }
+        idx.notes = notes;
+        idx
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn notes(&self) -> &[PathBuf] {
+        &self.notes
+    }
+
+    fn rel_key(&self, path: &Path) -> Option<String> {
+        Some(rel_slash(path.strip_prefix(&self.root).ok()?).to_lowercase())
+    }
+
+    fn pick(&self, ixs: &[usize]) -> LinkTarget {
+        match ixs {
+            [one] => LinkTarget::Note(self.notes[*one].clone()),
+            many => LinkTarget::Ambiguous(many.iter().map(|i| self.notes[*i].clone()).collect()),
+        }
+    }
+
+    /// Löst `[[name]]` auf (ohne `#Überschrift`): Groß- und Kleinschreibung
+    /// egal. Ein Name mit `/` ist ein Pfad (zuerst relativ zur Notiz, dann
+    /// zur Wurzel, zuletzt als Pfadende irgendwo). Ein bloßer Name trifft
+    /// zuerst eine Notiz im selben Ordner, sonst die einzige mit diesem Namen
+    /// irgendwo; mehrere ergeben `Ambiguous`.
+    pub fn resolve_wiki(&self, name: &str, from_dir: &Path) -> LinkTarget {
+        let mut name = name.trim().replace('\\', "/");
+        while name.starts_with('/') {
+            name.remove(0);
+        }
+        if name.to_ascii_lowercase().ends_with(".md") {
+            name.truncate(name.len() - 3);
+        }
+        if name.is_empty() {
+            return LinkTarget::Missing(String::new());
+        }
+        let lower = name.to_lowercase();
+        if name.contains('/') {
+            for base in [from_dir, self.root.as_path()] {
+                let joined = lexical(&base.join(format!("{name}.md")));
+                if let Some(ixs) = self.rel_key(&joined).and_then(|k| self.by_rel.get(&k)) {
+                    return self.pick(ixs);
+                }
+            }
+            let tail = format!("/{lower}.md");
+            let hits: Vec<usize> = (0..self.notes.len())
+                .filter(|i| {
+                    self.rel_key(&self.notes[*i])
+                        .is_some_and(|k| k.ends_with(&tail))
+                })
+                .collect();
+            return if hits.is_empty() {
+                LinkTarget::Missing(name)
+            } else {
+                self.pick(&hits)
+            };
+        }
+        let Some(all) = self.by_stem.get(&lower) else {
+            return LinkTarget::Missing(name);
+        };
+        let near: Vec<usize> = all
+            .iter()
+            .copied()
+            .filter(|i| self.notes[*i].parent() == Some(from_dir))
+            .collect();
+        if near.is_empty() {
+            self.pick(all)
+        } else {
+            self.pick(&near)
+        }
+    }
+
+    /// Wohin `link` in der Notiz `from` zeigt.
+    pub fn resolve_link(&self, link: &Link, from: &Path) -> LinkTarget {
+        let from_dir = from.parent().unwrap_or(&self.root);
+        let (path_part, anchor) = split_anchor(&link.target);
+        let target = link.target.trim();
+        match link.kind {
+            LinkKind::Wiki => {
+                if path_part.trim().is_empty() {
+                    if anchor.is_some() {
+                        LinkTarget::Note(from.to_path_buf())
+                    } else {
+                        LinkTarget::Missing(target.to_string())
+                    }
+                } else {
+                    match self.resolve_wiki(path_part, from_dir) {
+                        LinkTarget::Missing(_) => LinkTarget::Missing(target.to_string()),
+                        other => other,
+                    }
+                }
+            }
+            _ => {
+                if path_part.is_empty() && anchor.is_some() && !has_scheme(target) {
+                    return LinkTarget::Note(from.to_path_buf());
+                }
+                resolve(target, from_dir, &self.root, &|p| self.set.contains(p))
+            }
+        }
+    }
+
+    /// Der Name, mit dem `[[…]]` die Notiz `target` von `from` aus sicher
+    /// trifft: der Dateiname, wenn er eindeutig ist, sonst der Pfad ab Wurzel.
+    pub fn wiki_name_for(&self, target: &Path, from: &Path) -> String {
+        let from_dir = from.parent().unwrap_or(&self.root);
+        let stem = target
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if self.resolve_wiki(&stem, from_dir) == LinkTarget::Note(target.to_path_buf()) {
+            return stem;
+        }
+        let rel = target
+            .strip_prefix(&self.root)
+            .map(rel_slash)
+            .unwrap_or_else(|_| stem.clone());
+        rel.strip_suffix(".md").map(str::to_string).unwrap_or(rel)
+    }
+}
+
+/// Pfad mit `/` als Trenner.
+pub fn rel_slash(rel: &Path) -> String {
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Pfad vom Ordner `from_dir` zu `to`, mit `/` und `..`.
+pub fn relative_path(from_dir: &Path, to: &Path) -> String {
+    let a: Vec<_> = from_dir.components().collect();
+    let b: Vec<_> = to.components().collect();
+    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let mut parts: Vec<String> = vec!["..".into(); a.len() - common];
+    parts.extend(
+        b[common..]
+            .iter()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned()),
+    );
+    parts.join("/")
+}
+
+// ----------------------------------------------------------- Überschriften
+
+fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.trim().to_lowercase().chars() {
+        if c.is_alphanumeric() || c == '_' || c == '-' {
+            out.push(c);
+        } else if c.is_whitespace() {
+            out.push('-');
+        }
+    }
+    out
+}
+
+/// Die Zeile (ab 0) der Überschrift `anchor`: Titel ohne Beachtung der
+/// Schreibweise oder als GitHub-Anker (`mein-abschnitt`). Bei `a#b` zählt `b`.
+pub fn find_heading(text: &str, anchor: &str) -> Option<usize> {
+    let anchor = decode_percent(anchor);
+    let anchor = anchor.rsplit('#').next().unwrap_or_default().trim();
+    if anchor.is_empty() {
+        return None;
+    }
+    let items = crate::notes::headings::outline(text);
+    let words = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let wanted = words(anchor);
+    let wanted_slug = slug(anchor);
+    items
+        .iter()
+        .find(|h| words(&h.title) == wanted)
+        .or_else(|| items.iter().find(|h| slug(&h.title) == wanted_slug))
+        .map(|h| h.line)
 }
 
 #[cfg(test)]
@@ -343,6 +695,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn targets_resolve_relative_to_the_note_then_the_root() {
         let root = Path::new("/n");
         let dir = Path::new("/n/ord");
@@ -399,42 +752,221 @@ mod tests {
         );
     }
 
+    fn kinds(text: &str) -> Vec<(LinkKind, String, String)> {
+        links(text)
+            .into_iter()
+            .map(|l| (l.kind, l.target, l.text))
+            .collect()
+    }
+
     #[test]
-    fn backlinks_listed() {
-        let root = Path::new("/n");
-        let exists =
-            |p: &Path| ["/n/Plan.md", "/n/ord/A.md", "/n/B.md"].contains(&p.to_str().unwrap());
-        let target = Path::new("/n/Plan.md");
-        let a = backlinks_in(
-            "Eins\nSiehe [den Plan](../Plan.md) hier\n[x](B.md)",
-            Path::new("/n/ord/A.md"),
-            root,
-            target,
-            &exists,
-        );
-        assert_eq!(a.len(), 1);
+    fn wiki_links_with_alias_heading_and_path() {
+        let text =
+            "[[Plan]] [[Ordner/Notiz]] [[Plan|Zeig mich]] [[Plan#Ziele]] [[ Plan # x | a b ]]";
+        let got = kinds(text);
         assert_eq!(
-            (a[0].line, a[0].snippet.as_str()),
-            (1, "Siehe [den Plan](../Plan.md) hier")
+            got,
+            [
+                (LinkKind::Wiki, "Plan".into(), "Plan".into()),
+                (LinkKind::Wiki, "Ordner/Notiz".into(), "Ordner/Notiz".into()),
+                (LinkKind::Wiki, "Plan".into(), "Zeig mich".into()),
+                (LinkKind::Wiki, "Plan#Ziele".into(), "Plan#Ziele".into()),
+                (LinkKind::Wiki, "Plan # x".into(), "a b".into()),
+            ]
         );
-        // Selbstverweise zählen nicht.
-        let own = backlinks_in(
-            "[ich](Plan.md)",
-            Path::new("/n/Plan.md"),
-            root,
-            target,
-            &exists,
+        let l = &links(text)[2];
+        assert_eq!(&text[l.range.clone()], "[[Plan|Zeig mich]]");
+        assert_eq!(&text[l.target_range.clone()], "Plan", "ohne Anzeigetext");
+    }
+
+    #[test]
+    fn wiki_links_ignore_code_escapes_images_and_broken_syntax() {
+        let text = "`[[a]]` \\[[b]] \\[[c]] ![[d]] [[]] [[e [f]] [[g\n```\n[[h]]\n```\n[[i]]";
+        let got: Vec<String> = links(text).into_iter().map(|l| l.target).collect();
+        assert_eq!(got, ["i"], "{got:?}");
+        // Ein Backslash vor `[[` entwertet den Link.
+        assert!(links("\\[[a]]").is_empty());
+        // Escaped Pipe in Tabellenzellen.
+        let t = links("| [[Plan\\|Alias]] |");
+        assert_eq!(
+            (t[0].target.as_str(), t[0].text.as_str()),
+            ("Plan", "Alias")
         );
-        assert!(own.is_empty());
-        let none = backlinks_in("[x](B.md)", Path::new("/n/ord/A.md"), root, target, &exists);
-        assert!(none.is_empty());
-        let two = backlinks_in(
-            "[a](Plan.md) [b](Plan)\n[c](Plan.md#x)",
-            Path::new("/n/B.md"),
-            root,
-            target,
-            &exists,
+    }
+
+    #[test]
+    fn umlauts_and_spaces_survive_in_ranges() {
+        let text = "Äh [[Größe der Ärzte|Ö]] und [x](Ü ber.md)";
+        let l = &links(text)[0];
+        assert_eq!(&text[l.range.clone()], "[[Größe der Ärzte|Ö]]");
+        assert_eq!(&text[l.target_range.clone()], "Größe der Ärzte");
+    }
+
+    #[test]
+    fn angle_links_need_a_path_or_a_safe_scheme() {
+        let text = "<../x.md> <https://a.de/b> <mailto:a@b.de> <span style=\"c\"> </span> <ftp://x/y> <x.md#Kopf>";
+        let got = kinds(text);
+        let targets: Vec<&str> = got.iter().map(|g| g.1.as_str()).collect();
+        assert_eq!(
+            targets,
+            ["../x.md", "https://a.de/b", "mailto:a@b.de", "x.md#Kopf"]
         );
-        assert_eq!(two.len(), 3);
+        assert!(got.iter().all(|g| g.0 == LinkKind::Auto));
+        let l = &links("a <../x.md> b")[0];
+        assert_eq!(&"a <../x.md> b"[l.target_range.clone()], "../x.md");
+    }
+
+    #[test]
+    fn markdown_links_keep_the_target_range_and_skip_escapes() {
+        let text = "\\[nein](a.md) [ja](<mit Leerzeichen.md#K> \"T\") [ja2](b.md)";
+        let ls = links(text);
+        assert_eq!(ls.len(), 2, "{ls:?}");
+        assert_eq!(&text[ls[0].target_range.clone()], "mit Leerzeichen.md#K");
+        assert_eq!(&text[ls[1].target_range.clone()], "b.md");
+    }
+
+    fn index(paths: &[&str]) -> NoteIndex {
+        NoteIndex::new(Path::new("/n"), paths.iter().map(PathBuf::from))
+    }
+
+    fn wiki(ix: &NoteIndex, name: &str, from: &str) -> LinkTarget {
+        ix.resolve_wiki(name, Path::new(from))
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn wiki_names_match_case_insensitively_on_the_stem() {
+        let ix = index(&["/n/Plan.md", "/n/ord/Größe.md", "/n/ord/Mit Leerzeichen.md"]);
+        let note = |p: &str| LinkTarget::Note(PathBuf::from(p));
+        assert_eq!(wiki(&ix, "plan", "/n"), note("/n/Plan.md"));
+        assert_eq!(wiki(&ix, "PLAN.md", "/n/ord"), note("/n/Plan.md"));
+        assert_eq!(wiki(&ix, "größe", "/n"), note("/n/ord/Größe.md"), "Umlaut");
+        assert_eq!(
+            wiki(&ix, "GRÖSSE", "/n"),
+            LinkTarget::Missing("GRÖSSE".into())
+        );
+        assert_eq!(
+            wiki(&ix, "mit leerzeichen", "/n"),
+            note("/n/ord/Mit Leerzeichen.md")
+        );
+        assert_eq!(
+            wiki(&ix, "ord/größe", "/n"),
+            note("/n/ord/Größe.md"),
+            "Pfad"
+        );
+        assert_eq!(wiki(&ix, "Größe", "/n/ord"), note("/n/ord/Größe.md"));
+        assert_eq!(wiki(&ix, "nope", "/n"), LinkTarget::Missing("nope".into()));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn wiki_resolution_prefers_the_own_folder_then_a_unique_stem() {
+        let ix = index(&[
+            "/n/a/Todo.md",
+            "/n/b/Todo.md",
+            "/n/b/Einmalig.md",
+            "/n/c/x/Tief.md",
+        ]);
+        let note = |p: &str| LinkTarget::Note(PathBuf::from(p));
+        assert_eq!(
+            wiki(&ix, "todo", "/n/a"),
+            note("/n/a/Todo.md"),
+            "selber Ordner"
+        );
+        assert_eq!(wiki(&ix, "todo", "/n/b"), note("/n/b/Todo.md"));
+        assert_eq!(
+            wiki(&ix, "todo", "/n"),
+            LinkTarget::Ambiguous(vec![
+                PathBuf::from("/n/a/Todo.md"),
+                PathBuf::from("/n/b/Todo.md")
+            ]),
+            "mehrdeutig"
+        );
+        assert_eq!(
+            wiki(&ix, "einmalig", "/n/a"),
+            note("/n/b/Einmalig.md"),
+            "eindeutig"
+        );
+        assert_eq!(
+            wiki(&ix, "b/todo", "/n/a"),
+            note("/n/b/Todo.md"),
+            "Pfad ab Wurzel"
+        );
+        assert_eq!(
+            wiki(&ix, "x/tief", "/n"),
+            note("/n/c/x/Tief.md"),
+            "Pfadende"
+        );
+        assert_eq!(
+            wiki(&ix, "../b/todo", "/n/a"),
+            note("/n/b/Todo.md"),
+            "relativ"
+        );
+        assert_eq!(
+            wiki(&ix, "../../x", "/n/a"),
+            LinkTarget::Missing("../../x".into())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolve_link_handles_anchors_kinds_and_schemes() {
+        let ix = index(&["/n/Plan.md", "/n/ord/Eins.md"]);
+        let from = Path::new("/n/ord/Eins.md");
+        let r = |text: &str| ix.resolve_link(&links(text)[0], from);
+        let plan = LinkTarget::Note(PathBuf::from("/n/Plan.md"));
+        assert_eq!(r("[[Plan#Ziele]]"), plan);
+        assert_eq!(r("[[Plan|Alias]]"), plan);
+        assert_eq!(r("[x](../Plan.md#Ziele)"), plan);
+        assert_eq!(r("<../Plan.md>"), plan);
+        assert_eq!(r("[[#Kopf]]"), LinkTarget::Note(from.to_path_buf()));
+        assert_eq!(r("[x](#kopf)"), LinkTarget::Note(from.to_path_buf()));
+        assert_eq!(r("[[Fehlt#A]]"), LinkTarget::Missing("Fehlt#A".into()));
+        assert_eq!(
+            r("[x](file:///etc/passwd)"),
+            LinkTarget::Unsupported("file:///etc/passwd".into())
+        );
+        assert_eq!(
+            r("[x](javascript:alert(1))"),
+            LinkTarget::Unsupported("javascript:alert(1)".into())
+        );
+        assert_eq!(
+            r("[x](HTTPS://a.de)"),
+            LinkTarget::External("HTTPS://a.de".into())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn wiki_name_for_uses_the_stem_unless_ambiguous() {
+        let ix = index(&["/n/a/Todo.md", "/n/b/Todo.md", "/n/Plan.md"]);
+        let from = Path::new("/n/Plan.md");
+        assert_eq!(ix.wiki_name_for(Path::new("/n/Plan.md"), from), "Plan");
+        assert_eq!(ix.wiki_name_for(Path::new("/n/a/Todo.md"), from), "a/Todo");
+        assert_eq!(
+            ix.wiki_name_for(Path::new("/n/a/Todo.md"), Path::new("/n/a/X.md")),
+            "Todo",
+            "im selben Ordner genügt der Name"
+        );
+    }
+
+    #[test]
+    fn headings_are_found_by_title_or_slug() {
+        let text = "# Titel\n\n## Mein Abschnitt\n```\n## Im Code\n```\n### Äpfel & Birnen";
+        assert_eq!(find_heading(text, "mein abschnitt"), Some(2));
+        assert_eq!(find_heading(text, "Mein%20Abschnitt"), Some(2));
+        assert_eq!(find_heading(text, "mein-abschnitt"), Some(2));
+        assert_eq!(find_heading(text, "äpfel--birnen"), Some(6));
+        assert_eq!(find_heading(text, "Im Code"), None);
+        assert_eq!(find_heading(text, ""), None);
+        assert_eq!(find_heading(text, "x#Titel"), Some(0), "letzte Ebene zählt");
+    }
+
+    #[test]
+    fn relative_paths_climb_and_descend() {
+        let r = |a: &str, b: &str| relative_path(Path::new(a), Path::new(b));
+        assert_eq!(r("/n/a", "/n/a/x.md"), "x.md");
+        assert_eq!(r("/n/a", "/n/b/x.md"), "../b/x.md");
+        assert_eq!(r("/n/a/b", "/n/x.md"), "../../x.md");
     }
 }

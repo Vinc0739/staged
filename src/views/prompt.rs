@@ -5,15 +5,16 @@
 use crate::actions::menu;
 use crate::git::branches::slug_branch_name;
 use crate::theme::{Fonts, ThemeExt};
-use crate::ui::controls::{button, ButtonKind};
 use crate::ui::overlay::{OverlayStack, Placement};
 use crate::ui::text_field::{TextField, TextFieldEvent};
 use gpui::{
-    div, point, prelude::*, px, size, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, KeyDownEvent, Render, SharedString, Subscription, WeakEntity, Window,
+    div, point, prelude::*, px, size, App, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    Render, SharedString, Subscription, WeakEntity, Window,
 };
 
-const WIDTH: f32 = 440.;
+/// Kompakt wie die anderen Eingaben (Gehe zu Zeile, Suchen).
+const WIDTH: f32 = 360.;
+const PROMPT_H: f32 = 112.;
 
 // ------------------------------------------------------------------ Eingabe
 
@@ -87,7 +88,7 @@ impl PromptDialog {
         let width = px(WIDTH).min(vp.width - px(16.));
         let placement = Placement {
             origin: point((vp.width - width) / 2., px(72.).min(vp.height / 8.)),
-            size: size(width, px(148.)),
+            size: size(width, px(PROMPT_H)),
             flipped_x: false,
             flipped_y: false,
             scrolls: false,
@@ -205,183 +206,7 @@ impl Render for PromptDialog {
     }
 }
 
-// ----------------------------------------------------------------- Rückfrage
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConfirmEvent {
-    Yes,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Choice {
-    Cancel,
-    Yes,
-}
-
-pub struct ConfirmDialog {
-    title: String,
-    text: String,
-    yes_label: String,
-    danger: bool,
-    choice: Choice,
-    overlay: WeakEntity<OverlayStack>,
-    focus: FocusHandle,
-}
-
-impl EventEmitter<ConfirmEvent> for ConfirmDialog {}
-
-impl Focusable for ConfirmDialog {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
-    }
-}
-
-impl ConfirmDialog {
-    /// Öffnet die Rückfrage. Bei `danger` steht anfangs „Abbrechen“ auf
-    /// `Eingabe`: ein versehentliches Enter löscht nie etwas.
-    #[allow(clippy::too_many_arguments)]
-    pub fn open(
-        overlay: &Entity<OverlayStack>,
-        title: impl Into<String>,
-        text: impl Into<String>,
-        yes_label: impl Into<String>,
-        danger: bool,
-        restore_focus: FocusHandle,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Entity<ConfirmDialog> {
-        let vp = window.viewport_size();
-        let width = px(WIDTH + 40.).min(vp.width - px(16.));
-        let placement = Placement {
-            origin: point((vp.width - width) / 2., px(72.).min(vp.height / 8.)),
-            size: size(width, px(200.)),
-            flipped_x: false,
-            flipped_y: false,
-            scrolls: false,
-        };
-        let view = cx.new(|cx| ConfirmDialog {
-            title: title.into(),
-            text: text.into(),
-            yes_label: yes_label.into(),
-            danger,
-            choice: if danger { Choice::Cancel } else { Choice::Yes },
-            overlay: overlay.downgrade(),
-            focus: cx.focus_handle(),
-        });
-        overlay.update(cx, |stack, cx| {
-            stack.push_placed(view.clone(), placement, restore_focus, window, cx)
-        });
-        let focus = view.read(cx).focus.clone();
-        window.focus(&focus, cx);
-        view
-    }
-
-    fn close_later(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.defer_in(window, |this, window, cx| this.close(window, cx));
-    }
-
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.overlay
-            .update(cx, |stack, cx| stack.pop(window, cx))
-            .ok();
-    }
-
-    fn decide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let yes = self.choice == Choice::Yes;
-        if yes {
-            cx.emit(ConfirmEvent::Yes);
-            self.close_later(window, cx);
-        } else {
-            self.close(window, cx);
-        }
-    }
-
-    fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        match ev.keystroke.key.as_str() {
-            "left" | "right" | "tab" => {
-                self.choice = match self.choice {
-                    Choice::Cancel => Choice::Yes,
-                    Choice::Yes => Choice::Cancel,
-                };
-                cx.notify();
-                cx.stop_propagation();
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Render for ConfirmDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let small = cx
-            .try_global::<Fonts>()
-            .map_or(px(12.), |f| f.scale.ui_small);
-        let ring = |on: bool| {
-            div().p(px(1.)).border_2().border_color(if on {
-                theme.accent
-            } else {
-                gpui::transparent_black()
-            })
-        };
-        div()
-            .id("confirm-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
-            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| this.decide(window, cx)))
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .child(
-                div()
-                    .pr(px(crate::ui::overlay::CLOSE_RESERVE - 12.))
-                    .child(SharedString::from(self.title.clone())),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(small)
-                    .text_color(theme.fg_muted)
-                    .child(SharedString::from(self.text.clone())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(ring(self.choice == Choice::Cancel).child(
-                        button("confirm-cancel", "Abbrechen", ButtonKind::Secondary, cx).on_click(
-                            cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.choice = Choice::Cancel;
-                                this.decide(window, cx)
-                            }),
-                        ),
-                    ))
-                    .child(
-                        ring(self.choice == Choice::Yes).child(
-                            button(
-                                "confirm-yes",
-                                self.yes_label.clone(),
-                                if self.danger {
-                                    ButtonKind::Danger
-                                } else {
-                                    ButtonKind::Primary
-                                },
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                |this, _: &ClickEvent, window, cx| {
-                                    this.choice = Choice::Yes;
-                                    this.decide(window, cx)
-                                },
-                            )),
-                        ),
-                    ),
-            )
-    }
-}
+pub use crate::ui::confirm::{ConfirmDialog, ConfirmEvent};
 
 #[cfg(test)]
 mod tests {

@@ -322,10 +322,67 @@ fn utf8_prefix_ok(bytes: &[u8]) -> bool {
     }
 }
 
+/// Erste Zeile der von Staged erzeugten README; daran erkennt man sie.
+pub const README_MARKER: &str = "<!-- staged:readme -->";
+
+/// Ist `path` die von Staged angelegte README (Name ohne Beachtung der
+/// Groß-/Kleinschreibung, erste Zeile ist die Markierung)? Eine selbst
+/// geschriebene `README.md` ist es nie.
+pub fn is_staged_readme(path: &Path) -> bool {
+    use std::io::Read as _;
+    let named = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("readme.md"));
+    if !named {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 64];
+    let n = f.read(&mut buf).unwrap_or(0);
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.trim_start_matches('\u{feff}')
+        .lines()
+        .next()
+        .is_some_and(|l| l.trim() == README_MARKER)
+}
+
+static SHOW_ROOT_README: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Einstellung `notes.show_root_readme` (gilt für Baum, Suche, Schnellsuche).
+pub fn set_show_root_readme(show: bool) {
+    SHOW_ROOT_README.store(show, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn show_root_readme() -> bool {
+    SHOW_ROOT_README.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Ob `path` als README unsichtbar bleibt: die `README.md` direkt im
+/// Notizordner (Groß-/Kleinschreibung egal, mit oder ohne Markierung), solange
+/// die Einstellung sie nicht zeigt; in Unterordnern nur die Staged-README.
+pub fn is_hidden_readme(root: &Path, path: &Path) -> bool {
+    hidden_readme(root, path, show_root_readme())
+}
+
+fn hidden_readme(root: &Path, path: &Path, show: bool) -> bool {
+    if path.parent() == Some(root) {
+        !show
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("readme.md"))
+    } else {
+        is_staged_readme(path)
+    }
+}
+
 /// Liest die sichtbaren Einträge eines Ordners. Versteckte Namen (`.git`,
 /// `.staged`), Symlinks, Namen ohne UTF-8, Nicht-Markdown-Dateien und Dateien
 /// mit ungültigem UTF-8 werden übersprungen; einzelne Fehler sind nie fatal.
-pub fn read_dir_entries(dir: &Path) -> Result<Vec<DiskEntry>> {
+pub fn read_dir_entries(dir: &Path, root: &Path) -> Result<Vec<DiskEntry>> {
     use std::io::Read;
     let mut out = Vec::new();
     let meta_of_dir = |p: &Path| read_meta(p);
@@ -360,6 +417,9 @@ pub fn read_dir_entries(dir: &Path) -> Result<Vec<DiskEntry>> {
                 modified,
             });
         } else if ft.is_file() && file_name.ends_with(".md") && file_name.len() > 3 {
+            if is_hidden_readme(root, &path) {
+                continue;
+            }
             let mut buf = vec![0u8; 4096];
             let Ok(mut f) = std::fs::File::open(&path) else {
                 continue;
@@ -1117,6 +1177,42 @@ mod tests {
     }
 
     #[test]
+    fn the_staged_readme_is_hidden_but_a_users_readme_is_not() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("README.md"),
+            format!("{README_MARKER}\n# Meine Notizen\n"),
+        )
+        .unwrap();
+        std::fs::write(d.path().join("Eins.md"), "x").unwrap();
+        let names = |p: &Path| {
+            let mut n: Vec<_> = read_dir_entries(p, p)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.file_name)
+                .collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names(d.path()), ["Eins.md"]);
+        // Auch ohne Markierung bleibt die README im Wurzelordner verborgen.
+        std::fs::write(d.path().join("README.md"), "# Mein Text\n").unwrap();
+        assert_eq!(names(d.path()), ["Eins.md"]);
+        let root = d.path();
+        let own = root.join("readme.MD");
+        assert!(hidden_readme(root, &own, false));
+        assert!(!hidden_readme(root, &own, true), "Einstellung zeigt sie");
+        assert!(!hidden_readme(root, &root.join("Eins.md"), false));
+        // Unterordner: eine eigene README bleibt sichtbar, die markierte nicht.
+        let sub = root.join("Sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("README.md"), "# Eigene\n").unwrap();
+        assert!(!hidden_readme(root, &sub.join("README.md"), false));
+        std::fs::write(sub.join("README.md"), format!("{README_MARKER}\nx")).unwrap();
+        assert!(hidden_readme(root, &sub.join("README.md"), false));
+    }
+
+    #[test]
     fn read_dir_skips_hidden_binary_symlink_and_non_markdown() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path();
@@ -1129,7 +1225,7 @@ mod tests {
         std::fs::write(p.join(".versteckt.md"), "x").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("/etc", p.join("link")).unwrap();
-        let mut names: Vec<_> = read_dir_entries(p)
+        let mut names: Vec<_> = read_dir_entries(p, d.path())
             .unwrap()
             .into_iter()
             .map(|e| e.file_name)

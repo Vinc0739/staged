@@ -70,10 +70,11 @@ action_table! {
     ("ShowLicenses", "Über Staged: Lizenzen", NAV, &["ctrl-alt-l"], None, true, &["über", "lizenz", "lizenzen", "phosphor", "schrift", "licenses"]),
     ("ShowHotkeys", "Tastenkürzel anzeigen", NAV, &["ctrl-/"], None, true, &["hotkeys", "kürzel", "hilfe"]),
     ("OpenSettings", "Einstellungen öffnen", NAV, &["ctrl-,"], None, true, &["optionen", "konfiguration", "settings"]),
+    ("OpenStart", "Startseite öffnen", NAV, &["ctrl-alt-home"], None, true, &["start", "startseite", "willkommen", "home", "übersicht", "logo"]),
     ("QuickOpen", "Notiz schnell öffnen", NAV, &["ctrl-p"], None, true, &["suchen", "springen", "datei"]),
     ("NewNote", "Neue Notiz", NOTE, &["ctrl-n"], None, true, &["anlegen", "erstellen", "note"]),
     ("NewTree", "Neuer Ordner", NOTE, &["ctrl-shift-n"], None, true, &["anlegen", "ordner", "tree"]),
-    ("ToggleSidebar", "Seitenleiste ein- oder ausblenden", VIEW, &["ctrl-b"], None, true, &["baum", "sidebar", "seitenleiste"]),
+    ("ToggleSidebar", "Seitenleiste ein- oder ausblenden", VIEW, &["ctrl-shift-b"], None, true, &["baum", "sidebar", "seitenleiste"]),
     ("SplitRight", "Seite rechts teilen", VIEW, &["ctrl-\\"], None, true, &["split", "teilen", "nebeneinander"]),
     ("SplitDown", "Seite unten teilen", VIEW, &["ctrl-shift-\\"], None, true, &["split", "teilen", "untereinander"]),
     ("FocusNextPane", "Nächste Seite fokussieren", VIEW, &["ctrl-2"], None, true, &["fokus", "pane", "wechseln"]),
@@ -94,9 +95,16 @@ action_table! {
     ("GoForward", "Vor", NAV, per_os!(&["ctrl-]"], &["alt-right"]), None, true, &["verlauf", "vor", "forward"]),
     ("SyncNow", "Jetzt abgleichen", GIT, &["ctrl-shift-s"], None, true, &["git", "sync", "speichern", "hochladen"]),
     ("ConnectGit", "Mit GitHub oder GitLab verbinden…", GIT, &[], None, true, &["git", "anmelden", "login", "repo", "repository", "github", "gitlab", "token"]),
-    ("DisconnectGit", "Von Git trennen und abmelden", GIT, &[], None, true, &["git", "abmelden", "logout", "trennen", "token"]),
+    ("DisconnectGit", "Repo trennen (Dateien bleiben)", GIT, &[], None, true, &["git", "trennen", "remote", "repo", "disconnect"]),
+    ("ManageGitFolder", "Notizen-Ordner verwalten…", GIT, &[], None, true, &["ordner", "repo", "remote", "verwalten", "wechseln", "explorer", "übersicht", "konto"]),
+    ("GitLogout", "Von Git abmelden", GIT, &[], None, true, &["git", "abmelden", "logout", "token", "konto"]),
+    ("GitSwitchAccount", "Git-Konto wechseln…", GIT, &[], None, true, &["git", "konto", "account", "wechseln", "anmelden"]),
+    ("GitSwitchRepo", "Repo wechseln…", GIT, &[], None, true, &["repo", "wechseln", "ordner", "zuletzt"]),
+    ("GitManageRepoOnGitHub", "Repo auf GitHub verwalten", GIT, &[], None, true, &["repo", "github", "einstellungen", "löschen", "browser"]),
+    ("GitManagePermissions", "Berechtigungen auf GitHub verwalten", GIT, &[], None, true, &["github", "app", "berechtigungen", "installation", "repos", "freigeben"]),
     ("GitPull", "Pull: Änderungen aus dem Repo holen", GIT, &[], None, true, &["git", "pull", "fetch", "abrufen", "holen"]),
     ("GitPush", "Push: Commits hochladen", GIT, &[], None, true, &["git", "push", "hochladen", "senden"]),
+    ("ToggleInlineDiff", "Inline-Diff umschalten", GIT, &[], None, true, &["git", "diff", "inline", "alt", "original", "änderung", "zeilen", "vergleich"]),
     ("OpenFileDiff", "Diff dieser Notiz öffnen", GIT, &[], None, true, &["git", "diff", "änderung", "zeilen", "notiz", "vergleich"]),
     ("SyncModeAuto", "Sicherung: Automatisch", GIT, &[], None, true, &["git", "sync", "modus", "automatisch", "auto", "sichern"]),
     ("SyncModeManual", "Sicherung: Manuell", GIT, &[], None, true, &["git", "sync", "modus", "manuell", "von hand", "sichern"]),
@@ -159,8 +167,8 @@ action_table! {
     ("GotoHeading", "Gehe zu Überschrift…", NAV, &["ctrl-shift-o"], None, true, &["überschrift","gliederung","springen","outline","heading"]),
     ("ToggleOutline", "Gliederung ein- oder ausblenden", NAV, &["ctrl-alt-o"], None, true, &["gliederung","überschriften","outline","seitenleiste"]),
     ("RecentNotes", "Zuletzt geöffnete Notizen…", NAV, &["ctrl-r"], None, true, &["zuletzt","verlauf","geöffnet","recent"]),
-    ("FollowLink", "Link folgen", NAV, &["f12"], None, true, &["link","verweis","öffnen","folgen"]),
-    ("ShowBacklinks", "Verweise auf diese Seite", NAV, &["shift-f12"], None, true, &["backlinks","rückverweise","links","verweise"]),
+    ("FollowLink", "Zu Verlinkung gehen", NAV, &["f12"], None, true, &["link","verweis","öffnen","folgen","wiki","notiz"]),
+    ("ShowBacklinks", "Backlinks anzeigen", NAV, &["shift-f12"], None, true, &["backlinks","rückverweise","links","verweise","verlinkt","erwähnungen"]),
     ("CopyBreadcrumb", "Pfadanzeige kopieren", NAV, &["ctrl-alt-c"], None, true, &["breadcrumb","pfad","kopieren","ordner"]),
     ("SaveAll", "Alle Notizen speichern", NOTE, &["ctrl-s", "ctrl-alt-s"], None, true, &["speichern","alle","sichern"]),
     ("ToggleFullscreen", "Vollbild ein- oder ausschalten", VIEW, &["f11"], None, true, &["vollbild","fullscreen","fenster"]),
@@ -170,7 +178,7 @@ action_table! {
     ("PageBackgroundGrid", "Seitenhintergrund: Raster", VIEW, &[], None, true, &["hintergrund", "muster", "seite", "background", "raster"]),
     ("PageBackgroundLines", "Seitenhintergrund: Linien", VIEW, &[], None, true, &["hintergrund", "muster", "seite", "background", "linien"]),
     ("PageBackgroundCrosses", "Seitenhintergrund: Kreuze", VIEW, &[], None, true, &["hintergrund", "muster", "seite", "background", "kreuze"]),
-    ("ToggleViewMode", "Ansicht: Vorschau oder Markdown umschalten", VIEW, &["ctrl-alt-m"], None, true, &["markdown","vorschau","quelltext","ansicht","modus","preview","source"]),
+    ("ToggleViewMode", "Ansicht wechseln: Vorschau, Markdown, Render", VIEW, &["ctrl-alt-v"], None, true, &["markdown","vorschau","quelltext","ansicht","modus","preview","source"]),
     ("ToggleZen", "Zen-Modus ein- oder ausschalten", VIEW, &["shift-f11"], None, true, &["zen","fokus","ablenkungsfrei","ruhe"]),
     ("EditorZoomIn", "Editor vergrößern", VIEW, &["ctrl-=", "ctrl-shift-=", "ctrl-+"], Some("Editor"), true, &["zoom","schrift","größer","editor"]),
     ("EditorZoomOut", "Editor verkleinern", VIEW, &["ctrl--"], Some("Editor"), true, &["zoom","schrift","kleiner","editor"]),
@@ -208,9 +216,16 @@ action_table! {
     ("editor::DeleteLine", "Zeile löschen", EDIT, &["ctrl-shift-k"], Some("Editor"), true, &["zeile","entfernen"]),
     ("editor::MoveLineUp", "Zeile nach oben", EDIT, &["alt-up"], Some("Editor"), true, &["zeile","verschieben","hoch"]),
     ("editor::MoveLineDown", "Zeile nach unten", EDIT, &["alt-down"], Some("Editor"), true, &["zeile","verschieben","runter"]),
-    ("editor::ToggleBold", "Fett", EDIT, &["ctrl-shift-b"], Some("Editor"), true, &["bold","markdown","formatieren","stark"]),
+    ("editor::ToggleBold", "Fett", EDIT, &["ctrl-b"], Some("Editor"), true, &["bold","markdown","formatieren","stark"]),
     ("editor::ToggleItalic", "Kursiv", EDIT, &["ctrl-i"], Some("Editor"), true, &["italic","markdown","formatieren","schräg"]),
-    ("editor::InsertLink", "Link einfügen", EDIT, &["ctrl-shift-l"], Some("Editor"), true, &["link","markdown","verweis","adresse"]),
+    ("editor::TextColor", "Textfarbe…", EDIT, &[], Some("Editor"), true, &["farbe","textfarbe","color","schrift","bunt","span"]),
+    ("editor::TextBackground", "Texthintergrund…", EDIT, &[], Some("Editor"), true, &["farbe","hintergrund","markieren","highlight","background","span","marker"]),
+    ("editor::ToggleStrike", "Durchgestrichen", EDIT, &["ctrl-shift-x"], Some("Editor"), true, &["strike","markdown","formatieren","streichen"]),
+    ("editor::ToggleCode", "Code (im Text)", EDIT, &["ctrl-e"], Some("Editor"), true, &["code","markdown","formatieren","inline"]),
+    ("editor::BulletList", "Aufzählung", EDIT, &["ctrl-shift-8"], Some("Editor"), true, &["liste","markdown","punkte","bullet"]),
+    ("editor::NumberedList", "Nummerierte Liste", EDIT, &["ctrl-shift-7"], Some("Editor"), true, &["liste","markdown","nummern"]),
+    ("editor::QuoteBlock", "Zitat", EDIT, &["ctrl-shift-9"], Some("Editor"), true, &["zitat","markdown","quote"]),
+    ("editor::InsertLink", "Web-Link einfügen", EDIT, &["ctrl-shift-l"], Some("Editor"), true, &["link","markdown","verweis","adresse"]),
     ("editor::ToggleCheckbox", "Aufgabe abhaken", EDIT, &["ctrl-enter"], Some("Editor"), true, &["checkbox","aufgabe","todo","kästchen"]),
     ("editor::PasteAsPlainText", "Einfügen ohne Formatierung", EDIT, &["ctrl-shift-v"], Some("Editor"), true, &["paste","klartext","zwischenablage"]),
     ("editor::Heading1", "Überschrift 1", EDIT, &[], Some("Editor"), true, &["titel","markdown","h1"]),
@@ -233,7 +248,9 @@ action_table! {
     ("editor::InsertTable", "Tabelle einfügen", INSERT, &[], Some("Editor"), true, &["tabelle","table","raster"]),
     ("editor::InsertImage", "Bild oder Datei einfügen", INSERT, &[], Some("Editor"), true, &["bild","datei","foto","image"]),
     ("editor::InsertDocumentLink", "Dokument verlinken", INSERT, &[], Some("Editor"), true, &["pdf","ppt","powerpoint","dokument"]),
-    ("editor::InsertPageLink", "Seite verlinken", INSERT, &[], Some("Editor"), true, &["notiz","seite","link"]),
+    ("editor::InsertPageLink", "Link einfügen…", INSERT, &["ctrl-shift-j"], Some("Editor"), true, &["notiz","seite","link","wiki","verlinken","verweis"]),
+    ("editor::OpenLinkInNewTab", "Link in neuem Tab öffnen", NAV, &["ctrl-f12"], Some("Editor"), true, &["link","tab","öffnen","verweis"]),
+    ("editor::RemoveLink", "Link entfernen", EDIT, &[], Some("Editor"), true, &["link","verweis","löschen","entlinken"]),
     ("editor::InsertIcon", "Icon einfügen…", INSERT, &[], Some("Editor"), true, &["symbol","phosphor","icon"]),
     ("editor::InsertEmoji", "Emoji einfügen…", INSERT, &[], Some("Editor"), true, &["smiley","gesicht","emoji"]),
     ("editor::InsertDateTime", "Datum und Uhrzeit einfügen", INSERT, &[], Some("Editor"), true, &["datum","uhrzeit","zeit","heute"]),
@@ -246,6 +263,70 @@ action_table! {
     ("menu::Open", "Untermenü öffnen", MENU, &["right"], Some("Menu"), false, &["menü", "untermenü"]),
     ("menu::Close", "Menü schließen", MENU, &["escape"], Some("Menu"), false, &["menü", "schließen"]),
     ("menu::Confirm", "Menüeintrag auswählen", MENU, &["enter"], Some("Menu"), false, &["menü", "bestätigen"]),
+}
+
+/// Längste Beschriftung in Menüzeilen (Zeichen). Längere Beschreibungen
+/// bleiben in Palette und Tooltip erhalten.
+#[cfg(test)]
+pub const MENU_LABEL_MAX: usize = 24;
+
+/// Kurzfassungen für Menüs; die volle Beschreibung (`label`) bleibt in der
+/// Befehlspalette. Aktionen ohne Eintrag zeigen ihr `label` (höchstens
+/// `MENU_LABEL_MAX` Zeichen, das prüft ein Test).
+static MENU_LABELS: &[(&str, &str)] = &[
+    ("MoveTabLeft", "Tab nach links"),
+    ("MoveTabRight", "Tab nach rechts"),
+    ("ToggleSidebar", "Seitenleiste umschalten"),
+    ("FocusNextPane", "Nächste Seite wählen"),
+    ("FocusNextRegion", "Nächster Bereich"),
+    ("FocusPrevRegion", "Voriger Bereich"),
+    ("ConnectGit", "Git-Konto verbinden…"),
+    ("DisconnectGit", "Repo trennen"),
+    ("ManageGitFolder", "Ordner/Repo verwalten…"),
+    ("GitLogout", "Abmelden"),
+    ("GitSwitchAccount", "Konto wechseln…"),
+    ("GitManageRepoOnGitHub", "GitHub-Repo verwalten"),
+    ("GitManagePermissions", "Berechtigungen verwalten"),
+    ("GitPull", "Pull: Änderungen holen"),
+    ("SyncTriggerOnSave", "Auslöser: Beim Speichern"),
+    ("SetSyncInterval", "Sicherungs-Intervall…"),
+    ("ToggleChanges", "Änderungen ein/aus"),
+    ("GitFetch", "Fetch: Stand abrufen"),
+    ("GitCommit", "Commit: Sichern…"),
+    ("ShowHistory", "History anzeigen"),
+    ("ShowNoteHistory", "History dieser Notiz"),
+    ("RestoreFileVersion", "Version zurückholen…"),
+    ("RevertCommit", "Commit rückgängig…"),
+    ("RestoreFromTrash", "Gelöschtes zurückholen"),
+    ("ReopenClosedTab", "Tab wieder öffnen"),
+    ("NextTab", "Nächster Tab (benutzt)"),
+    ("PrevTab", "Voriger Tab (benutzt)"),
+    ("ToggleOutline", "Gliederung umschalten"),
+    ("RecentNotes", "Zuletzt geöffnet…"),
+    ("ToggleFullscreen", "Vollbild umschalten"),
+    ("PageBackgroundDefault", "Hintergrund: Standard"),
+    ("PageBackgroundDots", "Hintergrund: Punkte"),
+    ("PageBackgroundGrid", "Hintergrund: Raster"),
+    ("PageBackgroundLines", "Hintergrund: Linien"),
+    ("PageBackgroundCrosses", "Hintergrund: Kreuze"),
+    ("ToggleViewMode", "Ansicht wechseln"),
+    ("ToggleZen", "Zen-Modus umschalten"),
+    ("UiZoomReset", "UI-Zoom zurücksetzen"),
+    ("editor::SelectHome", "Bis Zeilenanfang wählen"),
+    ("editor::SelectPageUp", "Seite hoch auswählen"),
+    ("editor::SelectPageDown", "Seite runter auswählen"),
+    ("editor::PasteAsPlainText", "Als Text einfügen"),
+    ("editor::InsertDateTime", "Datum und Zeit einfügen"),
+];
+
+impl ActionInfo {
+    /// Beschriftung für Menüzeilen: kurz, damit sie neben dem Kürzel Platz hat.
+    pub fn menu_label(&self) -> &'static str {
+        MENU_LABELS
+            .iter()
+            .find(|(id, _)| *id == self.id)
+            .map_or(self.label, |(_, short)| short)
+    }
 }
 
 /// Sucht die Metadaten zu einer Id.
@@ -290,7 +371,7 @@ mod tests {
             ("QuickOpen", "ctrl-p"),
             ("NewNote", "ctrl-n"),
             ("NewTree", "ctrl-shift-n"),
-            ("ToggleSidebar", "ctrl-b"),
+            ("ToggleSidebar", "ctrl-shift-b"),
             ("SplitRight", "ctrl-\\"),
             ("SplitDown", "ctrl-shift-\\"),
             ("FocusNextPane", "ctrl-2"),
@@ -306,8 +387,8 @@ mod tests {
             ("FocusNextRegion", "f6"),
             ("FocusPrevRegion", "shift-f6"),
             ("ShowContextMenu", "shift-f10"),
-            ("GoBack", "alt-left"),
-            ("GoForward", "alt-right"),
+            ("GoBack", per_os!("ctrl-[", "alt-left")),
+            ("GoForward", per_os!("ctrl-]", "alt-right")),
             ("SyncNow", "ctrl-shift-s"),
             ("Rename", "f2"),
             ("Delete", "delete"),
@@ -349,5 +430,27 @@ mod tests {
                 assert!(!a.label.is_empty() && !a.category.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn menu_labels_are_short_and_the_full_label_stays_for_the_palette() {
+        for a in ACTIONS {
+            let n = a.menu_label().chars().count();
+            assert!(
+                n <= MENU_LABEL_MAX,
+                "{}: Menübeschriftung {:?} hat {n} Zeichen",
+                a.id,
+                a.menu_label()
+            );
+        }
+        for (id, short) in MENU_LABELS {
+            let a = find(id).unwrap_or_else(|| panic!("{id} unbekannt"));
+            assert!(short.chars().count() < a.label.chars().count(), "{id}");
+            assert_ne!(*short, a.label);
+        }
+        assert_eq!(
+            find("ToggleChanges").unwrap().label,
+            "Änderungen (Diff, Commit) ein- oder ausblenden"
+        );
     }
 }

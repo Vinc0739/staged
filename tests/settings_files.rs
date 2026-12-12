@@ -60,7 +60,7 @@ fn repo_file_with_broken_toml_unknown_and_out_of_range_values_never_blocks_start
     .unwrap();
     s.reload();
     assert_eq!(s.get_str("appearance.theme"), "dark");
-    s.set("appearance.accent", "green".into()).unwrap();
+    s.set("appearance.font_ui", "green".into()).unwrap();
     let text = fs::read_to_string(&repo).unwrap();
     assert!(text.contains("# Team") && text.contains("[zukunft]") && text.contains("green"));
 }

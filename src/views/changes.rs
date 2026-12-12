@@ -21,7 +21,28 @@ use gpui::{
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+/// Standardbreite des Git-Panels.
 pub const PANEL_W: f32 = 340.;
+/// Schmalste Breite des Git-Panels.
+pub const PANEL_MIN_W: f32 = 280.;
+/// Breiteste Breite des Git-Panels als Anteil der Fensterbreite.
+pub const PANEL_MAX_FRAC: f32 = 0.6;
+
+/// Breite des Git-Panels begrenzt auf `PANEL_MIN_W` bis 60 % des Fensters
+/// (ein sehr schmales Fenster behält die Mindestbreite).
+pub fn clamp_panel_width(width: f32, window_w: f32) -> f32 {
+    let max = (window_w * PANEL_MAX_FRAC).max(PANEL_MIN_W);
+    if width.is_nan() {
+        return PANEL_W.clamp(PANEL_MIN_W, max);
+    }
+    width.clamp(PANEL_MIN_W, max)
+}
+
+/// Breite des Panels, wenn der Griff beim Ziehen bei `pointer_x` steht: das
+/// Panel reicht vom Griff bis zum rechten Fensterrand.
+pub fn panel_width_for_pointer(pointer_x: f32, window_w: f32) -> f32 {
+    clamp_panel_width(window_w - pointer_x, window_w)
+}
 const ROW_H: f32 = 28.;
 /// Höhe des Diff-Feldes in der Änderungsansicht.
 const DIFF_H: f32 = 340.;
@@ -360,12 +381,16 @@ impl Render for ChangesPanel {
             ChangeKind::Modified => theme.git_modified,
             ChangeKind::Deleted => theme.git_deleted,
         };
+        let branch_name = self.branch.clone().unwrap_or_else(|| "kein Branch".into());
         let header = div()
             .flex_none()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap_2()
-            .h(px(40.))
+            .gap_x_2()
+            .gap_y_1()
+            .min_h(px(40.))
+            .py_1()
             .px_3()
             .border_b_1()
             .border_color(theme.border_default)
@@ -374,10 +399,16 @@ impl Render for ChangesPanel {
                 button("changes-branch", "", ButtonKind::Secondary, cx)
                     .gap_1()
                     .h(px(24.))
-                    .child(icon("git-branch").size(px(12.)))
-                    .child(SharedString::from(
-                        self.branch.clone().unwrap_or_else(|| "kein Branch".into()),
-                    ))
+                    .min_w_0()
+                    .max_w(px(160.))
+                    .tooltip(crate::ui::controls::text_tooltip(branch_name.clone()))
+                    .child(div().flex_none().child(icon("git-branch").size(px(12.))))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(SharedString::from(branch_name)),
+                    )
                     .on_click(
                         cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ChangesEvent::PickBranch)),
                     ),
@@ -425,7 +456,13 @@ impl Render for ChangesPanel {
                 self.files.len()
             )));
 
-        let mut content = div().flex().flex_col();
+        // Rechts bleibt Platz für die Scrollleiste, damit nichts darunter liegt.
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .pr(px(crate::ui::scrollbar::WIDTH));
         if let Some(b) = &self.busy {
             content = content.child(
                 div()
@@ -681,6 +718,7 @@ impl Render for ChangesPanel {
                             .unwrap_or_default();
                         let on = !self.unchosen.contains(&f.path);
                         let sel = ix == self.selected;
+                        let full = f.path.display().to_string();
                         div()
                             .id(("changes-row", ix))
                             .flex()
@@ -688,6 +726,9 @@ impl Render for ChangesPanel {
                             .gap_2()
                             .h(px(ROW_H))
                             .px_3()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .tooltip(crate::ui::controls::text_tooltip(full))
                             .cursor_pointer()
                             .when(sel, |d| d.bg(theme.bg_hover))
                             .on_click(
@@ -729,7 +770,7 @@ impl Render for ChangesPanel {
                                     .items_baseline()
                                     .child(
                                         div()
-                                            .flex_none()
+                                            .min_w_0()
                                             .max_w(px(150.))
                                             .truncate()
                                             .text_color(status(f.kind))
@@ -737,6 +778,8 @@ impl Render for ChangesPanel {
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .truncate()
                                             .text_size(small)
                                             .text_color(theme.fg_muted)
@@ -815,6 +858,8 @@ impl Render for ChangesPanel {
                         div()
                             .m_3()
                             .h(px(DIFF_H))
+                            .min_w_0()
+                            .overflow_hidden()
                             .border_1()
                             .border_color(theme.border_default)
                             .child(self.diff.clone()),
@@ -847,7 +892,7 @@ impl Render for ChangesPanel {
                 .p_3()
                 .border_t_1()
                 .border_color(theme.border_default)
-                .child(div().flex().child(self.message.clone()))
+                .child(div().flex().min_w_0().child(self.message.clone()))
                 .child(
                     div()
                         .flex()
@@ -917,9 +962,9 @@ impl Render for ChangesPanel {
             .on_key_down(
                 cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)),
             )
-            .w(px(PANEL_W))
-            .h_full()
-            .flex_none()
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(theme.bg_sidebar)
@@ -934,6 +979,7 @@ impl Render for ChangesPanel {
                 div()
                     .id("changes-scroll")
                     .overflow_y_scroll()
+                    .min_w_0()
                     .track_scroll(&self.scroll)
                     .child(content),
             ))
@@ -945,6 +991,31 @@ impl Render for ChangesPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_width_is_clamped_between_280_and_sixty_percent_of_the_window() {
+        assert_eq!(clamp_panel_width(100., 1400.), PANEL_MIN_W);
+        assert_eq!(clamp_panel_width(400., 1400.), 400.);
+        assert!((clamp_panel_width(2000., 1400.) - 840.).abs() < 0.01);
+        // Ein schmales Fenster behält die Mindestbreite (60 % wären kleiner).
+        assert_eq!(clamp_panel_width(500., 400.), PANEL_MIN_W);
+        assert_eq!(clamp_panel_width(f32::NAN, 1400.), PANEL_W);
+    }
+
+    #[test]
+    fn dragging_the_handle_sets_the_width_from_the_pointer_to_the_right_edge() {
+        assert_eq!(panel_width_for_pointer(1000., 1400.), 400.);
+        assert_eq!(
+            panel_width_for_pointer(1300., 1400.),
+            PANEL_MIN_W,
+            "zu schmal"
+        );
+        assert!(
+            (panel_width_for_pointer(100., 1400.) - 840.).abs() < 0.01,
+            "höchstens 60 %"
+        );
+        assert!((panel_width_for_pointer(-50., 1400.) - 840.).abs() < 0.01);
+    }
     use gpui::{TestAppContext, VisualTestContext};
     use std::cell::RefCell;
     use std::path::Path;
@@ -1019,7 +1090,7 @@ mod tests {
             .any(|e| matches!(e, ChangesEvent::LoadDiff { path, kind, full }
             if path == Path::new("b.md") && *kind == ChangeKind::Added && !*full)));
         panel.update(cx, |p, cx| p.set_message("Text", cx));
-        cx.simulate_keystrokes("ctrl-enter");
+        cx.simulate_keystrokes(&crate::test_keys::keys("ctrl-enter"));
         let commit = events
             .borrow()
             .iter()
@@ -1044,7 +1115,7 @@ mod tests {
             p.set_all(false, cx);
         });
         events.borrow_mut().clear();
-        cx.simulate_keystrokes("ctrl-enter");
+        cx.simulate_keystrokes(&crate::test_keys::keys("ctrl-enter"));
         assert!(!events
             .borrow()
             .iter()
