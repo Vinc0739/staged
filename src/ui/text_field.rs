@@ -7,8 +7,13 @@ use crate::ui::controls::field;
 use gpui::{
     canvas, div, prelude::*, px, App, Bounds, ClipboardItem, Context, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, Pixels, Point, SharedString, UTF16Selection, Window,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ShapedLine, SharedString, Task, TextRun, UTF16Selection, Window,
 };
+use std::time::Duration;
+
+/// Halbe Periode des blinkenden Cursors (wie im Editor).
+const BLINK: Duration = Duration::from_millis(530);
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -28,7 +33,16 @@ pub struct LineEdit {
     text: String,
     caret: usize,
     anchor: usize,
+    /// Rückgängig/Wiederholen: Text, Cursor und Anker vor der Änderung.
+    undo: Vec<(String, usize, usize)>,
+    redo: Vec<(String, usize, usize)>,
+    /// Die letzte Änderung war Tippen eines Zeichens ohne Leerraum: weitere
+    /// Zeichen derselben Folge bilden mit ihr einen Undo-Schritt.
+    typing: bool,
 }
+
+/// Wie viele Schritte das Feld zurücknimmt.
+const UNDO_DEPTH: usize = 100;
 
 impl LineEdit {
     pub fn new(text: &str) -> Self {
@@ -38,6 +52,9 @@ impl LineEdit {
             text,
             caret: end,
             anchor: end,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            typing: false,
         }
     }
 
@@ -127,7 +144,50 @@ impl LineEdit {
         i
     }
 
+    /// Setzt den Cursor auf `at` (auf die nächste Zeichengrenze gerundet);
+    /// mit `extend` bleibt der Anker stehen und die Auswahl wächst.
+    pub fn set_caret(&mut self, at: usize, extend: bool) {
+        let mut at = at.min(self.text.len());
+        while !self.text.is_char_boundary(at) {
+            at -= 1;
+        }
+        self.move_to(at, extend);
+    }
+
+    /// Wählt das Wort an `at` (Doppelklick).
+    pub fn select_word_at(&mut self, at: usize) {
+        let at = at.min(self.text.len());
+        let mut start = at;
+        let mut end = at;
+        if let Some(c) = self.text[at..].chars().next() {
+            let k = class(c);
+            start = self.text[..at]
+                .char_indices()
+                .rev()
+                .take_while(|&(_, c)| class(c) == k)
+                .last()
+                .map_or(at, |(i, _)| i);
+            end = at
+                + self.text[at..]
+                    .char_indices()
+                    .take_while(|&(_, c)| class(c) == k)
+                    .last()
+                    .map_or(0, |(i, c)| i + c.len_utf8());
+        } else if let Some((i, _)) = self.text[..at].char_indices().next_back() {
+            let k = class(self.text[i..].chars().next().unwrap_or(' '));
+            start = self.text[..at]
+                .char_indices()
+                .rev()
+                .take_while(|&(_, c)| class(c) == k)
+                .last()
+                .map_or(at, |(i, _)| i);
+        }
+        self.anchor = start;
+        self.caret = end;
+    }
+
     fn move_to(&mut self, to: usize, extend: bool) {
+        self.typing = false;
         self.caret = to;
         if !extend {
             self.anchor = to;
@@ -171,6 +231,7 @@ impl LineEdit {
     }
 
     pub fn select_all(&mut self) {
+        self.typing = false;
         self.anchor = 0;
         self.caret = self.text.len();
     }
@@ -178,9 +239,51 @@ impl LineEdit {
     /// Ersetzt `range` und setzt den Cursor dahinter; Zeilenumbrüche entfallen.
     pub fn replace(&mut self, range: Range<usize>, with: &str) {
         let with = first_line(with);
+        let typed =
+            range.is_empty() && with.chars().count() == 1 && !with.chars().any(char::is_whitespace);
+        if !(typed && self.typing) {
+            self.undo.push((self.text.clone(), self.caret, self.anchor));
+            if self.undo.len() > UNDO_DEPTH {
+                self.undo.remove(0);
+            }
+        }
+        self.typing = typed;
+        self.redo.clear();
         self.text.replace_range(range.clone(), &with);
         self.caret = range.start + with.len();
         self.anchor = self.caret;
+    }
+
+    /// Nimmt die letzte Änderung zurück; `false`, wenn es nichts gibt.
+    pub fn undo(&mut self) -> bool {
+        let Some((text, caret, anchor)) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push((
+            std::mem::replace(&mut self.text, text),
+            self.caret,
+            self.anchor,
+        ));
+        self.caret = caret;
+        self.anchor = anchor;
+        self.typing = false;
+        true
+    }
+
+    /// Stellt die zurückgenommene Änderung wieder her.
+    pub fn redo(&mut self) -> bool {
+        let Some((text, caret, anchor)) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push((
+            std::mem::replace(&mut self.text, text),
+            self.caret,
+            self.anchor,
+        ));
+        self.caret = caret;
+        self.anchor = anchor;
+        self.typing = false;
+        true
     }
 
     /// Tippen oder Einfügen: ersetzt die Auswahl.
@@ -267,6 +370,16 @@ pub struct TextField {
     bounds: Bounds<Pixels>,
     /// Zeigt Punkte statt Zeichen und kopiert nichts (für Tokens).
     secret: bool,
+    /// Zuletzt gesetzter Text für Treffertests mit der Maus (aus dem letzten Bild).
+    line: Option<ShapedLine>,
+    text_bounds: Bounds<Pixels>,
+    dragging: bool,
+    /// Cursor sichtbar (Blinkphase) und der Takt dahinter.
+    caret_on: bool,
+    blink: Option<Task<()>>,
+    blinking_focus: bool,
+    /// Ohne Rahmen und Hintergrund: Größe, Schrift und Farbe kommen vom Umfeld.
+    bare: bool,
 }
 
 impl EventEmitter<TextFieldEvent> for TextField {}
@@ -286,12 +399,92 @@ impl TextField {
         TextField {
             id: id.into(),
             edit: LineEdit::default(),
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             placeholder: placeholder.into(),
             marked: None,
             bounds: Bounds::default(),
             secret: false,
+            line: None,
+            text_bounds: Bounds::default(),
+            dragging: false,
+            caret_on: true,
+            blink: None,
+            blinking_focus: false,
+            bare: false,
         }
+    }
+
+    /// Ohne eigenen Rahmen (z. B. für den Seitentitel).
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
+        self
+    }
+
+    /// Markiert den ganzen Text.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.edit.select_all();
+        self.restart_blink();
+        cx.notify();
+    }
+
+    /// Cursor als „an“ und Takt neu starten (nach Eingabe oder Bewegung).
+    fn restart_blink(&mut self) {
+        self.caret_on = true;
+        self.blink = None;
+        self.blinking_focus = false;
+    }
+
+    /// Byte-Offset im Text zur x-Position `x` (Fensterkoordinate).
+    fn index_at(&self, x: Pixels) -> Option<usize> {
+        let line = self.line.as_ref()?;
+        let at = line.closest_index_for_x(x - self.text_bounds.origin.x);
+        if !self.secret {
+            return Some(at.min(self.edit.text().len()));
+        }
+        // Punkte sind je 3 Bytes breit, der Text nicht.
+        let chars = at / '•'.len_utf8();
+        Some(
+            self.edit
+                .text()
+                .char_indices()
+                .nth(chars)
+                .map_or(self.edit.text().len(), |(i, _)| i),
+        )
+    }
+
+    fn mouse_down(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(at) = self.index_at(ev.position.x) else {
+            return;
+        };
+        match ev.click_count {
+            1 => self.edit.set_caret(at, ev.modifiers.shift),
+            2 if !self.secret => self.edit.select_word_at(at),
+            _ => self.edit.select_all(),
+        }
+        self.dragging = ev.click_count == 1;
+        self.marked = None;
+        self.restart_blink();
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.dragging || !ev.dragging() {
+            return;
+        }
+        if let Some(at) = self.index_at(ev.position.x) {
+            self.edit.set_caret(at, true);
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn caret(&self) -> usize {
+        self.edit.caret()
+    }
+
+    #[cfg(test)]
+    pub fn selection(&self) -> std::ops::Range<usize> {
+        self.edit.selection()
     }
 
     /// Verbirgt die Eingabe (Punkte) und sperrt Kopieren und Ausschneiden.
@@ -337,6 +530,9 @@ impl TextField {
             "delete" if word => edited = e.delete_word_right(),
             "delete" => edited = e.delete(),
             "a" if command => e.select_all(),
+            "z" if command && m.shift => edited = e.redo(),
+            "z" if command => edited = e.undo(),
+            "y" if command => edited = e.redo(),
             "c" | "x" if command => {
                 if e.has_selection() && !self.secret {
                     cx.write_to_clipboard(ClipboardItem::new_string(e.selected_text().to_string()));
@@ -354,6 +550,7 @@ impl TextField {
             _ => return false,
         }
         self.marked = None;
+        self.restart_blink();
         if edited {
             self.changed(cx);
         } else {
@@ -413,6 +610,7 @@ impl EntityInputHandler for TextField {
             .unwrap_or_else(|| self.edit.selection());
         self.marked = None;
         self.edit.replace(r, text);
+        self.restart_blink();
         self.changed(cx);
     }
 
@@ -459,6 +657,8 @@ impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let focused = self.focus.is_focused(window);
+        // Ohne aktives Fenster zeigt kein Feld einen Cursor.
+        let caret_visible = focused && window.is_window_active();
         let me: Entity<TextField> = cx.entity();
         let focus = self.focus.clone();
         let text = self.edit.text();
@@ -477,19 +677,110 @@ impl Render for TextField {
         let underlined = |d: gpui::Div, on: bool| if on { d.underline() } else { d };
         let in_mark =
             |a: usize, b: usize| mark.as_ref().is_some_and(|m| m.start <= a && m.end >= b);
-        let mut row = div().flex().items_center().flex_1().overflow_hidden();
+        // Blinktakt: läuft nur, solange das Feld den Fokus hat.
+        if focused && !self.blinking_focus {
+            self.blinking_focus = true;
+            self.caret_on = true;
+            if !cx.reduce_motion() {
+                self.blink = Some(cx.spawn(async move |this, cx| loop {
+                    cx.background_executor().timer(BLINK).await;
+                    let keep = this.update(cx, |t, cx| {
+                        if !t.blinking_focus {
+                            return false;
+                        }
+                        t.caret_on = !t.caret_on;
+                        cx.notify();
+                        true
+                    });
+                    if !matches!(keep, Ok(true)) {
+                        break;
+                    }
+                }));
+            }
+        } else if !focused && self.blinking_focus {
+            self.blinking_focus = false;
+            self.blink = None;
+            self.caret_on = true;
+        }
+        let shown_text: SharedString = if secret {
+            "•".repeat(text.chars().count()).into()
+        } else {
+            text.to_string().into()
+        };
+        let measure = me.clone();
+        let mut row = div()
+            .relative()
+            .flex()
+            .items_center()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        let style = window.text_style();
+                        let size = style.font_size.to_pixels(window.rem_size());
+                        let run = TextRun {
+                            len: shown_text.len(),
+                            font: style.font(),
+                            color: style.color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let line =
+                            window
+                                .text_system()
+                                .shape_line(shown_text.clone(), size, &[run], None);
+                        measure.update(cx, |t, _| {
+                            t.line = Some(line);
+                            t.text_bounds = bounds;
+                        });
+                        // Ziehen und Loslassen auch außerhalb des Feldes verfolgen.
+                        let moved = measure.clone();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, _, _, cx| {
+                            moved.update(cx, |t, cx| t.mouse_move(ev, cx));
+                        });
+                        let released = measure.clone();
+                        window.on_mouse_event(move |_: &MouseUpEvent, _, _, cx| {
+                            released.update(cx, |t, _| t.dragging = false);
+                        });
+                    },
+                )
+                .absolute()
+                .size_full(),
+            );
         if text.is_empty() && !focused {
+            // Der Hinweis wird abgeschnitten, statt über Nachbarn (Knöpfe) zu ragen.
             row = row.child(
                 div()
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_color(theme.fg_muted)
                     .child(self.placeholder.clone()),
             );
         } else {
-            let caret_bar = || div().w(px(2.)).h(px(16.)).bg(theme.accent);
+            let caret_color = if self.caret_on {
+                theme.accent
+            } else {
+                gpui::transparent_black()
+            };
+            // So hoch wie die Textzeile daneben, nicht wie die Fensterschrift.
+            let caret_bar = || {
+                div()
+                    .w(px(2.))
+                    .self_stretch()
+                    .min_h(px(12.))
+                    .bg(caret_color)
+            };
             let (a, b) = (&text[..sel.start], &text[sel.end..]);
             row = row.child(underlined(piece(a), in_mark(0, sel.start)));
             if sel.is_empty() {
-                if focused {
+                if caret_visible {
                     row = row.child(caret_bar());
                 }
             } else {
@@ -501,15 +792,29 @@ impl Render for TextField {
                         .bg(theme.selection)
                         .text_color(theme.fg_default),
                 );
-                if focused && caret == sel.end {
+                if caret_visible && caret == sel.end {
                     row = row.child(caret_bar());
                 }
             }
             row = row.child(underlined(piece(b), in_mark(sel.end, text.len())));
         }
         let handler_bounds = me.clone();
-        field(self.id.clone(), &focus, cx)
-            .flex_1()
+        let base = if self.bare {
+            div()
+                .id(self.id.clone())
+                .track_focus(&focus)
+                .flex()
+                .items_center()
+                .w_full()
+        } else {
+            field(self.id.clone(), &focus, cx)
+        };
+        base.flex_1()
+            .min_w_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| this.mouse_down(ev, cx)),
+            )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if this.on_key(ev, cx) {
                     cx.stop_propagation();
@@ -585,6 +890,99 @@ mod tests {
     }
 
     #[test]
+    fn undo_and_redo_step_back_per_typing_run_deletion_and_paste() {
+        let mut e = LineEdit::new("");
+        for c in "hallo".chars() {
+            e.insert(&c.to_string());
+        }
+        e.insert(" ");
+        for c in "welt".chars() {
+            e.insert(&c.to_string());
+        }
+        assert_eq!(e.text(), "hallo welt");
+        assert!(e.undo());
+        assert_eq!(e.text(), "hallo ", "ein Wort pro Schritt");
+        assert!(e.undo());
+        assert_eq!(e.text(), "hallo");
+        assert!(e.redo());
+        assert_eq!(e.text(), "hallo ");
+        // Neue Änderung verwirft die Wiederholung.
+        e.insert("x");
+        assert!(!e.redo());
+        e.select_all();
+        assert!(e.backspace());
+        assert_eq!(e.text(), "");
+        assert!(e.undo());
+        assert_eq!(e.text(), "hallo x");
+        assert_eq!(e.selection(), 0..7, "Auswahl kehrt zurück");
+        let mut e = LineEdit::new("a");
+        assert!(!e.undo() && !e.redo(), "frisches Feld hat keinen Verlauf");
+    }
+
+    /// Eine gemeinsame Folge für alle Bearbeitungen, die jedes Eingabefeld der
+    /// App beherrschen muss (alle Felder sind `TextField`, siehe
+    /// `no_view_builds_its_own_text_input`).
+    #[test]
+    fn shared_editing_operations_suite() {
+        let mut e = LineEdit::new("eins zwei drei");
+        // Wortweise bewegen und löschen (Strg+Pfeile, Strg+Rücktaste/Entf).
+        e.home(false);
+        e.word_right_move(false);
+        assert_eq!(e.caret(), 5);
+        e.word_right_move(true);
+        assert_eq!(e.selected_text(), "zwei ");
+        assert!(e.delete_word_left());
+        assert_eq!(e.text(), "eins drei");
+        e.home(false);
+        assert!(e.delete_word_right());
+        assert_eq!(e.text(), "drei");
+        // Alles markieren, ersetzen (auch Mehrzeiliges und AltGr-Zeichen).
+        e.select_all();
+        e.insert("@€\nzweite Zeile");
+        assert_eq!(e.text(), "@€");
+        // Doppelklick wählt ein Wort, Dreifachklick alles.
+        e.set_text("ein wort");
+        e.select_word_at(5);
+        assert_eq!(e.selected_text(), "wort");
+        e.select_all();
+        assert_eq!(e.selected_text(), "ein wort");
+        // Zeichen- und Auswahl-Bewegung mit Umschalt, Pos1/Ende.
+        e.home(false);
+        e.right(true);
+        e.right(true);
+        assert_eq!(e.selection(), 0..2);
+        e.end(true);
+        assert_eq!(e.selection(), 0..8);
+        // Zurück und wieder vor.
+        e.insert("neu");
+        assert!(e.undo());
+        assert_eq!(e.text(), "ein wort");
+        assert!(e.redo());
+        assert_eq!(e.text(), "neu");
+    }
+
+    #[test]
+    fn set_caret_and_double_click_word() {
+        let mut e = LineEdit::new("ein wort ä");
+        e.set_caret(2, false);
+        assert_eq!((e.caret(), e.selection()), (2, 2..2));
+        e.set_caret(5, true);
+        assert_eq!(e.selection(), 2..5, "Umschalt erweitert");
+        e.set_caret(99, false);
+        assert_eq!(e.caret(), e.text().len());
+        e.select_word_at(5);
+        assert_eq!(e.selected_text(), "wort");
+        e.select_word_at(0);
+        assert_eq!(e.selected_text(), "ein");
+        e.select_word_at(e.text().len());
+        assert_eq!(e.selected_text(), "ä");
+        // Zeichengrenze: mitten in „ä“ wird abgerundet.
+        let mut e = LineEdit::new("aä");
+        e.set_caret(2, false);
+        assert_eq!(e.caret(), 1);
+    }
+
+    #[test]
     fn insert_replaces_selection_and_keeps_only_the_first_line() {
         let mut e = LineEdit::new("abcd");
         e.home(false);
@@ -598,5 +996,140 @@ mod tests {
         assert_eq!(e.offset_to_utf16(4), 2);
         e.insert("é");
         assert_eq!(e.text(), "a€bé");
+    }
+
+    struct Host(Entity<TextField>);
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(400.)).text_size(px(14.)).child(self.0.clone())
+        }
+    }
+
+    fn host(cx: &mut gpui::TestAppContext) -> (gpui::WindowHandle<Host>, Entity<TextField>) {
+        cx.update(|cx| {
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
+            crate::theme::register_fonts(cx).unwrap();
+            crate::theme::init_fonts(cx);
+        });
+        let mut field = None;
+        let w = cx.add_window(|window, cx| {
+            let f = cx.new(|cx| TextField::new("t", "x", cx));
+            window.focus(&f.read(cx).focus.clone(), cx);
+            field = Some(f.clone());
+            Host(f)
+        });
+        (w, field.unwrap())
+    }
+
+    #[gpui::test]
+    fn clicking_places_the_caret_between_letters_and_double_click_selects_a_word(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (w, f) = host(cx);
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        f.update(&mut vcx, |f, cx| f.set_text("hello world", cx));
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        let (b, len) = f.read_with(&vcx, |f, _| (f.text_bounds, f.edit.text().len()));
+        let line_w = f.read_with(&vcx, |f, _| f.line.as_ref().unwrap().width);
+        assert!(line_w > px(10.), "Text wurde vermessen");
+        // Mitte zwischen den ersten beiden Buchstaben: x nahe dem Textanfang.
+        let one = f.read_with(&vcx, |f, _| f.line.as_ref().unwrap().x_for_index(1));
+        let y = b.origin.y + px(4.);
+        vcx.simulate_click(
+            gpui::point(b.origin.x + one + px(1.), y),
+            gpui::Modifiers::none(),
+        );
+        assert_eq!(f.read_with(&vcx, |f, _| f.caret()), 1, "Cursor nach dem h");
+        // Doppelklick auf das zweite Wort.
+        let w2 = f.read_with(&vcx, |f, _| f.line.as_ref().unwrap().x_for_index(8));
+        let p = gpui::point(b.origin.x + w2, y);
+        vcx.simulate_event(gpui::MouseDownEvent {
+            position: p,
+            modifiers: gpui::Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        vcx.simulate_event(MouseUpEvent {
+            position: p,
+            modifiers: gpui::Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        assert_eq!(f.read_with(&vcx, |f, _| f.selection()), 6..len);
+    }
+
+    #[gpui::test]
+    fn the_caret_blinks_while_focused(cx: &mut gpui::TestAppContext) {
+        let (w, f) = host(cx);
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        assert!(f.read_with(&vcx, |f, _| f.caret_on));
+        vcx.executor()
+            .advance_clock(BLINK + Duration::from_millis(10));
+        vcx.run_until_parked();
+        assert!(!f.read_with(&vcx, |f, _| f.caret_on), "Cursor aus");
+        vcx.executor().advance_clock(BLINK);
+        vcx.run_until_parked();
+        assert!(f.read_with(&vcx, |f, _| f.caret_on), "Cursor wieder an");
+    }
+
+    /// Alle Texteingaben laufen über `TextField`: keine View sammelt getippte
+    /// Zeichen selbst. Erlaubt ist `key_char` nur für Tastaturnavigation
+    /// (Menü, Baum, Liste, Menüleiste) und im Editor.
+    #[test]
+    fn no_view_builds_its_own_text_input() {
+        const NAVIGATION_ONLY: &[&str] = &[
+            "src/ui/menu.rs",
+            "src/ui/picker.rs",
+            "src/ui/select_popup.rs",
+            "src/views/sidebar.rs",
+            "src/views/titlebar.rs",
+            "src/ui/text_field.rs",
+        ];
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        walk(&root.join("src"), &mut files);
+        let mut offenders = Vec::new();
+        for f in files {
+            let rel = f
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if NAVIGATION_ONLY.contains(&rel.as_str()) || rel.starts_with("src/editor/") {
+                continue;
+            }
+            // Nur den Code vor den Tests prüfen.
+            let text = std::fs::read_to_string(&f).unwrap();
+            let code = text.split("#[cfg(test)]").next().unwrap_or("");
+            let forbidden = [
+                "key_char",
+                "query.push",
+                "query.pop()",
+                "format!(\"{}{}\", self.query",
+            ];
+            for w in forbidden {
+                if code.contains(w) {
+                    offenders.push(format!("{rel}: {w}"));
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "eigene Texteingabe: {offenders:?}");
     }
 }

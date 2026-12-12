@@ -6,6 +6,7 @@
 AppId={{6B1F2A52-3C0B-4C7B-9B5E-5D2E5C1A7A10}
 AppName=Staged
 AppVersion={#AppVersion}
+AppComments=Stage your thoughts. Commit your work.
 AppPublisher=Vinc0739
 AppPublisherURL=https://github.com/Vinc0739/staged
 DefaultDirName={autopf}\Staged
@@ -19,7 +20,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-SetupIconFile=..\..\dist\icons\staged.ico
+SetupIconFile=..\..\assets\icon\staged.ico
 LicenseFile=..\..\LICENSE
 [Files]
 Source: "..\..\target\release\staged.exe"; DestDir: "{app}"; Flags: ignoreversion

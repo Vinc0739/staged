@@ -96,12 +96,14 @@ color: #0969da;
 
 | token | light | dark | usage |
 | --- | --- | --- | --- |
-| `--accent` | #0969da | #4493f8 | Fokusring, geöffnete Notiz (gefüllter Kreis), Links, aktive Auswahl. Text darauf: on-accent. |
+| `--accent` | #0969da | #4493f8 | geöffnete Notiz (gefüllter Kreis), Links, aktive Auswahl. Text darauf: on-accent. |
 | `--selection` | #b6e3ff | #1f3a5f | Textauswahl im Editor, mit fg-default lesbar. |
 | `--git-modified` | #9a6700 | #d29922 | Geänderte Datei (Buchstabe M). Immer mit Buchstabe oder Text, nie nur als Punkt. |
 | `--git-added` | #1a7f37 | #3fb950 | Neue Datei (Buchstabe A). Immer mit Buchstabe oder Text. |
 | `--git-deleted` | #cf222e | #f85149 | Gelöschte Datei (Buchstabe D). Immer mit Buchstabe oder Text. |
 | `--danger` | #cf222e | #f85149 | Zerstörerische Aktionen (Löschen). Text und Icon auf bg-canvas, bg-overlay, bg-hover. |
+| `--success` | #1a7f37 | #3fb950 | Erfolg und gesichert (Statuspunkt, Häkchen). Text und Icon auf bg-canvas, bg-overlay, bg-hover. |
+| `--info` | #0b7285 | #2dba9f | Hinweise und Informationen (Toasts, Info-Punkt). Text und Icon auf bg-canvas, bg-overlay, bg-hover. |
 
 ## Type
 

@@ -90,14 +90,71 @@ pub struct ImportPlan {
     pub skipped: Vec<(String, &'static str)>,
 }
 
-/// Liest `text` und plant den Import gegen den aktuellen Stand.
-pub fn plan_import(store: &SettingsStore, text: &str) -> Result<ImportPlan, String> {
+/// Hebt alte Schlüssel einer Importdatei ins neue Schema: `colors.<token>` und
+/// die Akzentwahl `appearance.accent` werden zu den Farbschlüsseln des gerade
+/// aktiven Themes (`active_dark`), genau wie beim Lesen der Einstellungsdatei
+/// (`SettingsStore::migrate_legacy_colors`). Eine ausdrückliche Farbe schlägt
+/// die Akzentwahl, ein schon neu geschriebener Schlüssel schlägt beide.
+/// Liefert, wie viele alte Einträge ohne Wirkung waren (Akzent „blue“).
+fn migrate_legacy_keys(flat: &mut Vec<(String, Value)>, active_dark: bool) -> usize {
+    use crate::appearance::{normalize_color, COLOR_TOKENS};
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut noop = 0;
+    let mut rest = Vec::with_capacity(flat.len());
+    for (key, value) in flat.drain(..) {
+        if key == "appearance.accent" {
+            if let Value::String(name) = &value {
+                let ov = crate::appearance::legacy_accent_overrides(name, active_dark);
+                if ov.is_empty() {
+                    noop += 1;
+                }
+                for (n, h) in ov {
+                    found.retain(|(k, _)| k != n);
+                    found.insert(0, (n.to_string(), h));
+                }
+                continue;
+            }
+        }
+        if let Some(tok) = key
+            .strip_prefix("colors.")
+            .and_then(|n| COLOR_TOKENS.iter().find(|t| t.name == n))
+        {
+            if let Value::String(v) = &value {
+                if let Some(hex) = normalize_color(v) {
+                    found.retain(|(k, _)| k != tok.name);
+                    found.push((tok.name.to_string(), hex));
+                    continue;
+                }
+            }
+        }
+        rest.push((key, value));
+    }
+    for (name, hex) in found {
+        if let Some(tok) = COLOR_TOKENS.iter().find(|t| t.name == name) {
+            let key = tok.key(active_dark);
+            if !rest.iter().any(|(k, _)| k == key) {
+                rest.push((key.to_string(), Value::String(hex)));
+            }
+        }
+    }
+    *flat = rest;
+    noop
+}
+
+/// Liest `text` und plant den Import gegen den aktuellen Stand. Alte Farb- und
+/// Akzentschlüssel gehen ins aktive Theme (`active_dark`).
+pub fn plan_import(
+    store: &SettingsStore,
+    text: &str,
+    active_dark: bool,
+) -> Result<ImportPlan, String> {
     let table: Table = text
         .parse()
         .map_err(|e: toml::de::Error| format!("Keine gültige TOML-Datei: {}", e.message()))?;
     let mut flat = Vec::new();
     flatten("", &table, &mut flat);
     let mut plan = ImportPlan::default();
+    plan.unchanged += migrate_legacy_keys(&mut flat, active_dark);
     for (key, value) in flat {
         if is_credential(&key) {
             plan.skipped
@@ -168,7 +225,7 @@ mod tests {
         assert!(!text.contains("font_size"), "Standardwerte bleiben draußen");
         let d2 = tempfile::tempdir().unwrap();
         let fresh = store(d2.path(), "");
-        let plan = plan_import(&fresh, &text).unwrap();
+        let plan = plan_import(&fresh, &text, true).unwrap();
         let keys: Vec<_> = plan.changes.iter().map(|c| c.key).collect();
         assert!(keys.contains(&"appearance.theme"));
         assert!(keys.contains(&"keymap.NewNote"));
@@ -180,15 +237,16 @@ mod tests {
         let mut s = store(d.path(), "[appearance]\ntheme = \"dark\"\n");
         let plan = plan_import(
             &s,
-            "[appearance]\ntheme = \"dark\"\nfont_size = 17\naccent = \"nope\"\n\
+            "[appearance]\ntheme = \"dark\"\nfont_size = 17\nline_spacing = \"dicht\"\n\
              [git]\ntoken = \"abc\"\nrepo_name = \"x\"\nmode = \"manual\"\n[foo]\nbar = 1\n",
+            true,
         )
         .unwrap();
         assert_eq!(plan.unchanged, 1, "theme gilt schon");
         let keys: Vec<_> = plan.changes.iter().map(|c| c.key).collect();
         assert_eq!(keys, ["appearance.font_size", "git.mode"]);
         let reason = |k: &str| plan.skipped.iter().find(|(s, _)| s == k).unwrap().1;
-        assert_eq!(reason("appearance.accent"), "ungültiger Wert");
+        assert_eq!(reason("appearance.line_spacing"), "ungültiger Wert");
         assert_eq!(reason("git.repo_name"), "gilt nur für dieses Gerät");
         assert_eq!(reason("foo.bar"), "unbekannte Einstellung");
         assert!(reason("git.token").contains("Zugangsdaten"));
@@ -201,10 +259,60 @@ mod tests {
     }
 
     #[test]
+    fn legacy_colors_and_accent_in_an_import_go_to_the_active_theme() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = store(d.path(), "");
+        let text = "[appearance]\naccent = \"green\"\n[colors]\naccent = \"#112233\"\nbg_canvas = \"#101010\"\nnope = \"#ffffff\"\n";
+        for dark in [true, false] {
+            let plan = plan_import(&s, text, dark).unwrap();
+            let theme = if dark { "dark" } else { "light" };
+            let key = |t: &str| format!("appearance.colors.{theme}.{t}");
+            let new = |t: &str| {
+                plan.changes
+                    .iter()
+                    .find(|c| c.key == key(t))
+                    .map(|c| c.new.clone())
+            };
+            assert_eq!(new("accent"), Some(Value::String("#112233".into())));
+            assert_eq!(new("bg_canvas"), Some(Value::String("#101010".into())));
+            assert!(new("accent_subtle").is_some(), "Rest der Akzentwahl");
+            assert!(plan.skipped.iter().any(|(k, _)| k == "colors.nope"));
+            assert!(plan
+                .changes
+                .iter()
+                .all(|c| c.key.starts_with("appearance.colors.")));
+            let other = if dark { "light" } else { "dark" };
+            assert!(!plan.changes.iter().any(|c| c.key.contains(other)));
+        }
+        let plan = plan_import(&s, text, true).unwrap();
+        assert!(apply_import(&mut s, &plan).is_empty());
+        assert_eq!(s.get_str("appearance.colors.dark.accent"), "#112233");
+    }
+
+    #[test]
+    fn a_new_style_key_beats_legacy_ones_and_blue_accent_is_a_no_op() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path(), "");
+        let text =
+            "[colors]\naccent = \"#112233\"\n[appearance.colors.light]\naccent = \"#445566\"\n";
+        let plan = plan_import(&s, text, false).unwrap();
+        let acc = plan
+            .changes
+            .iter()
+            .find(|c| c.key == "appearance.colors.light.accent")
+            .unwrap();
+        assert_eq!(acc.new, Value::String("#445566".into()));
+        let plan = plan_import(&s, "[appearance]\naccent = \"blue\"\n", true).unwrap();
+        assert!(plan.changes.is_empty() && plan.unchanged == 1);
+    }
+
+    #[test]
     fn broken_or_empty_files_are_rejected_with_a_reason() {
         let d = tempfile::tempdir().unwrap();
         let s = store(d.path(), "");
-        assert!(plan_import(&s, "= kaputt [").unwrap_err().contains("TOML"));
-        assert!(plan_import(&s, "# nur Kommentar").is_err());
+        assert!(plan_import(&s, "= kaputt [", true)
+            .unwrap_err()
+            .contains("TOML"));
+        assert!(plan_import(&s, "# nur Kommentar", true).is_err());
     }
 }

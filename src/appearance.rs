@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 /// Ein einstellbares Farb-Token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColorToken {
-    /// Einstellungsschlüssel `colors.<name>`.
-    pub key: &'static str,
+    /// Einstellungsschlüssel im dunklen Theme: `appearance.colors.dark.<name>`.
+    pub key_dark: &'static str,
+    /// Einstellungsschlüssel im hellen Theme: `appearance.colors.light.<name>`.
+    pub key_light: &'static str,
     /// Feldname im Theme (mit Unterstrich).
     pub name: &'static str,
     pub label: &'static str,
@@ -18,12 +20,26 @@ pub struct ColorToken {
 }
 
 /// Gruppen in der Reihenfolge des Dialogs.
-pub const COLOR_GROUPS: &[&str] = &["Hintergrund", "Text", "Rahmen", "Akzent", "Git-Status"];
+pub const COLOR_GROUPS: &[&str] = &[
+    "Hintergrund",
+    "Text",
+    "Rahmen",
+    "Akzent",
+    "Code",
+    "Git-Status",
+    "Status",
+];
 
 macro_rules! tokens {
     ($( ($name:literal, $label:literal, $group:literal) ),* $(,)?) => {
         pub const COLOR_TOKENS: &[ColorToken] = &[
-            $( ColorToken { key: concat!("colors.", $name), name: $name, label: $label, group: $group } ),*
+            $( ColorToken {
+                key_dark: concat!("appearance.colors.dark.", $name),
+                key_light: concat!("appearance.colors.light.", $name),
+                name: $name,
+                label: $label,
+                group: $group,
+            } ),*
         ];
     };
 }
@@ -34,6 +50,8 @@ tokens! {
     ("bg_overlay", "Menüs und Dialoge", "Hintergrund"),
     ("bg_hover", "Unter der Maus", "Hintergrund"),
     ("bg_active", "Ausgewählt", "Hintergrund"),
+    ("code_bg", "Code-Blöcke", "Hintergrund"),
+    ("math_bg", "Formelblöcke", "Hintergrund"),
     ("fg_default", "Text", "Text"),
     ("fg_muted", "Gedämpfter Text", "Text"),
     ("fg_disabled", "Deaktivierter Text", "Text"),
@@ -43,15 +61,46 @@ tokens! {
     ("accent_subtle", "Akzent, blass", "Akzent"),
     ("on_accent", "Text auf Akzent", "Akzent"),
     ("selection", "Textauswahl", "Akzent"),
+    ("syntax_keyword", "Code: Schlüsselwörter", "Code"),
+    ("syntax_string", "Code: Zeichenketten", "Code"),
+    ("syntax_comment", "Code: Kommentare", "Code"),
+    ("syntax_number", "Code: Zahlen", "Code"),
     ("git_modified", "Geändert", "Git-Status"),
     ("git_added", "Neu", "Git-Status"),
     ("git_deleted", "Gelöscht", "Git-Status"),
     ("danger", "Fehler und Gefahr", "Git-Status"),
+    ("success", "Erfolg und gesichert", "Status"),
+    ("info", "Hinweis und Information", "Status"),
 }
 
-/// Das Token zu einem Einstellungsschlüssel.
+impl ColorToken {
+    /// Der Schlüssel dieses Tokens für das dunkle (`true`) oder helle Theme.
+    pub fn key(&self, dark: bool) -> &'static str {
+        if dark {
+            self.key_dark
+        } else {
+            self.key_light
+        }
+    }
+}
+
+/// Das Token zu einem Einstellungsschlüssel (eines der beiden Themes).
 pub fn color_token(key: &str) -> Option<&'static ColorToken> {
-    COLOR_TOKENS.iter().find(|t| t.key == key)
+    COLOR_TOKENS
+        .iter()
+        .find(|t| t.key_dark == key || t.key_light == key)
+}
+
+/// Zu welchem Theme ein Farbschlüssel gehört: `Some(true)` dunkel,
+/// `Some(false)` hell, `None` bei anderen Schlüsseln.
+pub fn color_key_theme(key: &str) -> Option<bool> {
+    if key.starts_with("appearance.colors.dark.") {
+        Some(true)
+    } else if key.starts_with("appearance.colors.light.") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Liest `#rgb`, `#rrggbb` oder `#rrggbbaa` (mit oder ohne `#`).
@@ -83,11 +132,38 @@ pub fn normalize_color(input: &str) -> Option<String> {
     parse_color(input).map(format_color)
 }
 
-/// Auswahlfarben im Farbwähler: Grautöne und kräftige Töne (Hex).
-pub const SWATCHES: &[&str] = &[
-    "#000000", "#333333", "#666666", "#999999", "#cccccc", "#ffffff", "#f85149", "#db6d28",
-    "#d29922", "#3fb950", "#2dba9f", "#4493f8", "#a371f7", "#db61a2",
-];
+/// Die Tokens des früheren Akzent-Schalters `appearance.accent` für das
+/// dunkle oder helle Theme als Überschreibungen (Token-Name, Hex). „blue“ und
+/// unbekannte Namen ergeben nichts. Nur für die Migration alter Dateien.
+pub fn legacy_accent_overrides(name: &str, dark: bool) -> Vec<(&'static str, String)> {
+    let (light_hex, dark_hex) = match name {
+        "green" => (0x1a7f37, 0x3fb950),
+        "purple" => (0x8250df, 0xa371f7),
+        "orange" => (0xbc4c00, 0xdb6d28),
+        "red" => (0xcf222e, 0xf85149),
+        _ => return Vec::new(),
+    };
+    let accent = if dark { dark_hex } else { light_hex };
+    let canvas: u32 = if dark { 0x121212 } else { 0xffffff };
+    let amount = if dark { 0.14 } else { 0.12 };
+    let ch = |c: u32, shift: u32| ((c >> shift) & 0xff) as f32;
+    let mix = |shift: u32| {
+        let (a, b) = (ch(canvas, shift), ch(accent, shift));
+        (a + (b - a) * amount).round() as u8
+    };
+    let rgb = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255];
+    vec![
+        ("accent", format_color(rgb(accent))),
+        (
+            "accent_subtle",
+            format_color([mix(16), mix(8), mix(0), 255]),
+        ),
+        (
+            "on_accent",
+            format_color(rgb(if dark { 0x121212 } else { 0xffffff })),
+        ),
+    ]
+}
 
 // ------------------------------------------------------------------ Muster
 
@@ -393,15 +469,24 @@ mod tests {
 
     #[test]
     fn every_token_has_a_unique_key_and_a_known_group() {
-        let mut keys: Vec<_> = COLOR_TOKENS.iter().map(|t| t.key).collect();
+        let mut keys: Vec<_> = COLOR_TOKENS
+            .iter()
+            .flat_map(|t| [t.key_dark, t.key_light])
+            .collect();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), COLOR_TOKENS.len());
+        assert_eq!(keys.len(), COLOR_TOKENS.len() * 2);
         for t in COLOR_TOKENS {
-            assert!(COLOR_GROUPS.contains(&t.group), "{}", t.key);
-            assert_eq!(t.key, format!("colors.{}", t.name));
+            assert!(COLOR_GROUPS.contains(&t.group), "{}", t.name);
+            assert_eq!(t.key_dark, format!("appearance.colors.dark.{}", t.name));
+            assert_eq!(t.key_light, format!("appearance.colors.light.{}", t.name));
         }
-        assert_eq!(color_token("colors.accent").unwrap().group, "Akzent");
+        let accent = color_token("appearance.colors.light.accent").unwrap();
+        assert_eq!(accent.group, "Akzent");
+        assert_eq!(accent.key(true), "appearance.colors.dark.accent");
+        assert_eq!(color_key_theme(accent.key_dark), Some(true));
+        assert_eq!(color_key_theme(accent.key_light), Some(false));
+        assert_eq!(color_key_theme("background.image"), None);
     }
 
     #[test]

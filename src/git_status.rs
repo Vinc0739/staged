@@ -1,7 +1,6 @@
 //! Reine Daten für den Git-Bereich der Statusleiste: Zustand mit Farbton,
 //! Beschriftungen, die letzten Commits und die Eingabe des Intervalls.
 
-use crate::git::history::{format_ago, HistoryEntry};
 use crate::git::plan::{GitMode, SyncTrigger};
 use crate::views::statusbar::SyncState;
 
@@ -75,44 +74,6 @@ impl Health {
     }
 }
 
-/// Eine Zeile der letzten Commits.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommitRow {
-    pub message: String,
-    pub when: String,
-    pub author: String,
-    /// Von Staged automatisch gesichert (sonst eigener Commit).
-    pub auto: bool,
-}
-
-impl CommitRow {
-    /// Marke in Worten (nicht nur Farbe).
-    pub fn marker(&self) -> &'static str {
-        if self.auto {
-            "Auto"
-        } else {
-            "Eigener"
-        }
-    }
-}
-
-/// So viele Commits zeigt das Popover.
-pub const RECENT: usize = 5;
-
-/// Die letzten `RECENT` Commits (neueste zuerst) als Zeilen.
-pub fn recent_commits(entries: &[HistoryEntry], now: i64) -> Vec<CommitRow> {
-    entries
-        .iter()
-        .take(RECENT)
-        .map(|e| CommitRow {
-            message: e.summary.clone(),
-            when: format_ago(now, e.at),
-            author: e.author.clone(),
-            auto: e.auto,
-        })
-        .collect()
-}
-
 /// Was das Popover an Einstellungen zeigt und was davon gerade wählbar ist.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncChoices {
@@ -154,23 +115,6 @@ pub fn parse_interval(text: &str) -> Result<i64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-
-    fn entry(summary: &str, at: i64, author: &str, auto: bool) -> HistoryEntry {
-        HistoryEntry {
-            id: "a".into(),
-            short_id: "a".into(),
-            at,
-            author: author.into(),
-            auto,
-            summary: summary.into(),
-            body: String::new(),
-            refs: vec![],
-            files: vec![],
-            renames: Vec::<(PathBuf, PathBuf)>::new(),
-            merge: false,
-        }
-    }
 
     #[test]
     fn health_covers_every_sync_state_with_a_tint() {
@@ -202,20 +146,6 @@ mod tests {
         assert_eq!(Health::Ahead(1).headline(), "1 Commit nicht gepusht");
         assert_eq!(Health::Behind(3).headline(), "3 Commits zum Abholen");
         assert_eq!(Health::Conflict.headline(), "Konflikt");
-    }
-
-    #[test]
-    fn recent_commits_take_five_newest_with_marker_and_age() {
-        let now = 1_000_000;
-        let list: Vec<_> = (0..8)
-            .map(|i| entry(&format!("c{i}"), now - 60 * (i + 1), "ich", i % 2 == 0))
-            .collect();
-        let rows = recent_commits(&list, now);
-        assert_eq!(rows.len(), RECENT);
-        assert_eq!(rows[0].message, "c0");
-        assert_eq!(rows[0].when, "vor 1 Min.");
-        assert_eq!((rows[0].marker(), rows[1].marker()), ("Auto", "Eigener"));
-        assert!(recent_commits(&[], now).is_empty());
     }
 
     #[test]

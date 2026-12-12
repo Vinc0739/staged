@@ -61,6 +61,8 @@ impl GutterMode {
 pub struct GutterOptions {
     pub mode: GutterMode,
     pub show_deleted: bool,
+    /// Alter Text direkt über den geänderten Zeilen (`editor.inline_diff`).
+    pub inline: InlineDiff,
 }
 
 impl Default for GutterOptions {
@@ -68,6 +70,7 @@ impl Default for GutterOptions {
         GutterOptions {
             mode: GutterMode::Subtle,
             show_deleted: true,
+            inline: InlineDiff::Off,
         }
     }
 }
@@ -77,8 +80,156 @@ impl GutterOptions {
         GutterOptions {
             mode: GutterMode::from_setting(store.get_str("editor.git_gutter")),
             show_deleted: store.get_bool("editor.git_gutter_deleted"),
+            inline: InlineDiff::from_setting(store.get_str("editor.inline_diff")),
         }
     }
+}
+
+/// Ob der alte Text der Änderungen im Editor erscheint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineDiff {
+    Off,
+    /// Nur die Änderung unter dem Zeiger im Randstreifen.
+    Hover,
+    Always,
+}
+
+impl InlineDiff {
+    pub fn from_setting(s: &str) -> Self {
+        match s {
+            "hover" => InlineDiff::Hover,
+            "always" => InlineDiff::Always,
+            _ => InlineDiff::Off,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            InlineDiff::Off => "off",
+            InlineDiff::Hover => "hover",
+            InlineDiff::Always => "always",
+        }
+    }
+
+    /// „Inline-Diff umschalten“: aus wird immer, alles andere wird aus.
+    pub fn toggled(self) -> Self {
+        match self {
+            InlineDiff::Off => InlineDiff::Always,
+            _ => InlineDiff::Off,
+        }
+    }
+
+    /// Ob die Änderung `change` gezeigt wird, wenn der Zeiger über `hover` steht.
+    pub fn shows(self, change: usize, hover: Option<usize>) -> bool {
+        match self {
+            InlineDiff::Off => false,
+            InlineDiff::Hover => hover == Some(change),
+            InlineDiff::Always => true,
+        }
+    }
+}
+
+/// So viele Zeilen alten Textes zeigt der Editor höchstens (alle Änderungen
+/// zusammen); der Rest bleibt dem Popover der Marke. Hält große Dateien flott.
+pub const MAX_GHOST_LINES: usize = 400;
+/// Längere Zeilen des alten Textes werden gekürzt.
+pub const MAX_GHOST_CHARS: usize = 300;
+
+/// Alter Text einer Änderung, der über der Zeile `before_line` steht. Er ist
+/// kein Text der Notiz: nicht wählbar, der Cursor springt darüber.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GhostBlock {
+    /// Index der Änderung in der Liste der Änderungen.
+    pub change: usize,
+    /// Zeile der Notiz, über der der Block steht (am Textende `= Zeilenzahl`).
+    pub before_line: usize,
+    pub lines: std::sync::Arc<Vec<String>>,
+}
+
+/// Die Blöcke aus altem Text für alle geänderten und gelöschten Stellen,
+/// begrenzt auf `MAX_GHOST_LINES` Zeilen. Neue Zeilen haben keinen alten Text.
+pub fn ghost_blocks(base: &GutterBase, changes: &[LineChange]) -> Vec<GhostBlock> {
+    let Some(text) = base.text() else {
+        return Vec::new();
+    };
+    if changes.iter().all(|c| c.base.is_empty()) {
+        return Vec::new();
+    }
+    let all = linediff::split_lines(text);
+    let mut left = MAX_GHOST_LINES;
+    let mut out = Vec::new();
+    for (i, c) in changes.iter().enumerate() {
+        if left == 0 {
+            break;
+        }
+        let from = c.base.start.min(all.len());
+        let to = c.base.end.min(all.len());
+        if from >= to {
+            continue;
+        }
+        let mut lines: Vec<String> = all[from..to]
+            .iter()
+            .take(left)
+            .map(|l| shorten(l, MAX_GHOST_CHARS))
+            .collect();
+        if to - from > lines.len() {
+            lines.push(format!("… {} weitere Zeilen", to - from - lines.len()));
+        }
+        left = left.saturating_sub(lines.len());
+        out.push(GhostBlock {
+            change: i,
+            before_line: c.range.start,
+            lines: std::sync::Arc::new(lines),
+        });
+    }
+    out
+}
+
+/// Kürzt auf `max` Zeichen und hängt „…“ an.
+pub fn shorten(line: &str, max: usize) -> String {
+    match line.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &line[..i]),
+        None => line.to_string(),
+    }
+}
+
+/// Die Blöcke, die bei `mode` und Zeiger `hover` erscheinen.
+pub fn visible_blocks(
+    blocks: &[GhostBlock],
+    mode: InlineDiff,
+    hover: Option<usize>,
+) -> Vec<GhostBlock> {
+    blocks
+        .iter()
+        .filter(|b| mode.shows(b.change, hover))
+        .cloned()
+        .collect()
+}
+
+/// Neue und geänderte Zeilen, die einen grünen Streifen bekommen.
+pub fn tinted_lines(
+    changes: &[LineChange],
+    mode: InlineDiff,
+    hover: Option<usize>,
+) -> Vec<std::ops::Range<usize>> {
+    changes
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| mode.shows(*i, hover) && c.kind != ChangeKind::Deleted)
+        .map(|(_, c)| c.range.clone())
+        .collect()
+}
+
+/// Cursorbewegung senkrecht: liegt `y` im alten Text (`gaps` sind die
+/// Lücken als (Oberkante, Unterkante)), springt der Cursor darüber hinweg,
+/// aufwärts auf die Zeile davor (`top - 1`), abwärts auf die Zeile dahinter.
+pub fn skip_gap(gaps: impl IntoIterator<Item = (f32, f32)>, y: f32, up: bool) -> f32 {
+    for (top, bottom) in gaps {
+        if y >= top && y < bottom {
+            return if up { top - 1. } else { bottom };
+        }
+    }
+    y
 }
 
 /// Wogegen die Notiz verglichen wird.
@@ -336,7 +487,7 @@ mod tests {
         for mode in [GutterMode::Subtle, GutterMode::Strong] {
             let opts = GutterOptions {
                 mode,
-                show_deleted: true,
+                ..Default::default()
             };
             for m in marks(&c, &lines(1), opts) {
                 if let Shape::Bar { x, w, .. } = m.shape {
@@ -386,6 +537,97 @@ mod tests {
         assert_eq!(shown.lines().count(), POPOVER_LINES + 1);
         assert!(shown.ends_with('…'));
         assert_eq!(original_text(&GutterBase::Unversioned, &c[0]), "");
+    }
+
+    #[test]
+    fn inline_modes_parse_toggle_and_filter_by_hover() {
+        assert_eq!(InlineDiff::from_setting("hover"), InlineDiff::Hover);
+        assert_eq!(InlineDiff::from_setting("always"), InlineDiff::Always);
+        assert_eq!(InlineDiff::from_setting("wirr"), InlineDiff::Off);
+        assert_eq!(InlineDiff::Off.toggled(), InlineDiff::Always);
+        assert_eq!(InlineDiff::Always.toggled(), InlineDiff::Off);
+        assert_eq!(InlineDiff::Hover.toggled(), InlineDiff::Off);
+        assert!(!InlineDiff::Off.shows(0, Some(0)));
+        assert!(InlineDiff::Always.shows(3, None));
+        assert!(InlineDiff::Hover.shows(1, Some(1)));
+        assert!(!InlineDiff::Hover.shows(1, Some(0)));
+        assert!(!InlineDiff::Hover.shows(1, None));
+        for m in [InlineDiff::Off, InlineDiff::Hover, InlineDiff::Always] {
+            assert_eq!(InlineDiff::from_setting(m.id()), m);
+        }
+    }
+
+    #[test]
+    fn ghost_blocks_hold_the_old_text_above_changed_and_deleted_lines() {
+        let b = base("a\nb\nc\nd\ne\n");
+        let c = compute(&b, "a\nB\nc\ne\nnew\n");
+        // b -> B (geändert, Zeile 1), d gelöscht (Lücke vor Zeile 3), new hinten neu.
+        let g = ghost_blocks(&b, &c);
+        let shape: Vec<_> = g
+            .iter()
+            .map(|g| (g.change, g.before_line, g.lines.to_vec()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![(0, 1, vec!["b".to_string()]), (1, 3, vec!["d".to_string()]),],
+            "{c:?}"
+        );
+        assert!(ghost_blocks(&GutterBase::Off, &c).is_empty());
+        assert!(
+            ghost_blocks(&GutterBase::Unversioned, &c).is_empty(),
+            "neue Datei: nichts Altes"
+        );
+        let only_new = compute(&b, "a\nb\nc\nd\ne\nf\n");
+        assert!(ghost_blocks(&b, &only_new).is_empty());
+    }
+
+    #[test]
+    fn ghost_blocks_are_capped_for_big_changes() {
+        let old: String = (0..2000).map(|i| format!("{i}\n")).collect();
+        let b = base(&old);
+        let c = compute(&b, "");
+        let g = ghost_blocks(&b, &c);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].lines.len(), MAX_GHOST_LINES + 1);
+        assert!(g[0].lines.last().unwrap().contains("weitere Zeilen"));
+        let long = "x".repeat(MAX_GHOST_CHARS * 3);
+        let b = base(&format!("{long}\n"));
+        let g = ghost_blocks(&b, &compute(&b, "y\n"));
+        assert_eq!(g[0].lines[0].chars().count(), MAX_GHOST_CHARS + 1);
+        assert!(g[0].lines[0].ends_with('…'));
+        assert_eq!(shorten("äöü", 2), "äö…");
+        assert_eq!(shorten("äöü", 3), "äöü");
+    }
+
+    #[test]
+    fn visible_blocks_and_green_strips_follow_the_mode() {
+        let b = base("a\nb\nc\nd\n");
+        let c = compute(&b, "a\nB\nc\nd\nnew\n");
+        let g = ghost_blocks(&b, &c);
+        assert!(visible_blocks(&g, InlineDiff::Off, None).is_empty());
+        assert_eq!(visible_blocks(&g, InlineDiff::Always, None).len(), g.len());
+        assert!(visible_blocks(&g, InlineDiff::Hover, None).is_empty());
+        assert_eq!(visible_blocks(&g, InlineDiff::Hover, Some(0)).len(), 1);
+        assert_eq!(tinted_lines(&c, InlineDiff::Always, None), vec![1..2, 4..5]);
+        assert_eq!(tinted_lines(&c, InlineDiff::Hover, Some(1)), vec![4..5]);
+        assert!(tinted_lines(&c, InlineDiff::Off, Some(1)).is_empty());
+        let gone = compute(&b, "a\nd\n");
+        assert!(tinted_lines(&gone, InlineDiff::Always, None).is_empty());
+    }
+
+    #[test]
+    fn vertical_moves_skip_the_old_text() {
+        let gaps = [(40., 60.), (100., 110.)];
+        assert_eq!(skip_gap(gaps, 45., true), 39., "aufwärts: Zeile davor");
+        assert_eq!(skip_gap(gaps, 45., false), 60., "abwärts: Zeile dahinter");
+        assert_eq!(
+            skip_gap(gaps, 60., false),
+            60.,
+            "Oberkante der Zeile bleibt"
+        );
+        assert_eq!(skip_gap(gaps, 39., true), 39.);
+        assert_eq!(skip_gap(gaps, 105., false), 110.);
+        assert_eq!(skip_gap([], 5., true), 5.);
     }
 
     #[test]

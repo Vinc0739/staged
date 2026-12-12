@@ -126,6 +126,14 @@ pub static SLASH_COMMANDS: &[SlashCommand] = &[
         "editor::InsertTable"
     ),
     cmd!(
+        "math",
+        "Formel",
+        &["math", "latex", "formel", "gleichung"],
+        "function",
+        Block::Math,
+        "editor::InsertMath"
+    ),
+    cmd!(
         "image",
         "Bild/Datei einfügen",
         &["bild", "datei", "image", "file", "foto"],
@@ -134,12 +142,12 @@ pub static SLASH_COMMANDS: &[SlashCommand] = &[
         "editor::InsertImage"
     ),
     cmd!(
-        "document",
-        "Dokument verlinken",
-        &["pdf", "ppt", "powerpoint", "dokument", "link"],
-        "book-open",
-        Block::DocumentLink,
-        "editor::InsertDocumentLink"
+        "weblink",
+        "Link hinzufügen",
+        &["link", "website", "url", "adresse", "web", "internet", "http"],
+        "link",
+        Block::WebLink,
+        "editor::InsertWebLink"
     ),
     cmd!(
         "page",
@@ -164,6 +172,22 @@ pub static SLASH_COMMANDS: &[SlashCommand] = &[
         "smiley",
         Block::Emoji,
         "editor::InsertEmoji"
+    ),
+    cmd!(
+        "text-color",
+        "Textfarbe",
+        &["farbe", "schrift", "color", "bunt"],
+        "text-a-underline",
+        Block::TextColor,
+        "editor::TextColor"
+    ),
+    cmd!(
+        "text-background",
+        "Texthintergrund",
+        &["hintergrund", "markieren", "highlight", "background"],
+        "highlighter",
+        Block::TextBackground,
+        "editor::TextBackground"
     ),
     cmd!(
         "datetime",
@@ -349,7 +373,7 @@ mod tests {
         }
         assert_eq!(labels("ueberschrift 2")[0], "Überschrift 2");
         assert_eq!(labels("todo")[0], "Aufgabenliste");
-        assert_eq!(labels("pdf")[0], "Dokument verlinken");
+        assert_eq!(labels("website")[0], "Link hinzufügen");
         assert_eq!(labels("table")[0], "Tabelle");
         assert!(labels("qqqq").is_empty());
         assert!(labels("2").is_empty(), "Ziffern allein sind kein Befehl");
@@ -378,7 +402,7 @@ mod tests {
             "Trennlinie",
             "Tabelle",
             "Bild/Datei einfügen",
-            "Dokument verlinken",
+            "Link hinzufügen",
             "Seite verlinken",
             "Icon",
             "Emoji",

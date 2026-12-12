@@ -35,3 +35,26 @@ pub fn text_width(
         .width;
     f32::from(w.max(px(0.)))
 }
+
+/// Merkt sich die Breite eines Elements vom letzten Bild, damit eine Ansicht ihren Aufbau daran
+/// anpassen kann (etwa Hinweise ausblenden, wenn ein Panel schmal wird).
+#[derive(Clone, Default)]
+pub struct WidthProbe(std::rc::Rc<std::cell::Cell<gpui::Pixels>>);
+
+impl WidthProbe {
+    /// Unsichtbares Kind, das die Breite des Elternelements misst.
+    pub fn element(&self) -> gpui::AnyElement {
+        use gpui::{canvas, prelude::*};
+        let cell = self.0.clone();
+        canvas(move |b, _, _| cell.set(b.size.width), |_, _, _, _| {})
+            .absolute()
+            .size_full()
+            .into_any_element()
+    }
+
+    /// Ob mindestens `min` Platz war (vor dem ersten Bild: ja).
+    pub fn at_least(&self, min: f32) -> bool {
+        let w = self.0.get();
+        w == gpui::px(0.) || f32::from(w) >= min
+    }
+}

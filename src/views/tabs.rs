@@ -13,9 +13,9 @@ use crate::ui::context_menu::{
 use crate::ui::menu::MenuItem;
 use crate::ui::motion::{self, Motion, MotionKind};
 use gpui::{
-    canvas, div, prelude::*, px, AnyView, App, Bounds, ClickEvent, Context, EventEmitter,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollHandle,
-    SharedString, Window,
+    canvas, div, prelude::*, px, App, Bounds, ClickEvent, Context, EventEmitter, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, ScrollHandle, SharedString,
+    Window,
 };
 use std::any::Any;
 use std::cell::RefCell;
@@ -39,6 +39,10 @@ pub struct TabItem {
     pub pinned: bool,
     /// Die Datei gibt es nicht mehr; ungespeicherter Text wartet.
     pub deleted: bool,
+    /// Die Startseite: Staged-Logo statt Notiz, nie ungespeichert.
+    pub logo: bool,
+    /// Steht in einer Seite einer Teilung: (0 = links/oben, 1 = rechts/unten; untereinander?).
+    pub pane: Option<(u8, bool)>,
 }
 
 /// Meldungen der Leiste an den Arbeitsbereich.
@@ -57,12 +61,24 @@ pub enum TabBarEvent {
     ShowAll,
 }
 
+/// Ordner der Notiz für Anzeigen: relativ zum Notizordner, mit `/` getrennt, ohne Dateiname und
+/// Endung. `None` im Wurzelordner. Ohne Notizordner bleibt der volle Ordnerpfad.
+pub fn folder_label(path: &Path, root: Option<&Path>) -> Option<String> {
+    let dir = path.parent()?;
+    let rel = root.and_then(|r| dir.strip_prefix(r).ok()).unwrap_or(dir);
+    let text = rel.to_string_lossy().replace('\\', "/");
+    (!text.is_empty()).then_some(text)
+}
+
 /// Text des Tooltips: Titel, Ordner und Zustand in Worten.
 pub fn tooltip_text(item: &TabItem, root: Option<&Path>) -> String {
-    let rel = root
-        .and_then(|r| item.path.strip_prefix(r).ok())
-        .unwrap_or(&item.path);
-    let mut text = format!("{} · {}", item.title, rel.display());
+    if item.logo {
+        return "Start · Übersicht, Zuletzt geöffnet, Kürzel".to_string();
+    }
+    let mut text = item.title.clone();
+    if let Some(folder) = folder_label(&item.path, root) {
+        text.push_str(&format!(" · {folder}"));
+    }
     if item.dirty {
         text.push_str(" · Ungespeichert");
     }
@@ -74,6 +90,15 @@ pub fn tooltip_text(item: &TabItem, root: Option<&Path>) -> String {
     }
     if item.preview {
         text.push_str(" · Vorschau");
+    }
+    if let Some((n, vertical)) = item.pane {
+        let side = match (n, vertical) {
+            (0, false) => "linke Seite",
+            (_, false) => "rechte Seite",
+            (0, true) => "obere Seite",
+            _ => "untere Seite",
+        };
+        text.push_str(&format!(" · Geteilt, {side}"));
     }
     text
 }
@@ -225,6 +250,18 @@ impl TabBar {
         self.drag.as_ref().is_some_and(|d| d.moving)
     }
 
+    /// Pfad des Tabs, der gerade mit der Maus gegriffen ist.
+    pub fn dragging_path(&self) -> Option<PathBuf> {
+        self.drag.as_ref().map(|d| d.path.clone())
+    }
+
+    /// Beendet das Ziehen (der Tab wurde anderswo abgelegt).
+    pub fn cancel_drag(&mut self, cx: &mut Context<Self>) {
+        if self.drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
     fn spans(&self) -> Vec<(f32, f32)> {
         self.bounds
             .borrow()
@@ -304,6 +341,7 @@ impl ContextMenuProvider for TabBar {
             .iter()
             .find(|i| &i.path == path)
             .is_some_and(|i| i.pinned);
+        let is_logo = self.items.iter().any(|i| &i.path == path && i.logo);
         let item = |id: &'static str, label: &'static str, icon: &'static str| {
             let entry = MenuItem::from_action(id, &*overrides, mac)
                 .unwrap_or_else(|| unreachable!("{id} steht in der Aktionstabelle"));
@@ -328,6 +366,20 @@ impl ContextMenuProvider for TabBar {
         if last {
             right = right.disabled("Rechts gibt es keine Tabs.");
         }
+        if is_logo {
+            // Die Startseite ist keine Datei: kein Pfad, kein Baum.
+            return vec![
+                item("CloseTab", "Schließen", "x"),
+                item("CloseOtherTabs", "Andere schließen", "x"),
+                right,
+                MenuItem::Separator,
+                item(
+                    "PinTab",
+                    if pinned { "Lösen" } else { "Anheften" },
+                    "push-pin",
+                ),
+            ];
+        }
         vec![
             item("CloseTab", "Schließen", "x"),
             item("CloseOtherTabs", "Andere schließen", "x"),
@@ -350,26 +402,6 @@ impl ContextMenuProvider for TabBar {
             .find(|i| &i.path == path)
             .map(|i| i.title.clone())
     }
-}
-
-struct Tip(SharedString);
-
-impl Render for Tip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        div()
-            .px_2()
-            .py_1()
-            .border_1()
-            .border_color(theme.border_strong)
-            .bg(theme.bg_overlay)
-            .text_color(theme.fg_default)
-            .child(self.0.clone())
-    }
-}
-
-fn tip(text: String, cx: &mut App) -> AnyView {
-    cx.new(|_| Tip(text.into())).into()
 }
 
 /// Seite eines Tabs, an der ein Akzentbalken sitzt.
@@ -487,17 +519,32 @@ impl Render for TabBar {
                         })
                         .when(left_edge, |d| d.child(edge_bar(Edge::Left, accent)))
                         .when(right_edge, |d| d.child(edge_bar(Edge::Right, accent)))
+                        .children(item.pane.map(|(n, vertical)| {
+                            // Tabs, die zusammen geteilt angezeigt werden, tragen dasselbe Symbol;
+                            // die Farbe zeigt die Seite.
+                            icon(if vertical { "rows" } else { "columns" })
+                                .size(ICON_SM)
+                                .color(if n == 0 { theme.accent } else { theme.info })
+                        }))
                         .children(
                             item.pinned
                                 .then(|| icon("push-pin").size(ICON_SM).color(color)),
                         )
+                        .children(item.logo.then(|| {
+                            let src = if theme.bg_canvas.l < 0.5 {
+                                "logo-dark.svg"
+                            } else {
+                                "logo-light.svg"
+                            };
+                            gpui::img(src).size(ICON_SM).flex_none()
+                        }))
                         .child(
                             div()
                                 .min_w_0()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .when(item.preview, |d| d.italic())
+                                .when(item.preview && !item.logo, |d| d.italic())
                                 .when(item.deleted, |d| d.line_through())
                                 .child(item.title.clone()),
                         )
@@ -537,7 +584,7 @@ impl Render for TabBar {
                     with_context_menu(base, ("tab", ix), me.clone(), move || {
                         Box::new(menu_path.clone())
                     })
-                    .tooltip(move |_, cx| tip(tip_text.clone(), cx))
+                    .tooltip(crate::ui::tooltip::text_tooltip(tip_text.clone()))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -612,7 +659,7 @@ impl Render for TabBar {
                     .cursor_pointer()
                     .text_color(theme.fg_muted)
                     .hover(move |s| s.bg(hover))
-                    .tooltip(|_, cx| tip("Alle Tabs".to_string(), cx))
+                    .tooltip(crate::ui::tooltip::text_tooltip("Alle Tabs"))
                     .child(icon("caret-down").size(ICON_SM).color(theme.fg_muted))
                     .on_click(
                         cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(TabBarEvent::ShowAll)),
@@ -634,12 +681,14 @@ mod tests {
             preview: false,
             pinned: false,
             deleted: false,
+            logo: false,
+            pane: None,
         }
     }
 
     #[gpui::test]
     fn tabs_fade_in_and_out_only_with_motion(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark())));
+        cx.update(|cx| crate::theme::set_theme(crate::theme::Theme::dark(), cx));
         let window = cx.add_window(|_, _| TabBar::new());
         let bar = window.root(cx).unwrap();
         let state = |cx: &mut gpui::TestAppContext| {
@@ -670,7 +719,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
             crate::theme::register_fonts(cx).unwrap();
             crate::theme::init_fonts(cx);
         });
@@ -692,7 +741,8 @@ mod tests {
     fn tab_borders_never_take_the_accent_color() {
         // Eine Regel: der Akzent kommt nur über `edge_bar`, nie über Rahmen,
         // sonst färbt `border_color` auch die Seiten (dünnerer Rand rechts).
-        let src = include_str!("tabs.rs");
+        let src = include_str!("tabs.rs").replace("\r\n", "\n");
+        let src = src.as_str();
         let render = &src[src.find("impl Render for TabBar").unwrap()
             ..src.find("#[cfg(test)]\nmod tests").unwrap()];
         assert!(!render.contains("border_t_2"));
@@ -703,13 +753,19 @@ mod tests {
     #[test]
     fn tooltip_names_the_state_in_words() {
         let mut t = item("Plan");
-        assert_eq!(tooltip_text(&t, Some(Path::new("/n"))), "Plan · Plan.md");
+        assert_eq!(tooltip_text(&t, Some(Path::new("/n"))), "Plan");
+        let mut deep = item("Plan");
+        deep.path = PathBuf::from("/n/Mathe/Analysis/Plan.md");
+        assert_eq!(
+            tooltip_text(&deep, Some(Path::new("/n"))),
+            "Plan · Mathe/Analysis"
+        );
         t.dirty = true;
         t.pinned = true;
         t.preview = true;
         let text = tooltip_text(&t, None);
         assert!(text.contains("Ungespeichert") && text.contains("Angeheftet"));
-        assert!(text.contains("Vorschau") && text.contains("/n/Plan.md"));
+        assert!(text.contains("Vorschau") && text.contains("Plan · /n"));
         t.deleted = true;
         assert!(tooltip_text(&t, None).contains("gelöscht"));
     }

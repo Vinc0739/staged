@@ -21,12 +21,17 @@ pub enum Block {
     Divider,
     /// Markdown-Tabelle (3 × 3 mit Kopfzeile); Task 14 übernimmt sie.
     Table,
+    /// Formelblock `$$ … $$`.
+    Math,
     Image,
     /// Link auf ein Dokument (PDF/PPT, Task 16).
-    DocumentLink,
+    WebLink,
     PageLink,
     /// Öffnet die Icon-Auswahl; fügt `:ph-<name>:` ein.
     Icon,
+    /// Öffnet den Farbwähler und färbt Text bzw. setzt eine leere Farbspanne.
+    TextColor,
+    TextBackground,
     /// Öffnet die Emoji-Auswahl des Systems.
     Emoji,
     DateTime,
@@ -215,8 +220,9 @@ pub fn insert(b: &Buffer, range: Range<usize>, block: &Block, now: &Stamp) -> Op
             ),
             false,
         ),
+        Block::Math => own_lines(b, range, &format!("$$\n{CARET}\n$$"), false),
         Block::Image => inline(&format!("![Bildbeschreibung]({CARET})")),
-        Block::DocumentLink => inline(&format!("[Dokument]({CARET})")),
+        Block::WebLink => inline(&format!("[Text](https://{CARET})")),
         Block::PageLink => inline(&format!("[Seite]({CARET})")),
         Block::DateTime => inline(&now.german()),
         Block::Custom {
@@ -234,7 +240,7 @@ pub fn insert(b: &Buffer, range: Range<usize>, block: &Block, now: &Stamp) -> Op
                 inline(&marked)
             }
         }
-        Block::Icon | Block::Emoji => return None,
+        Block::Icon | Block::Emoji | Block::TextColor | Block::TextBackground => return None,
     })
 }
 
@@ -307,6 +313,12 @@ mod tests {
     }
 
     #[test]
+    fn math_block_has_the_caret_on_its_empty_middle_line() {
+        let (t, s) = run("/formel", 0..7, Block::Math);
+        assert_eq!(caret_at(&t, s), "$$\n|\n$$");
+    }
+
+    #[test]
     fn table_is_a_markdown_table_with_header_and_selected_first_cell() {
         let (t, s) = run("/tabelle", 0..8, Block::Table);
         assert_eq!(
@@ -332,8 +344,8 @@ mod tests {
     fn inline_blocks_place_the_caret_in_the_parentheses() {
         let (t, s) = run("/bild", 0..5, Block::Image);
         assert_eq!(caret_at(&t, s), "![Bildbeschreibung](|)");
-        let (t, s) = run("x /d", 2..4, Block::DocumentLink);
-        assert_eq!(caret_at(&t, s), "x [Dokument](|)");
+        let (t, s) = run("x /d", 2..4, Block::WebLink);
+        assert_eq!(caret_at(&t, s), "x [Text](https://|)");
         let (t, s) = run("/s", 0..2, Block::PageLink);
         assert_eq!(caret_at(&t, s), "[Seite](|)");
     }

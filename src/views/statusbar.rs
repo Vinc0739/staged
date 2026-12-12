@@ -9,12 +9,14 @@
 use crate::editor::viewmode::ViewMode;
 use crate::icons::icon;
 use crate::theme::{Fonts, ThemeExt};
+use crate::ui::action_row::{row_style, RowVariant};
 use crate::ui::motion::{slide_in, slide_out, Motion, MotionKind};
 use gpui::{
     div, prelude::*, px, transparent_black, AnyElement, App, Context, EventEmitter, FocusHandle,
     Focusable, Global, KeyDownEvent, Render, SharedString, Window,
 };
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Höhe der Statusleiste (`row-h`).
 pub const STATUS_H: f32 = 28.;
@@ -66,6 +68,16 @@ impl SyncState {
     }
 }
 
+/// Text des Sync-Status: ohne Repo (kein Branch) steht dort nie „Gesichert“,
+/// denn nichts wird gesichert.
+pub fn sync_text(sync: SyncState, has_repo: bool) -> String {
+    if sync == SyncState::Saved && !has_repo {
+        "Kein Repo verbunden".to_string()
+    } else {
+        sync.label()
+    }
+}
+
 /// Zählt Wörter: Folgen nicht leerer Zeichen. Markdown-Zeichen wie `#`, `-`
 /// oder `*` allein zählen nicht als Wort.
 pub fn word_count(text: &str) -> usize {
@@ -114,12 +126,22 @@ pub enum NoticeActionKind {
     OpenSetting(Option<String>),
     /// Die Einrichtung von Git (Anmelden, Repo) öffnen.
     ConnectGit,
+    /// Die Ordner- und Repo-Verwaltung öffnen.
+    ManageGit,
     /// Die Änderungsansicht öffnen.
     ShowChanges,
     /// Den Abgleich noch einmal anstoßen.
     SyncAgain,
     /// Zu diesem Branch wechseln.
     SwitchBranchTo(String),
+    /// Das Löschen rückgängig machen (aus dem Papierkorb zurückholen).
+    UndoDelete,
+    /// Die letzte Verschiebung rückgängig machen.
+    UndoMove,
+    /// Das letzte Umbenennen rückgängig machen.
+    UndoRename,
+    /// Das Nachführen von Links nach Umbenennen oder Verschieben zurücknehmen.
+    UndoLinkUpdate,
     /// Das Löschen dieses Branches noch einmal von vorn (mit Rückfrage).
     DeleteBranch(String),
 }
@@ -173,6 +195,32 @@ impl Notice {
     }
 }
 
+/// So lange bleibt ein Hinweis stehen (Fehler bleiben, bis sie geschlossen werden).
+pub const INFO_TTL: Duration = Duration::from_secs(5);
+/// Hinweise mit Handlung (z. B. „Rückgängig“) bleiben länger.
+pub const INFO_ACTION_TTL: Duration = Duration::from_secs(8);
+/// Takt, in dem der Fortschrittsbalken läuft.
+const TOAST_TICK: Duration = Duration::from_millis(40);
+/// Breite einer Meldung am rechten Rand.
+const TOAST_W: f32 = 340.;
+
+/// Anzeigedauer einer Meldung; `None`: bleibt bis zum Schließen.
+pub fn notice_ttl(notice: &Notice) -> Option<Duration> {
+    match notice.level {
+        NoticeLevel::Error => None,
+        NoticeLevel::Info if notice.actions.is_empty() => Some(INFO_TTL),
+        NoticeLevel::Info => Some(INFO_ACTION_TTL),
+    }
+}
+
+/// Wie viel vom Fortschrittsbalken noch übrig ist (1 voll, 0 abgelaufen).
+pub fn remaining_fraction(elapsed: Duration, ttl: Duration) -> f32 {
+    if ttl.is_zero() {
+        return 0.;
+    }
+    (1.0 - elapsed.as_secs_f32() / ttl.as_secs_f32()).clamp(0., 1.)
+}
+
 /// Meldungen, die dort entstehen, wo keine Oberfläche erreichbar ist (etwa
 /// beim Freigeben eines Puffers). Der Arbeitsbereich leert die Warteschlange.
 #[derive(Default)]
@@ -212,8 +260,8 @@ pub enum StatusBarEvent {
     Notice(NoticeActionKind),
     /// Klick auf den Branch-Namen: das Wechsel-Menü öffnen.
     BranchClicked,
-    /// Klick auf die Ansicht (Vorschau oder Markdown): umschalten.
-    ModeClicked,
+    /// Eine Ansicht (Vorschau, Markdown, Render) in der Leiste gewählt.
+    ModeSelected(ViewMode),
     /// `Esc` ohne Meldung: zurück zum Editor.
     Leave,
 }
@@ -234,6 +282,11 @@ pub struct StatusBar {
     behind: usize,
     /// Der ausgecheckte Branch (`None`: Git nicht verbunden).
     branch: Option<String>,
+    /// Warum es keine Änderungsmarken gibt (kein Repo, Git fehlt, Fehler);
+    /// `None`: alles in Ordnung.
+    repo_hint: Option<String>,
+    /// Angemeldetes Git-Konto: (Symbol, Kurzname, Tooltip); `None` ohne Konto.
+    account: Option<(&'static str, String, String)>,
     /// Ansicht der gezeigten Notiz (`None`: keine Notiz).
     view_mode: Option<ViewMode>,
     words: Option<usize>,
@@ -242,6 +295,12 @@ pub struct StatusBar {
     /// Laufende Nummern der Meldungen (parallel zu `notices`), damit der
     /// Animationszustand an der Meldung hängt und nicht am Index.
     serials: Vec<u64>,
+    /// Bisherige Anzeigezeit je Meldung (parallel zu `notices`); sie läuft nur,
+    /// solange die Maus nicht über der Meldung steht.
+    elapsed: Vec<Duration>,
+    /// Meldung (Laufnummer) unter dem Mauszeiger: ihre Zeit steht still.
+    hovered: Option<u64>,
+    ticking: bool,
     next_serial: u64,
     /// Geschlossene Meldungen, die noch ausgleiten; inert und ohne Fokus.
     leaving: Vec<Leaving>,
@@ -272,11 +331,16 @@ impl StatusBar {
             sync: SyncState::Saved,
             behind: 0,
             branch: None,
+            repo_hint: None,
+            account: None,
             view_mode: None,
             words: None,
             chars: None,
             notices: Vec::new(),
             serials: Vec::new(),
+            elapsed: Vec::new(),
+            hovered: None,
+            ticking: false,
             next_serial: 0,
             leaving: Vec::new(),
             selected: 0,
@@ -312,6 +376,34 @@ impl StatusBar {
 
     pub fn branch(&self) -> Option<&str> {
         self.branch.as_deref()
+    }
+
+    #[cfg(test)]
+    pub fn account(&self) -> Option<&(&'static str, String, String)> {
+        self.account.as_ref()
+    }
+
+    pub fn set_account(
+        &mut self,
+        account: Option<(&'static str, String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.account != account {
+            self.account = account;
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn repo_hint(&self) -> Option<&str> {
+        self.repo_hint.as_deref()
+    }
+
+    pub fn set_repo_hint(&mut self, hint: Option<String>, cx: &mut Context<Self>) {
+        if self.repo_hint != hint {
+            self.repo_hint = hint;
+            cx.notify();
+        }
     }
 
     pub fn set_branch(&mut self, branch: Option<String>, cx: &mut Context<Self>) {
@@ -358,12 +450,16 @@ impl StatusBar {
     /// Zeigt eine Meldung; dieselbe Meldung doppelt erscheint nur einmal. Die
     /// ältesten fallen heraus, wenn zu viele offen sind.
     pub fn push_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
-        if self.notices.contains(&notice) {
+        if let Some(ix) = self.notices.iter().position(|n| *n == notice) {
+            // Dieselbe Meldung noch einmal: die Zeit beginnt von vorn.
+            self.elapsed[ix] = Duration::ZERO;
+            cx.notify();
             return;
         }
         self.notices.push(notice);
         self.next_serial += 1;
         self.serials.push(self.next_serial);
+        self.elapsed.push(Duration::ZERO);
         while self.notices.len() > MAX_NOTICES {
             // Zuerst fällt der älteste Hinweis heraus, erst dann der älteste
             // Fehler: ein Fehler verschwindet nie wegen eines Hinweises.
@@ -374,15 +470,78 @@ impl StatusBar {
                 .unwrap_or(0);
             self.notices.remove(victim);
             self.serials.remove(victim);
+            self.elapsed.remove(victim);
         }
         self.clamp_selection();
+        self.ensure_ticker(cx);
         cx.notify();
+    }
+
+    /// Startet den Takt für ablaufende Meldungen, falls er nicht schon läuft.
+    fn ensure_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.ticking || !self.notices.iter().any(|n| notice_ttl(n).is_some()) {
+            return;
+        }
+        self.ticking = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(TOAST_TICK).await;
+            match this.update(cx, |this, cx| this.tick(TOAST_TICK, cx)) {
+                Ok(true) => {}
+                _ => break,
+            }
+        })
+        .detach();
+    }
+
+    /// Lässt die Zeit der Meldungen um `dt` weiterlaufen (nicht unter der Maus)
+    /// und schließt abgelaufene. `false`, wenn nichts mehr abläuft.
+    fn tick(&mut self, dt: Duration, cx: &mut Context<Self>) -> bool {
+        let mut expired = Vec::new();
+        for ix in 0..self.notices.len() {
+            let Some(ttl) = notice_ttl(&self.notices[ix]) else {
+                continue;
+            };
+            if self.hovered == Some(self.serials[ix]) {
+                continue;
+            }
+            self.elapsed[ix] += dt;
+            if self.elapsed[ix] >= ttl {
+                expired.push(ix);
+            }
+        }
+        for ix in expired.into_iter().rev() {
+            self.dismiss(ix, cx);
+        }
+        let any = self.notices.iter().any(|n| notice_ttl(n).is_some());
+        if !any {
+            self.ticking = false;
+        }
+        cx.notify();
+        any
+    }
+
+    fn set_hovered(&mut self, serial: u64, on: bool, cx: &mut Context<Self>) {
+        let next = if on {
+            Some(serial)
+        } else if self.hovered == Some(serial) {
+            None
+        } else {
+            self.hovered
+        };
+        if next != self.hovered {
+            self.hovered = next;
+            cx.notify();
+        }
     }
 
     pub fn dismiss(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.notices.len() {
             let notice = self.notices.remove(ix);
             let serial = self.serials.remove(ix);
+            self.elapsed.remove(ix);
+            if self.hovered == Some(serial) {
+                self.hovered = None;
+            }
             self.clamp_selection();
             let wait = Motion::of(cx).duration(MotionKind::Slide);
             if !wait.is_zero() {
@@ -451,7 +610,11 @@ impl StatusBar {
                 }
             }
             Control::Branch => cx.emit(StatusBarEvent::BranchClicked),
-            Control::Mode => cx.emit(StatusBarEvent::ModeClicked),
+            Control::Mode => {
+                if let Some(mode) = self.view_mode {
+                    cx.emit(StatusBarEvent::ModeSelected(mode.toggled()));
+                }
+            }
             Control::Action(n, a) => {
                 if let Some(action) = self.notices.get(n).and_then(|x| x.actions.get(a)) {
                     let kind = action.kind.clone();
@@ -499,15 +662,19 @@ impl Render for StatusBar {
         let focused = self.focus.contains_focused(window, cx);
         let controls = self.controls();
         let selected = controls.get(self.selected).copied();
-        // Fokusring: 2 px accent mit 1 px Abstand, nur wenn die Leiste den
-        // Fokus hat.
+        // Fokus: andere Hintergrundtöne und ein neutraler 1-px-Rand, nur
+        // wenn die Leiste den Fokus hat (kein Akzentblau).
         let ring = |control: Control| {
             let on = focused && selected == Some(control);
-            div().p(px(1.)).border_2().border_color(if on {
-                theme.accent
-            } else {
-                transparent_black()
-            })
+            div()
+                .p(px(1.))
+                .border_1()
+                .border_color(if on {
+                    theme.border_strong
+                } else {
+                    transparent_black()
+                })
+                .when(on, |d| d.bg(theme.bg_active))
         };
 
         let sync = self.sync;
@@ -515,8 +682,21 @@ impl Render for StatusBar {
         let sync_label = if matches!(health, crate::git_status::Health::Behind(_)) {
             health.headline()
         } else {
-            sync.label()
+            sync_text(sync, self.branch.is_some())
         };
+        // Gleiche Varianten wie überall: Konflikt = Gefahr, klickbar = neutral
+        // mit Hover, sonst reine Information.
+        let sync_style = row_style(
+            if sync == SyncState::Conflict {
+                RowVariant::Danger
+            } else if sync.click_action().is_some() {
+                RowVariant::Secondary
+            } else {
+                RowVariant::Info
+            },
+            &theme,
+        );
+        let item_style = row_style(RowVariant::Secondary, &theme);
         let sync_button = div()
             .id("status-sync")
             .flex()
@@ -524,11 +704,7 @@ impl Render for StatusBar {
             .h(px(STATUS_H - 8.))
             .px_2()
             .gap_2()
-            .text_color(if sync == SyncState::Conflict {
-                theme.danger
-            } else {
-                theme.fg_muted
-            })
+            .text_color(sync_style.text)
             .when(sync.click_action().is_some(), |d| {
                 let hover = theme.bg_hover;
                 d.cursor_pointer()
@@ -554,7 +730,7 @@ impl Render for StatusBar {
                 .gap_1()
                 .h(px(STATUS_H - 8.))
                 .px_2()
-                .text_color(theme.fg_muted)
+                .text_color(item_style.text)
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .on_click(cx.listener(|this, _, _, cx| this.activate(Control::Branch, cx)))
@@ -562,27 +738,120 @@ impl Render for StatusBar {
                 .child(SharedString::from(name))
         });
 
-        let mode_button = self.view_mode.map(|mode| {
+        let hint = self.repo_hint.clone().map(|h| {
+            div()
+                .id("status-repo-hint")
+                .debug_selector(|| "status-repo-hint".into())
+                .flex()
+                .items_center()
+                .h(px(STATUS_H - 8.))
+                .px_2()
+                .text_color(theme.fg_muted)
+                .child(SharedString::from(h))
+        });
+
+        let account_chip = self.account.clone().map(|(icon_name, short, tip)| {
             let hover = theme.bg_hover;
             div()
-                .id("status-view-mode")
-                .debug_selector(|| "status-view-mode".into())
+                .id("status-account")
+                .debug_selector(|| "status-account".into())
                 .flex()
                 .items_center()
                 .gap_1()
                 .h(px(STATUS_H - 8.))
                 .px_2()
-                .text_color(theme.fg_muted)
+                .text_color(item_style.text)
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
-                .on_click(cx.listener(|this, _, _, cx| this.activate(Control::Mode, cx)))
-                .child(icon("eye").size(px(12.)).color(theme.fg_muted))
-                .child(mode.label())
+                .tooltip(crate::ui::controls::text_tooltip(tip))
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(crate::actions::ManageGitFolder), cx)
+                })
+                .child(icon(icon_name).size(px(12.)).color(theme.fg_muted))
+                .child(SharedString::from(short))
+        });
+
+        // Dreiteiliger Umschalter: alle Ansichten sichtbar, die aktive hervorgehoben.
+        let mode_button = self.view_mode.map(|mode| {
+            let hover = theme.bg_hover;
+            let (accent, subtle, muted) = (theme.accent, theme.accent_subtle, theme.fg_muted);
+            div()
+                .id("status-view-mode")
+                .debug_selector(|| "status-view-mode".into())
+                .flex()
+                .items_center()
+                .h(px(STATUS_H - 8.))
+                .border_1()
+                .border_color(theme.border_strong)
+                .children(
+                    [ViewMode::Preview, ViewMode::Markdown, ViewMode::Render].map(|m| {
+                        let active = m == mode;
+                        div()
+                            .id(SharedString::from(format!("status-mode-{}", m.id())))
+                            .debug_selector({
+                                let id = format!("status-mode-{}", m.id());
+                                move || id.clone()
+                            })
+                            .flex()
+                            .items_center()
+                            .h_full()
+                            .px_2()
+                            .cursor_pointer()
+                            .text_color(if active { accent } else { muted })
+                            .when(active, |d| d.bg(subtle))
+                            .when(!active, |d| d.hover(move |s| s.bg(hover)))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(StatusBarEvent::ModeSelected(m))
+                            }))
+                            .child(m.label())
+                    }),
+                )
+        });
+
+        // Seitenbreite: fest oder bis zu den Rändern.
+        let full = cx
+            .try_global::<crate::app::AppSettings>()
+            .is_some_and(|s| s.0.get_bool("appearance.full_width"));
+        let width_button = self.view_mode.map(|_| {
+            let hover = theme.bg_hover;
+            div()
+                .id("status-page-width")
+                .debug_selector(|| "status-page-width".into())
+                .flex()
+                .items_center()
+                .h(px(STATUS_H - 8.))
+                .px_2()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .tooltip(crate::ui::controls::text_tooltip(if full {
+                    "Volle Breite (klicken: feste Breite)"
+                } else {
+                    "Feste Breite (klicken: volle Breite)"
+                }))
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(crate::actions::TogglePageWidth), cx)
+                })
+                .child(
+                    icon(if full {
+                        "arrows-out-line-horizontal"
+                    } else {
+                        "arrows-in-line-horizontal"
+                    })
+                    .size(px(14.))
+                    .color(theme.fg_muted),
+                )
         });
 
         let motion = Motion::of(cx);
         let serials = self.serials.clone();
-        let notice_rows = self.notices.iter().enumerate().map(|(n, notice)| {
+        let toast_rows = self.notices.iter().enumerate().map(|(n, notice)| {
+            let serial = serials[n];
+            let ttl = notice_ttl(notice);
+            let left = remaining_fraction(self.elapsed[n], ttl.unwrap_or_default());
+            let tone = match notice.level {
+                NoticeLevel::Error => theme.danger,
+                NoticeLevel::Info => theme.info,
+            };
             let actions = notice.actions.iter().enumerate().map(|(a, action)| {
                 ring(Control::Action(n, a)).child(
                     div()
@@ -592,8 +861,8 @@ impl Render for StatusBar {
                         .h(px(22.))
                         .px_2()
                         .border_1()
-                        .border_color(theme.border_strong)
-                        .text_color(theme.fg_default)
+                        .border_color(tone)
+                        .text_color(tone)
                         .cursor_pointer()
                         .hover({
                             let hover = theme.bg_hover;
@@ -605,48 +874,86 @@ impl Render for StatusBar {
                         .child(action.label.clone()),
                 )
             });
-            let row = div()
+            let row = crate::ui::overlay::panel_surface(&theme, true)
                 .id(("notice", n))
+                .debug_selector(move || format!("toast-{n}"))
+                .relative()
                 .flex()
-                .items_center()
+                .flex_col()
                 .gap_2()
-                .min_h(px(STATUS_H + 4.))
-                .px_3()
-                .border_t_1()
-                .border_color(theme.border_default)
-                .bg(theme.bg_overlay)
-                .child(div().flex_1().child(notice.text.clone()))
-                .children(actions)
+                .w(px(TOAST_W))
+                .pl_4()
+                .pr_2()
+                .pt_2()
+                .pb_3()
+                .occlude()
                 .child(
-                    ring(Control::Dismiss(n)).child(
-                        div()
-                            .id(("notice-dismiss", n))
-                            .flex()
-                            .items_center()
-                            .h(px(22.))
-                            .px_2()
-                            .text_color(theme.fg_muted)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.activate(Control::Dismiss(n), cx)
-                            }))
-                            .child("Schließen"),
-                    ),
-                );
-            slide_in(row, ("notice-in", serials[n]), &motion)
+                    // Streifen am Rand in der Farbe der Meldung.
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(4.))
+                        .bg(tone),
+                )
+                .on_hover(
+                    cx.listener(move |this, on: &bool, _, cx| this.set_hovered(serial, *on, cx)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(notice.text.clone()))
+                        .child(
+                            ring(Control::Dismiss(n)).child(
+                                div()
+                                    .id(("notice-dismiss", n))
+                                    .debug_selector(move || format!("toast-close-{n}"))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(22.))
+                                    .cursor_pointer()
+                                    .hover({
+                                        let hover = theme.bg_hover;
+                                        move |s| s.bg(hover)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.activate(Control::Dismiss(n), cx)
+                                    }))
+                                    .child(icon("x").size(px(14.)).color(theme.fg_muted)),
+                            ),
+                        ),
+                )
+                .children(
+                    (!notice.actions.is_empty())
+                        .then(|| div().flex().items_center().gap_2().children(actions)),
+                )
+                .children(ttl.map(|_| {
+                    div()
+                        .debug_selector(move || format!("toast-progress-{n}"))
+                        .absolute()
+                        .left_0()
+                        .bottom_0()
+                        .h(px(2.))
+                        .w(gpui::relative(left))
+                        .bg(tone)
+                }));
+            slide_in(row, ("notice-in", serial), &motion)
         });
         // Ausgleitende Meldungen: gleiche Optik, aber ohne Knöpfe und Fokus.
-        let mut rows: Vec<AnyElement> = notice_rows.collect();
+        let mut rows: Vec<AnyElement> = toast_rows.collect();
         for l in &self.leaving {
             let row = div()
                 .id(("notice-leaving", l.serial))
                 .flex()
-                .items_center()
-                .gap_2()
-                .min_h(px(STATUS_H + 4.))
+                .w(px(TOAST_W))
                 .px_3()
-                .border_t_1()
-                .border_color(theme.border_default)
+                .py_2()
+                .border_1()
+                .border_color(theme.border_strong)
                 .bg(theme.bg_overlay)
                 .occlude()
                 .child(div().flex_1().child(l.notice.text.clone()));
@@ -666,12 +973,24 @@ impl Render for StatusBar {
             .id("statusbar")
             .track_focus(&self.focus)
             .tab_stop(true)
+            .relative()
             .flex_none()
             .flex()
             .flex_col()
             .when_some(small, |d, s| d.text_size(s))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
-            .children(rows)
+            .child(
+                // Meldungen stapeln sich am rechten Rand über der Statusleiste.
+                div()
+                    .debug_selector(|| "toasts".into())
+                    .absolute()
+                    .right(px(12.))
+                    .bottom(px(STATUS_H + 8.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(rows),
+            )
             .child(
                 div()
                     .flex()
@@ -683,8 +1002,18 @@ impl Render for StatusBar {
                     .bg(theme.bg_sidebar)
                     .child(ring(Control::Sync).child(sync_button))
                     .children(branch_button.map(|b| ring(Control::Branch).child(b)))
+                    .children(hint)
+                    .children(account_chip)
                     .child(div().flex_1())
+                    .children(width_button)
                     .children(mode_button.map(|b| ring(Control::Mode).child(b)))
+                    .children(crate::debug::enabled(cx).then(|| {
+                        div()
+                            .id("status-debug")
+                            .px_2()
+                            .text_color(theme.git_modified)
+                            .child("Debug")
+                    }))
                     .child(div().px_2().text_color(theme.fg_muted).child(words)),
             )
     }
@@ -693,7 +1022,7 @@ impl Render for StatusBar {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{init_fonts, ActiveTheme, Theme};
+    use crate::theme::{init_fonts, Theme};
 
     #[test]
     fn sync_state_speaks_in_words_and_maps_to_actions() {
@@ -734,7 +1063,7 @@ mod tests {
 
     fn setup(cx: &mut gpui::TestAppContext) -> gpui::WindowHandle<StatusBar> {
         cx.update(|cx| {
-            cx.set_global(ActiveTheme(Theme::dark()));
+            crate::theme::set_theme(Theme::dark(), cx);
             init_fonts(cx);
         });
         cx.add_window(|_, cx| StatusBar::new(cx))
@@ -767,6 +1096,93 @@ mod tests {
             assert_eq!(b.notices().len(), MAX_NOTICES);
             assert_eq!(b.notices()[2].text, "Fehler 4");
         });
+    }
+
+    #[test]
+    fn ttl_and_progress_follow_level_and_actions() {
+        assert_eq!(
+            notice_ttl(&Notice::new("x", vec![])),
+            None,
+            "Fehler bleiben"
+        );
+        assert_eq!(notice_ttl(&Notice::info("x", vec![])), Some(INFO_TTL));
+        let with_action = Notice::info(
+            "x",
+            vec![NoticeAction::new("Rückgängig", NoticeActionKind::UndoMove)],
+        );
+        assert_eq!(notice_ttl(&with_action), Some(INFO_ACTION_TTL));
+        let ttl = Duration::from_secs(4);
+        assert_eq!(remaining_fraction(Duration::ZERO, ttl), 1.0);
+        assert_eq!(remaining_fraction(Duration::from_secs(1), ttl), 0.75);
+        assert_eq!(remaining_fraction(Duration::from_secs(9), ttl), 0.0);
+    }
+
+    #[gpui::test]
+    fn infos_dismiss_themselves_errors_stay_and_hover_pauses(cx: &mut gpui::TestAppContext) {
+        let window = setup(cx);
+        let bar = window.root(cx).unwrap();
+        bar.update(cx, |b, cx| {
+            b.push_notice(Notice::info("Hinweis", vec![]), cx);
+            b.push_notice(Notice::new("Fehler", vec![]), cx);
+        });
+        // Maus über dem Hinweis: die Zeit steht still.
+        let serial = bar.read_with(cx, |b, _| b.serials[0]);
+        bar.update(cx, |b, cx| b.set_hovered(serial, true, cx));
+        cx.executor().advance_clock(INFO_TTL * 3);
+        cx.run_until_parked();
+        assert_eq!(bar.read_with(cx, |b, _| b.notices().len()), 2, "pausiert");
+        bar.update(cx, |b, cx| b.set_hovered(serial, false, cx));
+        cx.executor()
+            .advance_clock(INFO_TTL + Duration::from_secs(1));
+        cx.run_until_parked();
+        let texts = bar.read_with(cx, |b, _| {
+            b.notices()
+                .iter()
+                .map(|n| n.text.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(texts, ["Fehler"], "Hinweis weg, Fehler bleibt");
+        cx.executor().advance_clock(Duration::from_secs(120));
+        cx.run_until_parked();
+        assert_eq!(bar.read_with(cx, |b, _| b.notices().len()), 1, "sticky");
+    }
+
+    #[gpui::test]
+    fn toasts_sit_at_the_right_above_the_bar_with_close_and_progress(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let window = setup(cx);
+        let bar = window.root(cx).unwrap();
+        bar.update(cx, |b, cx| {
+            b.push_notice(
+                Notice::info(
+                    "Gelöscht.",
+                    vec![NoticeAction::new(
+                        "Rückgängig",
+                        NoticeActionKind::UndoDelete,
+                    )],
+                ),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        let toast = vcx.debug_bounds("toast-0").expect("Toast");
+        let vp = vcx.update(|w, _| w.viewport_size());
+        assert!(toast.right() <= vp.width, "innerhalb des Fensters");
+        assert!(toast.left() > vp.width / 2., "rechts");
+        assert!(vcx.debug_bounds("toast-close-0").is_some(), "Schließen-X");
+        assert!(vcx.debug_bounds("toast-progress-0").is_some(), "Balken");
+        assert!(
+            toast.bottom() <= vp.height - px(STATUS_H),
+            "über der Statusleiste"
+        );
+        // X schließt.
+        let close = vcx.debug_bounds("toast-close-0").unwrap();
+        vcx.simulate_click(close.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert!(bar.read_with(&vcx, |b, _| b.notices().is_empty()));
     }
 
     #[gpui::test]
@@ -877,5 +1293,15 @@ mod tests {
             assert_eq!(got.len(), 2);
             assert!(take_reported(cx).is_empty());
         });
+    }
+
+    #[test]
+    fn without_a_repo_the_bar_never_says_saved() {
+        assert_eq!(sync_text(SyncState::Saved, false), "Kein Repo verbunden");
+        assert_eq!(sync_text(SyncState::Saved, true), "Gesichert");
+        assert_eq!(
+            sync_text(SyncState::Offline, false),
+            SyncState::Offline.label()
+        );
     }
 }

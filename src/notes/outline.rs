@@ -275,118 +275,6 @@ impl Outline {
     }
 }
 
-// ------------------------------------------------------------------ Texteingabe
-
-/// Einzeiliger Text mit Cursor für das Umbenennen in der Zeile.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LineEdit {
-    text: String,
-    /// Cursor als Zeichenindex.
-    cursor: usize,
-    /// Der ganze Text ist markiert: die nächste Eingabe ersetzt ihn.
-    all_selected: bool,
-}
-
-impl LineEdit {
-    /// Startet mit `text`, ganz markiert: Tippen ersetzt ihn.
-    pub fn new(text: &str) -> Self {
-        LineEdit {
-            text: text.to_string(),
-            cursor: text.chars().count(),
-            all_selected: !text.is_empty(),
-        }
-    }
-
-    pub fn all_selected(&self) -> bool {
-        self.all_selected
-    }
-
-    fn clear_selection(&mut self) {
-        if self.all_selected {
-            self.text.clear();
-            self.cursor = 0;
-            self.all_selected = false;
-        }
-    }
-
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    #[cfg(test)]
-    pub fn cursor(&self) -> usize {
-        self.cursor
-    }
-
-    fn byte(&self, chars: usize) -> usize {
-        self.text
-            .char_indices()
-            .nth(chars)
-            .map_or(self.text.len(), |(b, _)| b)
-    }
-
-    pub fn insert(&mut self, s: &str) {
-        self.clear_selection();
-        let s: String = s.chars().filter(|c| !c.is_control()).collect();
-        let at = self.byte(self.cursor);
-        self.text.insert_str(at, &s);
-        self.cursor += s.chars().count();
-    }
-
-    pub fn backspace(&mut self) {
-        if self.all_selected {
-            return self.clear_selection();
-        }
-        if self.cursor > 0 {
-            let (a, b) = (self.byte(self.cursor - 1), self.byte(self.cursor));
-            self.text.replace_range(a..b, "");
-            self.cursor -= 1;
-        }
-    }
-
-    pub fn delete(&mut self) {
-        if self.all_selected {
-            return self.clear_selection();
-        }
-        if self.cursor < self.text.chars().count() {
-            let (a, b) = (self.byte(self.cursor), self.byte(self.cursor + 1));
-            self.text.replace_range(a..b, "");
-        }
-    }
-
-    pub fn left(&mut self) {
-        if self.all_selected {
-            self.all_selected = false;
-            self.cursor = 0;
-            return;
-        }
-        self.cursor = self.cursor.saturating_sub(1);
-    }
-
-    pub fn right(&mut self) {
-        if self.all_selected {
-            self.all_selected = false;
-            return;
-        }
-        self.cursor = (self.cursor + 1).min(self.text.chars().count());
-    }
-
-    pub fn home(&mut self) {
-        self.all_selected = false;
-        self.cursor = 0;
-    }
-
-    pub fn end(&mut self) {
-        self.all_selected = false;
-        self.cursor = self.text.chars().count();
-    }
-
-    /// Text vor und nach dem Cursor, für die Darstellung.
-    pub fn split(&self) -> (&str, &str) {
-        self.text.split_at(self.byte(self.cursor))
-    }
-}
-
 // -------------------------------------------------------------------- Git-Marken
 
 /// Git-Zustand einer Datei; wird immer als Buchstabe gezeigt, nie nur als Farbe.
@@ -395,6 +283,8 @@ pub enum GitMark {
     Modified,
     Added,
     Deleted,
+    /// Neue Datei, die Git noch nicht kennt.
+    Untracked,
 }
 
 impl GitMark {
@@ -403,6 +293,7 @@ impl GitMark {
             GitMark::Modified => "M",
             GitMark::Added => "A",
             GitMark::Deleted => "D",
+            GitMark::Untracked => "U",
         }
     }
 
@@ -416,12 +307,25 @@ impl GitMark {
             GitMark::Modified => "geändert",
             GitMark::Added => "neu",
             GitMark::Deleted => "gelöscht",
+            GitMark::Untracked => "neu, noch nicht verfolgt",
         }
     }
 }
 
-/// Marke einer Zeile: Notizen zeigen ihre eigene, Ordner „M“, sobald darunter
-/// etwas geändert ist.
+/// Zustand eines Ordners aus den Zuständen darunter: alle gleich, dann dieser,
+/// sonst „geändert“. Ohne Einträge `None`.
+pub fn aggregate(marks: impl IntoIterator<Item = GitMark>) -> Option<GitMark> {
+    let mut it = marks.into_iter();
+    let first = it.next()?;
+    Some(if it.all(|m| m == first) {
+        first
+    } else {
+        GitMark::Modified
+    })
+}
+
+/// Marke einer Zeile: Notizen zeigen ihre eigene, Ordner den gemeinsamen
+/// Zustand ihres Inhalts (`aggregate`), sobald darunter etwas geändert ist.
 pub fn mark_for(
     tree: &NoteTree,
     marks: &HashMap<PathBuf, GitMark>,
@@ -430,10 +334,12 @@ pub fn mark_for(
     let e = tree.get(id)?;
     match e.kind {
         NodeKind::Node => marks.get(&e.path).copied(),
-        NodeKind::Tree => marks
-            .keys()
-            .any(|p| p.starts_with(&e.path) && p != Path::new(&e.path))
-            .then_some(GitMark::Modified),
+        NodeKind::Tree => aggregate(
+            marks
+                .iter()
+                .filter(|(p, _)| p.starts_with(&e.path) && *p != Path::new(&e.path))
+                .map(|(_, m)| *m),
+        ),
     }
 }
 
@@ -599,53 +505,45 @@ mod tests {
     }
 
     #[test]
-    fn line_edit_handles_unicode_cursor_and_ignores_control_chars() {
-        let mut e = LineEdit::new("Äb");
-        assert!(e.all_selected());
-        e.right();
-        e.left();
-        e.insert("ö\n");
-        assert_eq!(e.text(), "Äöb");
-        assert_eq!(e.split(), ("Äö", "b"));
-        e.backspace();
-        e.delete();
-        assert_eq!(e.text(), "Ä");
-        e.home();
-        e.backspace();
-        e.delete();
-        assert_eq!(e.text(), "");
-        e.end();
-        e.right();
-        assert_eq!(e.cursor(), 0);
-    }
-
-    #[test]
-    fn typing_replaces_a_fully_selected_text() {
-        let mut e = LineEdit::new("Neue Notiz");
-        e.insert("Plan");
-        assert_eq!(e.text(), "Plan");
-        let mut e = LineEdit::new("Neue Notiz");
-        e.backspace();
-        assert_eq!(e.text(), "");
-        let mut e = LineEdit::new("Neue Notiz");
-        e.left();
-        assert_eq!(e.cursor(), 0);
-        e.insert("X");
-        assert_eq!(e.text(), "XNeue Notiz");
-    }
-
-    #[test]
     fn git_marks_have_letters_and_folders_inherit_changes() {
-        let (_d, t, [alpha, leer, zeta, eins, _]) = fixture();
+        let (_d, t, [alpha, leer, zeta, eins, zwei]) = fixture();
         let mut marks = HashMap::new();
         marks.insert(t.get(eins).unwrap().path.clone(), GitMark::Added);
         assert_eq!(mark_for(&t, &marks, eins), Some(GitMark::Added));
-        assert_eq!(mark_for(&t, &marks, alpha), Some(GitMark::Modified));
+        assert_eq!(
+            mark_for(&t, &marks, alpha),
+            Some(GitMark::Added),
+            "ein Zustand darunter: der Ordner zeigt ihn"
+        );
         assert_eq!(mark_for(&t, &marks, leer), None);
         assert_eq!(mark_for(&t, &marks, zeta), None);
+        marks.insert(t.get(zwei).unwrap().path.clone(), GitMark::Deleted);
         assert_eq!(
-            [GitMark::Modified, GitMark::Added, GitMark::Deleted].map(GitMark::letter),
-            ["M", "A", "D"]
+            mark_for(&t, &marks, alpha),
+            Some(GitMark::Modified),
+            "gemischt: geändert"
         );
+        assert_eq!(
+            [
+                GitMark::Modified,
+                GitMark::Added,
+                GitMark::Deleted,
+                GitMark::Untracked
+            ]
+            .map(GitMark::letter),
+            ["M", "A", "D", "U"]
+        );
+    }
+
+    #[test]
+    fn folder_state_aggregates_equal_marks_and_mixes_to_modified() {
+        use GitMark::*;
+        assert_eq!(aggregate([]), None);
+        assert_eq!(aggregate([Untracked]), Some(Untracked));
+        assert_eq!(aggregate([Untracked, Untracked]), Some(Untracked));
+        assert_eq!(aggregate([Deleted, Deleted, Deleted]), Some(Deleted));
+        assert_eq!(aggregate([Added, Untracked]), Some(Modified));
+        assert_eq!(aggregate([Modified, Modified]), Some(Modified));
+        assert_eq!(aggregate([Modified, Added, Deleted]), Some(Modified));
     }
 }

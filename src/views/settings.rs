@@ -22,18 +22,26 @@ use crate::keymap::{conflict_with_slot, effective_keys_at};
 use crate::keyspec::{format_keys, keys_from_press};
 use crate::settings::browse::{self, ABOUT, GENERAL, KEYS_TAB};
 use crate::settings::repo_sync::{self, EnableChoice, RepoSyncPlan};
-use crate::settings::schema::{find, Kind, Scope, SettingDef, REGISTRY};
+use crate::settings::schema::{find, Kind, SettingDef, REGISTRY};
 use crate::settings::transfer::{self, ImportPlan};
 use crate::settings::{SettingsNotice, SettingsStore, Source};
 use crate::theme::{FontFamilies, FontRole, ThemeExt};
-use crate::ui::controls::{button, segmented, switch, tag, ButtonKind, OnSelect, CONTROL_H};
+use crate::ui::controls::{
+    button, segmented_with_disabled, switch, ButtonKind, OnSelect, CONTROL_H,
+};
 use crate::ui::overlay::{OverlayStack, Placement};
+use crate::ui::select_popup::{OnPick as OnPickFn, SelectOption, SelectPopup};
 use crate::ui::text_field::{TextField, TextFieldEvent};
 
 const DIALOG_W: f32 = 960.;
 const NAV_W: f32 = 208.;
 const FONT_ROW_H: f32 = 28.;
-const KEY_CELL_W: f32 = 168.;
+/// Vorschauzeile hinter jedem Eintrag der Schriftliste, in der Schrift des Eintrags.
+const FONT_PREVIEW: &str = "Aa Gg 0123";
+const KEY_CELL_W: f32 = 176.;
+const KEY_RESET_W: f32 = 112.;
+/// Feste Zeilenhöhe der Kürzel-Tabelle (Voraussetzung der virtuellen Liste).
+const KEY_ROW_H: f32 = 40.;
 const GITHUB_URL: &str = "https://github.com/Vinc0739/staged";
 const GITHUB_URL_LABEL: &str = "github.com/Vinc0739/staged";
 const FONT_LIST_ROWS: f32 = 8.;
@@ -53,7 +61,13 @@ pub enum SettingsEvent {
     Reload,
     /// Reiter „Über“: die Lizenzen Dritter zeigen.
     ShowLicenses,
+    /// Ein Schieberegler wird gerade gezogen: nur ein Zwischenwert im
+    /// Arbeitsspeicher, nichts ist geschrieben (das folgt einmal beim Loslassen).
+    Preview { key: &'static str, value: i64 },
 }
+
+/// Wartezeit, nach der ein gezogener Wert ohne Loslassen gespeichert wird.
+pub const SLIDER_COMMIT_DELAY: Duration = Duration::from_millis(150);
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
@@ -75,6 +89,7 @@ struct PlanState {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy)]
 enum Confirm {
     ResetAll,
     ResetKeys,
@@ -101,7 +116,29 @@ fn slot_key(action: &str, slot: usize) -> Option<&'static str> {
 struct FontList {
     key: &'static str,
     selected: usize,
+    /// Suchfeld oben in der offenen Liste (Type-ahead).
+    query: Entity<TextField>,
+    _sub: Subscription,
 }
+
+/// Wie gut `name` zur Eingabe passt (Fuzzy, ohne Groß/Klein), samt der
+/// getroffenen Zeichen für die Hervorhebung.
+pub(crate) fn font_match(name: &str, query: &str) -> Option<(i64, Vec<usize>)> {
+    use fuzzy_matcher::skim::SkimMatcherV2;
+    use fuzzy_matcher::FuzzyMatcher;
+    SkimMatcherV2::default()
+        .ignore_case()
+        .fuzzy_indices(name, query)
+}
+
+/// Zuletzt gesehene Kategorie und Scrollstand, beim nächsten Öffnen wieder da.
+#[derive(Default)]
+struct LastView {
+    category: Option<&'static str>,
+    offset: gpui::Point<gpui::Pixels>,
+}
+
+impl gpui::Global for LastView {}
 
 pub struct SettingsView {
     focus: FocusHandle,
@@ -126,21 +163,44 @@ pub struct SettingsView {
     font_scroll: UniformListScrollHandle,
     installed: Rc<Vec<SharedString>>,
     note: Option<String>,
+    /// Rückmeldung zu Theme-Import und -Export im Reiter „Aussehen“.
+    theme_note: Option<String>,
     key_filter: Entity<TextField>,
     key_query: String,
     /// Geplanter Import, bis der Nutzer ihn bestätigt oder verwirft.
     import: Option<ImportPlan>,
     /// Zeilen der Kürzel-Tabelle im letzten Bild (für Sprünge und Fokus).
     table_cache: Vec<&'static crate::action_table::ActionInfo>,
+    /// Fertig berechnete Zeilen (Kürzel, Änderung, Konflikt); nur neu, wenn sich
+    /// Filter oder Kürzel ändern.
+    key_rows: Vec<browse::KeyRow>,
+    table_stamp: Option<u64>,
+    key_scroll: UniformListScrollHandle,
     /// Spur und Ziehen der Schieberegler.
     slider_bounds: HashMap<&'static str, Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>>,
     slider_drag: Option<&'static str>,
+    /// Zwischenwert des gezogenen Reglers; geschrieben wird erst beim Loslassen.
+    slider_preview: Option<(&'static str, i64)>,
+    _slider_commit: Option<Task<()>>,
+    /// Welches Theme die Farben im Reiter „Aussehen“ bearbeiten: `true` Dunkel.
+    colors_dark: bool,
+    /// Zeichenort der Auswahl-Knöpfe (Anker der schwebenden Listen).
+    select_anchors: HashMap<&'static str, Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>>,
     overlay: WeakEntity<OverlayStack>,
     _subs: Vec<Subscription>,
 }
 
+/// Bis zu so vielen Optionen steht eine Auswahl als Segmente in der Zeile,
+/// darüber als Auswahlknopf mit schwebender Liste.
+const MAX_SEGMENTS: usize = 3;
+
 fn settings(cx: &App) -> &SettingsStore {
     &cx.global::<AppSettings>().0
+}
+
+/// Ob das gerade wirksame Farbschema ein dunkles ist.
+fn active_dark(cx: &App) -> bool {
+    cx.theme().bg_canvas.l < 0.5
 }
 
 fn font_role(key: &str) -> Option<FontRole> {
@@ -263,12 +323,20 @@ impl SettingsView {
                 font_scroll: UniformListScrollHandle::new(),
                 installed: Rc::new(installed),
                 note: None,
+                theme_note: None,
                 key_filter,
                 key_query: String::new(),
                 import: None,
                 table_cache: Vec::new(),
+                key_rows: Vec::new(),
+                table_stamp: None,
+                key_scroll: UniformListScrollHandle::new(),
                 slider_bounds: HashMap::new(),
                 slider_drag: None,
+                slider_preview: None,
+                _slider_commit: None,
+                colors_dark: active_dark(cx),
+                select_anchors: HashMap::new(),
                 overlay: overlay_weak,
                 _subs: subs,
             }
@@ -276,9 +344,21 @@ impl SettingsView {
         overlay.update(cx, |stack, cx| {
             stack.push_placed(view.clone(), placement, restore_focus, window, cx)
         });
+        // Beim Schließen merken, wo man war.
+        let weak = view.downgrade();
+        let last_sub = cx.observe_release(&view, |this, cx| this.remember(cx));
+        view.update(cx, |this, _| this._subs.push(last_sub));
+        let _ = weak;
         view.update(cx, |this, cx| match key {
             Some(key) => this.go_to(key, window, cx),
             None => {
+                let last = cx.try_global::<LastView>();
+                if let Some((cat, off)) = last.and_then(|l| l.category.map(|c| (c, l.offset))) {
+                    if this.categories.contains(&cat) {
+                        this.category = cat;
+                        this.scroll.set_offset(off);
+                    }
+                }
                 let focus = this.search.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
             }
@@ -311,10 +391,35 @@ impl SettingsView {
     /// Die Zeilen, die gerade zu sehen sind: Treffer der Suche über alle
     /// Kategorien, sonst die der gewählten Kategorie.
     pub fn visible(&self) -> Vec<&'static SettingDef> {
-        if self.query.trim().is_empty() {
+        let mut defs = if self.query.trim().is_empty() {
             browse::defs_in(self.category)
         } else {
             browse::search(&self.query)
+        };
+        // Die Farben des anderen Themes bleiben verborgen, bis man umschaltet.
+        defs.retain(|d| {
+            crate::appearance::color_key_theme(d.key).is_none_or(|dark| dark == self.colors_dark)
+        });
+        defs
+    }
+
+    /// Das Theme (`true` Dunkel), dessen Farben der Reiter gerade bearbeitet.
+    #[cfg(test)]
+    pub fn colors_dark(&self) -> bool {
+        self.colors_dark
+    }
+
+    /// Wählt das Theme, dessen Farben bearbeitet werden.
+    /// Der Wechsel gilt sofort: die App läuft dann auch in diesem Modus.
+    fn select_color_theme(&mut self, dark: bool, cx: &mut Context<Self>) {
+        if self.colors_dark != dark {
+            self.colors_dark = dark;
+            self.set_value(
+                "appearance.theme",
+                Value::String(if dark { "dark" } else { "light" }.into()),
+                cx,
+            );
+            cx.notify();
         }
     }
 
@@ -322,32 +427,12 @@ impl SettingsView {
         !self.query.trim().is_empty()
     }
 
-    /// Die Aktionen der Kürzel-Tabelle, die der Filter durchlässt.
-    fn table_actions(&self, cx: &App) -> Vec<&'static crate::action_table::ActionInfo> {
-        let overrides = self.keymap_lookup(cx);
-        let lookup = |id: &str| overrides.get(id).cloned();
-        browse::keymap_rows(&self.key_query, &|a| {
-            [0, 1]
-                .iter()
-                .filter_map(|slot| effective_keys_at(&lookup, a.id, *slot))
-                .map(|k| format_keys(&k, cfg!(target_os = "macos")))
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-    }
-
     /// Index der Zeile unter den Kindern der Liste (die Kopfzeile zählt mit).
     fn child_index(&self, key: &str) -> Option<usize> {
         let header = usize::from(!self.searching());
         if key.starts_with("keymap") && !self.searching() {
-            // Kopfzeile, Einstellungen des Reiters, Spaltenkopf, Tabelle.
-            let id = key.split_once('.').map(|(_, id)| id)?;
-            let before = header + browse::defs_in(self.category).len() + 1;
-            return self
-                .table_cache
-                .iter()
-                .position(|a| a.id == id)
-                .map(|ix| ix + before);
+            // Die Tabelle ist eine eigene virtuelle Liste (`key_index`).
+            return None;
         }
         self.visible()
             .iter()
@@ -361,6 +446,9 @@ impl SettingsView {
             return;
         };
         self.category = def.category;
+        if let Some(dark) = crate::appearance::color_key_theme(key) {
+            self.colors_dark = dark;
+        }
         self.query.clear();
         self.search.update(cx, |f, cx| f.set_text("", cx));
         if key.starts_with("keymap") {
@@ -368,6 +456,9 @@ impl SettingsView {
             self.key_filter.update(cx, |f, cx| f.set_text("", cx));
         }
         self.refresh_table(cx);
+        if let Some(ix) = self.key_index(def.key) {
+            self.key_scroll.scroll_to_item(ix, ScrollStrategy::Center);
+        }
         self.highlight = Some(def.key);
         self.font_list = None;
         let handle = self.focus_of(def.key, cx);
@@ -384,8 +475,47 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Baut die Tabelle neu, wenn sich Filter oder Kürzel geändert haben; sonst
+    /// bleibt der Zwischenspeicher (kein Rechnen pro Bild).
     fn refresh_table(&mut self, cx: &App) {
-        self.table_cache = self.table_actions(cx);
+        use std::hash::{Hash, Hasher};
+        let overrides = self.keymap_lookup(cx);
+        let mut sorted: Vec<(&String, &String)> = overrides.iter().collect();
+        sorted.sort();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.key_query.hash(&mut h);
+        sorted.hash(&mut h);
+        let stamp = h.finish();
+        if self.table_stamp == Some(stamp) {
+            return;
+        }
+        self.table_stamp = Some(stamp);
+        let lookup = |id: &str| overrides.get(id).cloned();
+        let mac = cfg!(target_os = "macos");
+        let keys_of = |id: &str, slot: usize| {
+            effective_keys_at(&lookup, id, slot).map(|k| format_keys(&k, mac))
+        };
+        let actions = browse::keymap_rows(&self.key_query, &|a| {
+            [0, 1]
+                .iter()
+                .filter_map(|slot| keys_of(a.id, *slot))
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        let store = settings(cx);
+        let changed = |id: &str| {
+            [0, 1]
+                .iter()
+                .any(|slot| slot_key(id, *slot).is_some_and(|k| store.source(k) != Source::Default))
+        };
+        self.key_rows = browse::build_key_rows(&actions, &keys_of, &changed);
+        self.table_cache = actions;
+    }
+
+    /// Zeilennummer der Aktion in der Tabelle (für Sprünge in die virtuelle Liste).
+    fn key_index(&self, key: &str) -> Option<usize> {
+        let id = key.split_once('.').map(|(_, id)| id)?;
+        self.table_cache.iter().position(|a| a.id == id)
     }
 
     fn focus_of(&mut self, key: &'static str, cx: &mut Context<Self>) -> FocusHandle {
@@ -401,10 +531,20 @@ impl SettingsView {
         self.search.update(cx, |f, cx| f.set_text("", cx));
         self.font_list = None;
         self.scroll.set_offset(point(px(0.), px(0.)));
+        self.remember(cx);
         cx.notify();
     }
 
+    fn remember(&self, cx: &mut App) {
+        cx.set_global(LastView {
+            category: Some(self.category),
+            offset: self.scroll.offset(),
+        });
+    }
+
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_slider(cx);
+        self.remember(cx);
         self.overlay
             .update(cx, |stack, cx| stack.pop(window, cx))
             .ok();
@@ -455,12 +595,49 @@ impl SettingsView {
     fn reset_category(&mut self, category: &'static str, cx: &mut Context<Self>) {
         let keys: Vec<&'static str> = browse::defs_in(category)
             .iter()
+            .filter(|d| browse::differs_from_default(settings(cx).get(d.key), d))
             .map(|d| d.key)
-            .filter(|k| settings(cx).source(k) != Source::Default)
             .collect();
         for key in keys {
             self.reset_key(key, cx);
         }
+    }
+
+    /// Fragt vor dem Zurücksetzen mit der gemeinsamen Rückfrage nach.
+    fn ask_reset(&mut self, what: Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::ui::confirm::{ConfirmDialog, ConfirmEvent};
+        let Some(overlay) = self.overlay.upgrade() else {
+            return;
+        };
+        let (title, text, yes) = match what {
+            Confirm::ResetAll => (
+                "Wirklich alles zurücksetzen?",
+                "Jede Einstellung kehrt zum Standard zurück. Notizen bleiben unberührt.",
+                "Alles zurücksetzen",
+            ),
+            Confirm::ResetKeys => (
+                "Alle Tastenkürzel zurücksetzen?",
+                "Eigene Kürzel gehen verloren, die Standardkürzel gelten wieder.",
+                "Zurücksetzen",
+            ),
+            Confirm::DisableRepo => return,
+        };
+        let dialog = ConfirmDialog::open(
+            &overlay,
+            title,
+            text,
+            yes,
+            true,
+            self.focus.clone(),
+            window,
+            cx,
+        );
+        cx.subscribe(&dialog, move |this, _, _: &ConfirmEvent, cx| match what {
+            Confirm::ResetAll => this.reset_everything(cx),
+            Confirm::ResetKeys => this.reset_all_keys(cx),
+            Confirm::DisableRepo => {}
+        })
+        .detach();
     }
 
     fn reset_everything(&mut self, cx: &mut Context<Self>) {
@@ -558,7 +735,7 @@ impl SettingsView {
     pub(crate) fn begin_import(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
         let result = std::fs::read_to_string(path)
             .map_err(|e| format!("Die Datei ließ sich nicht lesen ({e})."))
-            .and_then(|text| transfer::plan_import(settings(cx), &text));
+            .and_then(|text| transfer::plan_import(settings(cx), &text, active_dark(cx)));
         match result {
             Ok(plan) => {
                 self.import = Some(plan);
@@ -620,12 +797,27 @@ impl SettingsView {
             .push(cx.on_focus_out(&handle, window, move |this, _, _, cx| {
                 this.commit_field(key, cx)
             }));
-        self._subs.push(
-            cx.subscribe(&field, move |this: &mut Self, _, _: &TextFieldEvent, cx| {
+        self._subs.push(cx.subscribe_in(
+            &field,
+            window,
+            move |this: &mut Self, field, _: &TextFieldEvent, window, cx| {
                 this.field_errors.remove(key);
+                // Tippen im geschlossenen Schriftfeld öffnet die Liste, schon
+                // nach dem Getippten gefiltert; das Feld zeigt wieder den Wert.
+                if font_role(key).is_some() && this.font_list.as_ref().is_none_or(|l| l.key != key)
+                {
+                    let typed = field.read(cx).text().to_string();
+                    let stored = browse::value_text(settings(cx).get(key));
+                    if typed != stored {
+                        // Wurde hinter den Namen getippt, zählt nur das Neue.
+                        let query = typed.strip_prefix(stored.as_str()).unwrap_or(&typed);
+                        this.sync_field(key, cx);
+                        this.open_font_list(key, query.trim(), window, cx);
+                    }
+                }
                 cx.notify();
-            }),
-        );
+            },
+        ));
         self.fields.insert(key, field.clone());
         field
     }
@@ -746,6 +938,12 @@ impl SettingsView {
         if let Some(ix) = key.and_then(|k| self.child_index(k)) {
             self.scroll.scroll_to_item(ix);
         }
+        if let Some(ix) = key
+            .filter(|k| k.starts_with("keymap"))
+            .and_then(|k| self.key_index(k))
+        {
+            self.key_scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
     }
 
     fn row_with_focus(&self, window: &Window, cx: &App) -> Option<&'static str> {
@@ -813,7 +1011,11 @@ impl SettingsView {
             cx.notify();
             return true;
         }
-        if self.font_list.take().is_some() {
+        if let Some(list) = self.font_list.take() {
+            // Fokus zurück auf die Zeile der Auswahl.
+            if let Some(row) = self.row_focus.get(list.key).cloned() {
+                window.focus(&row, cx);
+            }
             cx.notify();
             return true;
         }
@@ -853,9 +1055,18 @@ impl SettingsView {
             cx.notify();
             return true;
         }
-        let Some(keys) =
-            keys_from_press((m.control, m.alt, m.shift, m.platform, m.function), &ev.key)
-        else {
+        // `ctrl` im Text ist die Haupttaste der Plattform: auf dem Mac Cmd.
+        // Eine reine Control-Taste dort lässt sich so nicht ausdrücken.
+        let mac = cfg!(target_os = "macos");
+        if mac && m.control && !m.platform {
+            return true;
+        }
+        let (ctrl, cmd) = if mac {
+            (m.platform, false)
+        } else {
+            (m.control, m.platform)
+        };
+        let Some(keys) = keys_from_press((ctrl, m.alt, m.shift, cmd, m.function), &ev.key) else {
             return true;
         };
         self.recording = None;
@@ -975,18 +1186,61 @@ impl SettingsView {
 
     // ---------------------------------------------------------------- Schriften
 
-    fn toggle_font_list(&mut self, key: &'static str, cx: &mut Context<Self>) {
+    fn toggle_font_list(&mut self, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         if self.font_list.as_ref().is_some_and(|l| l.key == key) {
             self.font_list = None;
         } else {
+            self.open_font_list(key, "", window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Öffnet die Liste mit dem Suchfeld (Fokus darin), vorbelegt mit `query`.
+    fn open_font_list(
+        &mut self,
+        key: &'static str,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let field =
+            cx.new(|cx| TextField::new(format!("font-query-{key}"), "Schrift suchen …", cx));
+        field.update(cx, |f, cx| f.set_text(query, cx));
+        let sub = cx.subscribe(&field, |this: &mut Self, _, _: &TextFieldEvent, cx| {
+            // Die Trefferliste ändert sich: die erste Zeile ist gewählt.
+            if let Some(l) = &mut this.font_list {
+                l.selected = 0;
+            }
+            this.font_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            cx.notify();
+        });
+        let focus = field.read(cx).focus_handle(cx);
+        self.font_list = Some(FontList {
+            key,
+            selected: 0,
+            query: field,
+            _sub: sub,
+        });
+        if query.is_empty() {
             let names = self.font_names(key, cx);
             let current = settings(cx).get_str(key).to_string();
             let selected = names.iter().position(|n| *n == current).unwrap_or(0);
-            self.font_list = Some(FontList { key, selected });
+            if let Some(l) = &mut self.font_list {
+                l.selected = selected;
+            }
             self.font_scroll
                 .scroll_to_item(selected, ScrollStrategy::Center);
         }
-        cx.notify();
+        window.focus(&focus, cx);
+    }
+
+    /// Der Text im Suchfeld der offenen Liste.
+    fn font_query(&self, key: &str, cx: &App) -> String {
+        self.font_list
+            .as_ref()
+            .filter(|l| l.key == key)
+            .map(|l| l.query.read(cx).text().trim().to_string())
+            .unwrap_or_default()
     }
 
     /// Einträge der Schriftliste: „Standard“ zuerst, dann jede installierte
@@ -995,20 +1249,33 @@ impl SettingsView {
         let default = find(key)
             .map(|d| browse::value_text(&d.default))
             .unwrap_or_default();
-        let filter = self
-            .fields
-            .get(key)
-            .map(|f| f.read(cx).text().trim().to_lowercase())
-            .filter(|t| !t.is_empty() && *t != settings(cx).get_str(key).to_lowercase())
-            .unwrap_or_default();
-        let mut out = vec![default];
-        out.extend(
-            self.installed
-                .iter()
-                .filter(|n| filter.is_empty() || n.to_lowercase().contains(&filter))
-                .map(|n| n.to_string()),
-        );
-        out
+        let query = self.font_query(key, cx);
+        // Gelieferte Schriften zuerst, dann der Rest der installierten
+        // (die Familien des Textsystems, also auch die des Systems).
+        let all: Vec<String> = crate::theme::BUNDLED_FAMILIES
+            .iter()
+            .filter(|n| self.installed.iter().any(|i| i == *n))
+            .map(|n| n.to_string())
+            .chain(
+                self.installed
+                    .iter()
+                    .filter(|n| !crate::theme::BUNDLED_FAMILIES.contains(&n.as_ref()))
+                    .map(|n| n.to_string()),
+            )
+            .collect();
+        if query.is_empty() {
+            let mut out = vec![default];
+            out.extend(all);
+            return out;
+        }
+        // Mit Eingabe: nur Treffer, beste zuerst (gleich gute in Listenfolge).
+        let mut hits: Vec<(i64, usize, String)> = all
+            .into_iter()
+            .enumerate()
+            .filter_map(|(ix, n)| font_match(&n, &query).map(|(score, _)| (score, ix, n)))
+            .collect();
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        hits.into_iter().map(|(_, _, n)| n).collect()
     }
 
     fn pick_font(
@@ -1019,8 +1286,9 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let names = self.font_names(key, cx);
+        let filtered = !self.font_query(key, cx).is_empty();
         self.font_list = None;
-        if ix == 0 {
+        if ix == 0 && !filtered {
             self.reset_key(key, cx);
         } else if let Some(name) = names.get(ix) {
             self.set_value(key, Value::String(name.clone()), cx);
@@ -1029,6 +1297,16 @@ impl SettingsView {
             window.focus(&row, cx);
         }
         cx.notify();
+    }
+
+    /// Die Maus über einer Zeile bewegt die Hervorhebung dorthin (wie die Pfeiltasten).
+    fn highlight_font(&mut self, key: &'static str, ix: usize, cx: &mut Context<Self>) {
+        if let Some(list) = &mut self.font_list {
+            if list.key == key && list.selected != ix {
+                list.selected = ix;
+                cx.notify();
+            }
+        }
     }
 
     fn step_font_list(
@@ -1094,8 +1372,9 @@ impl Focusable for SettingsView {
 // ------------------------------------------------------------------ Zeichnen
 
 /// Zeilenhöhe der Schriftliste in Pixeln.
-fn font_list_height() -> f32 {
-    FONT_ROW_H * FONT_LIST_ROWS
+/// Höhe der Schriftliste: so hoch wie ihre Zeilen, höchstens `FONT_LIST_ROWS`.
+fn font_list_height(rows: usize) -> f32 {
+    crate::ui::adaptive::list_height(rows, FONT_ROW_H, FONT_ROW_H * FONT_LIST_ROWS)
 }
 
 impl SettingsView {
@@ -1170,7 +1449,7 @@ impl SettingsView {
             .enumerate()
             .map(|(ix, name)| {
                 let active = name == selected && !searching;
-                let accent = theme.accent;
+                let (focus_bg, focus_border) = crate::ui::controls::focus_colors(&theme);
                 div()
                     .id(SharedString::from(format!("cat-{ix}")))
                     .debug_selector(move || format!("cat-{ix}"))
@@ -1182,7 +1461,7 @@ impl SettingsView {
                     .px_3()
                     .border_2()
                     .border_color(gpui::transparent_black())
-                    .focus_visible(move |s| s.border_color(accent))
+                    .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
                     .cursor_pointer()
                     .when(active, |d| {
                         d.bg(theme.accent_subtle).text_color(theme.accent)
@@ -1213,7 +1492,7 @@ impl SettingsView {
         let category = self.category;
         let changed = browse::defs_in(category)
             .iter()
-            .filter(|d| settings(cx).source(d.key) != Source::Default)
+            .filter(|d| browse::differs_from_default(settings(cx).get(d.key), d))
             .count();
         div()
             .flex()
@@ -1252,40 +1531,27 @@ impl SettingsView {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let key = def.key;
-        let (value, source, repo_on) = {
-            let s = settings(cx);
-            (
-                s.get(key).clone(),
-                s.source(key),
-                s.get_bool("git.settings_in_repo") && s.repo_path().is_some(),
-            )
-        };
+        let value = settings(cx).get(key).clone();
         let handle = self.focus_of(key, cx);
         let highlighted = self.highlight == Some(key);
-        let accent = theme.accent;
-        let mut tags = div().flex().items_center().gap_2().flex_none();
-        tags = tags.child(
-            tag(browse::origin_label(source), cx).debug_selector(move || format!("origin-{key}")),
-        );
-        if repo_on && def.scope == Scope::Syncable {
-            tags = tags.child(tag("Im Repo", cx).debug_selector(move || format!("in-repo-{key}")));
-        }
+        let (focus_bg, focus_border) = crate::ui::controls::focus_colors(&theme);
         let deferred = browse::deferred(key);
-        if deferred.is_some() {
-            tags = tags.child(
-                tag("Noch ohne Wirkung", cx).debug_selector(move || format!("deferred-{key}")),
-            );
-        }
         let control = self.control(def, &value, window, cx);
-        let reset = (source != Source::Default).then(|| {
-            button(
-                SharedString::from(format!("reset-{key}")),
-                "Zurücksetzen",
-                ButtonKind::Ghost,
-                cx,
-            )
-            .debug_selector(move || format!("reset-{key}"))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reset_key(key, cx)))
+        let reset = browse::differs_from_default(&value, def).then(|| {
+            div()
+                .id(SharedString::from(format!("reset-{key}")))
+                .debug_selector(move || format!("reset-{key}"))
+                .flex_none()
+                .p_1()
+                .cursor_pointer()
+                .tab_stop(true)
+                .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
+                .hover(|s| s.bg(theme.bg_hover))
+                .tooltip(crate::ui::controls::text_tooltip(
+                    "Auf Standard zurücksetzen",
+                ))
+                .child(crate::icons::icon("arrow-counter-clockwise").color(theme.fg_muted))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reset_key(key, cx)))
         });
         let error = self.field_errors.get(key).cloned();
         let small = cx
@@ -1303,7 +1569,7 @@ impl SettingsView {
             .py_2()
             .border_2()
             .border_color(gpui::transparent_black())
-            .focus_visible(move |s| s.border_color(accent))
+            .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
             .when(highlighted, |d| d.bg(theme.accent_subtle))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 let m = ev.keystroke.modifiers;
@@ -1332,7 +1598,6 @@ impl SettingsView {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().child(def.label))
-                    .child(tags)
                     .children(reset),
             )
             .child(
@@ -1343,6 +1608,7 @@ impl SettingsView {
             )
             .children(deferred.map(|reason| {
                 div()
+                    .debug_selector(move || format!("deferred-{key}"))
                     .text_size(small)
                     .text_color(theme.git_modified)
                     .child(reason)
@@ -1355,7 +1621,11 @@ impl SettingsView {
                     .debug_selector(move || format!("error-{key}"))
                     .child(e)
             }));
+        // Wachsen darf die Hülle nur in der Sync-Reihe: dort füllen beide Zeilen
+        // die Reihenhöhe, damit ihre Trennlinien auf einer Höhe liegen.
         div()
+            .debug_selector(move || format!("rowbox-{key}"))
+            .flex_grow_1()
             .border_b_1()
             .border_color(theme.border_default)
             .child(row)
@@ -1378,12 +1648,13 @@ impl SettingsView {
                     .items_center()
                     .gap_2()
                     .child(
-                        switch(SharedString::from(format!("switch-{key}")), on, cx)
-                            .tab_stop(false)
-                            .debug_selector(move || format!("switch-{key}"))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.step(key, 1, window, cx)
-                            })),
+                        div().debug_selector(move || format!("switch-{key}")).child(
+                            switch(SharedString::from(format!("switch-{key}")), on, cx)
+                                .tab_stop(false)
+                                .on_click(cx.listener(move |this, _: &bool, window, cx| {
+                                    this.step(key, 1, window, cx)
+                                })),
+                        ),
                     )
                     .child(if on { "An" } else { "Aus" })
                     .into_any_element()
@@ -1398,14 +1669,25 @@ impl SettingsView {
                     me.update(cx, |this, cx| this.set_value(key, value, cx))
                         .ok();
                 });
-                segmented(
-                    SharedString::from(format!("seg-{key}")),
-                    &labels,
-                    selected,
-                    Some(on_select),
-                    cx,
-                )
-                .into_any_element()
+                let off: Vec<usize> = options
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (v, _))| browse::disabled_choices(key).contains(v))
+                    .map(|(ix, _)| ix)
+                    .collect();
+                if options.len() > MAX_SEGMENTS {
+                    self.select_control(key, &labels, selected, &off, on_select, cx)
+                } else {
+                    segmented_with_disabled(
+                        SharedString::from(format!("seg-{key}")),
+                        &labels,
+                        selected,
+                        &off,
+                        Some(on_select),
+                        cx,
+                    )
+                    .into_any_element()
+                }
             }
             Kind::Color => self.color_control(def, value, window, cx),
             Kind::Path if key == "background.image" => self.image_control(def, value, cx),
@@ -1475,6 +1757,36 @@ impl SettingsView {
         }
     }
 
+    /// Zwischenwert beim Ziehen: nur im Arbeitsspeicher, ohne Datei, ohne
+    /// Neuladen. Gleiche Werte melden nichts (so folgt die Last der
+    /// Bildrate, nicht der Mausrate); nach `SLIDER_COMMIT_DELAY` ohne weitere
+    /// Bewegung wird gespeichert, falls das Loslassen nie ankommt.
+    pub(crate) fn preview_slider(&mut self, key: &'static str, v: i64, cx: &mut Context<Self>) {
+        if self.slider_preview == Some((key, v)) {
+            return;
+        }
+        self.slider_preview = Some((key, v));
+        cx.emit(SettingsEvent::Preview { key, value: v });
+        self._slider_commit = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SLIDER_COMMIT_DELAY).await;
+            this.update(cx, |this, cx| this.commit_slider(cx)).ok();
+        }));
+        cx.notify();
+    }
+
+    /// Schreibt den Zwischenwert (einmal) und beendet die Vorschau.
+    pub(crate) fn commit_slider(&mut self, cx: &mut Context<Self>) {
+        self._slider_commit = None;
+        if let Some((key, v)) = self.slider_preview.take() {
+            if settings(cx).get_i64(key) != v {
+                self.set_value(key, Value::Integer(v), cx);
+            } else {
+                cx.emit(SettingsEvent::Preview { key, value: v });
+            }
+            cx.notify();
+        }
+    }
+
     /// Schieberegler für ganze Zahlen: ein Klick oder Ziehen setzt den Wert.
     fn slider(
         &mut self,
@@ -1488,7 +1800,11 @@ impl SettingsView {
         let key = def.key;
         let theme = cx.theme().clone();
         let bounds = self.slider_bounds.entry(key).or_default().clone();
-        let current = value.as_integer().unwrap_or(min).clamp(min, max);
+        let current = match self.slider_preview {
+            Some((k, v)) if k == key => v,
+            _ => value.as_integer().unwrap_or(min),
+        }
+        .clamp(min, max);
         let share = (current - min) as f32 / (max - min).max(1) as f32;
         let set = {
             let bounds = bounds.clone();
@@ -1502,7 +1818,7 @@ impl SettingsView {
                     max,
                 );
                 if find(key).is_some() {
-                    this.set_value(key, Value::Integer(v), cx);
+                    this.preview_slider(key, v, cx);
                 }
             }
         };
@@ -1556,11 +1872,17 @@ impl SettingsView {
                 }))
                 .on_mouse_up(
                     gpui::MouseButton::Left,
-                    cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.slider_drag = None),
+                    cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                        this.slider_drag = None;
+                        this.commit_slider(cx);
+                    }),
                 )
                 .on_mouse_up_out(
                     gpui::MouseButton::Left,
-                    cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.slider_drag = None),
+                    cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                        this.slider_drag = None;
+                        this.commit_slider(cx);
+                    }),
                 )
                 .into_any_element(),
         )
@@ -1573,7 +1895,17 @@ impl SettingsView {
             .and_then(crate::appearance::parse_color)
             .map(crate::theme::hsla_of);
         own.unwrap_or_else(|| match crate::appearance::color_token(key) {
-            Some(t) => cx.theme().color_of(t.name).unwrap_or(cx.theme().fg_default),
+            // Der Standard des Themes, zu dem der Schlüssel gehört, auch wenn
+            // es gerade nicht das aktive ist.
+            Some(t) => {
+                let dark = crate::appearance::color_key_theme(key).unwrap_or(true);
+                let base = if dark {
+                    crate::theme::Theme::dark()
+                } else {
+                    crate::theme::Theme::light()
+                };
+                base.color_of(t.name).unwrap_or(cx.theme().fg_default)
+            }
             None => cx.theme().fg_muted,
         })
     }
@@ -1590,47 +1922,97 @@ impl SettingsView {
         let theme = cx.theme().clone();
         let field = self.ensure_field(def, window, cx);
         let shown = self.effective_color(key, value, cx);
-        let swatches = crate::appearance::SWATCHES
-            .iter()
-            .enumerate()
-            .map(|(ix, hex)| {
-                let color = crate::appearance::parse_color(hex)
-                    .map(crate::theme::hsla_of)
-                    .unwrap_or(theme.fg_default);
-                div()
-                    .id(SharedString::from(format!("swatch-{key}-{ix}")))
-                    .debug_selector(move || format!("swatch-{key}-{ix}"))
-                    .size(px(20.))
-                    .flex_none()
-                    .border_1()
-                    .border_color(theme.border_strong)
-                    .bg(color)
-                    .cursor_pointer()
-                    .hover({
-                        let accent = theme.accent;
-                        move |s| s.border_color(accent)
-                    })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_value(key, Value::String((*hex).to_string()), cx)
-                    }))
-            });
+        let title = SharedString::from(
+            crate::appearance::color_token(key)
+                .map_or("Farbe", |t| t.label)
+                .to_string(),
+        );
+        let own = value.as_str().and_then(crate::appearance::parse_color);
+        let initial = own.or_else(|| {
+            let c = shown.to_rgb();
+            Some([
+                (c.r * 255.).round() as u8,
+                (c.g * 255.).round() as u8,
+                (c.b * 255.).round() as u8,
+                (c.a * 255.).round() as u8,
+            ])
+        });
         div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_2()
             .child(
+                // Farbfläche öffnet den gemeinsamen Farbwähler.
                 div()
+                    .id(SharedString::from(format!("color-button-{key}")))
                     .debug_selector(move || format!("color-{key}"))
                     .size(px(CONTROL_H))
                     .flex_none()
                     .border_1()
                     .border_color(theme.border_strong)
-                    .bg(shown),
+                    .bg(shown)
+                    .cursor_pointer()
+                    .hover({
+                        let hover_border = theme.fg_muted;
+                        move |s| s.border_color(hover_border)
+                    })
+                    .tooltip(crate::ui::controls::text_tooltip("Farbe wählen…"))
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        this.open_color_popover(
+                            key,
+                            title.clone(),
+                            initial,
+                            ev.position(),
+                            window,
+                            cx,
+                        )
+                    })),
             )
             .child(div().w(px(120.)).flex().child(field))
-            .child(div().flex().flex_wrap().gap_1().children(swatches))
             .into_any_element()
+    }
+
+    /// Öffnet den Farbwähler für eine Farbeinstellung; „Keine“ setzt auf den
+    /// Wert des Farbschemas zurück.
+    fn open_color_popover(
+        &mut self,
+        key: &'static str,
+        title: SharedString,
+        initial: Option<[u8; 4]>,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::color_picker::{ColorPopover, PopoverConfig, PopoverResult};
+        let Some(overlay) = self.overlay.upgrade() else {
+            return;
+        };
+        let this = cx.entity().downgrade();
+        ColorPopover::open(
+            &overlay,
+            PopoverConfig {
+                id: "settings-color",
+                title,
+                initial: initial.map(|c| crate::ui::colour::Rgba::new(c[0], c[1], c[2], c[3])),
+                with_alpha: true,
+                allow_none: true,
+            },
+            crate::ui::menu::MenuAnchor::AtPoint(at),
+            self.focus.clone(),
+            window,
+            cx,
+            move |result, _, cx| {
+                this.update(cx, |this, cx| match result {
+                    PopoverResult::Color(c) => {
+                        let hex = crate::appearance::format_color([c.r, c.g, c.b, c.a]);
+                        this.set_value(key, Value::String(hex), cx)
+                    }
+                    PopoverResult::None => this.reset_key(key, cx),
+                })
+                .ok();
+            },
+        );
     }
 
     /// Hintergrundbild: Datei wählen (wird in den App-Ordner kopiert) oder entfernen.
@@ -1751,11 +2133,134 @@ impl SettingsView {
         }
     }
 
+    /// Wählt einen Eintrag der Theme-Liste: 0 = Standard, sonst ein Beispiel-Theme.
+    fn choose_theme(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix == 0 {
+            for tok in crate::appearance::COLOR_TOKENS {
+                self.reset_key(tok.key(true), cx);
+                self.reset_key(tok.key(false), cx);
+            }
+            self.theme_note = Some("Standardfarben für Hell und Dunkel.".into());
+            cx.notify();
+        } else if let Some(t) = crate::themes::presets().into_iter().nth(ix - 1) {
+            self.apply_theme(t, cx);
+        }
+    }
+
+    /// Übernimmt ein Theme: seine Farben ersetzen die eigenen Farben des Modus, den es meint.
+    pub(crate) fn apply_theme(&mut self, t: crate::themes::ThemeData, cx: &mut Context<Self>) {
+        use crate::appearance::COLOR_TOKENS;
+        let dark = t.dark;
+        for tok in COLOR_TOKENS {
+            self.reset_key(tok.key(dark), cx);
+        }
+        for (name, hex) in &t.colors {
+            if let Some(tok) = COLOR_TOKENS.iter().find(|x| x.name == name) {
+                self.set_value(tok.key(dark), Value::String(hex.clone()), cx);
+            }
+        }
+        self.colors_dark = dark;
+        // Das Theme gilt sofort: der Modus folgt seiner Helligkeit.
+        self.set_value(
+            "appearance.theme",
+            Value::String(if dark { "dark" } else { "light" }.into()),
+            cx,
+        );
+        self.theme_note = Some(format!(
+            "Theme „{}“ übernommen; die App läuft jetzt im {}en Modus.",
+            t.name,
+            if dark { "dunkl" } else { "hell" }
+        ));
+        cx.notify();
+    }
+
+    /// Die Farben, die im Modus `dark` gerade gelten (Standard plus eigene), als Theme.
+    fn current_theme(&self, dark: bool, cx: &mut Context<Self>) -> crate::themes::ThemeData {
+        let t = if dark {
+            crate::theme::Theme::dark()
+        } else {
+            crate::theme::Theme::light()
+        }
+        .with_overrides(&crate::theme::color_overrides(settings(cx), dark));
+        let colors = crate::appearance::COLOR_TOKENS
+            .iter()
+            .filter_map(|tok| {
+                let c = gpui::Rgba::from(t.color_of(tok.name)?);
+                let byte = |v: f32| (v * 255.).round().clamp(0., 255.) as u8;
+                let hex =
+                    crate::appearance::format_color([byte(c.r), byte(c.g), byte(c.b), byte(c.a)]);
+                Some((tok.name.to_string(), hex))
+            })
+            .collect();
+        crate::themes::ThemeData {
+            name: "Eigenes Theme".into(),
+            dark,
+            colors,
+        }
+    }
+
+    fn pick_theme_export(&mut self, cx: &mut Context<Self>) {
+        let dir = settings(cx)
+            .user_path()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default();
+        let dark = self.colors_dark;
+        let theme = self.current_theme(dark, cx);
+        let rx = cx.prompt_for_new_path(&dir, Some("staged-theme.toml"));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let note = match std::fs::write(&path, crate::themes::to_toml(&theme)) {
+                    Ok(()) => format!("Theme exportiert nach {}.", path.display()),
+                    Err(e) => format!("Der Export ist fehlgeschlagen ({e})."),
+                };
+                this.update(cx, |this, cx| {
+                    this.theme_note = Some(note);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn pick_theme_import(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.first().cloned() {
+                    this.update(cx, |this, cx| this.import_theme_file(&path, cx))
+                        .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn import_theme_file(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        match std::fs::read_to_string(path)
+            .map_err(|e| format!("Die Datei ließ sich nicht lesen ({e})."))
+            .and_then(|text| crate::themes::from_toml(&text))
+        {
+            Ok(theme) => self.apply_theme(theme, cx),
+            Err(message) => {
+                self.theme_note = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
     /// Setzt alle eigenen Farben zurück.
     fn reset_colors(&mut self, cx: &mut Context<Self>) {
+        let dark = self.colors_dark;
         let keys: Vec<&'static str> = crate::appearance::COLOR_TOKENS
             .iter()
-            .map(|t| t.key)
+            .map(|t| t.key(dark))
             .filter(|k| settings(cx).source(k) != Source::Default)
             .collect();
         for key in keys {
@@ -1766,16 +2271,34 @@ impl SettingsView {
     /// Überschrift eines Abschnitts im Reiter „Aussehen“; vor den Farben mit
     /// „Alle Farben zurücksetzen“.
     fn section_header(
-        &self,
+        &mut self,
         title: &'static str,
         first_color: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
+        // Ein Beispiel-Theme gibt es nur in einer Variante: der andere Reiter ist ausgegraut und
+        // der Dialog zeigt die Farben dieser Variante.
+        let only = self
+            .detect_theme(cx)
+            .checked_sub(1)
+            .and_then(|i| crate::themes::presets().into_iter().nth(i))
+            .map(|p| p.dark);
+        if let Some(d) = only {
+            self.colors_dark = d;
+        }
+        let dark = self.colors_dark;
         let changed = crate::appearance::COLOR_TOKENS
             .iter()
-            .filter(|t| settings(cx).source(t.key) != Source::Default)
+            .filter(|t| settings(cx).source(t.key(dark)) != Source::Default)
             .count();
+        let on_select: OnSelect = {
+            let me = cx.weak_entity();
+            Rc::new(move |ix, _, cx| {
+                me.update(cx, |this, cx| this.select_color_theme(ix == 0, cx))
+                    .ok();
+            })
+        };
         div()
             .flex()
             .flex_col()
@@ -1789,6 +2312,16 @@ impl SettingsView {
                         .px_3()
                         .mt_3()
                         .child(div().flex_1().child(format!("Farben · {changed} geändert")))
+                        .child(div().debug_selector(|| "colors-theme".into()).child(
+                            crate::ui::controls::segmented_with_disabled(
+                                "colors-theme",
+                                &["Dunkel", "Hell"],
+                                usize::from(!dark),
+                                &only.map_or(Vec::new(), |d| vec![usize::from(d)]),
+                                Some(on_select),
+                                cx,
+                            ),
+                        ))
                         .when(changed > 0, |d| {
                             d.child(
                                 button(
@@ -1806,6 +2339,7 @@ impl SettingsView {
                             )
                         }),
                 )
+                .child(self.theme_row(cx))
             })
             .child(
                 div()
@@ -1819,6 +2353,190 @@ impl SettingsView {
                     .child(title),
             )
             .into_any_element()
+    }
+
+    /// Beispiel-Themes, Import und Export.
+    fn theme_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let small = cx.global::<crate::theme::Fonts>().scale.ui_small;
+        // Standard und die Beispiele als Auswahlliste; Standard setzt die Farben beider Modi zurück.
+        let mut labels: Vec<&'static str> = vec!["Standard"];
+        labels.extend(crate::themes::PRESET_NAMES);
+        if self.detect_theme(cx) > crate::themes::PRESET_NAMES.len() {
+            labels.push("Eigene Farben");
+        }
+        let me = cx.weak_entity();
+        let on_select: OnSelect = Rc::new(move |ix, _, cx| {
+            me.update(cx, |this, cx| this.choose_theme(ix, cx)).ok();
+        });
+        let presets = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().child("Theme"))
+            .child(self.select_control_ro(&labels, on_select, cx));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .pb_2()
+            .child(
+                div()
+                    .text_size(small)
+                    .text_color(theme.fg_muted)
+                    .child("Themes: Beispiele übernehmen oder eigene Dateien tauschen."),
+            )
+            .child(presets)
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        button(
+                            "theme-import",
+                            "Theme importieren …",
+                            ButtonKind::Secondary,
+                            cx,
+                        )
+                        .debug_selector(|| "theme-import".into())
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.pick_theme_import(cx)),
+                        ),
+                    )
+                    .child(
+                        button(
+                            "theme-export",
+                            "Theme exportieren …",
+                            ButtonKind::Secondary,
+                            cx,
+                        )
+                        .debug_selector(|| "theme-export".into())
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.pick_theme_export(cx)),
+                        ),
+                    ),
+            )
+            .children(
+                self.theme_note
+                    .clone()
+                    .map(|n| div().text_size(small).text_color(theme.fg_muted).child(n)),
+            )
+            .into_any_element()
+    }
+
+    /// Auswahlknopf für Einstellungen mit vielen Optionen: die Liste schwebt als
+    /// eigenes Overlay unter dem Knopf, die Zeile selbst ändert sich nicht.
+    fn select_control(
+        &mut self,
+        key: &'static str,
+        labels: &[&'static str],
+        selected: usize,
+        off: &[usize],
+        on_select: OnSelect,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let anchor = self.select_anchors.entry(key).or_default().clone();
+        let cell = anchor.clone();
+        let labels_owned: Vec<&'static str> = labels.to_vec();
+        let off_owned: Vec<usize> = off.to_vec();
+        let me = cx.weak_entity();
+        let label = labels.get(selected).copied().unwrap_or_default();
+        div()
+            .id(SharedString::from(format!("select-{key}")))
+            .debug_selector(move || format!("select-{key}"))
+            .relative()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(CONTROL_H))
+            .px_3()
+            .min_w(px(160.))
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.bg_overlay)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.bg_hover))
+            .child(
+                canvas(move |b, _, _| cell.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(crate::icons::icon("caret-down").color(theme.fg_muted))
+            .on_click(move |_: &ClickEvent, window, cx| {
+                let labels = labels_owned.clone();
+                let off = off_owned.clone();
+                let on_select = on_select.clone();
+                let anchor = anchor.get();
+                me.update(cx, |this, cx| {
+                    let Some(overlay) = this.overlay.upgrade() else {
+                        return;
+                    };
+                    let options = labels
+                        .iter()
+                        .enumerate()
+                        .map(|(i, l)| SelectOption {
+                            label: (*l).into(),
+                            disabled: off.contains(&i),
+                        })
+                        .collect();
+                    let pick: OnPickFn = Rc::new(move |ix, window, cx| on_select(ix, window, cx));
+                    SelectPopup::open(
+                        &overlay,
+                        anchor,
+                        options,
+                        Some(selected),
+                        "settings-select",
+                        this.focus.clone(),
+                        pick,
+                        window,
+                        cx,
+                    );
+                })
+                .ok();
+            })
+            .into_any_element()
+    }
+
+    /// Welcher Listeneintrag zu den geltenden Farben passt: 0 = Standard (keine eigenen Farben),
+    /// 1 bis n = Beispiel-Theme, n + 1 = eigene Farben (passen zu keinem Beispiel).
+    fn detect_theme(&self, cx: &App) -> usize {
+        use crate::appearance::COLOR_TOKENS;
+        let store = settings(cx);
+        let any = COLOR_TOKENS.iter().any(|t| {
+            store.source(t.key(true)) != Source::Default
+                || store.source(t.key(false)) != Source::Default
+        });
+        if !any {
+            return 0;
+        }
+        let presets = crate::themes::presets();
+        let matching = presets.iter().position(|p| {
+            p.dark == active_dark(cx)
+                && p.colors.iter().all(|(name, hex)| {
+                    COLOR_TOKENS
+                        .iter()
+                        .find(|t| t.name == name)
+                        .is_some_and(|t| {
+                            crate::appearance::normalize_color(store.get_str(t.key(p.dark)))
+                                .is_some_and(|v| v == *hex)
+                        })
+                })
+        });
+        matching.map_or(presets.len() + 1, |i| i + 1)
+    }
+
+    /// Auswahlliste der Themes (zeigt das Theme, das gerade gilt).
+    fn select_control_ro(
+        &mut self,
+        labels: &[&'static str],
+        on_select: OnSelect,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = self.detect_theme(cx).min(labels.len().saturating_sub(1));
+        self.select_control("theme-select", labels, selected, &[], on_select, cx)
     }
 
     fn font_control(
@@ -1897,7 +2615,9 @@ impl SettingsView {
                         )
                         .debug_selector(move || format!("fonts-{key}"))
                         .on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| this.toggle_font_list(key, cx),
+                            move |this, _: &ClickEvent, window, cx| {
+                                this.toggle_font_list(key, window, cx)
+                            },
                         )),
                     ),
             )
@@ -1916,31 +2636,51 @@ impl SettingsView {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let count = self.font_names(key, cx).len();
+        let query_field = self
+            .font_list
+            .as_ref()
+            .map(|l| l.query.clone())
+            .expect("Liste ist offen");
+        let has_query = !self.font_query(key, cx).is_empty();
         let default_name = default_name.to_string();
         let current = current.to_string();
+        let accent = theme.accent;
         let list = uniform_list(
             SharedString::from(format!("font-list-{key}")),
             count,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 let names = this.font_names(key, cx);
+                let query = this.font_query(key, cx);
                 let selected = this.font_list.as_ref().map_or(0, |l| l.selected);
                 let theme = cx.theme().clone();
                 range
                     .filter_map(|ix| names.get(ix).cloned().map(|n| (ix, n)))
                     .map(|(ix, name)| {
-                        let label = if ix == 0 {
+                        let is_default_row = ix == 0 && query.is_empty();
+                        let label = if is_default_row {
                             format!("Standard ({default_name})")
                         } else {
                             name.clone()
                         };
-                        let mark =
-                            if name == current && ix > 0 || ix == 0 && current == default_name {
-                                "✓"
-                            } else {
-                                ""
-                            };
+                        let hits = if query.is_empty() {
+                            Vec::new()
+                        } else {
+                            font_match(&name, &query)
+                                .map(|(_, h)| h)
+                                .unwrap_or_default()
+                        };
+                        let styled = gpui::StyledText::new(label.clone())
+                            .with_highlights(crate::ui::palette::highlights(&label, &hits, accent));
+                        let mark = if is_default_row && current == default_name
+                            || !is_default_row && name == current
+                        {
+                            "✓"
+                        } else {
+                            ""
+                        };
                         div()
                             .id(("font-row", ix))
+                            .debug_selector(move || format!("font-row-{ix}"))
                             .flex()
                             .items_center()
                             .gap_2()
@@ -1950,7 +2690,18 @@ impl SettingsView {
                             .when(ix == selected, |d| d.bg(theme.bg_hover))
                             .font_family(SharedString::from(name))
                             .child(div().w(px(16.)).flex_none().child(mark))
-                            .child(div().flex_1().truncate().child(label))
+                            .child(div().flex_1().truncate().child(styled))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(theme.fg_muted)
+                                    .child(FONT_PREVIEW),
+                            )
+                            .on_mouse_move(cx.listener(
+                                move |this, _: &gpui::MouseMoveEvent, _, cx| {
+                                    this.highlight_font(key, ix, cx)
+                                },
+                            ))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.pick_font(key, ix, window, cx)
                             }))
@@ -1959,10 +2710,11 @@ impl SettingsView {
             }),
         )
         .track_scroll(&self.font_scroll)
-        .h(px(font_list_height()));
+        .h(px(font_list_height(count)));
         // Das Mausrad gehört der Liste, solange sie scrollen kann; die
         // Einstellungsseite dahinter bleibt stehen.
         let guard = self.font_scroll.clone();
+        let _ = has_query;
         div()
             .id(SharedString::from(format!("font-list-box-{key}")))
             .debug_selector(move || format!("font-list-{key}"))
@@ -1975,11 +2727,36 @@ impl SettingsView {
                     cx.stop_propagation();
                 }
             })
-            .child(list)
-            .child(crate::ui::scrollbar::list_scrollbar(
-                SharedString::from(format!("font-scrollbar-{key}")),
-                &self.font_scroll,
-            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .h(px(FONT_ROW_H + 8.))
+                    .border_b_1()
+                    .border_color(theme.border_default)
+                    .child(query_field),
+            )
+            .child(if count == 0 {
+                div()
+                    .debug_selector(move || format!("font-empty-{key}"))
+                    .h(px(crate::ui::adaptive::EMPTY_H))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .text_color(theme.fg_muted)
+                    .child("Keine Treffer")
+                    .into_any_element()
+            } else {
+                div()
+                    .relative()
+                    .child(list)
+                    .child(crate::ui::scrollbar::list_scrollbar(
+                        SharedString::from(format!("font-scrollbar-{key}")),
+                        &self.font_scroll,
+                    ))
+                    .into_any_element()
+            })
             .into_any_element()
     }
 
@@ -2122,7 +2899,6 @@ impl SettingsView {
     /// zweites Kürzel. Jede Zeile ist ein eigenes Kind der Liste.
     fn key_toolbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let confirm = matches!(self.confirm, Some(Confirm::ResetKeys));
         let any_changed = crate::action_table::KEYMAP_KEYS
             .iter()
             .chain(crate::action_table::KEYMAP2_KEYS)
@@ -2136,29 +2912,7 @@ impl SettingsView {
             .border_b_1()
             .border_color(theme.border_default)
             .child(div().flex_1().flex().child(self.key_filter.clone()))
-            .child(if confirm {
-                div()
-                    .debug_selector(|| "confirm-reset-keys".into())
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child("Alle Tastenkürzel zurücksetzen?")
-                    .child(
-                        button("reset-keys-yes", "Zurücksetzen", ButtonKind::Danger, cx)
-                            .debug_selector(|| "reset-keys-yes".into())
-                            .on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.reset_all_keys(cx)),
-                            ),
-                    )
-                    .child(
-                        button("reset-keys-no", "Abbrechen", ButtonKind::Secondary, cx).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.confirm = None;
-                                cx.notify();
-                            }),
-                        ),
-                    )
-            } else {
+            .child(
                 div().flex().child(
                     button(
                         "reset-keys",
@@ -2168,84 +2922,108 @@ impl SettingsView {
                     )
                     .debug_selector(|| "reset-keys".into())
                     .when(!any_changed, |b| b.opacity(0.5))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.confirm = Some(Confirm::ResetKeys);
-                        cx.notify();
-                    })),
-                )
-            })
+                    .on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| {
+                            this.ask_reset(Confirm::ResetKeys, window, cx);
+                        },
+                    )),
+                ),
+            )
             .into_any_element()
     }
 
-    fn key_table(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// Die Kürzel-Tabelle: Spaltenkopf mit festen Breiten und eine virtuelle Liste,
+    /// die nur die sichtbaren Zeilen baut.
+    fn key_table(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let small = cx
             .try_global::<crate::theme::Fonts>()
             .map_or(px(12.), |f| f.scale.ui_small);
         let head = div()
+            .debug_selector(|| "key-table-head".into())
             .flex()
+            .flex_none()
             .items_center()
             .gap_2()
             .px_3()
             .h(px(28.))
+            .border_b_1()
+            .border_color(theme.border_strong)
             .text_size(small)
             .text_color(theme.fg_muted)
-            .child(div().flex_1().child("Aktion"))
-            .child(div().w(px(KEY_CELL_W)).child("Kürzel"))
-            .child(div().w(px(KEY_CELL_W)).child("Zweites Kürzel"))
-            .child(div().w(px(96.)))
-            .into_any_element();
-        let mut out = vec![head];
-        let actions = self.table_cache.clone();
-        if actions.is_empty() {
-            out.push(
-                div()
-                    .p_3()
-                    .text_color(theme.fg_muted)
-                    .child(format!("Kein Kürzel zu „{}“.", self.key_query.trim()))
-                    .into_any_element(),
-            );
-        }
-        for action in actions {
-            out.push(self.key_row(action, cx));
-        }
-        out
+            .child(div().flex_1().min_w_0().child("Aktion"))
+            .child(div().w(px(KEY_CELL_W)).flex_none().child("Primär"))
+            .child(div().w(px(KEY_CELL_W)).flex_none().child("Sekundär"))
+            .child(div().w(px(KEY_RESET_W)).flex_none().child("Zurücksetzen"));
+        let body: AnyElement = if self.key_rows.is_empty() {
+            div()
+                .p_3()
+                .text_color(theme.fg_muted)
+                .child(format!("Kein Kürzel zu „{}“.", self.key_query.trim()))
+                .into_any_element()
+        } else {
+            let list = uniform_list(
+                "key-table-list",
+                self.key_rows.len(),
+                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .filter_map(|ix| this.key_rows.get(ix).cloned())
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .map(|row| this.key_row(row, cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.key_scroll)
+            .size_full();
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(list)
+                .child(crate::ui::scrollbar::list_scrollbar(
+                    "key-table-scrollbar",
+                    &self.key_scroll,
+                ))
+                .into_any_element()
+        };
+        div()
+            .debug_selector(|| "key-table".into())
+            .flex_1()
+            .min_h(px(120.))
+            .flex()
+            .flex_col()
+            .child(head)
+            .child(body)
+            .into_any_element()
     }
 
-    fn key_row(
-        &mut self,
-        action: &'static crate::action_table::ActionInfo,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// Rückfrage bei einem Kürzel, das schon einer anderen Aktion gehört.
+    fn swap_banner(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme().clone();
         let small = cx
             .try_global::<crate::theme::Fonts>()
             .map_or(px(12.), |f| f.scale.ui_small);
-        let id = action.id;
-        let primary = slot_key(id, 0).expect("Schlüssel");
-        let secondary = slot_key(id, 1).expect("Schlüssel");
-        let changed = settings(cx).source(primary) != Source::Default
-            || settings(cx).source(secondary) != Source::Default;
-        let highlighted = self.highlight == Some(primary) || self.highlight == Some(secondary);
-        let cells = [primary, secondary].map(|k| self.key_cell(k, id, cx));
-        let swap = self
+        let (key, keys, other) = self
             .swap
             .as_ref()
-            .filter(|s| s.key == primary || s.key == secondary)
-            .map(|s| (s.key, s.keys.clone(), s.other));
-        let swap_bar = swap.map(|(key, keys, other)| {
-            let other_label = crate::action_table::find(other).map_or(other, |a| a.label);
-            let text = format!(
-                "{} gehört schon zu „{other_label}“. Tauschen gibt dieser Aktion deren bisheriges Kürzel.",
-                format_keys(&keys, cfg!(target_os = "macos"))
-            );
+            .map(|s| (s.key, s.keys.clone(), s.other))?;
+        let other_label = crate::action_table::find(other).map_or(other, |a| a.label);
+        let text = format!(
+            "{} gehört schon zu „{other_label}“. Tauschen gibt dieser Aktion deren bisheriges Kürzel.",
+            format_keys(&keys, cfg!(target_os = "macos"))
+        );
+        Some(
             div()
                 .debug_selector(move || format!("swap-{key}"))
                 .flex()
+                .flex_none()
                 .items_center()
                 .gap_2()
                 .px_3()
-                .pb_2()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border_default)
                 .child(
                     div()
                         .flex_1()
@@ -2277,50 +3055,84 @@ impl SettingsView {
                         cx.notify();
                     })),
                 )
+                .into_any_element(),
+        )
+    }
+
+    fn key_row(&mut self, row: browse::KeyRow, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let small = cx
+            .try_global::<crate::theme::Fonts>()
+            .map_or(px(12.), |f| f.scale.ui_small);
+        let action = row.action;
+        let id = action.id;
+        let primary = slot_key(id, 0).expect("Schlüssel");
+        let secondary = slot_key(id, 1).expect("Schlüssel");
+        let highlighted = self.highlight == Some(primary) || self.highlight == Some(secondary);
+        let cells = [primary, secondary].map(|k| {
+            let shown = if k == primary {
+                row.primary.clone()
+            } else {
+                row.secondary.clone()
+            };
+            self.key_cell(k, shown, cx)
         });
         div()
+            .id(SharedString::from(format!("keyrow-{id}")))
             .debug_selector(move || format!("row-{primary}"))
+            .flex()
+            .flex_none()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .h(px(KEY_ROW_H))
             .border_b_1()
             .border_color(theme.border_default)
             .when(highlighted, |d| d.bg(theme.accent_subtle))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .items_center()
+                    .items_baseline()
                     .gap_2()
-                    .px_3()
-                    .py_1()
-                    .child(
-                        div().flex_1().min_w_0().child(action.label).child(
-                            div()
-                                .text_size(small)
-                                .text_color(theme.fg_muted)
-                                .child(action.category),
-                        ),
-                    )
-                    .children(cells)
+                    .child(div().truncate().child(action.label))
                     .child(
                         div()
-                            .w(px(96.))
-                            .flex()
-                            .justify_end()
-                            .children(changed.then(|| {
-                                button(
-                                    SharedString::from(format!("reset-{primary}")),
-                                    "Zurücksetzen",
-                                    ButtonKind::Ghost,
-                                    cx,
-                                )
-                                .debug_selector(move || format!("reset-{primary}"))
-                                .on_click(cx.listener(
-                                    move |this, _: &ClickEvent, _, cx| {
-                                        this.reset_action_keys(id, cx)
-                                    },
-                                ))
-                            })),
-                    ),
+                            .flex_none()
+                            .text_size(small)
+                            .text_color(theme.fg_muted)
+                            .child(action.category),
+                    )
+                    .children(row.conflict.then(|| {
+                        div()
+                            .flex_none()
+                            .debug_selector(move || format!("conflict-{primary}"))
+                            .text_size(small)
+                            .text_color(theme.git_modified)
+                            .child("Konflikt")
+                    })),
             )
-            .children(swap_bar)
+            .children(cells)
+            .child(
+                div()
+                    .w(px(KEY_RESET_W))
+                    .flex_none()
+                    .flex()
+                    .children(row.changed.then(|| {
+                        button(
+                            SharedString::from(format!("reset-{primary}")),
+                            "Zurücksetzen",
+                            ButtonKind::Ghost,
+                            cx,
+                        )
+                        .debug_selector(move || format!("reset-{primary}"))
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| this.reset_action_keys(id, cx),
+                        ))
+                    })),
+            )
             .into_any_element()
     }
 
@@ -2328,19 +3140,16 @@ impl SettingsView {
     fn key_cell(
         &mut self,
         key: &'static str,
-        action: &'static str,
+        keys: Option<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
-        let accent = theme.accent;
-        let overrides = self.keymap_lookup(cx);
-        let lookup = |id: &str| overrides.get(id).cloned();
-        let keys = effective_keys_at(&lookup, action, slot_of(key));
+        let (focus_bg, focus_border) = crate::ui::controls::focus_colors(&theme);
         let recording = self.recording.as_ref().is_some_and(|r| r.key == key);
         let handle = self.focus_of(key, cx);
         let shown = match (&keys, recording) {
             (_, true) => "Taste drücken …".to_string(),
-            (Some(k), _) => format_keys(k, cfg!(target_os = "macos")),
+            (Some(k), _) => k.clone(),
             (None, _) => "–".to_string(),
         };
         let mono = cx
@@ -2363,7 +3172,7 @@ impl SettingsView {
             } else {
                 theme.border_strong
             })
-            .focus_visible(move |s| s.border_color(accent))
+            .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
             .bg(theme.bg_overlay)
             .when(keys.is_none() && !recording, |d| {
                 d.text_color(theme.fg_muted)
@@ -2417,6 +3226,100 @@ impl SettingsView {
     }
 
     /// Reiter „Über“: Version, Link, Lizenz und Roadmap.
+    /// Konto und Ordner im Reiter „Git“: Zustand und die Aktionen dazu.
+    fn git_account_block(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let snap = cx
+            .try_global::<crate::gitsvc::AccountSnapshot>()
+            .cloned()
+            .unwrap_or_default();
+        let status = match (&snap.provider, &snap.user, &snap.token) {
+            (Some(p), user, Some(t)) => format!(
+                "{} bei {} · {} · {}",
+                user.clone().unwrap_or_else(|| "Konto".into()),
+                p.name(),
+                crate::git::account::permissions_summary(*p, snap.app_token),
+                t.text
+            ),
+            _ => "Nicht angemeldet.".to_string(),
+        };
+        let act = |id: &'static str,
+                   label: &'static str,
+                   kind: ButtonKind,
+                   cx: &mut Context<Self>,
+                   make: fn() -> Box<dyn gpui::Action>| {
+            button(id, label, kind, cx)
+                .debug_selector(move || id.to_string())
+                .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                    window.dispatch_action(make(), cx);
+                }))
+        };
+        div()
+            .id("git-account-block")
+            .debug_selector(|| "git-account-block".into())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .child(div().text_color(theme.fg_default).child("Konto und Ordner"))
+            .child(
+                div()
+                    .debug_selector(|| "git-account-status".into())
+                    .text_color(theme.fg_muted)
+                    .child(SharedString::from(status)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(act(
+                        "set-manage",
+                        "Notizen-Ordner verwalten…",
+                        ButtonKind::Secondary,
+                        cx,
+                        || Box::new(crate::actions::ManageGitFolder),
+                    ))
+                    .child(act(
+                        "set-logout",
+                        "Abmelden",
+                        ButtonKind::Secondary,
+                        cx,
+                        || Box::new(crate::actions::GitLogout),
+                    ))
+                    .child(act(
+                        "set-switch-account",
+                        "Konto wechseln",
+                        ButtonKind::Secondary,
+                        cx,
+                        || Box::new(crate::actions::GitSwitchAccount),
+                    ))
+                    .child(act(
+                        "set-detach",
+                        "Repo trennen",
+                        ButtonKind::Danger,
+                        cx,
+                        || Box::new(crate::actions::DisconnectGit),
+                    ))
+                    .child(act(
+                        "set-permissions",
+                        "Berechtigungen auf GitHub verwalten",
+                        ButtonKind::Ghost,
+                        cx,
+                        || Box::new(crate::actions::GitManagePermissions),
+                    ))
+                    .child(act(
+                        "set-repo-github",
+                        "Repo auf GitHub verwalten",
+                        ButtonKind::Ghost,
+                        cx,
+                        || Box::new(crate::actions::GitManageRepoOnGitHub),
+                    )),
+            )
+            .into_any_element()
+    }
+
     fn about_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let small = cx
@@ -2453,7 +3356,7 @@ impl SettingsView {
                 div()
                     .text_size(small)
                     .text_color(theme.fg_muted)
-                    .child("Notizen mit Git-Sicherung."),
+                    .child(crate::views::start::SLOGAN),
             )
             .child(
                 div()
@@ -2668,7 +3571,6 @@ impl SettingsView {
         let user = settings(cx).user_path().display().to_string();
         let repo = settings(cx).repo_path().map(|p| p.display().to_string());
         let repo_on = settings(cx).get_bool("git.settings_in_repo");
-        let confirm = matches!(self.confirm, Some(Confirm::ResetAll));
         let mono = cx
             .try_global::<crate::theme::Fonts>()
             .map(|f| f.families.mono.clone());
@@ -2840,37 +3742,15 @@ impl SettingsView {
                         "Setzt jede Einstellung auf Standard. Notizen bleiben unberührt."
                     }),
             )
-            .child(if confirm {
-                div()
-                    .debug_selector(|| "confirm-reset-all".into())
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child("Wirklich alles zurücksetzen?")
-                    .child(
-                        button("reset-all-yes", "Alles zurücksetzen", ButtonKind::Danger, cx)
-                            .debug_selector(|| "reset-all-yes".into())
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.reset_everything(cx)
-                            })),
-                    )
-                    .child(
-                        button("reset-all-no", "Abbrechen", ButtonKind::Secondary, cx)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.confirm = None;
-                                cx.notify();
-                            })),
-                    )
-            } else {
+            .child(
                 div().flex().child(
                     button("reset-all", "Alles zurücksetzen …", ButtonKind::Danger, cx)
                         .debug_selector(|| "reset-all".into())
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.confirm = Some(Confirm::ResetAll);
-                            cx.notify();
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.ask_reset(Confirm::ResetAll, window, cx);
                         })),
-                )
-            })
+                ),
+            )
             .into_any_element()
     }
 }
@@ -2948,11 +3828,37 @@ impl Render for SettingsView {
                 }
             }
             children.extend(sync_options_row(group));
-            if keys_tab {
-                children.extend(self.key_table(window, cx));
+            if self.category == "Git" && !self.searching() {
+                children.push(self.git_account_block(cx));
+                children.push(
+                    div()
+                        .flex()
+                        .px_3()
+                        .py_2()
+                        .child(
+                            button(
+                                "open-repo-in-browser",
+                                "Repo im Browser öffnen",
+                                ButtonKind::Secondary,
+                                cx,
+                            )
+                            .debug_selector(|| "open-repo-in-browser".into())
+                            .on_click(cx.listener(
+                                |_, _: &ClickEvent, window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(crate::actions::OpenRepoInBrowser),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .into_any_element(),
+                );
             }
         }
         let toolbar = keys_tab.then(|| self.key_toolbar(cx));
+        let swap_banner = if keys_tab { self.swap_banner(cx) } else { None };
+        let key_table = keys_tab.then(|| self.key_table(cx));
         let banner = self.banner(cx);
         let repo_panel = self.repo_panel(cx);
         let nav = self.nav(cx);
@@ -3031,19 +3937,30 @@ impl Render for SettingsView {
                                     .text_color(theme.fg_muted)
                                     .child(n)
                             }))
-                            .child(crate::ui::scrollbar::scroll_pane(
-                                "settings-scrollbar",
-                                &self.scroll,
+                            .child(
+                                // Auf dem Kürzel-Reiter bleibt für die Einstellungen
+                                // des Reiters wenig Platz; die Tabelle füllt den Rest.
                                 div()
-                                    .id("settings-list")
-                                    .debug_selector(|| "settings-list".into())
+                                    .when(!keys_tab, |d| d.flex_1().min_h_0())
+                                    .when(keys_tab, |d| d.flex_none().max_h(px(188.)))
                                     .flex()
                                     .flex_col()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.scroll)
-                                    .children(children)
-                                    .child(body),
-                            )),
+                                    .child(crate::ui::scrollbar::scroll_pane(
+                                        "settings-scrollbar",
+                                        &self.scroll,
+                                        div()
+                                            .id("settings-list")
+                                            .debug_selector(|| "settings-list".into())
+                                            .flex()
+                                            .flex_col()
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.scroll)
+                                            .children(children)
+                                            .child(body),
+                                    )),
+                            )
+                            .children(swap_banner)
+                            .children(key_table),
                     ),
             )
             .child(
@@ -3076,7 +3993,7 @@ fn sync_options_row(group: Vec<AnyElement>) -> Option<AnyElement> {
                 .children(
                     group
                         .into_iter()
-                        .map(|el| div().flex_1().min_w(px(300.)).child(el)),
+                        .map(|el| div().flex_1().min_w(px(300.)).flex().flex_col().child(el)),
                 )
                 .into_any_element(),
         ),
@@ -3134,7 +4051,7 @@ mod tests {
         let repo = dir.path().join("notes/.staged/settings.toml");
         std::fs::create_dir_all(repo.parent().unwrap()).unwrap();
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
             crate::theme::register_fonts(cx).unwrap();
             crate::theme::init_fonts(cx);
             let (bindings, _) = crate::keymap::build_keymap(&|_| None, cx);
@@ -3222,7 +4139,10 @@ mod tests {
         let view = open(&fx, cx, Some("editor.wrap"));
         let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
         vcx.run_until_parked();
-        assert!(vcx.debug_bounds("origin-editor.wrap").is_some());
+        assert!(
+            vcx.debug_bounds("origin-editor.wrap").is_none(),
+            "keine Herkunftsmarke bei Standard"
+        );
         assert!(
             vcx.debug_bounds("reset-editor.wrap").is_none(),
             "Zurücksetzen nur bei Abweichung vom Standard"
@@ -3261,6 +4181,45 @@ mod tests {
     }
 
     #[gpui::test]
+    fn many_option_choices_float_a_list_and_leave_the_row_alone(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("background.pattern"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        vcx.run_until_parked();
+        goto(&view, &mut vcx, "background.pattern");
+        let row = vcx.debug_bounds("row-background.pattern").expect("Zeile");
+        let dialog = vcx.debug_bounds("settings").map(|b| b.size);
+        click(&mut vcx, "select-background.pattern");
+        let list = vcx
+            .debug_bounds("settings-select-popup")
+            .expect("schwebende Liste");
+        assert_eq!(
+            vcx.debug_bounds("row-background.pattern"),
+            Some(row),
+            "die Zeile bleibt, wie sie ist"
+        );
+        assert_eq!(vcx.debug_bounds("settings").map(|b| b.size), dialog);
+        assert!(list.size.height > px(40.));
+        // Zweite Option per Tastatur wählen: schreibt den Wert, Liste ist zu.
+        vcx.simulate_keystrokes("down enter");
+        vcx.run_until_parked();
+        assert_ne!(
+            store(&mut vcx, |s| s.get_str("background.pattern").to_string()),
+            "none"
+        );
+        assert!(vcx.debug_bounds("settings-select-popup").is_none());
+    }
+
+    #[gpui::test]
+    fn git_settings_offer_the_repo_in_the_browser(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let _view = open(&fx, cx, Some("git.mode"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("open-repo-in-browser").is_some());
+    }
+
+    #[gpui::test]
     fn interval_setting_sits_next_to_mode_and_is_clamped(cx: &mut TestAppContext) {
         let fx = fixture(cx, "");
         let view = open(&fx, cx, Some("git.mode"));
@@ -3277,9 +4236,18 @@ mod tests {
             "{mode:?} {interval:?}"
         );
         assert!((mode.top() - interval.top()).abs() < px(2.));
+        let box_of = |cx: &mut VisualTestContext, key: &str| {
+            cx.debug_bounds(Box::leak(format!("rowbox-{key}").into_boxed_str()))
+                .expect("Zeilenhülle")
+        };
+        assert_eq!(
+            box_of(&mut vcx, "git.mode").bottom(),
+            box_of(&mut vcx, "git.auto_interval_s").bottom(),
+            "Trennlinien von Modus und Intervall auf einer Höhe"
+        );
         assert!(trigger.top() >= mode.bottom() - px(1.), "Auslöser darunter");
-        // Der Auslöser wählt sich per Klick; Zahlen werden auf 5 bis 3600 begrenzt.
-        goto(&view, &mut vcx, "git.auto_trigger");
+        // Der Auslöser wählt sich per Klick (er steht schon im Bild); Zahlen
+        // werden auf 5 bis 3600 begrenzt.
         click(&mut vcx, "seg-git.auto_trigger-2");
         assert_eq!(
             store(&mut vcx, |s| s.get_str("git.auto_trigger").to_string()),
@@ -3288,14 +4256,14 @@ mod tests {
         view.update_in(&mut vcx, |v, window, cx| {
             v.activate("git.auto_interval_s", window, cx)
         });
-        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a"));
         vcx.simulate_input("99999");
         vcx.simulate_keystrokes("enter");
         assert_eq!(store(&mut vcx, |s| s.get_i64("git.auto_interval_s")), 3600);
         view.update_in(&mut vcx, |v, window, cx| {
             v.activate("git.auto_interval_s", window, cx)
         });
-        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a"));
         vcx.simulate_input("1");
         vcx.simulate_keystrokes("enter");
         assert_eq!(store(&mut vcx, |s| s.get_i64("git.auto_interval_s")), 5);
@@ -3309,7 +4277,7 @@ mod tests {
         view.update_in(&mut vcx, |v, window, cx| {
             v.activate("appearance.page_width", window, cx)
         });
-        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a"));
         vcx.simulate_input("900");
         assert_eq!(
             store(&mut vcx, |s| s.get_i64("appearance.page_width")),
@@ -3321,7 +4289,7 @@ mod tests {
         view.update_in(&mut vcx, |v, window, cx| {
             v.activate("appearance.page_width", window, cx)
         });
-        vcx.simulate_keystrokes("ctrl-a");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a"));
         vcx.simulate_input("breit");
         vcx.simulate_keystrokes("enter");
         assert_eq!(store(&mut vcx, |s| s.get_i64("appearance.page_width")), 900);
@@ -3349,7 +4317,7 @@ mod tests {
             v.visible().iter().map(|d| d.category).collect()
         });
         assert!(!cats.is_empty());
-        vcx.simulate_keystrokes("ctrl-a backspace");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a backspace"));
         vcx.simulate_input("keine ahnung wonach");
         vcx.run_until_parked();
         assert!(view.read_with(&vcx, |v, _| v.visible().is_empty()));
@@ -3372,7 +4340,7 @@ mod tests {
             Some("keymap.ToggleZen")
         );
         let row = vcx.debug_bounds("row-keymap.ToggleZen").expect("Zeile");
-        let list = vcx.debug_bounds("settings-list").expect("Liste");
+        let list = vcx.debug_bounds("key-table").expect("Liste");
         assert!(
             row.top() >= list.top() && row.bottom() <= list.bottom(),
             "Zeile {row:?} liegt in der Liste {list:?}"
@@ -3389,7 +4357,7 @@ mod tests {
         let _view = open(&fx, cx, Some("keymap.NewNote"));
         let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
         click(&mut vcx, "keys-keymap.NewNote");
-        vcx.simulate_keystrokes("ctrl-k");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-k"));
         vcx.run_until_parked();
         assert_eq!(
             fx.palettes.get(),
@@ -3414,7 +4382,7 @@ mod tests {
         );
         // Tauschen: NewNote bekommt Strg K, die Palette Strg N.
         click(&mut vcx, "keys-keymap.NewNote");
-        vcx.simulate_keystrokes("ctrl-k");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-k"));
         click(&mut vcx, "swap-yes-keymap.NewNote");
         assert_eq!(
             store(&mut vcx, |s| s.get_str("keymap.NewNote").to_string()),
@@ -3433,7 +4401,7 @@ mod tests {
             Source::Default
         );
         click(&mut vcx, "keys-keymap.NewTree");
-        vcx.simulate_keystrokes("ctrl-alt-shift-9");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-alt-shift-9"));
         assert_eq!(
             store(&mut vcx, |s| s.get_str("keymap.NewTree").to_string()),
             "ctrl-alt-shift-9"
@@ -3448,7 +4416,7 @@ mod tests {
         let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
         // Zweites Kürzel aufnehmen: gilt sofort, das erste bleibt.
         click(&mut vcx, "keys-keymap2.NewNote");
-        vcx.simulate_keystrokes("ctrl-alt-shift-8");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-alt-shift-8"));
         assert_eq!(
             store(&mut vcx, |s| s.get_str("keymap2.NewNote").to_string()),
             "ctrl-alt-shift-8"
@@ -3465,7 +4433,7 @@ mod tests {
         // Zeilen-Zurücksetzen holt beide Plätze zurück.
         goto(&view, &mut vcx, "keymap.NewNote");
         click(&mut vcx, "keys-keymap.NewNote");
-        vcx.simulate_keystrokes("ctrl-alt-shift-7");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-alt-shift-7"));
         click(&mut vcx, "reset-keymap.NewNote");
         for key in ["keymap.NewNote", "keymap2.NewNote"] {
             assert_eq!(store(&mut vcx, |s| s.source(key)), Source::Default, "{key}");
@@ -3481,14 +4449,14 @@ mod tests {
         // „Alle Tastenkürzel zurücksetzen“ fragt erst nach.
         goto(&view, &mut vcx, "keymap.NewTree");
         click(&mut vcx, "keys-keymap.NewTree");
-        vcx.simulate_keystrokes("ctrl-alt-shift-6");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-alt-shift-6"));
         click(&mut vcx, "reset-keys");
         assert_ne!(
             store(&mut vcx, |s| s.source("keymap.NewTree")),
             Source::Default,
             "erst bestätigen"
         );
-        click(&mut vcx, "reset-keys-yes");
+        click(&mut vcx, "confirm-yes");
         for key in ["keymap.NewTree", "keymap2.OpenPalette"] {
             assert_eq!(store(&mut vcx, |s| s.source(key)), Source::Default, "{key}");
         }
@@ -3515,7 +4483,7 @@ mod tests {
         });
         vcx.run_until_parked();
         click(&mut vcx, "keys-keymap2.NewNote");
-        vcx.simulate_keystrokes("ctrl-k");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-k"));
         assert!(vcx.debug_bounds("swap-keymap2.NewNote").is_some());
         click(&mut vcx, "swap-yes-keymap2.NewNote");
         assert_eq!(
@@ -3660,10 +4628,13 @@ mod tests {
             .contains("dark"));
         goto(&view, &mut vcx, "appearance.theme");
         assert!(
-            vcx.debug_bounds("in-repo-appearance.theme").is_some(),
-            "Marke „Im Repo“"
+            vcx.debug_bounds("in-repo-appearance.theme").is_none(),
+            "keine Textmarke „Im Repo“ mehr"
         );
-        assert!(vcx.debug_bounds("origin-appearance.theme").is_some());
+        assert!(
+            vcx.debug_bounds("origin-appearance.theme").is_none(),
+            "keine Herkunftsmarke pro Zeile"
+        );
         // Wieder aus: erst fragen.
         goto(&view, &mut vcx, "git.settings_in_repo");
         click(&mut vcx, "switch-git.settings_in_repo");
@@ -3742,77 +4713,401 @@ mod tests {
     }
 
     #[gpui::test]
+    fn font_list_offers_geist_sans_and_pixel_styles_first_with_unchanged_defaults(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("appearance.font_ui"));
+        let mut all: Vec<&str> = vec!["Arial", "Fira Code"];
+        all.extend(crate::theme::BUNDLED_FAMILIES);
+        install_fonts(&view, cx, &all);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        for key in [
+            "appearance.font_ui",
+            "appearance.font_editor",
+            "appearance.font_display",
+        ] {
+            let names = view.read_with(&vcx, |v, cx| v.font_names(key, cx));
+            for f in ["Geist", "Geist Pixel Square", "Geist Pixel Line"] {
+                assert!(names.iter().any(|n| n == f), "{key}: {f} fehlt");
+            }
+            // Gelieferte vor Fremdschriften.
+            let pos = |f: &str| names.iter().position(|n| n == f).unwrap();
+            assert!(pos("Geist") < pos("Arial") && pos("JetBrains Mono") < pos("Arial"));
+        }
+        assert_eq!(
+            store(&mut vcx, |s| (
+                s.get_str("appearance.font_ui").to_string(),
+                s.get_str("appearance.font_editor").to_string(),
+                s.get_str("appearance.font_display").to_string(),
+            )),
+            (
+                "Geist Mono".into(),
+                "Geist Mono".into(),
+                "Geist Pixel".into()
+            )
+        );
+    }
+
+    #[gpui::test]
+    fn font_list_filters_while_typing_picks_with_enter_and_says_no_match(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("appearance.font_editor"));
+        install_fonts(
+            &view,
+            cx,
+            &["Geist Mono", "Fira Code", "JetBrains Mono", "Arial"],
+        );
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        click(&mut vcx, "fonts-appearance.font_editor");
+        // Das Suchfeld oben hat den Fokus: Tippen filtert, Groß/Klein egal, fuzzy.
+        vcx.simulate_input("fira");
+        vcx.run_until_parked();
+        let names = view.read_with(&vcx, |v, cx| v.font_names("appearance.font_editor", cx));
+        assert_eq!(names, ["Fira Code"]);
+        vcx.simulate_input("x");
+        vcx.run_until_parked();
+        assert!(vcx
+            .debug_bounds("font-empty-appearance.font_editor")
+            .is_some());
+        vcx.simulate_keystrokes("backspace");
+        // Eingabe wählt die erste Zeile.
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(
+            store(&mut vcx, |s| s
+                .get_str("appearance.font_editor")
+                .to_string()),
+            "Fira Code"
+        );
+        assert!(view.read_with(&vcx, |v, _| v.font_list.is_none()));
+        // Fuzzy: „jbm“ findet JetBrains Mono; Esc schließt ohne zu wählen.
+        click(&mut vcx, "fonts-appearance.font_editor");
+        vcx.simulate_input("jbm");
+        vcx.run_until_parked();
+        let names = view.read_with(&vcx, |v, cx| v.font_names("appearance.font_editor", cx));
+        assert_eq!(names.first().map(String::as_str), Some("JetBrains Mono"));
+        vcx.simulate_keystrokes("escape");
+        assert!(view.read_with(&vcx, |v, _| v.font_list.is_none()));
+        assert_eq!(
+            store(&mut vcx, |s| s
+                .get_str("appearance.font_editor")
+                .to_string()),
+            "Fira Code"
+        );
+    }
+
+    #[gpui::test]
+    fn typing_in_the_closed_font_field_opens_the_list_prefiltered(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("appearance.font_editor"));
+        install_fonts(&view, cx, &["Geist Mono", "Fira Code", "Arial"]);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        view.update_in(&mut vcx, |v, window, cx| {
+            let f = v.fields["appearance.font_editor"].read(cx).focus_handle(cx);
+            window.focus(&f, cx);
+        });
+        vcx.simulate_input("ari");
+        vcx.run_until_parked();
+        assert!(view.read_with(&vcx, |v, _| v.font_list.is_some()));
+        let names = view.read_with(&vcx, |v, cx| v.font_names("appearance.font_editor", cx));
+        assert_eq!(names, ["Arial"]);
+    }
+
+    #[gpui::test]
+    fn font_list_height_adapts_to_the_match_count() {
+        assert_eq!(font_list_height(2), 2. * FONT_ROW_H);
+        assert_eq!(font_list_height(500), FONT_ROW_H * FONT_LIST_ROWS);
+        assert_eq!(font_list_height(0), crate::ui::adaptive::EMPTY_H);
+    }
+
+    #[gpui::test]
+    fn clicking_a_font_row_picks_that_row_not_the_highlighted_one(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("appearance.font_editor"));
+        install_fonts(&view, cx, &["Geist Mono", "Fira Code", "JetBrains Mono"]);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        click(&mut vcx, "fonts-appearance.font_editor");
+        let names = view.read_with(&vcx, |v, cx| v.font_names("appearance.font_editor", cx));
+        // Tastatur: Hervorhebung auf Zeile 1.
+        view.update_in(&mut vcx, |v, window, cx| {
+            let h = v.focus_of("appearance.font_editor", cx);
+            window.focus(&h, cx);
+            assert!(v.step_font_list(1, window, cx));
+        });
+        vcx.run_until_parked();
+        let selected = |vcx: &mut VisualTestContext| {
+            view.read_with(vcx, |v, _| v.font_list.as_ref().map(|l| l.selected))
+        };
+        assert_eq!(selected(&mut vcx), Some(1));
+        // Maus über Zeile 2 bewegt die Hervorhebung.
+        let two = vcx.debug_bounds("font-row-2").expect("Zeile 2");
+        vcx.simulate_mouse_move(two.center(), None, Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(selected(&mut vcx), Some(2), "Hover bewegt die Hervorhebung");
+        // Pfeil danach bewegt von dort weiter.
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.step_font_list(-1, window, cx);
+        });
+        assert_eq!(selected(&mut vcx), Some(1));
+        // Klick auf Zeile 2 wählt Zeile 2, nicht die hervorgehobene 1.
+        click(&mut vcx, "font-row-2");
+        assert_eq!(
+            store(&mut vcx, |s| s
+                .get_str("appearance.font_editor")
+                .to_string()),
+            names[2]
+        );
+        assert!(
+            view.read_with(&vcx, |v, _| v.font_list.is_none()),
+            "Liste schließt nach der Wahl"
+        );
+    }
+
+    #[gpui::test]
     fn colour_rows_edit_by_swatch_and_hex_and_reset_one_or_all(cx: &mut TestAppContext) {
         let fx = fixture(cx, "");
         let view = open(&fx, cx, None);
         let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
         select(&view, &mut vcx, "Aussehen");
+        view.update(&mut vcx, |v, cx| v.select_color_theme(true, cx));
+        vcx.run_until_parked();
         for group in crate::appearance::COLOR_GROUPS {
             let id: &'static str = Box::leak(format!("section-{group}").into_boxed_str());
             assert!(vcx.debug_bounds(id).is_some(), "{group}");
         }
         assert!(vcx.debug_bounds("section-Hintergrund und Muster").is_some());
         for t in crate::appearance::COLOR_TOKENS {
-            let id: &'static str = Box::leak(format!("color-{}", t.key).into_boxed_str());
-            assert!(vcx.debug_bounds(id).is_some(), "{}", t.key);
+            let id: &'static str = Box::leak(format!("color-{}", t.key_dark).into_boxed_str());
+            assert!(vcx.debug_bounds(id).is_some(), "{}", t.key_dark);
         }
         assert!(
             vcx.debug_bounds("reset-colors").is_none(),
             "ohne eigene Farben nichts zurückzusetzen"
         );
         view.update(&mut vcx, |v, cx| {
-            v.set_value("colors.accent", Value::String("#ABCDEF".into()), cx)
+            v.set_value(
+                "appearance.colors.dark.accent",
+                Value::String("#ABCDEF".into()),
+                cx,
+            )
         });
         assert_eq!(
-            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.dark.accent")
+                .to_string()),
             "#abcdef"
         );
         // Live: das Theme der App folgt dem Dialog nur über den Arbeitsbereich, hier zählt der Speicher.
-        goto(&view, &mut vcx, "colors.accent");
-        click(&mut vcx, "swatch-colors.accent-0");
+        goto(&view, &mut vcx, "appearance.colors.dark.accent");
+        // Die Farbfläche öffnet den gemeinsamen Farbwähler; eine Voreinstellung
+        // und „Übernehmen“ setzen den Wert.
+        click(&mut vcx, "color-appearance.colors.dark.accent");
+        assert!(vcx.debug_bounds("color-popover").is_some());
+        click(&mut vcx, "settings-color-Voreinstellungen-0");
+        assert!(vcx.debug_bounds("color-popover").is_none(), "schließt");
         assert_eq!(
-            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
-            "#000000"
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.dark.accent")
+                .to_string()),
+            crate::ui::color_picker::PRESETS[0].1.to_lowercase()
+        );
+        let before = store(&mut vcx, |s| {
+            s.get_str("appearance.colors.dark.accent").to_string()
+        });
+        // „Keine“ stellt die Farbe des Farbschemas wieder her.
+        click(&mut vcx, "color-appearance.colors.dark.accent");
+        click(&mut vcx, "color-none");
+        assert_eq!(
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.dark.accent")
+                .to_string()),
+            ""
         );
         view.update(&mut vcx, |v, cx| {
-            v.set_value("colors.accent", Value::String("rot".into()), cx)
+            v.set_value(
+                "appearance.colors.dark.accent",
+                Value::String(before.clone()),
+                cx,
+            )
+        });
+        view.update(&mut vcx, |v, cx| {
+            v.set_value(
+                "appearance.colors.dark.accent",
+                Value::String("rot".into()),
+                cx,
+            )
         });
         vcx.run_until_parked();
         assert!(
-            vcx.debug_bounds("error-colors.accent").is_some(),
+            vcx.debug_bounds("error-appearance.colors.dark.accent")
+                .is_some(),
             "Fehler sichtbar"
         );
         assert_eq!(
-            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
-            "#000000"
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.dark.accent")
+                .to_string()),
+            before
         );
         // Zurücksetzen je Farbe.
-        click(&mut vcx, "reset-colors.accent");
+        click(&mut vcx, "reset-appearance.colors.dark.accent");
         assert_eq!(
-            store(&mut vcx, |s| s.get_str("colors.accent").to_string()),
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.dark.accent")
+                .to_string()),
             ""
         );
         // Zurücksetzen aller Farben, nicht der anderen Einstellungen.
         view.update(&mut vcx, |v, cx| {
-            v.set_value("colors.bg_canvas", Value::String("#111111".into()), cx);
-            v.set_value("colors.danger", Value::String("#222222".into()), cx);
+            v.set_value(
+                "appearance.colors.dark.bg_canvas",
+                Value::String("#111111".into()),
+                cx,
+            );
+            v.set_value(
+                "appearance.colors.dark.danger",
+                Value::String("#222222".into()),
+                cx,
+            );
             v.set_value("background.pattern", Value::String("grid".into()), cx);
         });
         vcx.run_until_parked();
         assert!(vcx.debug_bounds("reset-colors").is_some());
         view.update(&mut vcx, |v, cx| v.reset_colors(cx));
         assert_eq!(
-            store(&mut vcx, |s| s.get_str("colors.bg_canvas").to_string()),
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.dark.bg_canvas")
+                .to_string()),
             ""
         );
         assert_eq!(
-            store(&mut vcx, |s| s.get_str("colors.danger").to_string()),
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.dark.danger")
+                .to_string()),
             ""
         );
         assert_eq!(
             store(&mut vcx, |s| s.get_str("background.pattern").to_string()),
             "grid"
         );
+    }
+
+    #[gpui::test]
+    fn colours_are_edited_per_theme_with_a_toggle_that_switches_the_app_at_once(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = fixture(cx, "[appearance]\ntheme = \"dark\"\n");
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        select(&view, &mut vcx, "Aussehen");
+        assert!(vcx.debug_bounds("colors-theme").is_some(), "Umschalter da");
+        assert!(
+            view.read_with(&vcx, |v, _| v.colors_dark()),
+            "aktives Theme"
+        );
+        assert!(vcx.debug_bounds("theme-preview").is_none(), "aktiv: Live");
+        assert!(vcx
+            .debug_bounds("color-appearance.colors.dark.accent")
+            .is_some());
+        assert!(vcx
+            .debug_bounds("color-appearance.colors.light.accent")
+            .is_none());
+        view.update(&mut vcx, |v, cx| {
+            v.set_value(
+                "appearance.colors.dark.accent",
+                Value::String("#112233".into()),
+                cx,
+            );
+            v.set_value(
+                "appearance.colors.light.accent",
+                Value::String("#445566".into()),
+                cx,
+            );
+        });
+        goto(&view, &mut vcx, "appearance.colors.dark.bg_canvas");
+        click(&mut vcx, "colors-theme-1");
+        vcx.run_until_parked();
+        assert!(!view.read_with(&vcx, |v, _| v.colors_dark()));
+        assert!(vcx
+            .debug_bounds("color-appearance.colors.light.accent")
+            .is_some());
+        assert!(vcx
+            .debug_bounds("color-appearance.colors.dark.accent")
+            .is_none());
+        assert!(
+            vcx.debug_bounds("theme-preview").is_none(),
+            "keine Vorschau"
+        );
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("appearance.theme").to_string()),
+            "light",
+            "der Wechsel gilt sofort"
+        );
+        // Zurücksetzen gilt nur für das gewählte Theme.
+        assert!(vcx.debug_bounds("reset-colors").is_some());
+        view.update(&mut vcx, |v, cx| v.reset_colors(cx));
+        assert_eq!(
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.light.accent")
+                .to_string()),
+            ""
+        );
+        assert_eq!(
+            store(&mut vcx, |s| s
+                .get_str("appearance.colors.dark.accent")
+                .to_string()),
+            "#112233"
+        );
+        // Ein Sprung zu einer Farbe des anderen Themes schaltet um.
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.go_to("appearance.colors.dark.danger", window, cx)
+        });
+        assert!(view.read_with(&vcx, |v, _| v.colors_dark()));
+    }
+
+    #[gpui::test]
+    fn dragging_a_slider_previews_in_memory_and_writes_once_on_release(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        select(&view, &mut vcx, "Aussehen");
+        let events = Rc::new(std::cell::RefCell::new((0usize, 0usize)));
+        let seen = events.clone();
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &SettingsEvent, _| match ev {
+                SettingsEvent::Changed { .. } => seen.borrow_mut().0 += 1,
+                SettingsEvent::Preview { .. } => seen.borrow_mut().1 += 1,
+                _ => {}
+            })
+        });
+        let before = std::fs::read_to_string(fx.user_file()).unwrap_or_default();
+        for v in 1..=40 {
+            view.update(&mut vcx, |v_, cx| {
+                v_.preview_slider("background.opacity", v, cx)
+            });
+        }
+        // Gleicher Wert nochmal: keine weitere Meldung.
+        view.update(&mut vcx, |v_, cx| {
+            v_.preview_slider("background.opacity", 40, cx)
+        });
+        assert_eq!(*events.borrow(), (0, 40), "Ziehen schreibt nichts");
+        assert_eq!(
+            std::fs::read_to_string(fx.user_file()).unwrap_or_default(),
+            before
+        );
+        assert_eq!(store(&mut vcx, |s| s.get_i64("background.opacity")), 30);
+        view.update(&mut vcx, |v_, cx| v_.commit_slider(cx));
+        assert_eq!(events.borrow().0, 1, "genau ein Schreibvorgang");
+        assert_eq!(store(&mut vcx, |s| s.get_i64("background.opacity")), 40);
+        // Ohne Loslassen speichert die Verzögerung, ebenfalls einmal.
+        view.update(&mut vcx, |v_, cx| {
+            v_.preview_slider("background.opacity", 55, cx)
+        });
+        vcx.executor().advance_clock(SLIDER_COMMIT_DELAY * 2);
+        vcx.run_until_parked();
+        assert_eq!(events.borrow().0, 2);
+        assert_eq!(store(&mut vcx, |s| s.get_i64("background.opacity")), 55);
     }
 
     #[gpui::test]
@@ -3877,6 +5172,48 @@ mod tests {
     }
 
     #[gpui::test]
+    fn shortcut_table_is_virtual_with_a_header_and_caches_its_rows(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("keymap.NewNote"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        for _ in 0..3 {
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+        }
+        let head = vcx.debug_bounds("key-table-head").expect("Kopfzeile");
+        let row = vcx.debug_bounds("row-keymap.NewNote").expect("Zeile");
+        assert_eq!(row.size.width, head.size.width, "Spalten wie der Kopf");
+        assert_eq!(row.size.height, px(KEY_ROW_H), "feste Zeilenhöhe");
+        // Spalten stehen links bündig untereinander.
+        let c1 = vcx.debug_bounds("keys-keymap.NewNote").expect("Primär");
+        let c2 = vcx.debug_bounds("keys-keymap.NewTree").expect("Primär 2");
+        assert_eq!(c1.left(), c2.left());
+        // Ein Bild später rechnet nichts neu: gleicher Stand, gleiche Zeilen.
+        let stamp = view.read_with(&vcx, |v, _| v.table_stamp);
+        let rows = view.read_with(&vcx, |v, _| v.key_rows.clone());
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        assert_eq!(view.read_with(&vcx, |v, _| v.table_stamp), stamp);
+        assert_eq!(view.read_with(&vcx, |v, _| v.key_rows.clone()), rows);
+        // Eine Änderung baut neu und markiert die Zeile (samt Konflikt).
+        view.update(&mut vcx, |v, cx| {
+            v.set_value("keymap.NewTree", Value::String("ctrl-n".into()), cx)
+        });
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        assert_ne!(view.read_with(&vcx, |v, _| v.table_stamp), stamp);
+        let (changed, conflicts) = view.read_with(&vcx, |v, _| {
+            let find = |id: &str| v.key_rows.iter().find(|r| r.action.id == id).cloned();
+            (
+                find("NewTree").unwrap().changed,
+                find("NewNote").unwrap().conflict,
+            )
+        });
+        assert!(changed && conflicts);
+        assert!(vcx.debug_bounds("conflict-keymap.NewNote").is_some());
+    }
+
+    #[gpui::test]
     fn every_registry_entry_has_a_control_row(cx: &mut TestAppContext) {
         let fx = fixture(cx, "");
         let view = open(&fx, cx, None);
@@ -3886,6 +5223,10 @@ mod tests {
             view.update(&mut vcx, |v, cx| v.select_category(category, cx));
             vcx.run_until_parked();
             for def in browse::defs_in(category) {
+                if let Some(dark) = crate::appearance::color_key_theme(def.key) {
+                    view.update(&mut vcx, |v, cx| v.select_color_theme(dark, cx));
+                    vcx.run_until_parked();
+                }
                 let id: &'static str = Box::leak(format!("row-{}", def.key).into_boxed_str());
                 assert!(
                     vcx.debug_bounds(id).is_some(),
@@ -3900,16 +5241,32 @@ mod tests {
             .filter(|d| d.key.starts_with("keymap"))
             .count();
         assert_eq!(seen + shortcuts, REGISTRY.len());
-        // Die Tabelle hat eine Zeile je Aktion (ohne interne Menütasten).
+        // Die Tabelle kennt eine Zeile je Aktion (ohne interne Menütasten), baut
+        // aber nur die sichtbaren.
         view.update(&mut vcx, |v, cx| v.select_category(KEYS_TAB, cx));
-        vcx.run_until_parked();
-        for action in crate::action_table::ACTIONS
+        for _ in 0..3 {
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+        }
+        let wanted = crate::action_table::ACTIONS
             .iter()
             .filter(|a| !a.id.starts_with("menu::"))
-        {
-            let id: &'static str = Box::leak(format!("row-keymap.{}", action.id).into_boxed_str());
-            assert!(vcx.debug_bounds(id).is_some(), "{id}");
-        }
+            .count();
+        assert_eq!(view.read_with(&vcx, |v, _| v.key_rows.len()), wanted);
+        let drawn = crate::action_table::ACTIONS
+            .iter()
+            .filter(|a| !a.id.starts_with("menu::"))
+            .filter(|a| {
+                let id: &'static str = Box::leak(format!("row-keymap.{}", a.id).into_boxed_str());
+                vcx.debug_bounds(id).is_some()
+            })
+            .count();
+        assert!(
+            drawn > 0 && drawn < wanted / 2,
+            "{drawn} von {wanted} gebaut; Tabelle {:?}, Liste {:?}",
+            vcx.debug_bounds("key-table"),
+            vcx.debug_bounds("settings-list")
+        );
         // Der Reiter „Allgemein“ zeigt Datei, Neuladen und Zurücksetzen.
         view.update(&mut vcx, |v, cx| v.select_category(GENERAL, cx));
         vcx.run_until_parked();
@@ -3940,7 +5297,7 @@ mod tests {
         );
         vcx.update(|window, _| window.refresh());
         vcx.run_until_parked();
-        click(&mut vcx, "reset-all-yes");
+        click(&mut vcx, "confirm-yes");
         assert!(store(&mut vcx, |s| s.get_bool("editor.wrap")));
         assert_eq!(
             store(&mut vcx, |s| s.get_str("appearance.theme").to_string()),
@@ -3991,7 +5348,7 @@ mod tests {
             view.read_with(&vcx, |v, cx| v.search.read(cx).text().to_string()),
             "@€ wrap"
         );
-        vcx.simulate_keystrokes("ctrl-a backspace");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a backspace"));
         // Pfeil runter geht zur ersten Zeile, Eingabe löst sie aus, Pfeil rauf zurück.
         let first = view.read_with(&vcx, |v, _| v.visible()[0].key);
         vcx.simulate_keystrokes("down");
@@ -4008,7 +5365,7 @@ mod tests {
         });
         assert!(in_search);
         // Strg K erreicht die Palette, auch mit offenem Dialog.
-        vcx.simulate_keystrokes("ctrl-k");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-k"));
         assert_eq!(fx.palettes.get(), 1);
         // Pfeile ändern eine Zeile mit Schalter ohne Maus.
         goto(&view, &mut vcx, "editor.cursor_blink");
@@ -4019,6 +5376,26 @@ mod tests {
         // Esc schließt den Dialog.
         vcx.simulate_keystrokes("escape");
         assert_eq!(fx.stack.read_with(&vcx, |s, _| s.len()), 0);
+    }
+
+    #[gpui::test]
+    fn reopening_restores_last_category(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, None);
+        let cat = view.update(cx, |v, cx| {
+            let c = *v.categories.last().unwrap();
+            v.select_category(c, cx);
+            c
+        });
+        fx.window
+            .update(cx, |_, window, cx| {
+                fx.stack.update(cx, |s, cx| s.pop(window, cx))
+            })
+            .unwrap();
+        drop(view);
+        cx.run_until_parked();
+        let again = open(&fx, cx, None);
+        assert_eq!(again.read_with(cx, |v, _| v.category()), cat);
     }
 
     #[gpui::test]

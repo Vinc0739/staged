@@ -285,6 +285,29 @@ pub fn backspace_pair(b: &Buffer, sel: Selection) -> Option<Range<usize>> {
         .then(|| at - p.len_utf8()..at + n.len_utf8())
 }
 
+/// Rücktaste in der Einrückung: steht links vom Cursor nur noch Leerraum aus Leerzeichen, geht
+/// es bis zur vorigen Tabstufe (bei `width` 4 und 6 Leerzeichen: 2, danach 4).
+pub fn backspace_indent(b: &Buffer, sel: Selection, width: usize) -> Option<Range<usize>> {
+    if !sel.is_empty() || width < 2 {
+        return None;
+    }
+    let line = b.line_of(sel.head);
+    let col = sel.head - b.line_start(line);
+    let text = b.line_text(line);
+    if col < 2
+        || !text.as_bytes()[..col.min(text.len())]
+            .iter()
+            .all(|c| *c == b' ')
+    {
+        return None;
+    }
+    let n = match col % width {
+        0 => width,
+        r => r,
+    };
+    Some(sel.head - n..sel.head)
+}
+
 /// Ob der Text eine einzelne Adresse ist, die als Link taugt.
 pub fn is_url(text: &str) -> bool {
     let t = text.trim();
@@ -432,6 +455,115 @@ pub fn set_heading(b: &Buffer, sel: Selection, level: usize) -> Outcome {
     )
 }
 
+/// Setzt oder entfernt `prefix` (z. B. `- `, `1. `, `> `) am Anfang der Zeile
+/// mit dem Cursor. Hat die Zeile schon eine andere Listen- oder Zitatmarke,
+/// wird sie ersetzt; hat sie `prefix` schon, entfällt er.
+pub fn toggle_line_prefix(b: &Buffer, sel: Selection, prefix: &str) -> Outcome {
+    let line = b.line_of(sel.head);
+    let text = b.line_text(line);
+    let start = b.line_start(line);
+    let existing = line_marker_len(&text);
+    let has_same = text[..existing] == *prefix;
+    let new = if has_same { "" } else { prefix };
+    let delta = new.len() as isize - existing as isize;
+    let shift = |o: usize| (o as isize + delta).max(start as isize) as usize;
+    one(
+        start..start + existing,
+        new.to_string(),
+        Selection {
+            anchor: shift(sel.anchor),
+            head: shift(sel.head),
+        },
+    )
+}
+
+/// Welche Formatierung die Auswahl schon trägt (für die Auswahlleiste).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActiveFormats {
+    pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
+    pub code: bool,
+    pub link: bool,
+    /// Textfarbe und Hintergrund, die die ganze Auswahl trägt.
+    pub tint: crate::editor::colorspan::Tint,
+    /// Überschriftenebene der Zeile (0: keine).
+    pub heading: u8,
+    pub bullet: bool,
+    pub numbered: bool,
+    pub quote: bool,
+}
+
+/// Formatierung der Auswahl `range` im `text` mit seinen `spans`. Eine Spanne
+/// zählt, wenn sie die ganze Auswahl deckt.
+pub fn active_formats(
+    text: &str,
+    spans: &[crate::editor::markdown::StyledSpan],
+    range: Range<usize>,
+) -> ActiveFormats {
+    use crate::editor::markdown::SpanKind;
+    let covers = |kind: &dyn Fn(&SpanKind) -> bool| {
+        spans
+            .iter()
+            .any(|s| kind(&s.kind) && s.range.start <= range.start && s.range.end >= range.end)
+    };
+    let around = |m: &str| {
+        let before = range
+            .start
+            .checked_sub(m.len())
+            .and_then(|a| text.get(a..range.start));
+        let after = text.get(range.end..(range.end + m.len()).min(text.len()));
+        before == Some(m) && after == Some(m)
+    };
+    let line_start = text[..range.start.min(text.len())]
+        .rfind('\n')
+        .map_or(0, |i| i + 1);
+    let line = text[line_start..].split('\n').next().unwrap_or("");
+    let marker = line_marker_len(line);
+    let m = &line[..marker];
+    ActiveFormats {
+        bold: covers(&|k| *k == SpanKind::Bold),
+        italic: covers(&|k| *k == SpanKind::Italic),
+        strike: around("~~"),
+        code: covers(&|k| *k == SpanKind::Code),
+        link: covers(&|k| *k == SpanKind::Link),
+        tint: crate::editor::colorspan::tint_of_range(text, range.clone()),
+        heading: spans
+            .iter()
+            .find_map(|s| match s.kind {
+                SpanKind::Heading(l)
+                    if s.range.start <= range.start && s.range.end >= range.start =>
+                {
+                    Some(l)
+                }
+                _ => None,
+            })
+            .unwrap_or(0),
+        bullet: matches!(m, "- " | "* " | "+ "),
+        numbered: m.ends_with(". ") && m.chars().next().is_some_and(|c| c.is_ascii_digit()),
+        quote: m == "> ",
+    }
+}
+
+/// Länge der Listen- oder Zitatmarke am Zeilenanfang (`- `, `* `, `+ `, `1. `, `> `).
+fn line_marker_len(text: &str) -> usize {
+    let t = text.trim_start();
+    let indent = text.len() - t.len();
+    if indent > 0 {
+        return 0;
+    }
+    for p in ["- ", "* ", "+ ", "> "] {
+        if t.starts_with(p) {
+            return p.len();
+        }
+    }
+    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 && t[digits..].starts_with(". ") {
+        return digits + 2;
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,6 +583,28 @@ mod tests {
 
     fn sel(a: usize, h: usize) -> Selection {
         Selection { anchor: a, head: h }
+    }
+
+    #[test]
+    fn backspace_in_the_indent_removes_one_tab_stop() {
+        let b = buf("      x");
+        assert_eq!(backspace_indent(&b, Selection::caret(6), 4), Some(4..6));
+        let b = buf("        x");
+        assert_eq!(backspace_indent(&b, Selection::caret(8), 4), Some(4..8));
+        assert_eq!(backspace_indent(&b, Selection::caret(8), 1), None);
+        let b = buf("a    x");
+        assert_eq!(
+            backspace_indent(&b, Selection::caret(5), 4),
+            None,
+            "Text davor"
+        );
+        let b = buf(" x");
+        assert_eq!(
+            backspace_indent(&b, Selection::caret(1), 4),
+            None,
+            "ein Leerzeichen: normal"
+        );
+        assert_eq!(backspace_indent(&b, sel(0, 1), 4), None, "Auswahl");
     }
 
     #[test]
@@ -692,5 +846,77 @@ mod tests {
         let o = set_heading(&b, b.selection(), 3);
         apply(&mut b, &o);
         assert_eq!(b.text(), "titel", "gleiche Ebene schaltet aus");
+    }
+
+    #[test]
+    fn line_prefixes_toggle_replace_and_keep_the_cursor() {
+        let mut b = buf("Eins
+zwei");
+        let o = toggle_line_prefix(&b, Selection::caret(7), "- ");
+        apply(&mut b, &o);
+        assert_eq!(
+            b.text(),
+            "Eins
+- zwei"
+        );
+        assert_eq!(b.selection(), Selection::caret(9));
+        // Andere Marke ersetzt die vorhandene.
+        let o = toggle_line_prefix(&b, b.selection(), "1. ");
+        apply(&mut b, &o);
+        assert_eq!(
+            b.text(),
+            "Eins
+1. zwei"
+        );
+        // Dieselbe Marke noch einmal entfernt sie.
+        let o = toggle_line_prefix(&b, b.selection(), "1. ");
+        apply(&mut b, &o);
+        assert_eq!(
+            b.text(),
+            "Eins
+zwei"
+        );
+        let o = toggle_line_prefix(&b, Selection::caret(0), "> ");
+        apply(&mut b, &o);
+        assert_eq!(
+            b.text(),
+            "> Eins
+zwei"
+        );
+    }
+
+    #[test]
+    fn strike_and_code_toggle_around_the_selection() {
+        for marker in ["~~", "`"] {
+            let mut b = buf("ein Wort hier");
+            let o = toggle_inline(&b, sel(4, 8), marker);
+            apply(&mut b, &o);
+            assert_eq!(b.text(), format!("ein {marker}Wort{marker} hier"));
+            let o = toggle_inline(&b, b.selection(), marker);
+            apply(&mut b, &o);
+            assert_eq!(b.text(), "ein Wort hier");
+        }
+    }
+
+    #[test]
+    fn active_formats_reflect_what_the_selection_carries() {
+        use crate::editor::markdown::style_spans;
+        let t = "## Titel\nText **fett** und ~~weg~~ und `code`\n- punkt\n> zitat";
+        let spans = style_spans(t);
+        let at = |needle: &str| {
+            let s = t.find(needle).unwrap();
+            s..s + needle.len()
+        };
+        assert!(active_formats(t, &spans, at("fett")).bold);
+        assert!(!active_formats(t, &spans, at("Text")).bold);
+        assert!(active_formats(t, &spans, at("weg")).strike);
+        assert!(active_formats(t, &spans, at("code")).code);
+        assert_eq!(active_formats(t, &spans, at("Titel")).heading, 2);
+        assert!(active_formats(t, &spans, at("punkt")).bullet);
+        assert!(active_formats(t, &spans, at("zitat")).quote);
+        assert_eq!(
+            active_formats(t, &spans, at("und")),
+            ActiveFormats::default()
+        );
     }
 }

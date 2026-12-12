@@ -8,6 +8,7 @@ use crate::keymap::{resolve_keymap, Overrides};
 use crate::keyspec::format_keys;
 use crate::theme::{Fonts, ThemeExt};
 use crate::ui::overlay::{OverlayStack, Placement};
+use crate::ui::text_field::{TextField, TextFieldEvent};
 use gpui::{
     div, point, prelude::*, px, size, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
     Focusable, KeyDownEvent, MouseMoveEvent, Render, ScrollHandle, WeakEntity, Window,
@@ -96,6 +97,8 @@ pub struct HotkeySheet {
     focus: FocusHandle,
     scroll: ScrollHandle,
     overlay: WeakEntity<OverlayStack>,
+    field: Entity<TextField>,
+    _sub: gpui::Subscription,
 }
 
 impl EventEmitter<HotkeyEvent> for HotkeySheet {}
@@ -128,6 +131,15 @@ impl HotkeySheet {
         };
         let snapshot = ACTIONS.iter().map(|a| (a.id, overrides(a.id))).collect();
         let view = cx.new(|cx| {
+            let field = cx
+                .new(|cx| TextField::new("hotkey-input", "Aktion oder Kürzel suchen …", cx).bare());
+            let sub = cx.subscribe(
+                &field,
+                |this: &mut HotkeySheet, field, _: &TextFieldEvent, cx| {
+                    let q = field.read(cx).text().to_string();
+                    this.set_query(q, cx);
+                },
+            );
             let mut sheet = HotkeySheet {
                 overrides_snapshot: snapshot,
                 mac,
@@ -137,6 +149,8 @@ impl HotkeySheet {
                 focus: cx.focus_handle(),
                 scroll: ScrollHandle::new(),
                 overlay: overlay.downgrade(),
+                field,
+                _sub: sub,
             };
             sheet.refresh();
             sheet
@@ -144,7 +158,7 @@ impl HotkeySheet {
         overlay.update(cx, |stack, cx| {
             stack.push_placed(view.clone(), placement, restore_focus, window, cx)
         });
-        let focus = view.read(cx).focus.clone();
+        let focus = view.read(cx).field.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         view
     }
@@ -227,32 +241,12 @@ impl HotkeySheet {
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let m = ev.keystroke.modifiers;
         let command = m.platform || (m.control && !m.alt);
-        let typed = ev
-            .keystroke
-            .key_char
-            .as_ref()
-            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
-        if let (false, Some(text)) = (command, typed) {
-            let q = format!("{}{}", self.query, text);
-            self.set_query(q, cx);
-            cx.stop_propagation();
-            return;
-        }
         if command || m.alt {
             return;
         }
         match ev.keystroke.key.as_str() {
-            "backspace" => {
-                let mut q = self.query.clone();
-                q.pop();
-                self.set_query(q, cx);
-            }
-            "space" => {
-                let q = format!("{} ", self.query);
-                self.set_query(q, cx);
-            }
-            "home" => self.select(0, cx),
-            "end" => {
+            "pageup" => self.select(0, cx),
+            "pagedown" => {
                 let last = self.rows().len().saturating_sub(1);
                 self.select(last, cx);
             }
@@ -327,13 +321,6 @@ impl Render for HotkeySheet {
                 );
             }
         }
-        let query_line = if self.query.is_empty() {
-            div()
-                .text_color(theme.fg_muted)
-                .child("Aktion oder Kürzel suchen …")
-        } else {
-            div().child(self.query.clone())
-        };
         div()
             .id("hotkey-sheet")
             .track_focus(&self.focus)
@@ -363,7 +350,7 @@ impl Render for HotkeySheet {
                     .flex_none()
                     .border_b_1()
                     .border_color(theme.border_default)
-                    .child(query_line.flex_1()),
+                    .child(div().flex_1().child(self.field.clone())),
             )
             .child(crate::ui::scrollbar::scroll_pane(
                 "hotkey-scrollbar",

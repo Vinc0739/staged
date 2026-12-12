@@ -2,7 +2,7 @@
 //! UI-Thread. Grundsätze: nie `reset --hard`, nie `clean`, nie Force-Push;
 //! bei Zweifel bleibt der lokale Text unangetastet; Offline ist ein Zustand.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::cli::{Git, GitError, Output};
@@ -11,6 +11,7 @@ use super::plan::{
     is_transient, plan_sync, sync_paths, ConflictPolicy, GitMode, RemoteState, RepoState,
     SyncAction,
 };
+use super::remote::{self, RemoteDecision, RemotePolicy, RemoteResolution};
 
 pub type Result<T> = std::result::Result<T, GitError>;
 
@@ -230,12 +231,37 @@ pub fn status(git: &Git) -> Result<Vec<StatusEntry>> {
 }
 
 /// Git-Marken für den Baum: absolute Pfade mit M, A oder D.
+#[allow(
+    dead_code,
+    reason = "die App nutzt `marks_with_untracked`; die Integrationstests diese Kurzform"
+)]
 pub fn marks(git: &Git) -> Result<HashMap<PathBuf, ChangeKind>> {
-    Ok(status(git)?
+    Ok(marks_with_untracked(git)?.0)
+}
+
+/// Wie [`marks`], dazu die Pfade, die Git noch nicht kennt (`??`).
+pub fn marks_with_untracked(git: &Git) -> Result<(HashMap<PathBuf, ChangeKind>, HashSet<PathBuf>)> {
+    Ok(marks_of(status(git)?, git.dir()))
+}
+
+/// Rechenteil von [`marks`].
+pub(crate) fn marks_of(
+    entries: Vec<StatusEntry>,
+    dir: &Path,
+) -> (HashMap<PathBuf, ChangeKind>, HashSet<PathBuf>) {
+    let mut untracked = HashSet::new();
+    let marks = entries
         .into_iter()
         .filter(|e| !is_transient(&e.path) && !slash(&e.path).starts_with(".staged/trash/"))
-        .map(|e| (git.dir().join(&e.path), e.kind()))
-        .collect())
+        .map(|e| {
+            let path = dir.join(&e.path);
+            if (e.x, e.y) == ('?', '?') {
+                untracked.insert(path.clone());
+            }
+            (path, e.kind())
+        })
+        .collect();
+    (marks, untracked)
 }
 
 /// Branch von HEAD; `None` bei losgelöstem HEAD.
@@ -1416,19 +1442,83 @@ pub fn parse_symref(out: &str) -> Option<String> {
 /// Verbindet den Ordner mit dem Remote und gleicht zum ersten Mal ab:
 /// Ordner ohne Repo wird initialisiert, vorhandene Notizen werden gesichert,
 /// ein vorhandenes Remote (auch mit fremder Historie) wird zusammengeführt.
+/// Ein anderes `origin` wird nie still überschrieben.
+#[cfg(test)]
 pub fn connect(git: &Git, url: &str, opts: &SyncOptions) -> Result<SyncReport> {
+    connect_with(git, url, opts, RemotePolicy::Fail)
+}
+
+/// Wie `connect`; `policy` sagt, was bei einem anderen vorhandenen `origin`
+/// geschieht (nur auf ausdrücklichen Wunsch der Nutzerin etwas anderes als
+/// Abbrechen). Ein in diesem Aufruf angelegtes `origin` wird bei einem Fehler
+/// wieder entfernt, damit kein Rest den nächsten Versuch blockiert.
+pub fn connect_with(
+    git: &Git,
+    url: &str,
+    opts: &SyncOptions,
+    policy: RemotePolicy,
+) -> Result<SyncReport> {
     ensure_ignore(git.dir())?;
-    match git.remote_url() {
-        None => {
-            git.run(&["remote", "add", "--", "origin", url])?;
-        }
-        Some(existing) if existing == url => {}
-        Some(existing) => {
+    let existing = git.remote_url();
+    let decision = remote::decide(existing.as_deref(), url);
+    let mut added = false;
+    match remote::resolve(&decision, policy, url) {
+        RemoteResolution::Conflict { existing, .. } => {
             return Err(GitError::Msg(format!(
                 "Der Ordner ist schon mit einem anderen Remote verbunden ({existing})."
             )))
         }
+        RemoteResolution::Use {
+            url: use_url,
+            replace,
+        } => match decision {
+            RemoteDecision::Add => {
+                git.run(&["remote", "add", "--", "origin", &use_url])?;
+                added = true;
+            }
+            _ if replace => {
+                set_remote_url(git, &use_url)?;
+            }
+            _ => {}
+        },
     }
+    let result = connect_first_sync(git, opts);
+    if added && result.is_err() {
+        let _ = git.run(&["remote", "remove", "origin"]);
+    }
+    result
+}
+
+/// Lässt `origin` auf `url` zeigen (legt es bei Bedarf an) und vergisst die
+/// Stände des alten Remotes: sonst hielte der Abgleich alles für „schon
+/// hochgeladen“. Commits und Dateien bleiben unberührt.
+pub fn set_remote_url(git: &Git, url: &str) -> Result<()> {
+    if git.remote_url().is_some() {
+        git.run(&["remote", "set-url", "origin", url])?;
+    } else {
+        git.run(&["remote", "add", "--", "origin", url])?;
+    }
+    if let Ok(refs) = git.run(&[
+        "for-each-ref",
+        "--format=%(refname)",
+        "refs/remotes/origin/",
+    ]) {
+        for name in refs.text().lines().filter(|l| !l.trim().is_empty()) {
+            let _ = git.run(&["update-ref", "-d", name.trim()]);
+        }
+    }
+    Ok(())
+}
+
+/// Entfernt `origin`; Dateien, Historie und Branches bleiben.
+pub fn remove_remote(git: &Git) -> Result<()> {
+    if git.remote_url().is_some() {
+        git.run(&["remote", "remove", "origin"])?;
+    }
+    Ok(())
+}
+
+fn connect_first_sync(git: &Git, opts: &SyncOptions) -> Result<SyncReport> {
     let mut rep = SyncReport::default();
     // Standard-Branch des Remotes herausfinden, bevor wir den ersten Commit schreiben.
     let remote_default = match git.run_network(&["ls-remote", "--symref", "origin", "HEAD"]) {
@@ -1467,6 +1557,15 @@ pub fn connect(git: &Git, url: &str, opts: &SyncOptions) -> Result<SyncReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_marks_split_untracked_from_added() {
+        let e = parse_status(b"?? neu.md\0A  add.md\0 M alt.md\0");
+        let (marks, untracked) = marks_of(e, Path::new("/n"));
+        assert_eq!(marks.len(), 3);
+        assert_eq!(marks[Path::new("/n/neu.md")], ChangeKind::Added);
+        assert_eq!(untracked, HashSet::from([PathBuf::from("/n/neu.md")]));
+    }
 
     #[test]
     fn status_parser_reads_codes_and_paths_with_spaces() {

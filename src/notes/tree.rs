@@ -69,6 +69,8 @@ pub struct Entry {
     pub icon: Option<IconChoice>,
     /// Eigene Farbe des Icons als `#rrggbb`; `None` heißt Standardfarbe.
     pub icon_color: Option<String>,
+    /// Eigene Eigenschaften (Raum, Lehrer, …).
+    pub props: Vec<storage::Prop>,
     pub children: Vec<EntryId>,
     pub path: PathBuf,
 }
@@ -235,7 +237,17 @@ impl NoteTree {
         reason = "Schnellsuche und Palette öffnen Notizen per Pfad (spätere Tasks)"
     )]
     pub fn find(&self, path: &Path) -> Option<EntryId> {
-        self.by_path.get(path).copied()
+        if let Some(id) = self.by_path.get(path) {
+            return Some(*id);
+        }
+        // Gleicher Pfad in anderer Schreibweise (Trenner, `\\?\\`, unter Windows Groß- und
+        // Kleinschreibung): Links aus dem Index und Pfade des Baums müssen sich trotzdem treffen.
+        let fold = cfg!(windows);
+        let key = crate::notes::links::path_key(path, fold);
+        self.by_path
+            .iter()
+            .find(|(p, _)| crate::notes::links::path_key(p, fold) == key)
+            .map(|(_, id)| *id)
     }
 
     /// Pfad vom Wurzelordner (ohne ihn) bis `id` (einschließlich), für Breadcrumb.
@@ -328,6 +340,7 @@ impl NoteTree {
             by_path: HashMap::new(),
             modified: HashMap::new(),
             sort: self.sort,
+            root: self.root.clone(),
         };
         let root_id = fresh.id_for(&self.root);
         let meta = read_meta(&self.root);
@@ -346,6 +359,7 @@ impl NoteTree {
                     .icon_color
                     .as_deref()
                     .and_then(crate::icon_color::normalize),
+                props: meta.props.clone(),
                 children: Vec::new(),
                 path: self.root.clone(),
             },
@@ -489,18 +503,45 @@ impl NoteTree {
             let others: Vec<String> = existing_names(dir)
                 .into_iter()
                 .filter(|n| *n != own)
-                .map(|n| n.strip_suffix(".md").map(String::from).unwrap_or(n))
+                .map(|n| storage::strip_note_ext(&n))
                 .collect();
             let others: Vec<&str> = others.iter().map(String::as_str).collect();
             unique_name(&wanted, &others)
         };
-        let new_path = join_safe(dir, &file_name_for(&name, e.kind))?;
+        let new_path = join_safe(dir, &file_name_for(&name, e.kind, &e.path))?;
         if new_path != e.path {
             rename_no_clobber(&e.path, &new_path)?;
             self.fix_order_name(dir, &file_name_of(&e.path), Some(file_name_of(&new_path)))?;
         }
         write_title(&new_path, e.kind, &name, title)?;
         self.rescan(&[(&e.path, &new_path)])?;
+        Ok(())
+    }
+
+    /// Ersetzt die Eigenschaften (leer entfernt sie). Eine PDF-Datei hat keine.
+    pub fn set_props(&mut self, id: EntryId, props: Vec<storage::Prop>) -> Result<()> {
+        let e = self.entries.get(&id).ok_or_else(|| anyhow!("weg"))?.clone();
+        let props: Vec<_> = props
+            .into_iter()
+            .filter(|p| !p.k.trim().is_empty())
+            .collect();
+        match e.kind {
+            NodeKind::Tree => {
+                let mut meta = read_meta(&e.path);
+                meta.props = props;
+                write_meta(&e.path, &meta)?;
+            }
+            NodeKind::Node if storage::is_pdf_name(&file_name_of(&e.path)) => {
+                bail!("PDF-Dateien haben keine Eigenschaften")
+            }
+            NodeKind::Node => {
+                let text = read_text(&e.path)?;
+                let (mut fm, _) = storage::parse_front_matter(&text);
+                fm.props = props;
+                write_atomic(&e.path, with_front_matter(&text, &fm).as_bytes())?;
+            }
+        }
+        self.rescan(&[])?;
         Ok(())
     }
 
@@ -580,7 +621,7 @@ impl NoteTree {
             let stems: Vec<&str> = stems.iter().map(String::as_str).collect();
             let cur_stem = stem_of(&e.path, e.kind);
             let name = unique_name(&cur_stem, &stems);
-            final_path = join_safe(&target_dir, &file_name_for(&name, e.kind))?;
+            final_path = join_safe(&target_dir, &file_name_for(&name, e.kind, &e.path))?;
             rename_no_clobber(&e.path, &final_path)?;
             if name != cur_stem {
                 write_title(&final_path, e.kind, &name, &e.title)?;
@@ -678,8 +719,11 @@ impl NoteTree {
         let stems = existing_stems(dir);
         let stems: Vec<&str> = stems.iter().map(String::as_str).collect();
         let name = unique_name(&sanitize_file_name(&title), &stems);
-        let dest = join_safe(dir, &file_name_for(&name, e.kind))?;
+        let dest = join_safe(dir, &file_name_for(&name, e.kind, &e.path))?;
         match e.kind {
+            NodeKind::Node if storage::is_pdf_name(&file_name_of(&e.path)) => {
+                std::fs::copy(&e.path, &dest)?;
+            }
             NodeKind::Node => {
                 let text = read_text(&e.path)?;
                 let (mut fm, _) = storage::parse_front_matter(&text);
@@ -730,6 +774,7 @@ struct Fresh {
     by_path: HashMap<PathBuf, EntryId>,
     modified: HashMap<EntryId, SystemTime>,
     sort: SortMode,
+    root: PathBuf,
 }
 
 impl Fresh {
@@ -745,7 +790,7 @@ impl Fresh {
         if depth >= MAX_DEPTH {
             return;
         }
-        let Ok(mut items) = read_dir_entries(dir) else {
+        let Ok(mut items) = read_dir_entries(dir, &self.root) else {
             return;
         };
         let meta = read_meta(dir);
@@ -782,6 +827,7 @@ impl Fresh {
                     title: it.title,
                     icon: it.icon.as_deref().and_then(IconChoice::decode),
                     icon_color: it.icon_color,
+                    props: it.props,
                     children: Vec::new(),
                     path: path.clone(),
                 },
@@ -809,13 +855,14 @@ fn file_name_of(p: &Path) -> String {
 fn stem_of(p: &Path, kind: NodeKind) -> String {
     let n = file_name_of(p);
     match kind {
-        NodeKind::Node => n.strip_suffix(".md").map(String::from).unwrap_or(n),
+        NodeKind::Node => storage::strip_note_ext(&n),
         NodeKind::Tree => n,
     }
 }
 
-fn file_name_for(stem: &str, kind: NodeKind) -> String {
+fn file_name_for(stem: &str, kind: NodeKind, like: &Path) -> String {
     match kind {
+        NodeKind::Node if storage::is_pdf_name(&file_name_of(like)) => format!("{stem}.pdf"),
         NodeKind::Node => format!("{stem}.md"),
         NodeKind::Tree => stem.to_string(),
     }
@@ -829,6 +876,9 @@ fn read_text(path: &Path) -> Result<String> {
 /// Front-Matter bzw. in `.tree.toml`; sonst wird der Eintrag entfernt.
 fn write_title(path: &Path, kind: NodeKind, stem: &str, title: &str) -> Result<()> {
     let explicit = (title != stem).then(|| title.to_string());
+    if storage::is_pdf_name(&file_name_of(path)) {
+        return Ok(()); // PDF: der Titel ist der Dateiname
+    }
     match kind {
         NodeKind::Node => {
             let text = read_text(path)?;
@@ -1220,10 +1270,12 @@ mod tests {
         let root = d.path();
         fs::write(root.join("a.md"), "klein").unwrap();
         fs::write(root.join("A.md"), "gross").unwrap();
-        let mut t = NoteTree::load(root).unwrap();
-        if !root.join("a.md").exists() || !root.join("A.md").exists() {
+        // Ohne Groß-/Kleinschreibung im Dateisystem (macOS, Windows) gibt es
+        // nur eine Datei: dann entfällt die Prüfung.
+        if fs::read_dir(root).unwrap().count() < 2 {
             return;
         }
+        let mut t = NoteTree::load(root).unwrap();
         let a = t.find(&t.root().join("a.md")).unwrap();
         t.rename(a, "A").unwrap();
         assert_eq!(fs::read_to_string(root.join("A.md")).unwrap(), "gross");
@@ -1320,5 +1372,58 @@ mod tests {
         };
         fs::write(t.root().join("Neu.md"), "x").unwrap();
         assert!(t.apply_changes(&[new]).unwrap());
+    }
+
+    #[test]
+    fn pdfs_are_listed_and_keep_their_extension_when_renamed_or_copied() {
+        let (_d, mut t) = setup();
+        fs::write(t.root().join("Skript.pdf"), b"%PDF-1.4").unwrap();
+        t.rescan(&[]).unwrap();
+        let id = t.find(&t.root().join("Skript.pdf")).expect("PDF im Baum");
+        assert_eq!(t.get(id).unwrap().title, "Skript");
+        t.rename(id, "Vorlesung").unwrap();
+        assert!(t.root().join("Vorlesung.pdf").is_file());
+        assert_eq!(
+            fs::read(t.root().join("Vorlesung.pdf")).unwrap(),
+            b"%PDF-1.4"
+        );
+        let copy = t
+            .duplicate(t.find(&t.root().join("Vorlesung.pdf")).unwrap())
+            .unwrap();
+        assert!(t
+            .get(copy)
+            .unwrap()
+            .path
+            .extension()
+            .is_some_and(|e| e == "pdf"));
+    }
+
+    #[test]
+    fn folders_and_notes_keep_custom_properties() {
+        let (_d, mut t) = setup();
+        let f = t.create(t.root_id(), NodeKind::Tree, "Mathe").unwrap();
+        let n = t.create(f, NodeKind::Node, "Woche 1").unwrap();
+        let p = |k: &str, v: &str| storage::Prop {
+            k: k.into(),
+            v: v.into(),
+            i: None,
+        };
+        t.set_props(
+            f,
+            vec![p("Raum", "204"), p("Lehrer", "Frau B"), p(" ", "x")],
+        )
+        .unwrap();
+        t.set_props(n, vec![p("Abgabe", "Fr")]).unwrap();
+        assert_eq!(
+            t.get(f).unwrap().props,
+            vec![p("Raum", "204"), p("Lehrer", "Frau B")]
+        );
+        assert_eq!(t.get(n).unwrap().props, vec![p("Abgabe", "Fr")]);
+        t.set_props(n, Vec::new()).unwrap();
+        assert!(t.get(n).unwrap().props.is_empty());
+        fs::write(t.root().join("a.pdf"), b"%PDF").unwrap();
+        t.rescan(&[]).unwrap();
+        let pdf = t.find(&t.root().join("a.pdf")).unwrap();
+        assert!(t.set_props(pdf, vec![p("x", "y")]).is_err());
     }
 }

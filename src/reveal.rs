@@ -33,6 +33,12 @@ fn arg(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// Windows-Explorer versteht `/select,` nur mit Rückstrichen; ein gemischter Pfad
+/// (`C:\Notizen/Mathe.md`) öffnet sonst nur „Dokumente“.
+fn win_arg(path: &Path) -> String {
+    arg(path).replace('/', "\\")
+}
+
 /// Zeigt `path` im Dateimanager. Eine vorhandene Datei wird markiert
 /// (Windows `explorer /select,`, macOS `open -R`); unter Linux öffnet
 /// `xdg-open` den Ordner der Datei. Ein Ordner wird einfach geöffnet.
@@ -46,11 +52,11 @@ pub fn reveal_command(os: Os, path: &Path, is_dir: bool) -> Invocation {
     match (os, is_dir) {
         (Os::Windows, true) => Invocation {
             program: "explorer",
-            args: vec![arg(path)],
+            args: vec![win_arg(path)],
         },
         (Os::Windows, false) => Invocation {
             program: "explorer",
-            args: vec![format!("/select,{}", arg(path))],
+            args: vec![format!("/select,{}", win_arg(path))],
         },
         (Os::Mac, true) => Invocation {
             program: "open",
@@ -166,7 +172,7 @@ mod tests {
     #[test]
     fn folders_are_opened_directly_everywhere() {
         let dir = Path::new("/x/y");
-        assert_eq!(reveal_command(Os::Windows, dir, true).args, vec!["/x/y"]);
+        assert_eq!(reveal_command(Os::Windows, dir, true).args, vec!["\\x\\y"]);
         assert_eq!(reveal_command(Os::Mac, dir, true).args, vec!["/x/y"]);
         assert_eq!(reveal_command(Os::Linux, dir, true).args, vec!["/x/y"]);
     }
@@ -177,5 +183,11 @@ mod tests {
         assert_eq!(open_command(Os::Linux, p).program, "xdg-open");
         assert_eq!(open_command(Os::Mac, p).program, "open");
         assert_eq!(open_command(Os::Windows, p).program, "explorer");
+    }
+
+    #[test]
+    fn windows_paths_with_mixed_separators_get_backslashes() {
+        let call = reveal_command(Os::Windows, Path::new("C:\\Notizen/Mathe/Kurs.md"), false);
+        assert_eq!(call.args, vec!["/select,C:\\Notizen\\Mathe\\Kurs.md"]);
     }
 }

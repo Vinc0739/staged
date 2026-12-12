@@ -8,8 +8,8 @@ use crate::theme::{Fonts, ThemeExt};
 use crate::ui::overlay::{place, place_at_point, HitAreas, OverlayStack, Side};
 use gpui::{
     anchored, canvas, deferred, div, point, prelude::*, px, size, App, Bounds, ClickEvent, Context,
-    Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseMoveEvent, Pixels, Point, Render,
-    ScrollHandle, SharedString, Stateful, WeakEntity, Window,
+    Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseExitEvent, MouseMoveEvent, Pixels,
+    Point, Render, ScrollHandle, SharedString, Stateful, WeakEntity, Window,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -137,7 +137,14 @@ impl Default for MenuOptions {
 /// Zeitfenster, in dem getippte Buchstaben zu einem Suchbegriff werden.
 /// Ruht der Zeiger so lange im Safe-Triangle über einer anderen Zeile, wechselt
 /// die Hervorhebung dorthin.
-pub const TRIANGLE_REST: Duration = Duration::from_millis(250);
+pub const TRIANGLE_REST: Duration = Duration::from_millis(350);
+
+/// Toleranz des Safe-Triangles über und unter dem Untermenü in Pixeln.
+pub const TRIANGLE_TOLERANCE: f32 = 24.;
+/// So viele Bewegungen in Folge außerhalb der Zone, bevor das Untermenü wechselt.
+pub const TRIANGLE_MISSES: u8 = 2;
+/// Kleinere Schritte (px) gelten als Zittern, größere als Richtungswechsel.
+pub const TRIANGLE_JITTER: f32 = 12.;
 
 pub const TYPE_AHEAD_WINDOW: Duration = Duration::from_millis(800);
 
@@ -159,9 +166,17 @@ pub struct MenuModel {
     device: Device,
     pointer: Option<Point<Pixels>>,
     pointer_prev: Option<Point<Pixels>>,
+    /// Zeile unter dem Zeiger (letztes `PointerEnter`).
+    hover: Vec<usize>,
+    /// Letzter Zeigerpunkt auf der Zeile, die das Untermenü geöffnet hat: die
+    /// Spitze des Safe-Triangles. Der letzte Mausschritt allein taugt nicht, weil
+    /// einzelne senkrechte oder waagerechte Schritte das Dreieck verlassen.
+    anchor: Option<Point<Pixels>>,
     sub_bounds: Option<Bounds<Pixels>>,
     /// Zeile, auf die der Zeiger im Safe-Triangle gewechselt ist.
     deferred_enter: Option<(Vec<usize>, Instant)>,
+    /// Aufeinanderfolgende Bewegungen außerhalb der Sicherheitszone (React Aria: erst zwei zählen).
+    tri_misses: u8,
     pending_open: Option<(Vec<usize>, Instant)>,
     leave_deadline: Option<Instant>,
     type_buf: String,
@@ -222,18 +237,34 @@ impl MenuModel {
         &self.opts
     }
 
+    /// Per Tastatur geöffnet: der erste wählbare Eintrag ist hervorgehoben.
+    #[cfg(test)]
     pub fn new(items: Vec<MenuItem>, opts: MenuOptions) -> Self {
-        let first = step(&items, None, true);
+        Self::opened(items, opts, true)
+    }
+
+    /// `via_keyboard`: nur dann beginnt das Menü mit dem ersten Eintrag
+    /// hervorgehoben; per Zeiger geöffnet ist zunächst nichts hervorgehoben,
+    /// bis der Zeiger über eine Zeile fährt (kein „hängender“ Zustand).
+    pub fn opened(items: Vec<MenuItem>, opts: MenuOptions, via_keyboard: bool) -> Self {
+        let first = step(&items, None, true).filter(|_| via_keyboard);
         MenuModel {
             highlight: first.map(|i| vec![i]).unwrap_or_default(),
             items,
             opts,
             open: Vec::new(),
-            device: Device::Keyboard,
+            device: if via_keyboard {
+                Device::Keyboard
+            } else {
+                Device::Pointer
+            },
             pointer: None,
             pointer_prev: None,
+            hover: Vec::new(),
+            anchor: None,
             sub_bounds: None,
             deferred_enter: None,
+            tri_misses: 0,
             pending_open: None,
             leave_deadline: None,
             type_buf: String::new(),
@@ -250,7 +281,7 @@ impl MenuModel {
         &self.open
     }
 
-    /// Ob die Tastatur zuletzt benutzt wurde (zeigt den Fokusring).
+    /// Ob die Tastatur zuletzt benutzt wurde (kräftigere Hervorhebung).
     pub fn keyboard_active(&self) -> bool {
         self.device == Device::Keyboard
     }
@@ -284,6 +315,7 @@ impl MenuModel {
         }
         if self.open.is_empty() {
             self.sub_bounds = None;
+            self.anchor = None;
         }
     }
 
@@ -319,6 +351,7 @@ impl MenuModel {
         }
         self.truncate_open(path.len() - 1, fx);
         if self.open != path {
+            self.anchor = None;
             self.open = path.clone();
             fx.push(MenuEffect::OpenSub(path.clone()));
         }
@@ -335,6 +368,25 @@ impl MenuModel {
         step(self.level(path), None, true).is_some()
     }
 
+    /// Zustand der Sicherheitszone für den Debug-Modus.
+    pub fn debug_zone(&self) -> DebugZone {
+        DebugZone {
+            tri_prev: self
+                .pointer_prev
+                .zip(self.sub_bounds)
+                .map(|(p, b)| triangle_points(p, b)),
+            tri_anchor: self
+                .anchor
+                .zip(self.sub_bounds)
+                .map(|(p, b)| triangle_points(p, b)),
+            sub: self.sub_bounds,
+            pointer: self.pointer,
+            active: self.triangle_active(),
+            waiting: self.deferred_enter.is_some(),
+            misses: self.tri_misses,
+        }
+    }
+
     fn triangle_active(&self) -> bool {
         match (
             self.opts.safe_triangle,
@@ -344,6 +396,8 @@ impl MenuModel {
         ) {
             (true, Some(prev), Some(cur), Some(b)) if !self.open.is_empty() => {
                 in_safe_triangle(prev, cur, b)
+                    || self.anchor.is_some_and(|a| in_safe_triangle(a, cur, b))
+                    || heading_to_submenu(prev, cur, b)
             }
             _ => false,
         }
@@ -469,20 +523,42 @@ impl MenuModel {
                 self.leave_deadline = None;
                 if self.pointer != Some(pos) {
                     self.device = Device::Pointer;
+                    if !self.open.is_empty() && self.hover == self.open {
+                        // Zuletzt auf der öffnenden Zeile gesehener Punkt.
+                        self.anchor = self.pointer.or(Some(pos));
+                    }
                     self.pointer_prev = self.pointer;
                     self.pointer = Some(pos);
                     if let Some((_, due)) = &mut self.deferred_enter {
                         *due = now + TRIANGLE_REST;
                     }
                 }
-                if self.deferred_enter.is_some() && !self.triangle_active() {
-                    if let Some((p, _)) = self.deferred_enter.take() {
-                        self.apply_enter(p, now, &mut fx);
+                if self.deferred_enter.is_some() {
+                    // Ein einzelner Ausreißer (Zittern) schaltet das Untermenü nicht um.
+                    let jump = self.pointer_prev.is_some_and(|p| {
+                        (f32::from(pos.x) - f32::from(p.x)).hypot(f32::from(pos.y) - f32::from(p.y))
+                            >= TRIANGLE_JITTER
+                    });
+                    self.tri_misses = if self.triangle_active() {
+                        0
+                    } else if jump {
+                        TRIANGLE_MISSES // klarer Richtungswechsel: sofort
+                    } else {
+                        self.tri_misses + 1
+                    };
+                    if self.tri_misses >= TRIANGLE_MISSES {
+                        self.tri_misses = 0;
+                        if let Some((p, _)) = self.deferred_enter.take() {
+                            self.apply_enter(p, now, &mut fx);
+                        }
                     }
+                } else {
+                    self.tri_misses = 0;
                 }
             }
             MenuEvent::PointerEnter(path) => {
                 self.leave_deadline = None;
+                self.hover = path.clone();
                 let usable = self.item(&path).is_some_and(selectable);
                 if self.device == Device::Pointer && !usable && self.item(&path).is_some() {
                     // Andere Zeile unter dem Zeiger: ausstehendes Öffnen entfällt.
@@ -509,6 +585,14 @@ impl MenuModel {
                 }
             }
             MenuEvent::PointerLeaveMenu => {
+                // Der Zeiger hat Menü und Untermenüs verlassen: die Zeiger-
+                // Hervorhebung verschwindet (Tastaturauswahl bleibt).
+                if self.device == Device::Pointer {
+                    self.hover.clear();
+                    self.pending_open = None;
+                    self.deferred_enter = None;
+                    self.set_highlight(Vec::new(), &mut fx);
+                }
                 if self.opts.close_on_leave {
                     self.leave_deadline = Some(now + self.opts.leave_grace);
                     fx.push(MenuEffect::ScheduleTick(self.opts.leave_grace));
@@ -538,6 +622,61 @@ impl MenuModel {
     }
 }
 
+/// Was der Debug-Modus von der Sicherheitszone zeichnet.
+#[derive(Clone, Debug, Default)]
+pub struct DebugZone {
+    pub tri_prev: Option<[(f32, f32); 3]>,
+    pub tri_anchor: Option<[(f32, f32); 3]>,
+    pub sub: Option<Bounds<Pixels>>,
+    pub pointer: Option<Point<Pixels>>,
+    /// Der Zeiger liegt gerade in der Zone: Wechsel der Zeile wird zurückgestellt.
+    pub active: bool,
+    /// Ein Wechsel wartet auf Ruhe des Zeigers.
+    pub waiting: bool,
+    pub misses: u8,
+}
+
+/// Zeichnet die Zone über dem Fenster. Nur im Debug-Modus.
+fn paint_debug_zone(z: &DebugZone, window: &mut Window) {
+    let green = gpui::hsla(0.38, 0.8, 0.5, 1.);
+    let amber = gpui::hsla(0.11, 0.9, 0.55, 1.);
+    let main = if z.active { green } else { amber };
+    let tri = |window: &mut Window, t: &[(f32, f32); 3], color: gpui::Hsla| {
+        let mut b = gpui::PathBuilder::fill();
+        b.move_to(point(px(t[0].0), px(t[0].1)));
+        b.line_to(point(px(t[1].0), px(t[1].1)));
+        b.line_to(point(px(t[2].0), px(t[2].1)));
+        b.close();
+        if let Ok(path) = b.build() {
+            window.paint_path(path, color);
+        }
+    };
+    if let Some(t) = &z.tri_anchor {
+        tri(window, t, gpui::hsla(0.6, 0.8, 0.6, 0.12));
+    }
+    if let Some(t) = &z.tri_prev {
+        tri(window, t, main.opacity(0.22));
+    }
+    if let Some(b) = z.sub {
+        // Band des Untermenüs samt Toleranz (Ziel der Annäherungsregel).
+        let band = Bounds::new(
+            point(b.origin.x, b.origin.y - px(TRIANGLE_TOLERANCE)),
+            size(b.size.width, b.size.height + px(2. * TRIANGLE_TOLERANCE)),
+        );
+        window.paint_quad(gpui::outline(
+            band,
+            main.opacity(0.7),
+            gpui::BorderStyle::Solid,
+        ));
+    }
+    if let Some(p) = z.pointer {
+        window.paint_quad(gpui::fill(
+            Bounds::new(point(p.x - px(3.), p.y - px(3.)), size(px(6.), px(6.))),
+            main,
+        ));
+    }
+}
+
 /// Liegt `pointer` im Dreieck aus `pointer_prev` und den beiden dem Zeiger
 /// zugewandten Ecken des Untermenüs? Dann fährt die Maus auf das Untermenü zu.
 pub fn in_safe_triangle(
@@ -545,14 +684,7 @@ pub fn in_safe_triangle(
     pointer: Point<Pixels>,
     submenu: Bounds<Pixels>,
 ) -> bool {
-    let near_x = if f32::from(submenu.left()) >= f32::from(pointer_prev.x) {
-        submenu.left()
-    } else {
-        submenu.right()
-    };
-    let a = (f32::from(pointer_prev.x), f32::from(pointer_prev.y));
-    let b = (f32::from(near_x), f32::from(submenu.top()));
-    let c = (f32::from(near_x), f32::from(submenu.bottom()));
+    let [a, b, c] = triangle_points(pointer_prev, submenu);
     let p = (f32::from(pointer.x), f32::from(pointer.y));
     let side = |u: (f32, f32), v: (f32, f32), w: (f32, f32)| {
         (u.0 - w.0) * (v.1 - w.1) - (v.0 - w.0) * (u.1 - w.1)
@@ -561,6 +693,49 @@ pub fn in_safe_triangle(
     let neg = d1 < 0. || d2 < 0. || d3 < 0.;
     let pos = d1 > 0. || d2 > 0. || d3 > 0.;
     !(neg && pos)
+}
+
+/// Eckpunkte des Dreiecks: Zeigerpunkt und die beiden dem Zeiger zugewandten
+/// Ecken des Untermenüs (mit Toleranz oben und unten).
+pub fn triangle_points(pointer_prev: Point<Pixels>, submenu: Bounds<Pixels>) -> [(f32, f32); 3] {
+    let near_x = if f32::from(submenu.left()) >= f32::from(pointer_prev.x) {
+        submenu.left()
+    } else {
+        submenu.right()
+    };
+    [
+        (f32::from(pointer_prev.x), f32::from(pointer_prev.y)),
+        (
+            f32::from(near_x),
+            f32::from(submenu.top()) - TRIANGLE_TOLERANCE,
+        ),
+        (
+            f32::from(near_x),
+            f32::from(submenu.bottom()) + TRIANGLE_TOLERANCE,
+        ),
+    ]
+}
+
+/// Nähert sich der Zeiger der nahen Kante des Untermenüs (sinkender
+/// Abstand in x) und liegt er dabei im Band des Untermenüs samt Toleranz?
+/// Das gilt als „unterwegs dorthin“, auch quer über Nachbarzeilen.
+pub fn heading_to_submenu(
+    pointer_prev: Point<Pixels>,
+    pointer: Point<Pixels>,
+    submenu: Bounds<Pixels>,
+) -> bool {
+    let (px_, cx_) = (f32::from(pointer_prev.x), f32::from(pointer.x));
+    let near_x = if f32::from(submenu.left()) >= px_ {
+        f32::from(submenu.left())
+    } else {
+        f32::from(submenu.right())
+    };
+    // Auch senkrechte Schritte im Band gelten als unterwegs (langsames Absenken zum Untermenü).
+    let closer = (near_x - cx_).abs() <= (near_x - px_).abs();
+    let y = f32::from(pointer.y);
+    let in_band = y >= f32::from(submenu.top()) - TRIANGLE_TOLERANCE
+        && y <= f32::from(submenu.bottom()) + TRIANGLE_TOLERANCE;
+    closer && in_band
 }
 
 impl MenuOptions {
@@ -595,7 +770,7 @@ impl MenuItem {
             .map(|b| crate::keyspec::format_keys(&b.keys, mac));
         Some(MenuItem::Action {
             action: info.id,
-            label: info.label.into(),
+            label: info.menu_label().into(),
             icon: None,
             keys,
             disabled: None,
@@ -694,6 +869,19 @@ const ICON_COL: f32 = 16.;
 /// Misst eine Menüebene mit den echten Schriften und liefert ihre Breite
 /// (ohne Fensterbegrenzung).
 pub fn measure_level(window: &Window, items: &[MenuItem], opts: &MenuOptions, cx: &App) -> f32 {
+    measure_level_within(window, items, opts, opts.size.min_width(), MENU_MAX_W, cx)
+}
+
+/// Wie `measure_level`, aber mit eigenen Grenzen (`min`, `max`); mit
+/// `max = f32::MAX` die ungekürzte Inhaltsbreite.
+pub fn measure_level_within(
+    window: &Window,
+    items: &[MenuItem],
+    opts: &MenuOptions,
+    min: f32,
+    max: f32,
+    cx: &App,
+) -> f32 {
     let (size, ui, mono) = match cx.try_global::<Fonts>() {
         Some(f) => (f.scale.ui, f.families.ui.clone(), f.families.mono.clone()),
         None => (px(14.), "sans-serif".into(), "monospace".into()),
@@ -738,14 +926,7 @@ pub fn measure_level(window: &Window, items: &[MenuItem], opts: &MenuOptions, cx
             MenuItem::Separator => None,
         })
         .collect();
-    level_width(
-        &rows,
-        has_icons,
-        opts.size.min_width(),
-        MENU_MAX_W,
-        f32::MAX,
-        0.,
-    )
+    level_width(&rows, has_icons, min, max, f32::MAX, 0.)
 }
 
 /// Wo ein Menü erscheint.
@@ -769,6 +950,9 @@ pub struct MenuView {
     /// Gemessene Flächen der offenen Untermenüs samt Steg, Index = Ebene - 1.
     areas: HitAreas,
     hovered: HashSet<usize>,
+    /// Fläche der obersten Ebene samt Rahmen; Zeiger außerhalb dieser Fläche und
+    /// aller Untermenüs heißt „nicht über dem Menü“.
+    root_area: Bounds<Pixels>,
     /// Gemessene Breiten je Ebene (Pfad des Elterneintrags).
     widths: RefCell<HashMap<Vec<usize>, f32>>,
     scroll: Vec<ScrollHandle>,
@@ -792,6 +976,32 @@ impl MenuView {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<MenuView> {
+        let via_keyboard = window.last_input_was_keyboard();
+        Self::open_with_input(
+            overlay,
+            items,
+            opts,
+            anchor,
+            restore_focus,
+            via_keyboard,
+            window,
+            cx,
+        )
+    }
+
+    /// Wie `open`; `via_keyboard` sagt, ob der erste Eintrag hervorgehoben
+    /// beginnt (Tastatur) oder nichts (Zeiger).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_input(
+        overlay: &Entity<OverlayStack>,
+        items: Vec<MenuItem>,
+        opts: MenuOptions,
+        anchor: MenuAnchor,
+        restore_focus: FocusHandle,
+        via_keyboard: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<MenuView> {
         let row_h = opts.size.row_h();
         let window_bounds = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
         let width = measure_level(window, &items, &opts, cx)
@@ -804,12 +1014,13 @@ impl MenuView {
         };
         let areas: HitAreas = Rc::default();
         let view = cx.new(|cx| MenuView {
-            model: MenuModel::new(items, opts),
+            model: MenuModel::opened(items, opts, via_keyboard),
             focus: cx.focus_handle(),
             overlay: overlay.downgrade(),
             rows: Rc::default(),
             areas: areas.clone(),
             hovered: HashSet::new(),
+            root_area: Bounds::new(placement.origin, placement.size),
             widths: RefCell::default(),
             scroll: Vec::new(),
             on_edge: None,
@@ -887,8 +1098,10 @@ impl MenuView {
         for e in fx {
             match e {
                 MenuEffect::Highlight(path) => {
-                    if let (Some(ix), Some(handle)) = (path.last(), self.scroll.get(path.len() - 1))
-                    {
+                    if let (Some(ix), Some(handle)) = (
+                        path.last(),
+                        path.len().checked_sub(1).and_then(|d| self.scroll.get(d)),
+                    ) {
                         handle.scroll_to_item(*ix);
                     }
                 }
@@ -1083,14 +1296,8 @@ impl MenuView {
                             }));
                     }
                     if is_highlight && self.model.keyboard_active() {
-                        // Fokusring: 2 px Akzent, 1 px Abstand zum Zeilenrand.
-                        row = row.child(
-                            div()
-                                .absolute()
-                                .inset(px(1.))
-                                .border_2()
-                                .border_color(theme.accent),
-                        );
+                        // Tastaturauswahl: kräftigerer Ton statt Rahmen.
+                        row = row.bg(theme.bg_active);
                     }
                     if is_sub {
                         row = row.child(icon("caret-right").color(theme.fg_muted));
@@ -1189,13 +1396,9 @@ impl Render for MenuView {
                             }))
                             .child(div().w(px(BRIDGE)).h_full().flex_none())
                             .child(crate::ui::motion::fade_in(
-                                div()
+                                crate::ui::overlay::panel_surface(&theme, false)
                                     .flex_1()
                                     .h_full()
-                                    .bg(theme.bg_overlay)
-                                    .border_1()
-                                    .border_color(theme.border_default)
-                                    .shadow(theme.popover_shadow())
                                     .child(level),
                                 SharedString::from(format!("menu-sub-in-{:?}", &open[..depth])),
                                 &motion,
@@ -1216,10 +1419,82 @@ impl Render for MenuView {
             ));
         }
 
+        let outside_guard = {
+            let this = cx.entity();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let on_move =
+                        window.listener_for(&this, |this, ev: &MouseMoveEvent, window, cx| {
+                            this.pointer_at(Some(ev.position), window, cx)
+                        });
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                        if phase == gpui::DispatchPhase::Bubble {
+                            on_move(ev, window, cx)
+                        }
+                    });
+                    let on_exit = window
+                        .listener_for(&this, |this, _: &MouseExitEvent, window, cx| {
+                            this.pointer_at(None, window, cx)
+                        });
+                    window.on_mouse_event(move |ev: &MouseExitEvent, phase, window, cx| {
+                        if phase == gpui::DispatchPhase::Bubble {
+                            on_exit(ev, window, cx)
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+        };
+        let debug_zone = crate::debug::enabled(cx).then(|| self.model.debug_zone());
         div()
             .id("menu")
             .track_focus(&self.focus)
             .size_full()
+            .child(outside_guard)
+            .children(debug_zone.map(|z| {
+                let label = format!(
+                    "Zone: {} · wartet: {} · Fehlschritte: {}/{}",
+                    if z.active { "im Dreieck" } else { "außerhalb" },
+                    if z.waiting { "ja" } else { "nein" },
+                    z.misses,
+                    TRIANGLE_MISSES
+                );
+                deferred(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |_, _, window, _| {
+                                    let mask = gpui::ContentMask {
+                                        bounds: window_bounds,
+                                    };
+                                    window.with_content_mask(Some(mask), |window| {
+                                        paint_debug_zone(&z, window)
+                                    });
+                                },
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom_2()
+                                .left_2()
+                                .px_2()
+                                .bg(gpui::black().opacity(0.8))
+                                .text_color(gpui::white())
+                                .child(label),
+                        ),
+                )
+                .with_priority(100)
+            }))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
                 this.dispatch(MenuEvent::Next, window, cx)
             }))
@@ -1270,6 +1545,36 @@ impl Render for MenuView {
 }
 
 impl MenuView {
+    /// Zeigerposition im Fenster (`None`: Zeiger hat das Fenster verlassen).
+    /// Liegt sie außerhalb von Menü und Untermenüs, verschwindet die
+    /// Zeiger-Hervorhebung auch dann, wenn GPUI kein `on_hover(false)` meldet
+    /// (schneller Austritt, Fensterrand, anderes Overlay darüber).
+    fn pointer_at(
+        &mut self,
+        pos: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Jede Zeigerbewegung im Fenster geht ins Modell, auch zwischen den Zeilen und in den
+        // Lücken: sonst bleibt der Zeigerweg der Sicherheitszone veraltet.
+        if let Some(p) = pos {
+            self.dispatch(MenuEvent::PointerMove(p), window, cx);
+            if crate::debug::enabled(cx) {
+                cx.notify();
+            }
+        }
+        let inside = pos.is_some_and(|p| {
+            self.root_area.contains(&p) || self.areas.borrow().iter().any(|a| a.contains(&p))
+        });
+        let pointer_highlight =
+            !self.model.keyboard_active() && !self.model.highlighted_path().is_empty();
+        if inside || !(pointer_highlight || !self.hovered.is_empty()) {
+            return;
+        }
+        self.hovered.clear();
+        self.dispatch(MenuEvent::PointerLeaveMenu, window, cx);
+    }
+
     /// Zeigerfläche betreten oder verlassen; „verlassen“ meldet das Modell erst,
     /// wenn weder Menü noch ein Untermenü unter dem Zeiger liegt.
     fn set_hovered(
@@ -1558,6 +1863,61 @@ mod tests {
     }
 
     #[test]
+    fn triangle_tolerates_24px_beyond_the_submenu_top_and_bottom() {
+        // Untermenü beginnt bei y=100; der Zeiger fährt aus der Zeile darüber.
+        let sub = Bounds::new(point(px(200.), px(100.)), size(px(150.), px(100.)));
+        let from = point(px(100.), px(90.));
+        assert!(in_safe_triangle(from, point(px(190.), px(80.)), sub));
+        assert!(!in_safe_triangle(from, point(px(190.), px(40.)), sub));
+        assert!(heading_to_submenu(from, point(px(150.), px(85.)), sub));
+        assert!(!heading_to_submenu(from, point(px(150.), px(40.)), sub));
+        assert!(!heading_to_submenu(from, point(px(60.), px(90.)), sub));
+    }
+
+    #[test]
+    fn flipped_submenu_mirrors_the_geometry() {
+        let right = Bounds::new(point(px(200.), px(100.)), size(px(150.), px(100.)));
+        let left = Bounds::new(point(px(-150.), px(100.)), size(px(150.), px(100.)));
+        let (from_r, to_r) = (point(px(100.), px(90.)), point(px(190.), px(80.)));
+        let (from_l, to_l) = (point(px(100.), px(90.)), point(px(10.), px(80.)));
+        assert!(in_safe_triangle(from_r, to_r, right));
+        assert!(in_safe_triangle(from_l, to_l, left));
+        assert!(heading_to_submenu(from_r, to_r, right));
+        assert!(heading_to_submenu(from_l, to_l, left));
+        assert!(!heading_to_submenu(from_l, point(px(190.), px(80.)), left));
+    }
+
+    #[test]
+    fn crossing_the_next_row_diagonally_keeps_the_submenu_but_a_quick_leave_closes() {
+        let t = Instant::now() + ms(1000);
+        let mut m = model();
+        open_sub_via_pointer(&mut m, t);
+        m.handle(
+            MenuEvent::PointerMove(point(px(100.), px(10.))),
+            t + ms(200),
+        );
+        m.handle(MenuEvent::PointerEnter(vec![4]), t + ms(200));
+        // Schritt über die Nachbarzeile, noch weit unter der Kante: unterwegs.
+        m.handle(
+            MenuEvent::PointerMove(point(px(130.), px(60.))),
+            t + ms(210),
+        );
+        m.handle(
+            MenuEvent::PointerMove(point(px(160.), px(70.))),
+            t + ms(220),
+        );
+        let fx = m.handle(MenuEvent::PointerEnter(vec![5]), t + ms(220));
+        assert!(!fx.contains(&MenuEffect::CloseSub(1)), "{fx:?}");
+        assert_eq!(m.open_path(), &[4]);
+        // Schnell weg vom Untermenü: sofort umgeschaltet.
+        let fx = m.handle(
+            MenuEvent::PointerMove(point(px(20.), px(300.))),
+            t + ms(230),
+        );
+        assert!(fx.contains(&MenuEffect::CloseSub(1)), "{fx:?}");
+    }
+
+    #[test]
     fn safe_triangle_works_when_submenu_is_on_the_left() {
         let sub = Bounds::new(point(px(0.), px(0.)), size(px(150.), px(200.)));
         assert!(in_safe_triangle(
@@ -1600,6 +1960,41 @@ mod tests {
         );
         assert!(fx.contains(&MenuEffect::CloseSub(1)));
         assert!(fx.contains(&MenuEffect::Highlight(vec![5])));
+    }
+
+    #[test]
+    fn a_stepwise_diagonal_with_axis_aligned_mouse_steps_keeps_the_submenu() {
+        let t = Instant::now() + ms(1000);
+        let mut m = model();
+        open_sub_via_pointer(&mut m, t);
+        // Auf der öffnenden Zeile, dann in kleinen, achsparallelen Schritten
+        // schräg nach unten rechts über die nächste Zeile.
+        m.handle(
+            MenuEvent::PointerMove(point(px(100.), px(10.))),
+            t + ms(200),
+        );
+        m.handle(MenuEvent::PointerEnter(vec![4]), t + ms(200));
+        let mut now = t + ms(210);
+        let mut pos = (140., 20.);
+        for step in 0..12 {
+            // senkrecht, waagerecht, senkrecht, …: nie schräg zum letzten Punkt
+            if step % 2 == 0 {
+                pos.1 += 2.;
+            } else {
+                pos.0 += 2.;
+            }
+            m.handle(MenuEvent::PointerMove(point(px(pos.0), px(pos.1))), now);
+            if step == 5 {
+                let fx = m.handle(MenuEvent::PointerEnter(vec![5]), now);
+                assert!(!fx.contains(&MenuEffect::CloseSub(1)), "{fx:?}");
+            }
+            now += ms(8);
+        }
+        assert_eq!(m.open_path(), &[4], "Untermenü bleibt offen");
+        assert_eq!(m.highlighted_path(), &[4]);
+        // Wendet sich der Zeiger klar ab (nach unten, weg vom Untermenü), wechselt die Zeile.
+        let fx = m.handle(MenuEvent::PointerMove(point(px(140.), px(400.))), now);
+        assert!(fx.contains(&MenuEffect::CloseSub(1)), "{fx:?}");
     }
 
     #[test]
@@ -1789,6 +2184,75 @@ mod tests {
         assert!(m.keyboard_active());
     }
 
+    // ------------------------------------------------ Task 39: Hervorhebung
+
+    fn hover_row(m: &mut MenuModel, row: usize, t: Instant) {
+        m.handle(
+            MenuEvent::PointerMove(point(px(5.), px(5. + row as f32))),
+            t,
+        );
+        m.handle(MenuEvent::PointerEnter(vec![row]), t);
+    }
+
+    #[test]
+    fn opened_by_pointer_starts_without_highlight_and_by_keyboard_with_first() {
+        let m = MenuModel::opened(sample(), opts(), false);
+        assert!(m.highlighted_path().is_empty());
+        assert!(!m.keyboard_active());
+        let m = MenuModel::opened(sample(), opts(), true);
+        assert_eq!(m.highlighted_path(), &[1]);
+        assert!(m.keyboard_active());
+    }
+
+    #[test]
+    fn pointer_leaving_clears_the_pointer_highlight_even_on_the_last_row() {
+        let t = Instant::now();
+        let mut m = MenuModel::opened(sample(), opts(), false);
+        let last = m.level(&[]).len() - 1;
+        hover_row(&mut m, last, t);
+        assert_eq!(m.highlighted_path(), &[last]);
+        let fx = m.handle(MenuEvent::PointerLeaveMenu, t + ms(10));
+        assert!(m.highlighted_path().is_empty());
+        assert!(fx.contains(&MenuEffect::Highlight(Vec::new())));
+    }
+
+    #[test]
+    fn pointer_leaving_keeps_the_keyboard_selection() {
+        let t = Instant::now();
+        let mut m = model();
+        m.handle(MenuEvent::Next, t);
+        let before = m.highlighted_path().to_vec();
+        m.handle(MenuEvent::PointerLeaveMenu, t + ms(10));
+        assert_eq!(m.highlighted_path(), &before[..]);
+    }
+
+    #[test]
+    fn a_key_after_leaving_starts_from_the_edge_and_pointer_move_returns_to_hover() {
+        let t = Instant::now();
+        let mut m = MenuModel::opened(sample(), opts(), false);
+        hover_row(&mut m, 1, t);
+        m.handle(MenuEvent::PointerLeaveMenu, t + ms(10));
+        assert!(m.highlighted_path().is_empty());
+        m.handle(MenuEvent::Next, t + ms(20));
+        assert_eq!(m.highlighted_path(), &[1]);
+        assert!(m.keyboard_active());
+        // Zeigerbewegung gibt die Kontrolle an das Hovern zurück.
+        m.handle(MenuEvent::PointerMove(point(px(9.), px(60.))), t + ms(30));
+        m.handle(MenuEvent::PointerEnter(vec![5]), t + ms(30));
+        assert!(!m.keyboard_active());
+        assert_eq!(m.highlighted_path(), &[5]);
+    }
+
+    #[test]
+    fn leaving_then_reentering_highlights_only_the_row_under_the_pointer() {
+        let t = Instant::now();
+        let mut m = MenuModel::opened(sample(), opts(), false);
+        hover_row(&mut m, 1, t);
+        m.handle(MenuEvent::PointerLeaveMenu, t + ms(5));
+        hover_row(&mut m, 5, t + ms(10));
+        assert_eq!(m.highlighted_path(), &[5]);
+    }
+
     #[test]
     fn pointer_leaving_does_not_close_by_default() {
         let t = Instant::now();
@@ -1904,7 +2368,7 @@ mod tests {
         fn setup(
             cx: &mut gpui::TestAppContext,
         ) -> (HostWindow, FocusHandle, Entity<OverlayStack>, Rc<Cell<u32>>) {
-            cx.update(|cx| cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark())));
+            cx.update(|cx| crate::theme::set_theme(crate::theme::Theme::dark(), cx));
             let ran = Rc::new(Cell::new(0));
             let r = ran.clone();
             let window = cx.add_window(move |window, cx| {
@@ -1931,12 +2395,13 @@ mod tests {
         ) -> Entity<MenuView> {
             let menu = window
                 .update(cx, |_, window, cx| {
-                    MenuView::open(
+                    MenuView::open_with_input(
                         stack,
                         items,
                         opts(),
                         MenuAnchor::AtPoint(point(px(100.), px(100.))),
                         base.clone(),
+                        true,
                         window,
                         cx,
                     )
@@ -1966,6 +2431,37 @@ mod tests {
             cx.dispatch_action(window.into(), menu::Close);
             assert!(stack.read_with(cx, |s, _| s.is_empty()));
             assert!(focused(window, cx, &base));
+        }
+
+        #[gpui::test]
+        fn debug_mode_draws_the_zone_over_an_open_submenu_without_trouble(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (window, base, stack, _) = setup(cx);
+            cx.update(crate::debug::toggle);
+            let menu = open(window, cx, &stack, &base, sample());
+            cx.dispatch_action(window.into(), menu::SelectNext);
+            cx.dispatch_action(window.into(), menu::Open);
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            vcx.run_until_parked();
+            vcx.simulate_mouse_move(gpui::point(px(30.), px(40.)), None, Default::default());
+            vcx.run_until_parked();
+            assert!(menu.read_with(&vcx, |m, _| m.model().open_path() == [4]));
+        }
+
+        #[gpui::test]
+        fn every_pointer_move_updates_the_safe_zone_state_even_between_rows(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (window, base, stack, _) = setup(cx);
+            let menu = open(window, cx, &stack, &base, sample());
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            vcx.run_until_parked();
+            for p in [gpui::point(px(3.), px(3.)), gpui::point(px(7.), px(9.))] {
+                vcx.simulate_mouse_move(p, None, Default::default());
+                let seen = menu.read_with(&vcx, |m, _| m.model().debug_zone().pointer);
+                assert_eq!(seen, Some(p), "Zeigerweg folgt jeder Bewegung");
+            }
         }
 
         #[gpui::test]
@@ -2097,6 +2593,55 @@ mod tests {
             assert!(MenuItem::from_action("Nope", &|_| None, false).is_none());
         }
 
+        /// Jede Aktionszeile (Menübeschriftung plus Kürzel, ohne Kürzung
+        /// gemessen) passt in die Höchstbreite; die Ebene ist so breit wie die
+        /// breiteste Beschriftung plus das breiteste Kürzel.
+        #[gpui::test]
+        fn every_action_row_fits_label_and_keys_within_the_max_width(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (window, _, _, _) = setup(cx);
+            let items: Vec<MenuItem> = crate::action_table::ACTIONS
+                .iter()
+                .filter_map(|a| MenuItem::from_action(a.id, &|_| None, cfg!(target_os = "macos")))
+                .collect();
+            assert!(items.len() > 100);
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            let (mut too_wide, mut widest) = (Vec::new(), 0f32);
+            vcx.update(|window, cx| {
+                for item in &items {
+                    let MenuItem::Action { action, label, .. } = item else {
+                        continue;
+                    };
+                    assert!(
+                        label.chars().count() <= crate::action_table::MENU_LABEL_MAX,
+                        "{action}: {label}"
+                    );
+                    let w = measure_level_within(
+                        window,
+                        std::slice::from_ref(item),
+                        &opts(),
+                        0.,
+                        f32::MAX,
+                        cx,
+                    );
+                    widest = widest.max(w);
+                    if w > MENU_MAX_W {
+                        too_wide.push((*action, w));
+                    }
+                }
+                // Gemeinsame Ebene: nie schmaler als die breiteste Einzelzeile,
+                // aber auf die Höchstbreite begrenzt.
+                let level = measure_level(window, &items, &opts(), cx);
+                assert!(level <= MENU_MAX_W);
+                assert!(level + 1. >= widest.min(MENU_MAX_W));
+            });
+            assert!(
+                too_wide.is_empty(),
+                "Zeilen über {MENU_MAX_W}: {too_wide:?}"
+            );
+        }
+
         #[gpui::test]
         fn menu_size_and_show_shortcuts_settings_change_rows_and_hide_hints(
             cx: &mut gpui::TestAppContext,
@@ -2112,7 +2657,7 @@ mod tests {
                 }];
                 window
                     .update(cx, |_, window, cx| {
-                        MenuView::open(
+                        MenuView::open_with_input(
                             &stack,
                             items,
                             MenuOptions {
@@ -2122,6 +2667,7 @@ mod tests {
                             },
                             MenuAnchor::AtPoint(point(px(100.), px(100.))),
                             base,
+                            true,
                             window,
                             cx,
                         )
@@ -2217,6 +2763,62 @@ mod tests {
             );
         }
 
+        fn hover_row(
+            vcx: &mut gpui::VisualTestContext,
+            menu: &Entity<MenuView>,
+            row: &'static str,
+        ) -> Bounds<Pixels> {
+            let b = vcx.debug_bounds(row).expect("Zeile gemessen");
+            vcx.simulate_mouse_move(b.center(), None, Default::default());
+            vcx.run_until_parked();
+            assert!(!menu.read_with(vcx, |m, _| m.model().highlighted_path().is_empty()));
+            b
+        }
+
+        #[gpui::test]
+        fn pointer_moving_far_outside_the_menu_clears_the_highlight(cx: &mut gpui::TestAppContext) {
+            let (window, base, stack, _) = setup(cx);
+            let menu = open(window, cx, &stack, &base, sample());
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            hover_row(&mut vcx, &menu, "menu-row-[1]");
+            // Ein einziger großer Sprung, ohne Zwischenschritte über den Rand.
+            vcx.simulate_mouse_move(point(px(900.), px(600.)), None, Default::default());
+            vcx.run_until_parked();
+            assert!(menu.read_with(&vcx, |m, _| m.model().highlighted_path().is_empty()));
+        }
+
+        #[gpui::test]
+        fn pointer_leaving_the_window_clears_the_highlight(cx: &mut gpui::TestAppContext) {
+            let (window, base, stack, _) = setup(cx);
+            let menu = open(window, cx, &stack, &base, sample());
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            hover_row(&mut vcx, &menu, "menu-row-[1]");
+            vcx.simulate_event(MouseExitEvent {
+                position: point(px(100.), px(-1.)),
+                pressed_button: None,
+                modifiers: Default::default(),
+            });
+            vcx.run_until_parked();
+            assert!(menu.read_with(&vcx, |m, _| m.model().highlighted_path().is_empty()));
+        }
+
+        #[gpui::test]
+        fn pointer_leaving_a_submenu_outside_clears_the_highlight(cx: &mut gpui::TestAppContext) {
+            let (window, base, stack, _) = setup(cx);
+            let menu = open(window, cx, &stack, &base, sample());
+            let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+            vcx.dispatch_action(menu::SelectNext);
+            vcx.dispatch_action(menu::Open);
+            vcx.run_until_parked();
+            let sub = menu.read_with(&vcx, |m, _| m.areas.borrow()[0]);
+            vcx.simulate_mouse_move(sub.center(), None, Default::default());
+            vcx.run_until_parked();
+            assert!(!menu.read_with(&vcx, |m, _| m.model().open_path().is_empty()));
+            vcx.simulate_mouse_move(point(px(900.), px(700.)), None, Default::default());
+            vcx.run_until_parked();
+            assert!(menu.read_with(&vcx, |m, _| m.model().highlighted_path().is_empty()));
+        }
+
         #[gpui::test]
         fn menu_width_comes_from_the_longest_label(cx: &mut gpui::TestAppContext) {
             let (window, base, stack, _) = setup(cx);
@@ -2239,12 +2841,13 @@ mod tests {
             ];
             let w = window
                 .update(cx, |_, window, cx| {
-                    MenuView::open(
+                    MenuView::open_with_input(
                         &stack,
                         items.clone(),
                         opts(),
                         MenuAnchor::AtPoint(point(px(10.), px(10.))),
                         base,
+                        true,
                         window,
                         cx,
                     );
@@ -2260,5 +2863,55 @@ mod tests {
             let h = level_height(&sample(), ROW_H);
             assert_eq!(h, 2. * PAD + 24. + 4. * ROW_H + 9.);
         }
+    }
+
+    #[test]
+    fn one_small_jitter_out_of_the_zone_keeps_the_submenu_but_two_switch() {
+        let t = Instant::now() + ms(1000);
+        let mut m = model();
+        open_sub_via_pointer(&mut m, t);
+        m.handle(
+            MenuEvent::PointerMove(point(px(100.), px(10.))),
+            t + ms(200),
+        );
+        m.handle(
+            MenuEvent::PointerMove(point(px(180.), px(215.))),
+            t + ms(210),
+        );
+        m.handle(MenuEvent::PointerEnter(vec![5]), t + ms(210));
+        // Kleiner Schritt weg vom Untermenü: Zittern, noch kein Wechsel.
+        let fx = m.handle(
+            MenuEvent::PointerMove(point(px(178.), px(222.))),
+            t + ms(220),
+        );
+        assert!(!fx.contains(&MenuEffect::CloseSub(1)), "{fx:?}");
+        // Zweiter Schritt in Folge: Absicht erkannt, Wechsel.
+        let fx = m.handle(
+            MenuEvent::PointerMove(point(px(176.), px(229.))),
+            t + ms(230),
+        );
+        assert!(fx.contains(&MenuEffect::CloseSub(1)), "{fx:?}");
+    }
+
+    #[test]
+    fn debug_zone_reports_the_triangle_and_the_waiting_state() {
+        let t = Instant::now() + ms(1000);
+        let mut m = model();
+        open_sub_via_pointer(&mut m, t);
+        m.handle(
+            MenuEvent::PointerMove(point(px(100.), px(10.))),
+            t + ms(200),
+        );
+        m.handle(
+            MenuEvent::PointerMove(point(px(180.), px(40.))),
+            t + ms(210),
+        );
+        m.handle(MenuEvent::PointerEnter(vec![5]), t + ms(210));
+        let z = m.debug_zone();
+        assert!(z.active && z.waiting, "{z:?}");
+        let tri = z.tri_prev.expect("Dreieck");
+        assert_eq!(tri[0], (100., 10.), "Spitze am vorigen Zeigerpunkt");
+        assert_eq!(tri[1].0, 200., "nahe Kante des Untermenüs");
+        assert_eq!(z.misses, 0);
     }
 }

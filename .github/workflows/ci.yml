@@ -6,6 +6,11 @@ on:
     tags-ignore: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      recache:
+        description: "Ignore the sccache R2 cache and overwrite it (recovery from a poisoned cache)"
+        type: boolean
+        default: false
 
 # Newer runs of the same ref cancel the older ones.
 concurrency:
@@ -18,55 +23,70 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  RUST_BACKTRACE: "1"
+  CARGO_NET_RETRY: "10"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  RUSTUP_MAX_RETRIES: "10"
+  RUST_BACKTRACE: short
 
 jobs:
-  # Fast fail: formatting needs no dependencies and finishes in seconds.
+  # Docs-only changes skip the heavy jobs. The gate job below always reports.
+  changes:
+    name: changes
+    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          predicate-quantifier: every
+          filters: |
+            code:
+              - "**"
+              - "!docs/**"
+              - "!**/*.md"
+              - "!LICENSE"
+
   fmt:
     name: fmt
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       # rust-toolchain.toml pins the version; rustup installs it on first use.
       - name: Install pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+        run: |
+          # The Pi runner keeps rustup in /opt/rust; its job PATH may not include it.
+          if [ -d /opt/rust/cargo/bin ]; then echo /opt/rust/cargo/bin >> "$GITHUB_PATH"; export PATH=/opt/rust/cargo/bin:$PATH; fi
+          if ! command -v rustup >/dev/null; then
+            # Runner image without rustup: install it once into the runner user's home.
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup show active-toolchain || rustup toolchain install
       - run: cargo fmt --all --check
 
-  clippy:
-    name: clippy
-    needs: fmt
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Linux system packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            gcc g++ clang cmake pkg-config libasound2-dev libfontconfig-dev \
-            libwayland-dev libxkbcommon-x11-dev libxkbcommon-dev libssl-dev \
-            libzstd-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
-            libdrm-dev libgbm-dev libglib2.0-dev libgit2-dev
-      - name: Install pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      # The cache key includes Cargo.lock and the rustc version (rust-toolchain.toml).
-      # The test job on Linux uses the same shared-key, so dependencies are built once.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ci-linux
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --locked --all-targets -- -D warnings
-
+  # One job per OS: one build, one cache (shared-key per OS, saved by this job only).
+  # Linux additionally runs clippy first; the test run then reuses the dependency
+  # builds from the same target directory.
   test:
     name: test (${{ matrix.os }})
-    needs: fmt
+    needs: changes
+    # Pull requests skip the build while Actions minutes are short; set repo variable PR_TESTS=true to run Linux again.
+    if: needs.changes.outputs.code == 'true' && (github.event_name != 'pull_request' || vars.PR_TESTS == 'true')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # PRs only run Linux (Windows costs 2x, macOS 10x Actions minutes); push to main and manual runs cover all three.
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","key":"linux-x64"}]' || '[{"os":"ubuntu-latest","key":"linux-x64"},{"os":"windows-latest","key":"windows-x64"},{"os":"macos-latest","key":"macos-arm64"}]') }}
     steps:
       - uses: actions/checkout@v7
       - name: Install Linux system packages
@@ -74,45 +94,115 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc g++ clang cmake pkg-config libasound2-dev libfontconfig-dev \
+            gcc g++ clang cmake pkg-config mold libasound2-dev libfontconfig-dev \
             libwayland-dev libxkbcommon-x11-dev libxkbcommon-dev libssl-dev \
             libzstd-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
             libdrm-dev libgbm-dev libglib2.0-dev libgit2-dev
-      - name: Install pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+      # Faster linkers, CI only (local builds are unaffected): mold on Linux,
+      # rust-lld (lld-link) on Windows, the default ld64 on macOS.
+      - name: Linker flags (Linux)
+        if: runner.os == 'Linux'
+        run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+      - name: Linker flags (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "RUSTFLAGS=-C linker=rust-lld -C linker-flavor=lld-link" >> "$GITHUB_ENV"
+      # Toolchain + sccache on R2. Only main writes; PRs read. Without the R2 secrets
+      # (fork PRs, Dependabot) the build runs uncached.
+      - uses: ./.github/actions/setup-build
+        with:
+          os-key: ${{ matrix.key }}
+          bucket: ${{ vars.R2_BUCKET }}
+          account-id: ${{ vars.R2_ACCOUNT_ID }}
+          key-id: ${{ github.ref == 'refs/heads/main' && secrets.R2_WRITE_KEY_ID || secrets.R2_READ_KEY_ID }}
+          secret: ${{ github.ref == 'refs/heads/main' && secrets.R2_WRITE_SECRET || secrets.R2_READ_SECRET }}
+          write: ${{ github.ref == 'refs/heads/main' }}
+          recache: ${{ inputs.recache }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # sccache holds the compiled crates; this only restores the cargo registry downloads.
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-${{ runner.os == 'Linux' && 'linux' || matrix.os }}
+          shared-key: ci-${{ runner.os }}
+          cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: "true"
+      - name: Clippy
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked --all-targets --profile ci -- -D warnings
       # Tests run without a window or GPU (gpui test-support).
-      - run: cargo test --locked --all-targets
-      - run: cargo test --locked --doc
+      # The crate has no library target, so there are no doc tests to run.
+      - name: Tests
+        run: cargo nextest run --locked --all-targets --cargo-profile ci --no-fail-fast
+      - name: sccache statistics
+        if: always()
+        shell: bash
+        run: |
+          command -v sccache >/dev/null || exit 0
+          { echo "### sccache (${{ matrix.key }})"; echo '```'; sccache --show-stats; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   # Licenses, bans, sources and known vulnerabilities (config: deny.toml).
   deny:
     name: cargo-deny
-    needs: fmt
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Install pinned toolchain
+        run: |
+          # The Pi runner keeps rustup in /opt/rust; its job PATH may not include it.
+          if [ -d /opt/rust/cargo/bin ]; then echo /opt/rust/cargo/bin >> "$GITHUB_PATH"; export PATH=/opt/rust/cargo/bin:$PATH; fi
+          if ! command -v rustup >/dev/null; then
+            # Runner image without rustup: install it once into the runner user's home.
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup show active-toolchain || rustup toolchain install
+      - uses: taiki-e/install-action@v2
         with:
-          command: check
-          arguments: --locked
+          tool: cargo-deny
+      # Restore only the cargo registry/git checkouts (Zed git dependency).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-deny
+          cache-targets: "false"
+          save-if: ${{ github.event_name != 'workflow_dispatch' }}
+          cache-on-failure: "true"
+      - run: cargo deny --locked check
 
   audit:
     name: cargo-audit
-    needs: fmt
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 15
     # Advisory database changes daily; do not block unrelated PRs on a new advisory.
     continue-on-error: true
-    permissions:
-      contents: read
-      checks: write
     steps:
       - uses: actions/checkout@v7
-      - uses: rustsec/audit-check@v2
+      - name: Use the runner's rustup if present
+        run: if [ -d /opt/rust/cargo/bin ]; then echo /opt/rust/cargo/bin >> "$GITHUB_PATH"; fi
+      - uses: taiki-e/install-action@v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+      - run: cargo audit
+
+  # Single always-running result for the whole workflow.
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [changes, fmt, test, deny, audit]
+    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
+    timeout-minutes: 5
+    steps:
+      - name: Check results
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          case " $RESULTS " in
+            *" failure "*|*" cancelled "*) exit 1 ;;
+          esac

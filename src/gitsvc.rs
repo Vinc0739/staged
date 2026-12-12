@@ -2,7 +2,7 @@
 //! einen Abgleich im Hintergrund-Thread aus und übersetzt das Ergebnis in
 //! den Status der Statusleiste und in Meldungen. Reine Logik; GPUI-frei.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -11,7 +11,6 @@ use crate::git::auth::{
     ensure_fresh, git_credentials, now_unix, Api, ApiError, Keychain, MemoryStore, Provider, Token,
     TokenStore,
 };
-use crate::git::base::{self, BaseText};
 use crate::git::branches::{self, Branch, DeleteOutcome, Renamed, SwitchOutcome};
 use crate::git::changes::{self, ChangedFile};
 use crate::git::cli::{Credentials, Git, GitError};
@@ -19,6 +18,7 @@ use crate::git::diff::{self, FileDiff};
 use crate::git::history::{self, HistoryEntry, Restored};
 use crate::git::message::ChangeKind;
 use crate::git::plan::{sync_paths, ConflictPolicy, GitMode, SyncTrigger};
+use crate::git::remote::{self, RemoteDecision, RemotePolicy};
 use crate::git::sync::{self, SyncOptions, SyncReport};
 use crate::notes::outline::GitMark;
 use crate::settings::store::SettingsStore;
@@ -38,6 +38,8 @@ pub struct GitSettings {
     pub settings_in_repo: bool,
     /// Der Branch, den die Nutzerin zuletzt gewählt hat (leer: nie gewählt).
     pub branch: String,
+    /// Eigener Kurzname der GitHub App (leer: Standard `staged-notes`).
+    pub app_slug: String,
 }
 
 impl GitSettings {
@@ -52,6 +54,7 @@ impl GitSettings {
             visibility: store.get_str("git.remote_visibility").to_string(),
             settings_in_repo: store.get_bool("git.settings_in_repo"),
             branch: store.get_str("git.branch").to_string(),
+            app_slug: store.get_str("git.github_app_slug").to_string(),
         }
     }
 
@@ -85,6 +88,49 @@ impl GitSettings {
     }
 }
 
+/// Was im Notizordner liegt, wenn die App ihn öffnet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RootRepo {
+    /// Kein Git-Repository: Verbinden oder Klonen anbieten.
+    None,
+    /// Der Ordner ist ein Repo; `provider` ist aus dem Host der `origin`-URL abgeleitet.
+    Repo {
+        remote: Option<String>,
+        provider: Option<Provider>,
+        repo_name: Option<String>,
+    },
+    /// Das Repo ließ sich nicht lesen (z. B. Ordner liegt in einem fremden Repo).
+    Broken(String),
+}
+
+/// Anbieter zu einer `origin`-URL (nur die bekannten Hosts).
+pub fn provider_for_remote(remote: &str) -> Option<Provider> {
+    let (host, _) = crate::repo_info::host_and_repo(remote)?;
+    [Provider::GitHub, Provider::GitLab]
+        .into_iter()
+        .find(|p| p.host() == host)
+}
+
+/// Sieht in den Ordner: Repo (mit Remote und Anbieter) oder keins. Nur lokale
+/// Git-Aufrufe; läuft im Hintergrund.
+pub fn probe_root(root: &Path) -> RootRepo {
+    match sync::open_existing(root, None) {
+        Ok(None) => RootRepo::None,
+        Err(e) => RootRepo::Broken(explain(&e)),
+        Ok(Some(git)) => {
+            let remote = git.remote_url();
+            RootRepo::Repo {
+                provider: remote.as_deref().and_then(provider_for_remote),
+                repo_name: remote
+                    .as_deref()
+                    .and_then(crate::repo_info::host_and_repo)
+                    .map(|(_, n)| n),
+                remote,
+            }
+        }
+    }
+}
+
 /// Der Schlüsselbund; in Tests ein Speicher im Arbeitsspeicher, damit kein
 /// Test das echte Schlüsselbund berührt.
 pub fn token_store() -> Arc<dyn TokenStore> {
@@ -115,6 +161,8 @@ pub struct SyncOutcome {
     pub connected: bool,
     pub report: Option<Result<SyncReport, String>>,
     pub marks: HashMap<PathBuf, ChangeKind>,
+    /// Pfade aus `marks`, die Git noch nicht kennt (Buchstabe „U“).
+    pub untracked: HashSet<PathBuf>,
     /// Noch nicht gesicherte Dateien.
     pub unsynced: usize,
     pub ahead: usize,
@@ -407,7 +455,7 @@ pub fn execute_with(
     }
     out.branch = sync::current_branch(&git).ok().flatten();
     out.pending = sync::pending_conflicts(&git).unwrap_or_default();
-    out.marks = sync::marks(&git).unwrap_or_default();
+    (out.marks, out.untracked) = sync::marks_with_untracked(&git).unwrap_or_default();
     out
 }
 
@@ -553,10 +601,20 @@ pub fn mark_of(kind: ChangeKind) -> GitMark {
     }
 }
 
-pub fn marks_for_tree(marks: &HashMap<PathBuf, ChangeKind>) -> HashMap<PathBuf, GitMark> {
+pub fn marks_for_tree(
+    marks: &HashMap<PathBuf, ChangeKind>,
+    untracked: &HashSet<PathBuf>,
+) -> HashMap<PathBuf, GitMark> {
     marks
         .iter()
-        .map(|(p, k)| (p.clone(), mark_of(*k)))
+        .map(|(p, k)| {
+            let mark = if untracked.contains(p) {
+                GitMark::Untracked
+            } else {
+                mark_of(*k)
+            };
+            (p.clone(), mark)
+        })
         .collect()
 }
 
@@ -609,30 +667,6 @@ pub fn load_diff(
     let git = open_for_view(root, settings, tokens)
         .ok_or_else(|| "Der Notizordner ist kein Git-Repository.".to_string())?;
     diff::worktree_diff(&git, path, kind, cap).map_err(|e| explain(&e))
-}
-
-/// Basistexte der offenen Notizen (Stand im letzten Commit) für die
-/// Änderungsmarken; `None`: Ordner ist kein Repo. Läuft im Hintergrund-Thread.
-pub fn load_bases(
-    root: &Path,
-    settings: &GitSettings,
-    tokens: &dyn TokenStore,
-    notes: &[PathBuf],
-) -> Option<Vec<(PathBuf, BaseText)>> {
-    let git = open_for_view(root, settings, tokens)?;
-    Some(
-        notes
-            .iter()
-            .map(|p| {
-                let base = p
-                    .strip_prefix(root)
-                    .ok()
-                    .and_then(|rel| base::head_text(&git, rel).ok())
-                    .unwrap_or(BaseText::Unavailable);
-                (p.clone(), base)
-            })
-            .collect(),
-    )
 }
 
 /// Alle Branches (lokal und nur beim Remote).
@@ -694,28 +728,213 @@ fn gate() -> std::sync::MutexGuard<'static, ()> {
     GATE.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Was Menüs, Startansicht, Palette, Einstellungen und Statusleiste über das
+/// Git-Konto wissen. Die Arbeitsfläche hält es aktuell (`refresh_account`).
+#[derive(Clone, Debug, Default)]
+pub struct AccountSnapshot {
+    pub connection: crate::git::account::Connection,
+    pub provider: Option<Provider>,
+    pub user: Option<String>,
+    pub token: Option<crate::git::account::TokenView>,
+    pub app_token: bool,
+    /// Unix-Sekunden der letzten Prüfung.
+    pub checked_at: Option<u64>,
+}
+
+impl gpui::Global for AccountSnapshot {}
+
+impl AccountSnapshot {
+    /// Wählbarkeit einer Verbindungs-Aktion im aktuellen Zustand.
+    pub fn availability(&self, id: &str) -> Option<crate::git::account::Availability> {
+        crate::git::account::availability(id, &self.connection)
+    }
+}
+
+/// Wählbarkeit aus dem Global (ohne Global: nichts angemeldet).
+pub fn account_availability(cx: &gpui::App, id: &str) -> Option<crate::git::account::Availability> {
+    match cx.try_global::<AccountSnapshot>() {
+        Some(a) => a.availability(id),
+        None => crate::git::account::availability(id, &Default::default()),
+    }
+}
+
+/// Warum das Verbinden nicht geklappt hat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectFailure {
+    /// Der Ordner hat schon ein anderes Remote: die Nutzerin entscheidet
+    /// (behalten, ersetzen, abbrechen).
+    Conflict {
+        existing: String,
+        wanted: String,
+    },
+    Other(String),
+}
+
+impl std::fmt::Display for ConnectFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConnectFailure::Conflict { existing, wanted } => write!(
+                f,
+                "Der Ordner ist schon mit einem anderen Remote verbunden ({existing}). Du wolltest {wanted} verbinden."
+            ),
+            ConnectFailure::Other(s) => write!(f, "{s}"),
+        }
+    }
+}
+
 /// Verbindet den Notizordner mit dem Repo und gleicht zum ersten Mal ab
-/// (im Hintergrund-Thread aufrufen).
-pub fn connect_folder(
+/// (im Hintergrund-Thread aufrufen). Ein anderes vorhandenes Remote wird nie
+/// still überschrieben; `policy` hält die ausdrückliche Entscheidung der
+/// Nutzerin fest.
+pub fn connect_folder_with(
     root: &Path,
     provider: Provider,
     token: &Token,
     clone_url: &str,
     settings: &GitSettings,
-) -> Result<SyncReport, String> {
+    policy: RemotePolicy,
+) -> Result<SyncReport, ConnectFailure> {
     let _busy = crate::git::cli::busy();
     let _gate = gate();
-    let git =
-        sync::with_credentials(root, git_credentials(provider, token)).map_err(|e| explain(&e))?;
-    let report = sync::connect(&git, clone_url, &settings.options()).map_err(|e| explain(&e))?;
+    let git = sync::with_credentials(root, git_credentials(provider, token))
+        .map_err(|e| ConnectFailure::Other(explain(&e)))?;
+    if policy == RemotePolicy::Fail {
+        if let RemoteDecision::Conflict { existing, wanted } =
+            remote::decide(git.remote_url().as_deref(), clone_url)
+        {
+            return Err(ConnectFailure::Conflict { existing, wanted });
+        }
+    }
+    let report = sync::connect_with(&git, clone_url, &settings.options(), policy)
+        .map_err(|e| ConnectFailure::Other(explain(&e)))?;
     // Nach dem ersten Abgleich: ein Repo mit eigener README bleibt unberührt.
     // Die neue Datei geht beim nächsten Sichern mit.
     let _ = crate::repo_info::ensure_readme(root);
     Ok(report)
 }
 
+/// Was die App über einen Notizordner und sein Repo weiß (nur lokale
+/// Git-Aufrufe; im Hintergrund lesen).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderInfo {
+    pub root: PathBuf,
+    /// Der Ordner existiert.
+    pub exists: bool,
+    /// Wurzel des Git-Repos (gleich `root`, wenn der Ordner selbst das Repo ist).
+    pub git_root: Option<PathBuf>,
+    pub branch: Option<String>,
+    pub remote_name: Option<String>,
+    pub remote_url: Option<String>,
+    pub provider: Option<Provider>,
+    /// Das Repo ließ sich nicht lesen.
+    pub error: Option<String>,
+}
+
+impl FolderInfo {
+    pub fn is_repo(&self) -> bool {
+        self.git_root.is_some()
+    }
+}
+
+/// Liest Ordner, Repo, Branch und Remote.
+pub fn inspect_folder(root: &Path) -> FolderInfo {
+    let mut info = FolderInfo {
+        root: root.to_path_buf(),
+        exists: root.is_dir(),
+        ..Default::default()
+    };
+    if !info.exists {
+        return info;
+    }
+    match sync::open_existing(root, None) {
+        Ok(None) => {}
+        Err(e) => info.error = Some(explain(&e)),
+        Ok(Some(git)) => {
+            info.git_root = Some(root.to_path_buf());
+            info.branch = git
+                .probe(&["symbolic-ref", "--short", "-q", "HEAD"])
+                .ok()
+                .filter(|o| o.success())
+                .map(|o| o.text().trim().to_string())
+                .filter(|b| !b.is_empty());
+            info.remote_url = git.remote_url();
+            if info.remote_url.is_some() {
+                info.remote_name = Some("origin".into());
+            }
+            info.provider = info.remote_url.as_deref().and_then(provider_for_remote);
+        }
+    }
+    info
+}
+
+/// Lässt `origin` des Ordners auf `url` zeigen (die Adresse ist geprüft;
+/// Dateien und Historie bleiben).
+pub fn change_remote(root: &Path, url: &str) -> Result<(), String> {
+    let url = remote::validate_remote_url(url)?;
+    let _gate = gate();
+    let git = sync::open_existing(root, None)
+        .map_err(|e| explain(&e))?
+        .ok_or_else(|| "Der Ordner ist kein Git-Repository.".to_string())?;
+    sync::set_remote_url(&git, &url).map_err(|e| explain(&e))
+}
+
+/// Entfernt `origin` des Ordners; Dateien, `.git` und Historie bleiben.
+pub fn detach_remote(root: &Path) -> Result<(), String> {
+    let _gate = gate();
+    match sync::open_existing(root, None).map_err(|e| explain(&e))? {
+        Some(git) => sync::remove_remote(&git).map_err(|e| explain(&e)),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remote_hosts_map_to_providers() {
+        assert_eq!(
+            provider_for_remote("https://github.com/o/r.git"),
+            Some(Provider::GitHub)
+        );
+        assert_eq!(
+            provider_for_remote("git@gitlab.com:o/r.git"),
+            Some(Provider::GitLab)
+        );
+        assert_eq!(provider_for_remote("https://git.example.org/o/r"), None);
+        assert_eq!(provider_for_remote("/srv/git/r.git"), None);
+    }
+
+    #[test]
+    fn probe_root_tells_no_repo_from_a_repo_with_a_remote() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(probe_root(d.path()), RootRepo::None);
+        git_cli(d.path(), &["init", "-q", "-b", "main"]);
+        assert_eq!(
+            probe_root(d.path()),
+            RootRepo::Repo {
+                remote: None,
+                provider: None,
+                repo_name: None
+            }
+        );
+        git_cli(
+            d.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/o/notizen.git",
+            ],
+        );
+        assert_eq!(
+            probe_root(d.path()),
+            RootRepo::Repo {
+                remote: Some("https://github.com/o/notizen.git".into()),
+                provider: Some(Provider::GitHub),
+                repo_name: Some("notizen".into())
+            }
+        );
+    }
+
     use super::*;
 
     fn out(report: Option<Result<SyncReport, String>>, unsynced: usize) -> SyncOutcome {
@@ -779,6 +998,19 @@ mod tests {
         assert_eq!(mark_of(ChangeKind::Added).letter(), "A");
         assert_eq!(mark_of(ChangeKind::Modified).letter(), "M");
         assert_eq!(mark_of(ChangeKind::Deleted).letter(), "D");
+    }
+
+    #[test]
+    fn untracked_files_get_their_own_mark() {
+        let p = PathBuf::from("/n/neu.md");
+        let q = PathBuf::from("/n/add.md");
+        let marks = HashMap::from([
+            (p.clone(), ChangeKind::Added),
+            (q.clone(), ChangeKind::Added),
+        ]);
+        let tree = marks_for_tree(&marks, &HashSet::from([p.clone()]));
+        assert_eq!(tree[&p], GitMark::Untracked);
+        assert_eq!(tree[&q], GitMark::Added);
     }
 
     #[test]
@@ -872,6 +1104,7 @@ mod tests {
             visibility: "private".into(),
             settings_in_repo: false,
             branch: String::new(),
+            app_slug: String::new(),
         }
     }
 
@@ -1001,5 +1234,76 @@ mod tests {
             "Von B\n"
         );
         assert_eq!(sync_state(&o), SyncState::Saved, "{o:?}");
+    }
+
+    #[test]
+    fn inspect_folder_reports_repo_branch_remote_and_provider() {
+        let d = tempfile::tempdir().unwrap();
+        let missing = inspect_folder(&d.path().join("weg"));
+        assert!(!missing.exists && !missing.is_repo());
+        let plain_dir = inspect_folder(d.path());
+        assert!(plain_dir.exists && !plain_dir.is_repo());
+        git_cli(d.path(), &["init", "-q", "-b", "main"]);
+        git_cli(
+            d.path(),
+            &["remote", "add", "origin", "git@github.com:o/notizen.git"],
+        );
+        let i = inspect_folder(d.path());
+        assert!(i.is_repo());
+        assert_eq!(i.branch.as_deref(), Some("main"));
+        assert_eq!(i.remote_name.as_deref(), Some("origin"));
+        assert_eq!(i.provider, Some(Provider::GitHub));
+    }
+
+    #[test]
+    fn remote_can_be_changed_and_detached_without_touching_files() {
+        let d = tempfile::tempdir().unwrap();
+        git_cli(d.path(), &["init", "-q", "-b", "main"]);
+        std::fs::write(d.path().join("a.md"), "x").unwrap();
+        assert!(change_remote(d.path(), "kein url").is_err());
+        assert!(change_remote(d.path(), "http://github.com/a/b").is_err());
+        change_remote(d.path(), "https://github.com/a/b.git").unwrap();
+        assert_eq!(
+            inspect_folder(d.path()).remote_url.as_deref(),
+            Some("https://github.com/a/b.git")
+        );
+        change_remote(d.path(), "https://github.com/a/c").unwrap();
+        assert_eq!(
+            inspect_folder(d.path()).remote_url.as_deref(),
+            Some("https://github.com/a/c")
+        );
+        detach_remote(d.path()).unwrap();
+        let i = inspect_folder(d.path());
+        assert!(i.is_repo() && i.remote_url.is_none());
+        assert!(d.path().join("a.md").is_file());
+        assert!(d.path().join(".git").is_dir(), ".git bleibt");
+        detach_remote(d.path()).unwrap(); // zweimal ist harmlos
+    }
+
+    #[test]
+    fn connecting_to_a_different_remote_reports_a_conflict_with_both_urls() {
+        let d = tempfile::tempdir().unwrap();
+        git_cli(d.path(), &["init", "-q", "-b", "main"]);
+        git_cli(
+            d.path(),
+            &["remote", "add", "origin", "https://github.com/o/alt.git"],
+        );
+        let err = connect_folder_with(
+            d.path(),
+            Provider::GitHub,
+            &Token::new("t"),
+            "https://github.com/o/neu.git",
+            &gitlab_settings("keep_both"),
+            RemotePolicy::Fail,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ConnectFailure::Conflict {
+                existing: "https://github.com/o/alt.git".into(),
+                wanted: "https://github.com/o/neu.git".into()
+            }
+        );
+        assert!(err.to_string().contains("alt.git") && err.to_string().contains("neu.git"));
     }
 }

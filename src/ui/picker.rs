@@ -248,14 +248,8 @@ impl Render for ListPicker {
                         }));
                 }
                 if active && !disabled && self.keyboard {
-                    // Fokusring: 2 px Akzent, 1 px Abstand zum Zeilenrand.
-                    row = row.child(
-                        div()
-                            .absolute()
-                            .inset(px(1.))
-                            .border_2()
-                            .border_color(theme.accent),
-                    );
+                    // Tastaturauswahl: kräftigerer Ton statt Rahmen.
+                    row = row.bg(theme.bg_active);
                 }
                 row
             })
@@ -347,7 +341,7 @@ mod tests {
 
     fn setup(cx: &mut TestAppContext) -> (gpui::WindowHandle<Host>, Rc<RefCell<Vec<usize>>>) {
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
             let (b, _) = crate::keymap::build_keymap(&|_| None, cx);
             cx.bind_keys(b);
         });

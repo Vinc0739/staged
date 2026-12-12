@@ -139,6 +139,9 @@ pub struct SearchView {
     debounce: Option<Task<()>>,
     scroll: ScrollHandle,
     overlay: WeakEntity<OverlayStack>,
+    /// Lage und Breite; die Höhe folgt den Treffern (`ui::adaptive`).
+    base: Placement,
+    anim: crate::ui::adaptive::HeightAnimator,
     _subs: Vec<Subscription>,
 }
 
@@ -150,7 +153,31 @@ impl Focusable for SearchView {
     }
 }
 
+/// Höhe von Eingabe, Ordnerfeld, Status und Fuß samt Rahmen.
+const CHROME_H: f32 = 156.;
+/// Geschätzte Höhen der Zeilen (Dateikopf, Treffer, Auszugszeile).
+const FILE_ROW_H: f32 = 28.;
+const HIT_ROW_H: f32 = 28.;
+const CONTEXT_LINE_H: f32 = 18.;
+
 impl SearchView {
+    /// Summe der Zeilenhöhen der Trefferliste in Pixeln (geschätzt).
+    fn content_height(&self) -> f32 {
+        self.rows
+            .iter()
+            .map(|row| match *row {
+                Row::File(_) => FILE_ROW_H,
+                Row::Hit(f, h) => {
+                    let hit = &self.results[f].hits[h];
+                    HIT_ROW_H
+                        + CONTEXT_LINE_H
+                            * (usize::from(hit.before.is_some()) + usize::from(hit.after.is_some()))
+                                as f32
+                }
+            })
+            .sum()
+    }
+
     /// Öffnet die Suche im Overlay-Stack. `prefill` ist der markierte Text,
     /// `folder` die Vorbelegung der Ordner-Einschränkung.
     #[allow(clippy::too_many_arguments)]
@@ -228,6 +255,8 @@ impl SearchView {
                 debounce: None,
                 scroll: ScrollHandle::new(),
                 overlay: overlay.downgrade(),
+                base: placement,
+                anim: Default::default(),
                 _subs: subs,
             }
         });
@@ -557,18 +586,34 @@ enum Toggle {
 }
 
 impl Render for SearchView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let (ui, small) = match cx.try_global::<Fonts>() {
             Some(f) => (f.scale.ui, f.scale.ui_small),
             None => (px(14.), px(12.)),
         };
+        // Die Höhe folgt der Trefferzahl; die Eingabe bleibt oben stehen.
+        let want = crate::ui::adaptive::fit_panel(
+            CHROME_H,
+            self.content_height(),
+            f32::from(window.viewport_size().height),
+        );
+        let (base, overlay, me) = (self.base, self.overlay.clone(), cx.entity_id());
+        self.anim.retarget(
+            want,
+            overlay,
+            me,
+            move |h| crate::ui::adaptive::with_height(base, h),
+            window,
+            cx,
+        );
         let toggle = |id: &'static str,
                       label: &'static str,
                       on: bool,
                       which: Toggle,
                       cx: &mut Context<Self>| {
-            let (accent, hover) = (theme.accent, theme.bg_hover);
+            let hover = theme.bg_hover;
+            let (focus_bg, focus_border) = crate::ui::controls::focus_colors(&theme);
             div()
                 .id(id)
                 .tab_stop(true)
@@ -586,7 +631,7 @@ impl Render for SearchView {
                 })
                 .when(on, |d| d.bg(theme.accent_subtle))
                 .when(!on, |d| d.hover(move |s| s.bg(hover)))
-                .focus_visible(move |s| s.border_2().border_color(accent))
+                .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
                 .child(label)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle(which, cx)))
         };
@@ -858,6 +903,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg(unix)]
     fn a_symlinked_folder_may_not_lead_out_of_the_notes_folder() {
         let d = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();

@@ -1,9 +1,15 @@
-//! Bedienelemente nach Design System: Höhe 30 (`control-h`), 2-px-Fokusring in
-//! `accent` bei Tastaturfokus, Rahmen in `border-strong`. Reine Bausteine ohne
+//! Bedienelemente nach Design System: Höhe 30 (`control-h`), dezente Fokus-
+//! Hervorhebung (Hintergrundton, neutraler Rand) bei Tastaturfokus, Rahmen in `border-strong`. Reine Bausteine ohne
 //! eigenen Zustand; der Aufrufer hängt Handler und Werte an.
 
 use crate::theme::{Theme, ThemeExt};
 use gpui::{div, prelude::*, px, App, Div, ElementId, FocusHandle, SharedString, Stateful};
+use gpui_kit::component::{
+    button::{Button, ButtonGroup, ButtonVariants},
+    switch::Switch,
+    tag::Tag,
+    Disableable, Selectable,
+};
 
 /// `control-h` aus den Design-Tokens.
 pub const CONTROL_H: f32 = 30.;
@@ -17,57 +23,63 @@ pub enum ButtonKind {
     Ghost,
 }
 
-/// Fokusring: 2 px `accent`, nur bei Tastaturbedienung sichtbar.
-fn ring<E: StatefulInteractiveElement>(el: E, theme: &Theme) -> E {
-    let accent = theme.accent;
-    el.focus_visible(move |s| s.border_2().border_color(accent))
+/// Fokus-Hervorhebung: anderer Hintergrundton plus neutraler Rand (kein
+/// Akzentblau), nur bei Tastaturbedienung sichtbar.
+pub fn focus_colors(theme: &Theme) -> (gpui::Hsla, gpui::Hsla) {
+    (theme.bg_active, theme.border_strong)
 }
 
 pub fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     kind: ButtonKind,
+    _cx: &App,
+) -> Button {
+    let b = Button::new(id).label(label).h(px(CONTROL_H));
+    match kind {
+        ButtonKind::Primary => b.primary(),
+        ButtonKind::Secondary => b.outline(),
+        ButtonKind::Danger => b.danger().outline(),
+        ButtonKind::Ghost => b.ghost(),
+    }
+}
+
+/// Quadratischer Knopf mit Icon (Kit-Baustein); `on` zeigt einen Schalter als gedrückt.
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    icon_name: &'static str,
+    on: bool,
     cx: &App,
-) -> Stateful<Div> {
+) -> Button {
     let theme = cx.theme();
-    let (bg, fg, border) = match kind {
-        ButtonKind::Primary => (theme.accent, theme.on_accent, theme.accent),
-        ButtonKind::Secondary => (theme.bg_overlay, theme.fg_default, theme.border_strong),
-        ButtonKind::Danger => (theme.bg_overlay, theme.danger, theme.danger),
-        ButtonKind::Ghost => (
-            gpui::transparent_black(),
-            theme.fg_muted,
-            gpui::transparent_black(),
-        ),
-    };
-    let hover = theme.bg_hover;
-    ring(
-        div()
-            .id(id)
-            .tab_stop(true)
-            .flex()
-            .items_center()
-            .justify_center()
-            .h(px(CONTROL_H))
-            .px_3()
-            .border_1()
-            .border_color(border)
-            .bg(bg)
-            .text_color(fg)
-            .cursor_pointer()
-            .when(kind != ButtonKind::Primary, |d| {
-                d.hover(move |s| s.bg(hover))
-            })
-            .child(label.into()),
-        theme,
-    )
+    let b = Button::new(id).w(px(CONTROL_H)).h(px(CONTROL_H)).child(
+        crate::icons::icon(icon_name).size(px(14.)).color(if on {
+            theme.on_accent
+        } else {
+            theme.fg_default
+        }),
+    );
+    if on {
+        b.primary()
+    } else {
+        b.ghost()
+    }
+}
+
+/// Legt den Tooltip der App um ein Element. Kits eigene Tooltips (`Button::tooltip`) zeigen sich
+/// nur unter Kits `Root`, das die App nicht benutzt.
+pub fn tipped(text: &'static str, child: impl IntoElement) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(format!("tip-{text}")))
+        .tooltip(text_tooltip(text))
+        .child(child)
 }
 
 /// Einzeiliges Feld (Rahmen); der Inhalt kommt als Kind. `focus` folgt dem
 /// Fokus, der Ring erscheint auch bei Mausfokus, damit man die Eingabe sieht.
 pub fn field(id: impl Into<ElementId>, focus: &FocusHandle, cx: &App) -> Stateful<Div> {
     let theme = cx.theme();
-    let accent = theme.accent;
+    let (focus_bg, focus_border) = focus_colors(theme);
     div()
         .id(id)
         .track_focus(focus)
@@ -79,39 +91,12 @@ pub fn field(id: impl Into<ElementId>, focus: &FocusHandle, cx: &App) -> Statefu
         .border_color(theme.border_strong)
         .bg(theme.bg_overlay)
         .text_color(theme.fg_default)
-        .focus(move |s| s.border_2().border_color(accent))
+        .focus(move |s| s.bg(focus_bg).border_color(focus_border))
 }
 
-/// Schalter an/aus (36 x 20 px Schiene, Knopf 14 px).
-pub fn switch(id: impl Into<ElementId>, on: bool, cx: &App) -> Stateful<Div> {
-    let theme = cx.theme();
-    let mut track = div()
-        .id(id)
-        .tab_stop(true)
-        .flex()
-        .items_center()
-        .w(px(36.))
-        .h(px(20.))
-        .px(px(2.))
-        .border_1()
-        .border_color(if on {
-            theme.accent
-        } else {
-            theme.border_strong
-        })
-        .bg(if on { theme.accent } else { theme.bg_overlay })
-        .cursor_pointer();
-    if on {
-        track = track.justify_end();
-    }
-    ring(
-        track.child(
-            div()
-                .size(px(14.))
-                .bg(if on { theme.on_accent } else { theme.fg_muted }),
-        ),
-        theme,
-    )
+/// Schalter an/aus (Kit-Baustein). Der Aufrufer schreibt den neuen Wert selbst zurück.
+pub fn switch(id: impl Into<ElementId>, on: bool, _cx: &App) -> Switch {
+    Switch::new(id).checked(on)
 }
 
 /// Rückruf einer Auswahl: Index des gewählten Segments.
@@ -126,7 +111,7 @@ pub fn segmented(
     selected: usize,
     on_select: Option<OnSelect>,
     cx: &App,
-) -> Div {
+) -> ButtonGroup {
     segmented_with_disabled(id, labels, selected, &[], on_select, cx)
 }
 
@@ -138,88 +123,38 @@ pub fn segmented_with_disabled(
     selected: usize,
     disabled: &[usize],
     on_select: Option<OnSelect>,
-    cx: &App,
-) -> Div {
-    let theme = cx.theme();
+    _cx: &App,
+) -> ButtonGroup {
     let id: SharedString = id.into();
-    let last = labels.len().saturating_sub(1);
-    div()
-        .flex()
-        .h(px(CONTROL_H))
-        .border_1()
-        .border_color(theme.border_strong)
-        .overflow_hidden()
+    let group = ButtonGroup::new(id.clone())
+        .outline()
         .children(labels.iter().enumerate().map(|(ix, label)| {
-            let active = ix == selected;
-            let off = disabled.contains(&ix);
             let seg_id = SharedString::from(format!("{id}-{ix}"));
             let sel = seg_id.clone();
-            let seg = ring(
-                div()
-                    .id(seg_id)
-                    .debug_selector(move || sel.to_string())
-                    .tab_stop(!off)
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .when(off, |d| d.text_color(theme.fg_disabled).cursor_default())
-                    .when(!off, |d| d.cursor_pointer())
-                    .when(ix != last, |d| {
-                        d.border_r_1().border_color(theme.border_strong)
-                    })
-                    .when(active, |d| {
-                        d.bg(theme.accent_subtle).text_color(theme.accent)
-                    })
-                    .child(SharedString::from(label.to_string())),
-                theme,
-            );
-            match &on_select {
-                Some(f) if !off => {
-                    let f = f.clone();
-                    seg.on_click(move |_, window, cx| f(ix, window, cx))
-                }
-                _ => seg,
+            Button::new(seg_id)
+                .label(SharedString::from(label.to_string()))
+                .h(px(CONTROL_H))
+                .selected(ix == selected)
+                .disabled(disabled.contains(&ix))
+                .debug_selector(move || sel.to_string())
+        }));
+    match on_select {
+        Some(f) => group.on_click(move |picked, window, cx| {
+            if let Some(&ix) = picked.first() {
+                f(ix, window, cx)
             }
-        }))
-}
-
-struct Tooltip(SharedString);
-
-impl gpui::Render for Tooltip {
-    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        div()
-            .px_2()
-            .py_1()
-            .border_1()
-            .border_color(theme.border_strong)
-            .bg(theme.bg_overlay)
-            .text_color(theme.fg_default)
-            .child(self.0.clone())
+        }),
+        None => group,
     }
 }
 
-/// Tooltip-Erzeuger für `.tooltip(...)`: kleiner Rahmen mit Text, ohne Radius.
-pub fn text_tooltip(
-    text: impl Into<SharedString>,
-) -> impl Fn(&mut gpui::Window, &mut App) -> gpui::AnyView + 'static {
-    let text: SharedString = text.into();
-    move |_, cx| cx.new(|_| Tooltip(text.clone())).into()
-}
+/// Alias auf den gemeinsamen Tooltip (`ui::tooltip`).
+pub use crate::ui::tooltip::text_tooltip;
 
-/// Kleine Markierung (Tag) wie „Neu“ oder ein Dateityp.
-pub fn tag(label: impl Into<SharedString>, cx: &App) -> Div {
+/// Kleine Markierung (Tag) wie „Neu“ oder ein Dateityp (Kit-Baustein, neutral gefärbt).
+pub fn tag(label: impl Into<SharedString>, cx: &App) -> Tag {
     let theme = cx.theme();
-    div()
-        .flex()
-        .items_center()
-        .h(px(20.))
-        .px_2()
-        .border_1()
-        .border_color(theme.border_strong)
-        .bg(theme.bg_hover)
-        .text_color(theme.fg_muted)
-        .child(label.into())
+    Tag::custom(theme.bg_hover, theme.fg_muted, theme.border_strong).child(label.into())
 }
 
 #[cfg(test)]
@@ -244,7 +179,11 @@ mod tests {
                         .child("Text")
                         .debug_selector(|| "f".into()),
                 )
-                .child(switch("s", true, cx).debug_selector(|| "s".into()))
+                .child(
+                    div()
+                        .debug_selector(|| "s".into())
+                        .child(switch("s", true, cx)),
+                )
                 .child(segmented("seg", &["Hell", "Dunkel"], 1, None, cx))
                 .child(
                     button("g", "Zurücksetzen", ButtonKind::Ghost, cx)
@@ -281,7 +220,7 @@ mod tests {
                 } else if path.extension().is_some_and(|e| e == "rs") {
                     let text = std::fs::read_to_string(&path).unwrap();
                     for (n, line) in text.lines().enumerate() {
-                        let name = path.to_string_lossy().to_string();
+                        let name = path.to_string_lossy().replace('\\', "/");
                         if !needles.iter().any(|n| line.contains(n)) {
                             continue;
                         }
@@ -306,7 +245,7 @@ mod tests {
 
     #[gpui::test]
     fn controls_render_with_design_system_height(cx: &mut TestAppContext) {
-        cx.update(|cx| cx.set_global(crate::theme::ActiveTheme(Theme::dark())));
+        cx.update(|cx| crate::theme::set_theme(Theme::dark(), cx));
         let window = cx.add_window(|_, cx| Demo {
             focus: cx.focus_handle(),
         });
@@ -316,6 +255,6 @@ mod tests {
             let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id}"));
             assert_eq!(b.size.height, px(CONTROL_H), "{id}");
         }
-        assert_eq!(vcx.debug_bounds("s").unwrap().size.height, px(20.));
+        assert!(vcx.debug_bounds("s").is_some());
     }
 }

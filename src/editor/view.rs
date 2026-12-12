@@ -4,31 +4,43 @@
 //! Fokus und Eingabe.
 
 use crate::actions::editor::{
-    Copy, Cut, DeleteLine, DeleteWordLeft, DeleteWordRight, DuplicateLine, Find, FindNext,
-    FindPrev, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6, Indent, InsertBulletList,
-    InsertCodeBlock, InsertDateTime, InsertDivider, InsertDocumentLink, InsertEmoji, InsertIcon,
-    InsertImage, InsertLink, InsertNumberedList, InsertPageLink, InsertQuote, InsertTable,
-    InsertTaskList, InsertText, MoveDocEnd, MoveDocStart, MoveEnd, MoveHome, MoveLineDown,
-    MoveLineUp, MovePageDown, MovePageUp, MoveWordLeft, MoveWordRight, Outdent, Paste,
-    PasteAsPlainText, Redo, Replace, SelectAll, SelectDocEnd, SelectDocStart, SelectEnd,
-    SelectHome, SelectPageDown, SelectPageUp, SelectWordLeft, SelectWordRight, ToggleBold,
-    ToggleCheckbox, ToggleItalic, Undo,
+    BulletList, Copy, Cut, DeleteLine, DeleteWordLeft, DeleteWordRight, DuplicateLine, Find,
+    FindNext, FindPrev, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6, Indent,
+    InsertBulletList, InsertCodeBlock, InsertDateTime, InsertDivider, InsertEmoji, InsertIcon,
+    InsertImage, InsertLink, InsertMath, InsertNumberedList, InsertPageLink, InsertQuote,
+    InsertTable, InsertTaskList, InsertText, InsertWebLink, MoveDocEnd, MoveDocStart, MoveEnd,
+    MoveHome, MoveLineDown, MoveLineUp, MovePageDown, MovePageUp, MoveWordLeft, MoveWordRight,
+    NumberedList, Outdent, Paste, PasteAsPlainText, QuoteBlock, Redo, Replace, SelectAll,
+    SelectDocEnd, SelectDocStart, SelectEnd, SelectHome, SelectPageDown, SelectPageUp,
+    SelectWordLeft, SelectWordRight, TextBackground, TextColor, ToggleBold, ToggleCheckbox,
+    ToggleCode, ToggleItalic, ToggleStrike, Undo,
+};
+use crate::actions::editor::{
+    CodeCopy, CodeLanguage, CodeTabWidth, CodeToggleLines, MathAlignCenter, MathAlignLeft,
+    MathAlignRight, MathCommands, TableAlignCenter, TableAlignLeft, TableAlignRight, TableColLeft,
+    TableColRight, TableDeleteCol, TableDeleteRow, TableRowAbove, TableRowBelow, TableToggleRefs,
 };
 use crate::actions::editor::{NextChange, PrevChange, RevertChange, ShowChange};
 use crate::editor::blocks::{self, Block as InsertBlock, Stamp};
 use crate::editor::buffer::{
     DeletedChoice, DiskState, Document, Resolution, SaveOutcome, Selection,
 };
+use crate::editor::colorspan;
+use crate::editor::complete;
+use crate::editor::fences;
 use crate::editor::gutter::{self, GutterBase, GutterOptions, LineBox, Shape};
 use crate::editor::markdown::{
     continue_list, empty_list_marker_len, style_spans, IconSlots, SpanKind, StyledSpan, ICON_SLOT,
 };
+use crate::editor::math;
 use crate::editor::ops::{self, Edit, Outcome};
 use crate::editor::slash::{self, SlashCommand};
+use crate::editor::table;
 use crate::editor::viewmode::ViewMode;
 use crate::git::linediff::{self, ChangeKind, LineChange};
 use crate::settings::store::SettingsStore;
 use crate::theme::{Fonts, Theme, ThemeExt};
+use crate::ui::color_picker::PopoverResult;
 use crate::ui::context_menu::{with_context_menu, ContextMenuEnv, ContextMenuProvider};
 use crate::ui::controls::{button, ButtonKind};
 use crate::ui::menu::{MenuAnchor, MenuItem};
@@ -44,8 +56,8 @@ use gpui::{
     Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontFeatures,
     FontStyle, FontWeight, Global, GlobalElementId, Hsla, InspectorElementId, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
-    SharedString, Style, Subscription, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
-    WeakEntity, Window, WrappedLine,
+    ShapedLine, SharedString, Style, Subscription, Task, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, WeakEntity, Window, WrappedLine,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -67,12 +79,24 @@ pub const UNDO_PAUSE: Duration = Duration::from_millis(1000);
 pub struct EditorOptions {
     pub autosave: Duration,
     pub page_width: f32,
+    /// Der Text füllt die Fläche, statt in `page_width` zu stehen.
+    pub full_width: bool,
     pub line_spacing: f32,
     pub list_continue: bool,
+    /// Tabellen zeigen Spaltenbuchstaben und Zeilennummern (`editor.table_refs`).
+    pub table_refs: bool,
     pub tab_width: usize,
     pub wrap: bool,
     pub cursor_blink: bool,
+    /// Schwebende Formatleiste an der Auswahl (`editor.selection_toolbar`).
+    pub selection_toolbar: bool,
+    /// Leiste über dem Text mit Werkzeugen für den Block unter dem Cursor (`editor.block_toolbar`).
+    pub block_toolbar: bool,
+    /// Geschriebene Textfarben dem Theme anpassen (`editor.adapt_text_colors`).
+    pub adapt_text_colors: bool,
     pub cursor_style: CursorShape,
+    /// Einfacher Klick öffnet Links in der Render-Ansicht (`editor.link_click`).
+    pub link_click_plain: bool,
     /// „Weniger Bewegung“: der Cursor blinkt nicht.
     pub reduce_motion: bool,
     /// Änderungsmarken am Rand (`editor.git_gutter*`).
@@ -92,12 +116,18 @@ impl Default for EditorOptions {
         EditorOptions {
             autosave: Duration::from_millis(800),
             page_width: 720.,
+            full_width: false,
             line_spacing: 1.6,
             list_continue: true,
+            table_refs: false,
             tab_width: 4,
             wrap: true,
             cursor_blink: true,
+            selection_toolbar: true,
+            block_toolbar: true,
+            adapt_text_colors: false,
             cursor_style: CursorShape::Bar,
+            link_click_plain: true,
             reduce_motion: false,
             gutter: GutterOptions::default(),
         }
@@ -105,15 +135,30 @@ impl Default for EditorOptions {
 }
 
 impl EditorOptions {
+    /// Breite der Textspalte: die feste Seitenbreite oder (volle Breite) so viel wie möglich.
+    pub fn text_width(&self) -> f32 {
+        if self.full_width {
+            100_000.
+        } else {
+            self.page_width
+        }
+    }
+
     pub fn from_settings(store: &SettingsStore) -> Self {
         EditorOptions {
             autosave: Duration::from_millis(store.get_i64("editor.autosave_ms").max(0) as u64),
             page_width: store.get_i64("appearance.page_width") as f32,
+            full_width: store.get_bool("appearance.full_width"),
             line_spacing: store.get_f64("appearance.line_spacing") as f32,
             list_continue: store.get_bool("editor.list_continue"),
+            table_refs: store.get_bool("editor.table_refs"),
             tab_width: store.get_i64("editor.tab_width").clamp(1, 16) as usize,
             wrap: store.get_bool("editor.wrap"),
             cursor_blink: store.get_bool("editor.cursor_blink"),
+            selection_toolbar: store.get_bool("editor.selection_toolbar"),
+            block_toolbar: store.get_bool("editor.block_toolbar"),
+            adapt_text_colors: store.get_bool("editor.adapt_text_colors"),
+            link_click_plain: store.get_str("editor.link_click") != "ctrl_click",
             cursor_style: match store.get_str("editor.cursor_style") {
                 "block" => CursorShape::Block,
                 "underline" => CursorShape::Underline,
@@ -149,6 +194,11 @@ pub struct NoteBuffer {
 }
 
 impl EventEmitter<EditorEvent> for NoteBuffer {}
+
+/// Stand, für den die Spans gelten: Text, Notizliste, Rohansicht.
+type SpanKey = (u64, u64, bool);
+
+mod linkui;
 
 /// Alle offenen Notizen nach Pfad; schwach, damit geschlossene Puffer
 /// freigegeben werden (und beim Freigeben ungespeicherten Text sichern).
@@ -458,6 +508,8 @@ actions!(
         SelectUp,
         SelectDown,
         Enter,
+        /// Shift+Enter: hinter Code-, Formel- oder Tabellenblock springen, sonst wie Enter.
+        EnterBelow,
         SlashClose,
     ]
 );
@@ -480,7 +532,7 @@ pub fn editor_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-up", SelectUp, c),
         KeyBinding::new("shift-down", SelectDown, c),
         KeyBinding::new("enter", Enter, c),
-        KeyBinding::new("shift-enter", Enter, c),
+        KeyBinding::new("shift-enter", EnterBelow, c),
         KeyBinding::new("escape", SlashClose, c),
     ]
 }
@@ -501,6 +553,13 @@ enum Motion {
     PageDown,
 }
 
+/// Was der Farbwähler setzt: Textfarbe oder Texthintergrund.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TintKind {
+    Text,
+    Background,
+}
+
 // ----------------------------------------------------------------- Textfluss
 
 /// Alles, was die Gestaltung des Flusses bestimmt.
@@ -513,11 +572,50 @@ struct FlowStyle {
     fg: Hsla,
     muted: Hsla,
     accent: Hsla,
+    danger: Hsla,
+    /// Syntaxfarben im Code: Schlüsselwort, Zeichenkette, Kommentar, Zahl.
+    tok: [Hsla; 4],
+    /// Eine Stelle in der Tabelle, über der der Zeiger steht: nur dort zeigen sich die `+`-Knöpfe.
+    hover_table: Option<usize>,
     code_bg: Hsla,
+    /// Grund eines Links auf eine Notiz.
+    note_bg: Hsla,
+    /// Hintergrund eines gesetzten Formelblocks.
+    math_bg: Hsla,
     /// Markdown-Ansicht: Quelltext in einer Schrift und Größe, nur Farben.
     raw: bool,
+    /// Render-Ansicht: Syntaxzeichen ausblenden, außer in der Zeile ab `reveal`.
+    hide_syntax: bool,
+    reveal: Option<usize>,
+    /// Cursor/Auswahl in Bytes: die Zelle mit dem Cursor zeigt ihren Quelltext.
+    caret: Range<usize>,
+    /// Tabellen mit Spaltenbuchstaben und Zeilennummern.
+    table_refs: bool,
+    /// Einrückbreite für die Führungslinien in Code-Blöcken.
+    tab_width: usize,
     emphasis: Hsla,
     code: Hsla,
+    /// Geschriebene Text- und Hintergrundfarben dem Theme anpassen
+    /// (`Some(dunkles Theme)`); `None`: so zeigen, wie sie dastehen.
+    adapt_tints: Option<bool>,
+    /// Inline-Diff: alter Text über geänderten Zeilen (leer, wenn aus).
+    ghosts: Vec<gutter::GhostBlock>,
+    /// Inline-Diff: neue und geänderte Zeilen mit grünem Streifen.
+    tinted: Vec<Range<usize>>,
+    ghost_bg: Hsla,
+    ghost_fg: Hsla,
+    added_bg: Hsla,
+}
+
+impl FlowStyle {
+    /// Höhe einer Zeile alten Textes.
+    fn ghost_row(&self) -> Pixels {
+        self.body * self.line_spacing * 0.9
+    }
+
+    fn ghost_size(&self) -> Pixels {
+        self.body * 0.85
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -532,6 +630,9 @@ struct FlowLine {
     start: usize,
     end: usize,
     y: Pixels,
+    /// Höhe des alten Textes (Inline-Diff) direkt über der Zeile; `y` liegt
+    /// dahinter.
+    gap: Pixels,
     line_height: Pixels,
     height: Pixels,
     block: Block,
@@ -544,15 +645,116 @@ struct FlowLine {
     font_size: Pixels,
     /// Anfang jeder sichtbaren Zeile als Byte-Offset in der Zeile.
     rows: Vec<usize>,
+    /// Zeile einer als Gitter gezeigten Tabelle (statt gesetztem Text).
+    grid: Option<GridRow>,
+    /// Gesetzte Formel (`$$ … $$`) statt Text.
+    math: Option<MathRow>,
+    /// Ausgeblendete Zaunzeile eines Code-Blocks (Höhe 0); die Tests lesen es.
+    #[allow(dead_code)]
+    fence: bool,
+    /// Erste Zeile eines Code- oder Formelblocks: hier beginnt ein neuer Kasten.
+    opens: bool,
 }
+
+/// Eine gesetzte Formel samt Maßen.
+struct MathRow {
+    w: Pixels,
+    ascent: Pixels,
+    /// Gesetzte Textteile: Text, x, Grundlinie (y nach unten), Größe.
+    texts: Vec<(ShapedLine, Pixels, Pixels, Pixels)>,
+    rules: Vec<Bounds<Pixels>>,
+    lines: Vec<(Vec<Point<Pixels>>, Pixels)>,
+    /// Vorschau unter dem Quelltext (Block wird bearbeitet) statt anstelle davon.
+    below: bool,
+    /// Höhe des Bereichs, den die Formel einnimmt.
+    area_h: Pixels,
+    /// Leerer Block: er bekommt einen Rahmen mit Hinweis, damit man ihn findet.
+    hint: Option<ShapedLine>,
+    align: math::MathAlign,
+}
+
+/// Eine Zeile einer gezeigten Tabelle: gesetzte Zellen und die Spaltengrenzen.
+struct GridRow {
+    /// Gesetzter Text und x-Lage je Zelle. Die Zelle mit dem Cursor zeigt ihren Quelltext
+    /// (bei einer Formel die Formel), die anderen das Ergebnis.
+    cells: Vec<(ShapedLine, Pixels)>,
+    /// Spaltengrenzen von links, `cols + 1` Werte.
+    edges: Rc<Vec<Pixels>>,
+    header: bool,
+    /// Trennzeile: kein Inhalt, Höhe 0.
+    separator: bool,
+    /// Letzte Datenzeile (darunter der Knopf „Zeile hinzufügen“).
+    last: bool,
+    /// Lage der Zellen im Quelltext der Zeile.
+    spans: Vec<table::CellSpan>,
+    /// Zelle, in der der Cursor steht.
+    caret_cell: Option<usize>,
+    /// Zelle zeigt genau ihren Quelltext (Klick kann auf das Zeichen genau landen).
+    exact: Vec<bool>,
+    /// Höhe des gesetzten Textes (Cursor- und Auswahlhöhe).
+    text_h: Pixels,
+    /// Streifen über der Zeile (Spaltenbuchstaben) und unter ihr (Knopf „+“).
+    top: Pixels,
+    bottom: Pixels,
+    /// Beschriftungen: Spaltenbuchstaben (nur Kopfzeile) und Zeilennummer.
+    col_labels: Vec<(ShapedLine, Pixels)>,
+    row_label: Option<ShapedLine>,
+    /// „+“ der Knöpfe (Spalte rechts am Kopf, Zeile unter der letzten Zeile).
+    plus: Option<ShapedLine>,
+}
+
+/// Höhe des Knopfstreifens unter der Tabelle und Breite des Knopfs rechts davon.
+const TABLE_ADD: f32 = 20.;
+/// Abstand der Zeilennummern links von der Tabelle.
+const TABLE_NUM_W: f32 = 26.;
+/// Pixel je Strich der Trennzeile bei festen Spaltenbreiten (`---` ist automatisch).
+const TABLE_DASH_PX: f32 = 24.;
 
 /// Der gesetzte Text: logische Zeilen mit eigener Größe, je nach Breite
 /// umbrochen.
 struct Flow {
     lines: Vec<FlowLine>,
+    /// Orte der Blöcke alten Textes: Oberkante und Index in `FlowStyle::ghosts`.
+    ghosts: Vec<(Pixels, usize)>,
     width: Pixels,
     height: Pixels,
+    /// Code-Blöcke mit Knopf „Kopieren“.
+    code_boxes: Vec<CodeBox>,
 }
+
+/// Ein Code-Block als Kasten: Oberkante, Zaunzeile, Breite des Sprachschilds, Zeilennummern an/aus.
+struct CodeBox {
+    top: Pixels,
+    /// Öffnende Zaunzeile (Byte-Bereich); nur bei echtem Code.
+    fence: Option<Range<usize>>,
+    ln_on: bool,
+}
+
+/// Abstand über dem Kasten in der Öffnungszeile eines Blocks (sonst 0).
+fn top_margin(line: &FlowLine) -> Pixels {
+    if line.fence && line.height == px(CODE_TITLE_H + CODE_TOP_M) {
+        px(CODE_TOP_M)
+    } else {
+        px(0.)
+    }
+}
+
+/// Abstand unter dem Kasten in der Schlusszeile eines Blocks (sonst 0).
+fn bottom_margin(line: &FlowLine) -> Pixels {
+    if line.fence && line.height == px(CODE_TAIL + CODE_MARGIN) {
+        px(CODE_MARGIN)
+    } else {
+        px(0.)
+    }
+}
+
+/// Höhe der Titelleiste eines Code-Blocks (die ausgeblendete Öffnungszeile).
+const CODE_TITLE_H: f32 = 6.;
+/// Abstand über der Titelleiste und unter dem Block (außerhalb des Kastens) und Polster darunter (innen):
+/// so überlappen Blöcke einander nie.
+const CODE_TOP_M: f32 = 6.;
+const CODE_MARGIN: f32 = 6.;
+const CODE_TAIL: f32 = 8.;
 
 #[derive(Clone, Copy, Default)]
 struct Flags {
@@ -560,8 +762,13 @@ struct Flags {
     italic: bool,
     code: bool,
     link: bool,
+    /// Link auf eine Notiz: Akzentfarbe auf blassem Grund, ohne Unterstreichung.
+    note: bool,
+    broken: bool,
     marker: bool,
     muted: bool,
+    /// Textfarbe und Hintergrund aus `<span style="…">` (der innerste gewinnt).
+    tint: crate::editor::colorspan::Tint,
 }
 
 fn flags_for(spans: &[&StyledSpan]) -> (Flags, Block, u8) {
@@ -575,8 +782,14 @@ fn flags_for(spans: &[&StyledSpan]) -> (Flags, Block, u8) {
             SpanKind::Italic => f.italic = true,
             SpanKind::Code => f.code = true,
             SpanKind::Link => f.link = true,
+            SpanKind::NoteLink => f.note = true,
+            SpanKind::LinkBroken => f.broken = true,
             SpanKind::Marker => f.marker = true,
             SpanKind::ListMarker => f.muted = true,
+            SpanKind::Tint(t) => {
+                f.tint.fg = t.fg.or(f.tint.fg);
+                f.tint.bg = t.bg.or(f.tint.bg);
+            }
             SpanKind::CodeBlock => block = Block::Code,
             SpanKind::Quote => {
                 block = Block::Quote;
@@ -591,7 +804,7 @@ fn flags_for(spans: &[&StyledSpan]) -> (Flags, Block, u8) {
 fn raw_color(f: &Flags, block: Block, heading: u8, st: &FlowStyle) -> Hsla {
     if f.marker || (f.muted && !f.code) {
         st.muted
-    } else if heading > 0 || f.link {
+    } else if heading > 0 || f.link || f.note {
         st.accent
     } else if f.bold || f.italic {
         st.emphasis
@@ -602,6 +815,597 @@ fn raw_color(f: &Flags, block: Block, heading: u8, st: &FlowStyle) -> Hsla {
     }
 }
 
+/// Farbe eines Farb-Spans für die Anzeige; mit Anpassung ans Theme, wenn eingeschaltet.
+fn tint_color(c: crate::ui::colour::Rgba, background: bool, adapt: Option<bool>) -> Hsla {
+    let c = match adapt {
+        Some(dark) if background => crate::ui::colour::adapt_background(c, dark),
+        Some(dark) => crate::ui::colour::adapt_foreground(c, dark),
+        None => c,
+    };
+    crate::theme::hsla_of([c.r, c.g, c.b, c.a])
+}
+
+/// Zeichnet eine gesetzte Formel zentriert in ihrer Zeile.
+fn paint_math_row(
+    m: &MathRow,
+    line: &FlowLine,
+    origin: Point<Pixels>,
+    width: Pixels,
+    st: &FlowStyle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    // Gesetzte Formel (Cursor nicht darin): immer ein Rahmen, damit man den Block als Block sieht.
+    let frame = Bounds::new(
+        point(origin.x - px(4.), origin.y + line.y + px(3.)),
+        size(width + px(8.), line.height - px(6.)),
+    );
+    if !m.below {
+        window.paint_quad(gpui::outline(
+            frame,
+            st.muted.opacity(if m.hint.is_some() { 0.6 } else { 0.4 }),
+            gpui::BorderStyle::Solid,
+        ));
+    }
+    if let Some(h) = &m.hint {
+        let at = point(
+            origin.x + (width - h.width()) / 2.,
+            frame.origin.y + (frame.size.height - st.body) / 2.,
+        );
+        h.paint(at, st.body, TextAlign::Left, None, window, cx).ok();
+        return;
+    }
+    let x0 = origin.x
+        + match m.align {
+            math::MathAlign::Left => px(8.),
+            math::MathAlign::Center => ((width - m.w) / 2.).max(px(0.)),
+            math::MathAlign::Right => (width - m.w - px(8.)).max(px(0.)),
+        };
+    // Unter dem Quelltext: die Formel sitzt im unteren Streifen der Zeile.
+    let area_top = if m.below {
+        line.y + line.height - m.area_h
+    } else {
+        line.y + (line.height - m.area_h) / 2.
+    };
+    let base = origin.y + area_top + (m.area_h - (m.ascent + st.body * 0.4)) / 2. + m.ascent;
+    for r in &m.rules {
+        window.paint_quad(fill(
+            Bounds::new(point(x0 + r.origin.x, base + r.origin.y), r.size),
+            st.fg,
+        ));
+    }
+    for (pts, thickness) in &m.lines {
+        let mut b = gpui::PathBuilder::stroke(*thickness);
+        for (i, p) in pts.iter().enumerate() {
+            let at = point(x0 + p.x, base + p.y);
+            if i == 0 {
+                b.move_to(at);
+            } else {
+                b.line_to(at);
+            }
+        }
+        if let Ok(path) = b.build() {
+            window.paint_path(path, st.fg);
+        }
+    }
+    for (shaped, x, y, size) in &m.texts {
+        // Die Grundlinie liegt bei etwa 80 % der Schriftgröße unter der Oberkante.
+        let at = point(x0 + *x, base + *y - *size * 0.8);
+        shaped
+            .paint(at, *size, TextAlign::Left, None, window, cx)
+            .ok();
+    }
+}
+
+/// Zeichnet eine Gitterzeile: Kopfzeilenfläche, Linien, Zelltext, Beschriftungen und Knöpfe.
+fn paint_grid_row(
+    g: &GridRow,
+    line: &FlowLine,
+    origin: Point<Pixels>,
+    st: &FlowStyle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if g.separator {
+        return;
+    }
+    let (left, right) = (g.edges[0], *g.edges.last().unwrap_or(&px(0.)));
+    let width = right - left;
+    let rule = st.muted.opacity(0.4);
+    let row_h = g.row_h(line);
+    let top = origin.y + line.y + g.top;
+    // Spaltenbuchstaben über der Kopfzeile.
+    if g.top > px(0.) {
+        let strip = Bounds::new(
+            point(origin.x + left, origin.y + line.y),
+            size(width, g.top),
+        );
+        window.paint_quad(fill(strip, st.code_bg.opacity(0.6)));
+        for (label, x) in &g.col_labels {
+            let at = point(
+                origin.x + *x,
+                strip.origin.y + (g.top - st.body * 0.72 * 1.2) / 2.,
+            );
+            label
+                .paint(at, st.body * 0.72 * 1.2, TextAlign::Left, None, window, cx)
+                .ok();
+        }
+    }
+    // Zeilennummer links neben der Tabelle.
+    if let Some(n) = &g.row_label {
+        let at = point(
+            origin.x - px(TABLE_NUM_W) + (px(TABLE_NUM_W) - px(6.) - n.width()),
+            top + (row_h - st.body * 0.72 * 1.2) / 2.,
+        );
+        n.paint(at, st.body * 0.72 * 1.2, TextAlign::Left, None, window, cx)
+            .ok();
+    }
+    // Kopfzeilenfläche und Außenlinien.
+    if g.header {
+        window.paint_quad(fill(
+            Bounds::new(point(origin.x + left, top), size(width, row_h)),
+            st.code_bg,
+        ));
+        window.paint_quad(fill(
+            Bounds::new(point(origin.x + left, top), size(width, px(1.))),
+            rule,
+        ));
+    }
+    window.paint_quad(fill(
+        Bounds::new(
+            point(origin.x + left, top + row_h - px(1.)),
+            size(width, px(1.)),
+        ),
+        rule,
+    ));
+    for e in g.edges.iter() {
+        window.paint_quad(fill(
+            Bounds::new(point(origin.x + *e - px(0.5), top), size(px(1.), row_h)),
+            rule,
+        ));
+    }
+    if let Some(c) = g.caret_cell {
+        window.paint_quad(gpui::outline(
+            Bounds::new(
+                point(origin.x + g.edges[c], top),
+                size(g.edges[c + 1] - g.edges[c], row_h),
+            ),
+            st.accent,
+            gpui::BorderStyle::Solid,
+        ));
+    }
+    let text_h = st.body * st.line_spacing;
+    for (c, (shaped, x)) in g.cells.iter().enumerate() {
+        // Feste Spaltenbreite: Text nicht über die Zelle hinaus.
+        let cell = Bounds::new(
+            point(origin.x + g.edges[c], top),
+            size(g.edges[c + 1] - g.edges[c], row_h),
+        );
+        let at = point(origin.x + *x, top + (row_h - text_h) / 2.);
+        window.with_content_mask(Some(gpui::ContentMask { bounds: cell }), |window| {
+            shaped
+                .paint(at, text_h, TextAlign::Left, None, window, cx)
+                .ok();
+        });
+    }
+    // Knöpfe: Spalte hinzufügen rechts am Kopf, Zeile hinzufügen unter der letzten Zeile.
+    if let Some(plus) = &g.plus {
+        if g.header {
+            let b = Bounds::new(
+                point(origin.x + right + px(6.), top),
+                size(px(TABLE_ADD), row_h),
+            );
+            window.paint_quad(fill(b, st.code_bg));
+            let at = point(
+                b.origin.x + (b.size.width - plus.width()) / 2.,
+                top + (row_h - text_h) / 2.,
+            );
+            plus.paint(at, text_h, TextAlign::Left, None, window, cx)
+                .ok();
+        }
+        if g.last {
+            let b = Bounds::new(
+                point(origin.x + left, top + row_h + px(2.)),
+                size(width, g.bottom - px(2.)),
+            );
+            window.paint_quad(fill(b, st.code_bg.opacity(0.7)));
+            let at = point(
+                b.origin.x + (b.size.width - plus.width()) / 2.,
+                b.origin.y + (b.size.height - text_h) / 2.,
+            );
+            plus.paint(at, text_h, TextAlign::Left, None, window, cx)
+                .ok();
+        }
+    }
+}
+
+/// Gesetzte Gitter für alle Tabellen: Zeilennummer -> Zeile.
+fn build_grids(
+    raws: &[&str],
+    starts: &[usize],
+    st: &FlowStyle,
+    window: &Window,
+) -> HashMap<usize, GridRow> {
+    let mut out = HashMap::new();
+    let mut fence = crate::editor::markdown::FenceTracker::default();
+    let fenced: Vec<bool> = raws.iter().map(|l| fence.feed(l)).collect();
+    let pad = px(10.);
+    let text_h = st.body * st.line_spacing;
+    let small = st.body * 0.72;
+    let font = |bold: bool, mono: bool| Font {
+        family: if mono {
+            st.mono.clone()
+        } else {
+            st.editor.clone()
+        },
+        features: FontFeatures::default(),
+        fallbacks: None,
+        weight: if bold {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        },
+        style: FontStyle::Normal,
+    };
+    let shape_as = |text: &str, size: Pixels, bold: bool, mono: bool, color: Hsla| {
+        let text = SharedString::from(text.to_string());
+        let run = TextRun {
+            len: text.len(),
+            font: font(bold, mono),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window.text_system().shape_line(text, size, &[run], None)
+    };
+    for t in table::find_tables(raws, &fenced) {
+        let shown = table::display(&t);
+        let cols = t.aligns.len();
+        let line_of = |r: usize| {
+            if r == 0 {
+                t.lines.start
+            } else {
+                t.lines.start + 1 + r
+            }
+        };
+        let spans: Vec<Vec<table::CellSpan>> = (0..shown.len())
+            .map(|r| {
+                let len = raws[line_of(r)].len();
+                let mut sp = table::cell_spans(raws[line_of(r)]);
+                sp.resize(
+                    cols,
+                    table::CellSpan {
+                        seg: len..len,
+                        content: len..len,
+                    },
+                );
+                sp
+            })
+            .collect();
+        let caret_cell = |r: usize| -> Option<usize> {
+            let line_start = starts[line_of(r)];
+            let (a, b) = (
+                st.caret.start.checked_sub(line_start)?,
+                st.caret.end.checked_sub(line_start)?,
+            );
+            spans[r]
+                .iter()
+                .position(|c| c.seg.start <= a && b <= c.seg.end.max(c.content.end))
+        };
+        let carets: Vec<Option<usize>> = (0..shown.len()).map(caret_cell).collect();
+        let source = |r: usize, c: usize| &raws[line_of(r)][spans[r][c].content.clone()];
+        // (Text, genau der Quelltext, Formel)
+        let texts: Vec<Vec<(String, bool, bool)>> = (0..shown.len())
+            .map(|r| {
+                (0..cols)
+                    .map(|c| {
+                        let src = source(r, c);
+                        let formula = src.starts_with('=');
+                        if carets[r] == Some(c) {
+                            (src.to_string(), true, formula)
+                        } else {
+                            (shown[r][c].clone(), shown[r][c] == src, formula)
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let shaped: Vec<Vec<ShapedLine>> = texts
+            .iter()
+            .enumerate()
+            .map(|(r, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(|(c, (txt, _, formula))| {
+                        // Formelzellen sehen aus wie andere; nur ein Fehler leuchtet rot.
+                        let editing = carets[r] == Some(c);
+                        let failed = *formula && !editing && txt.starts_with('#');
+                        let color = if failed { st.danger } else { st.fg };
+                        shape_as(txt, st.body, r == 0, false, color)
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut edges = vec![px(0.)];
+        for c in 0..cols {
+            let auto = shaped
+                .iter()
+                .map(|r| r[c].width())
+                .fold(px(0.), Pixels::max);
+            let w = if t.widths[c] > 3 {
+                px(t.widths[c] as f32 * TABLE_DASH_PX)
+            } else {
+                (auto + pad * 2.).max(px(56.))
+            };
+            edges.push(edges[c] + w);
+        }
+        let edges = Rc::new(edges);
+        let letters: Vec<(ShapedLine, Pixels)> = if st.table_refs {
+            (0..cols)
+                .map(|c| {
+                    let l = shape_as(&table::col_letters(c), small, false, false, st.muted);
+                    let x = edges[c] + (edges[c + 1] - edges[c] - l.width()) / 2.;
+                    (l, x)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let plus = shape_as("+", st.body, false, false, st.muted);
+        let hovered = st.hover_table.is_some_and(|o| {
+            o >= starts[t.lines.start] && o <= starts[t.lines.end - 1] + raws[t.lines.end - 1].len()
+        });
+        for (r, row) in shaped.into_iter().enumerate() {
+            let exact: Vec<bool> = texts[r].iter().map(|(_, e, _)| *e).collect();
+            let last = r + 1 == shown.len();
+            let cells = row
+                .into_iter()
+                .enumerate()
+                .map(|(c, line)| {
+                    let numeric = r > 0 && carets[r] != Some(c) && is_number(&texts[r][c].0);
+                    let right = t.aligns[c] == table::Align::Right
+                        || (t.aligns[c] == table::Align::Left && numeric);
+                    let x = match (t.aligns[c], right) {
+                        (table::Align::Center, _) => {
+                            edges[c] + (edges[c + 1] - edges[c] - line.width()) / 2.
+                        }
+                        (_, true) => edges[c + 1] - pad - line.width(),
+                        _ => edges[c] + pad,
+                    };
+                    (line, x)
+                })
+                .collect();
+            out.insert(
+                line_of(r),
+                GridRow {
+                    cells,
+                    edges: edges.clone(),
+                    header: r == 0,
+                    separator: false,
+                    last,
+                    spans: spans[r].clone(),
+                    caret_cell: carets[r],
+                    exact,
+                    text_h,
+                    top: if r == 0 && st.table_refs {
+                        small * 1.6
+                    } else {
+                        px(0.)
+                    },
+                    bottom: if last { px(TABLE_ADD) } else { px(0.) },
+                    col_labels: if r == 0 {
+                        letters.iter().map(|(l, x)| (l.clone(), *x)).collect()
+                    } else {
+                        Vec::new()
+                    },
+                    row_label: st
+                        .table_refs
+                        .then(|| shape_as(&(r + 1).to_string(), small, false, false, st.muted)),
+                    plus: (hovered && (r == 0 || last)).then(|| plus.clone()),
+                },
+            );
+        }
+        out.insert(
+            t.lines.start + 1,
+            GridRow {
+                cells: Vec::new(),
+                edges,
+                header: false,
+                separator: true,
+                last: false,
+                spans: Vec::new(),
+                caret_cell: None,
+                exact: Vec::new(),
+                text_h,
+                top: px(0.),
+                bottom: px(0.),
+                col_labels: Vec::new(),
+                row_label: None,
+                plus: None,
+            },
+        );
+    }
+    out
+}
+
+/// Ob ein angezeigter Zellwert eine Zahl ist (rechtsbündig gesetzt wird).
+fn is_number(s: &str) -> bool {
+    !s.is_empty() && s.replace(',', ".").parse::<f64>().is_ok()
+}
+
+/// Messung für die Formelsetzung mit dem Textsystem des Fensters.
+struct WinMeasure<'a> {
+    window: &'a Window,
+    st: &'a FlowStyle,
+}
+
+impl WinMeasure<'_> {
+    fn run(&self, text: &SharedString, italic: bool) -> TextRun {
+        TextRun {
+            len: text.len(),
+            font: Font {
+                family: self.st.editor.clone(),
+                features: FontFeatures::default(),
+                fallbacks: None,
+                weight: FontWeight::NORMAL,
+                style: if italic {
+                    FontStyle::Italic
+                } else {
+                    FontStyle::Normal
+                },
+            },
+            color: self.st.fg,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }
+    }
+
+    fn shape(&self, text: &str, size: f32, italic: bool) -> ShapedLine {
+        let text = SharedString::from(text.to_string());
+        let run = self.run(&text, italic);
+        self.window
+            .text_system()
+            .shape_line(text, px(size), &[run], None)
+    }
+}
+
+impl math::Measure for WinMeasure<'_> {
+    fn width(&self, text: &str, size: f32, italic: bool) -> f32 {
+        f32::from(self.shape(text, size, italic).width())
+    }
+}
+
+/// Plan für Formelblöcke: gesetzte Formeln, Vorschauen und bearbeitete Blöcke.
+#[derive(Default)]
+struct MathPlan {
+    /// Cursor außerhalb: erste Zeile -> Formel, übrige Zeilen -> `None` (ausgeblendet).
+    rows: HashMap<usize, Option<MathRow>>,
+    /// Cursor im Block: Vorschau unter der letzten Blockzeile.
+    previews: HashMap<usize, MathRow>,
+    /// Zeilen bearbeiteter Blöcke (Festschrift im Kasten) und ihre ersten Zeilen.
+    editing: std::collections::HashSet<usize>,
+    first: std::collections::HashSet<usize>,
+    /// Öffnende und schließende `$$`-Zeile bearbeiteter Blöcke: sie verschwinden
+    /// (Titelleiste statt `$$`), solange der Cursor nicht darauf steht.
+    open: std::collections::HashSet<usize>,
+    close: std::collections::HashSet<usize>,
+}
+
+/// Kleines Schild in Festschrift (Sprache oder „LaTeX“) für die Titelleiste.
+fn title_label(text: &str, st: &FlowStyle, window: &Window) -> ShapedLine {
+    let text = SharedString::from(text.to_string());
+    let run = TextRun {
+        len: text.len(),
+        font: Font {
+            family: st.mono.clone(),
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+        },
+        color: st.muted,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text, st.body * 0.75, &[run], None)
+}
+
+fn math_row(src: &str, st: &FlowStyle, m: &WinMeasure) -> MathRow {
+    let l = math::layout(src, f32::from(st.body) * 1.15, m);
+    let pad = st.body * 0.5;
+    let mut row = MathRow {
+        w: px(l.w),
+        ascent: px(l.ascent),
+        texts: Vec::new(),
+        rules: Vec::new(),
+        lines: Vec::new(),
+        below: false,
+        area_h: (px(l.ascent) + px(f32::from(st.body) * 0.4) + pad * 2.)
+            .max(st.body * st.line_spacing),
+        hint: None,
+        align: math::MathAlign::Center,
+    };
+    for it in &l.items {
+        match it {
+            math::Item::Text {
+                text,
+                x,
+                y,
+                size,
+                italic,
+            } => {
+                row.texts
+                    .push((m.shape(text, *size, *italic), px(*x), px(*y), px(*size)));
+            }
+            math::Item::Rule { x, y, w, h } => {
+                row.rules
+                    .push(Bounds::new(point(px(*x), px(*y)), size(px(*w), px(*h))));
+            }
+            math::Item::Line { points, thickness } => {
+                row.lines.push((
+                    points.iter().map(|(x, y)| point(px(*x), px(*y))).collect(),
+                    px(*thickness),
+                ));
+            }
+        }
+    }
+    row
+}
+
+/// Berührt der Cursor den Bereich `a..=z`? Eine Auswahl zählt nur, wenn sie ganz darin liegt:
+/// zieht sie über Blöcke hinweg, bleiben deren Zäune und `$$` verborgen und die Kästen getrennt.
+fn touches(caret: &Range<usize>, a: usize, z: usize) -> bool {
+    caret.start <= z && caret.end >= a && (caret.is_empty() || (caret.start >= a && caret.end <= z))
+}
+
+fn build_math(
+    raws: &[&str],
+    starts: &[usize],
+    fenced: &[bool],
+    st: &FlowStyle,
+    window: &Window,
+) -> MathPlan {
+    let mut plan = MathPlan::default();
+    let m = WinMeasure { window, st };
+    for b in math::find_blocks(raws, fenced) {
+        let end_byte = starts[b.lines.end - 1] + raws[b.lines.end - 1].len();
+        let inside = touches(&st.caret, starts[b.lines.start], end_byte);
+        let mut row = math_row(&b.src, st, &m);
+        row.align = b.align;
+        if inside {
+            row.below = true;
+            plan.editing.extend(b.lines.clone());
+            plan.first.insert(b.lines.start);
+            // Ohne `$$`-Zeilen hängt die Vorschau an der letzten Quelltextzeile.
+            let mut last = b.lines.end - 1;
+            if b.lines.len() >= 3
+                && math::open_marker(raws[b.lines.start]).is_some()
+                && math::close_marker(raws[b.lines.end - 1])
+            {
+                plan.open.insert(b.lines.start);
+                plan.close.insert(b.lines.end - 1);
+                last -= 1;
+            }
+            plan.previews.insert(last, row);
+        } else {
+            if b.src.trim().is_empty() {
+                row.hint = Some(title_label("Formel (LaTeX)", st, window));
+                row.area_h = row.area_h.max(st.body * 3.);
+            }
+            plan.rows.insert(b.lines.start, Some(row));
+            for i in b.lines.start + 1..b.lines.end {
+                plan.rows.insert(i, None);
+            }
+        }
+    }
+    plan
+}
+
 fn build_flow(
     text: &str,
     spans: &[StyledSpan],
@@ -610,6 +1414,7 @@ fn build_flow(
     width: Option<Pixels>,
     window: &Window,
 ) -> Flow {
+    let text_src = text;
     let mut lines = Vec::new();
     let mut y = px(0.);
     let mut start = 0;
@@ -617,7 +1422,53 @@ fn build_flow(
     let mut active: Vec<&StyledSpan> = Vec::new();
     let mut widest = px(0.);
     let mut fence = crate::editor::markdown::FenceTracker::default();
-    for raw in text.split('\n') {
+    let mut ghosts: Vec<(Pixels, usize)> = Vec::new();
+    let mut next_ghost = 0;
+    let mut code_lang = String::new();
+    let mut hl_state = crate::editor::highlight::State::default();
+    let raws: Vec<&str> = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut maths = if st.raw {
+        MathPlan::default()
+    } else {
+        let mut pos = 0;
+        let starts: Vec<usize> = text
+            .split('\n')
+            .map(|l| {
+                let s = pos;
+                pos += l.len() + 1;
+                s
+            })
+            .collect();
+        let mut f = crate::editor::markdown::FenceTracker::default();
+        let fenced: Vec<bool> = raws.iter().map(|l| f.feed(l)).collect();
+        build_math(&raws, &starts, &fenced, st, window)
+    };
+    let mut grids = if st.raw {
+        HashMap::new()
+    } else {
+        let mut pos = 0;
+        let starts: Vec<usize> = text
+            .split('\n')
+            .map(|l| {
+                let s = pos;
+                pos += l.len() + 1;
+                s
+            })
+            .collect();
+        build_grids(&raws, &starts, st, window)
+    };
+    for (line_ix, raw) in text.split('\n').enumerate() {
+        // Alter Text steht über der Zeile; die Zeile rückt entsprechend nach unten.
+        let mut gap = px(0.);
+        while next_ghost < st.ghosts.len() && st.ghosts[next_ghost].before_line <= line_ix {
+            ghosts.push((y + gap, next_ghost));
+            gap += st.ghost_row() * st.ghosts[next_ghost].lines.len() as f32;
+            next_ghost += 1;
+        }
+        y += gap;
         let content = raw.strip_suffix('\r').unwrap_or(raw);
         let end = start + content.len();
         while next < spans.len() && spans[next].range.start < end {
@@ -630,6 +1481,98 @@ fn build_flow(
             .copied()
             .filter(|s| s.range.start < end)
             .collect();
+        if let Some(grid) = grids.remove(&line_ix) {
+            let row_h = st.body * st.line_spacing + px(10.);
+            let height = if grid.separator {
+                px(0.)
+            } else {
+                row_h + grid.top + grid.bottom
+            };
+            widest = widest.max(*grid.edges.last().unwrap_or(&px(0.)));
+            lines.push(FlowLine {
+                start,
+                end,
+                y,
+                gap,
+                line_height: row_h,
+                height,
+                block: Block::Plain,
+                wrapped: None,
+                slots: IconSlots::default(),
+                icon_colors: Vec::new(),
+                font_size: st.body,
+                rows: vec![0],
+                grid: Some(grid),
+                fence: false,
+                opens: false,
+                math: None,
+            });
+            y += height;
+            start += raw.len() + 1;
+            continue;
+        }
+        if let Some(entry) = maths.rows.remove(&line_ix) {
+            let (height, math) = match entry {
+                Some(row) => (row.area_h, Some(row)),
+                None => (px(0.), None),
+            };
+            if let Some(r) = &math {
+                widest = widest.max(r.w);
+            }
+            lines.push(FlowLine {
+                start,
+                end,
+                y,
+                gap,
+                line_height: height.max(px(1.)),
+                height,
+                block: Block::Plain,
+                wrapped: None,
+                slots: IconSlots::default(),
+                icon_colors: Vec::new(),
+                font_size: st.body,
+                rows: vec![0],
+                grid: None,
+                fence: math.is_none(),
+                opens: false,
+                math,
+            });
+            y += height;
+            start += raw.len() + 1;
+            continue;
+        }
+        let editing_math = maths.editing.contains(&line_ix);
+        let on_line = touches(&st.caret, start, end);
+        if !st.raw && !on_line && (maths.open.contains(&line_ix) || maths.close.contains(&line_ix))
+        {
+            let opening = maths.open.contains(&line_ix);
+            let title_h = if opening {
+                px(CODE_TITLE_H + CODE_TOP_M)
+            } else {
+                px(CODE_TAIL + CODE_MARGIN)
+            };
+            lines.push(FlowLine {
+                start,
+                end,
+                y,
+                gap,
+                line_height: st.body * st.line_spacing,
+                height: title_h,
+                block: Block::Code,
+                wrapped: None,
+                slots: IconSlots::default(),
+                icon_colors: Vec::new(),
+                font_size: st.body,
+                rows: vec![0],
+                grid: None,
+                fence: true,
+                opens: opening,
+                math: None,
+            });
+            y += title_h;
+            start += raw.len() + 1;
+            continue;
+        }
         let (_, block, heading) = {
             // Zeilenstil: was die ganze Zeile deckt (Überschrift, Block).
             let whole: Vec<&StyledSpan> = covering
@@ -648,11 +1591,73 @@ fn build_flow(
         };
         let line_height = size * st.line_spacing;
         // Im Code-Block bleibt `:ph-name:` Text (dieselbe Regel wie im Puffer).
-        let slots = if fence.feed(content) || st.raw {
+        let was_open = fence.is_open();
+        let in_fence = fence.feed(content);
+        if in_fence && !was_open {
+            code_lang = crate::editor::markdown::language_range(content)
+                .map(|r| content[r].to_string())
+                .unwrap_or_default();
+            hl_state = Default::default();
+        }
+        let code_tokens = if in_fence
+            && was_open
+            && !st.raw
+            && crate::editor::markdown::fence_info(content).is_none()
+        {
+            crate::editor::highlight::line(&code_lang, content, &mut hl_state)
+        } else {
+            Vec::new()
+        };
+        // Zaunzeilen verschwinden (der Block ist ein Kasten), außer der Cursor steht darin.
+        #[allow(clippy::collapsible_if)]
+        if in_fence && !st.raw {
+            if crate::editor::markdown::fence_info(content).is_some() {
+                let on_it = touches(&st.caret, start, end);
+                if !on_it {
+                    let title_h = if was_open {
+                        px(CODE_TAIL + CODE_MARGIN)
+                    } else {
+                        px(CODE_TITLE_H + CODE_TOP_M)
+                    };
+                    lines.push(FlowLine {
+                        start,
+                        end,
+                        y,
+                        gap,
+                        line_height,
+                        height: title_h,
+                        block: Block::Code,
+                        wrapped: None,
+                        slots: IconSlots::default(),
+                        icon_colors: Vec::new(),
+                        font_size: size,
+                        rows: vec![0],
+                        grid: None,
+                        fence: true,
+                        opens: !was_open,
+                        math: None,
+                    });
+                    y += title_h;
+                    start += raw.len() + 1;
+                    continue;
+                }
+            }
+        }
+        let mut slots = if in_fence || st.raw {
             IconSlots::default()
         } else {
             IconSlots::from_line(content, &crate::assets::icon_exists)
         };
+        if st.hide_syntax && !in_fence && !st.raw && st.reveal != Some(start) {
+            let hidden: Vec<Range<usize>> = covering
+                .iter()
+                .filter(|s| s.kind == SpanKind::Marker)
+                .map(|s| {
+                    s.range.start.clamp(start, end) - start..s.range.end.clamp(start, end) - start
+                })
+                .collect();
+            slots = slots.with_hidden(&hidden);
+        }
         let mut icon_colors: Vec<Hsla> = Vec::new();
         let wrapped = if content.is_empty() {
             None
@@ -666,6 +1671,9 @@ fn build_flow(
             }
             if let Some(m) = marked {
                 cuts.extend([m.start.clamp(start, end), m.end.clamp(start, end)]);
+            }
+            for (r, _) in &code_tokens {
+                cuts.extend([start + r.start, start + r.end]);
             }
             // Icons werden nie geteilt: Schnitte nur davor und dahinter.
             cuts.retain(|c| {
@@ -682,15 +1690,21 @@ fn build_flow(
             cuts.dedup();
             let runs: Vec<TextRun> = cuts
                 .windows(2)
-                .map(|w| {
+                .filter_map(|w| {
                     let (a, b) = (w[0], w[1]);
+                    // Ausgeblendete Syntax hat im gesetzten Text keinen Lauf.
+                    if slots.slots.iter().any(|s| {
+                        s.is_hidden() && start + s.src.start <= a && b <= start + s.src.end
+                    }) {
+                        return None;
+                    }
                     let on: Vec<&StyledSpan> = covering
                         .iter()
                         .copied()
                         .filter(|s| s.range.start <= a && s.range.end >= b)
                         .collect();
                     let (f, blk, h) = flags_for(&on);
-                    let mono = st.raw || f.code || blk == Block::Code;
+                    let mono = st.raw || f.code || blk == Block::Code || editing_math;
                     // Markdown-Ansicht: weder fett noch kursiv, nur Farbe.
                     let styled = !st.raw;
                     let font = Font {
@@ -714,34 +1728,48 @@ fn build_flow(
                     };
                     let color = if st.raw {
                         raw_color(&f, blk, h, st)
-                    } else if f.link {
+                    } else if f.link || f.note {
                         st.accent
                     } else if f.marker || f.muted {
                         st.muted
+                    } else if let Some(c) = f.tint.fg {
+                        // (nur außerhalb der Markdown-Ansicht: dort gilt `raw_color`)
+                        tint_color(c, false, st.adapt_tints)
                     } else {
                         st.fg
                     };
+                    let color = code_tokens
+                        .iter()
+                        .find(|(r, _)| start + r.start <= a && b <= start + r.end)
+                        .map_or(color, |(_, t)| st.tok[*t as usize]);
+                    // Markdown-Ansicht: Quelltext, ohne Farbe aus den Spans.
+                    let background = f
+                        .tint
+                        .bg
+                        .filter(|_| !st.raw)
+                        .map(|c| tint_color(c, true, st.adapt_tints))
+                        .or_else(|| (f.note && !st.raw).then_some(st.note_bg))
+                        .or_else(|| (f.code && blk != Block::Code).then_some(st.code_bg));
                     let is_marked =
                         marked.is_some_and(|m| m.start <= a && m.end >= b && !m.is_empty());
-                    let in_icon = slots
-                        .slots
-                        .iter()
-                        .any(|s| start + s.src.start == a && start + s.src.end == b);
+                    let in_icon = slots.slots.iter().any(|s| {
+                        !s.is_hidden() && start + s.src.start == a && start + s.src.end == b
+                    });
                     if in_icon {
                         icon_colors.push(color);
                     }
-                    TextRun {
+                    Some(TextRun {
                         len: if in_icon { ICON_SLOT.len() } else { b - a },
                         font,
                         color,
-                        background_color: (f.code && blk != Block::Code).then_some(st.code_bg),
+                        background_color: background,
                         underline: (f.link || is_marked).then_some(UnderlineStyle {
                             thickness: px(1.),
                             color: Some(color),
                             wavy: false,
                         }),
                         strikethrough: None,
-                    }
+                    })
                 })
                 .collect();
             let wrap = width.map(|w| w.max(px(24.)));
@@ -757,6 +1785,9 @@ fn build_flow(
                 .ok()
                 .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)))
         };
+        // Formelblock in Bearbeitung: Quelltext in Festschrift im Kasten, Vorschau darunter.
+        let block = if editing_math { Block::Code } else { block };
+        let preview = maths.previews.remove(&line_ix);
         let (rows, height) = match &wrapped {
             Some(w) => {
                 let n = w.wrap_boundaries().len() + 1;
@@ -780,10 +1811,15 @@ fn build_flow(
             }
             None => (vec![0], line_height),
         };
+        let height = height + preview.as_ref().map_or(px(0.), |p| p.area_h);
+        if let Some(p) = &preview {
+            widest = widest.max(p.w);
+        }
         lines.push(FlowLine {
             start,
             end,
             y,
+            gap,
             line_height,
             height,
             block,
@@ -792,14 +1828,101 @@ fn build_flow(
             icon_colors,
             font_size: size,
             rows,
+            grid: None,
+            fence: false,
+            opens: (in_fence && !was_open) || maths.first.contains(&line_ix),
+            math: preview,
         });
         y += height;
         start = start + raw.len() + 1;
     }
+    // Blöcke hinter dem letzten Zeilenende (veralteter Vergleich).
+    while next_ghost < st.ghosts.len() {
+        ghosts.push((y, next_ghost));
+        y += st.ghost_row() * st.ghosts[next_ghost].lines.len() as f32;
+        next_ghost += 1;
+    }
+    // Kästen der Code-Blöcke mit ausgeblendeten Zäunen: Knopf „Kopieren“.
+    let mut code_boxes = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].block != Block::Code {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        j += 1;
+        while j < lines.len() && lines[j].block == Block::Code && !lines[j].opens {
+            j += 1;
+        }
+        let body: Vec<&FlowLine> = lines[i..j].iter().filter(|l| !l.fence).collect();
+        if lines[i..j].iter().any(|l| l.fence) && !body.is_empty() {
+            let fence_line = &text_src[lines[i].start..lines[i].end];
+            let info = crate::editor::markdown::fence_info(fence_line);
+            let ln_on = info.is_some_and(|inf| crate::editor::markdown::info_has(inf, "ln"));
+            code_boxes.push(CodeBox {
+                top: lines[i].y + top_margin(&lines[i]),
+                fence: info.map(|_| lines[i].start..lines[i].end),
+                ln_on,
+            });
+        }
+        i = j;
+    }
     Flow {
         lines,
+        ghosts,
         width: width.unwrap_or(widest),
         height: y,
+        code_boxes,
+    }
+}
+
+impl GridRow {
+    /// Höhe der eigentlichen Zeile ohne Beschriftungs- und Knopfstreifen.
+    fn row_h(&self, line: &FlowLine) -> Pixels {
+        line.height - self.top - self.bottom
+    }
+
+    /// Zelle, zu der die Stelle `local` (Byte in der Zeile) gehört.
+    fn cell_for(&self, local: usize) -> usize {
+        self.spans
+            .iter()
+            .position(|c| c.seg.start <= local && local <= c.seg.end)
+            .or_else(|| self.spans.iter().rposition(|c| c.seg.start <= local))
+            .unwrap_or(0)
+    }
+
+    /// x-Lage der Stelle `local` in Zelle `c`, vom Flussrand aus.
+    fn x_for(&self, c: usize, local: usize) -> Pixels {
+        let Some((shaped, x)) = self.cells.get(c) else {
+            return px(0.);
+        };
+        let content = &self.spans[c].content;
+        if self.caret_cell == Some(c) || self.exact.get(c).copied().unwrap_or(false) {
+            let idx = local.saturating_sub(content.start).min(content.len());
+            *x + shaped.x_for_index(idx)
+        } else {
+            *x
+        }
+    }
+
+    /// Stelle (Byte in der Zeile) zum x-Wert `x` vom Flussrand aus.
+    fn local_for_x(&self, x: Pixels) -> usize {
+        let cols = self.spans.len();
+        let c = (0..cols)
+            .rposition(|c| self.edges[c] <= x)
+            .unwrap_or(0)
+            .min(cols.saturating_sub(1));
+        let content = &self.spans[c].content;
+        let Some((shaped, cx)) = self.cells.get(c) else {
+            return content.end;
+        };
+        if self.caret_cell == Some(c) || self.exact.get(c).copied().unwrap_or(false) {
+            let idx = shaped.closest_index_for_x(x - *cx).min(content.len());
+            content.start + idx
+        } else {
+            content.end
+        }
     }
 }
 
@@ -812,6 +1935,84 @@ impl FlowLine {
 }
 
 impl Flow {
+    /// Tabelle (Anfang einer ihrer Zeilen), über der `p` liegt, samt der Streifen für `+` rechts und unten.
+    fn table_over(&self, p: Point<Pixels>) -> Option<usize> {
+        let ix = self.lines.partition_point(|l| l.y + l.height <= p.y);
+        let line = self.lines.get(ix)?;
+        let g = line.grid.as_ref()?;
+        let right = *g.edges.last()?;
+        (p.x >= px(-4.) && p.x <= right + px(6. + TABLE_ADD + 6.)).then_some(line.start)
+    }
+
+    /// Unterkante (Fluss-y) des Blocks, zu dem `offset` gehört: Code, Formel oder Tabelle.
+    fn block_bottom(&self, offset: usize) -> Option<Pixels> {
+        let ix = self.line_at_offset(offset);
+        let line = self.lines.get(ix)?;
+        if line.grid.is_some() {
+            return Some(self.table_extent(offset).1);
+        }
+        if line.block != Block::Code {
+            return None;
+        }
+        let mut j = ix;
+        while j + 1 < self.lines.len()
+            && self.lines[j + 1].block == Block::Code
+            && !self.lines[j + 1].opens
+        {
+            j += 1;
+        }
+        let last = &self.lines[j];
+        Some(last.y + last.height - bottom_margin(last))
+    }
+
+    /// Knopf oder Griff einer Tabelle an Flussposition `p`.
+    fn table_hit(&self, p: Point<Pixels>) -> Option<TableHit> {
+        let ix = self.lines.partition_point(|l| l.y + l.height <= p.y);
+        let line = self.lines.get(ix)?;
+        let g = line.grid.as_ref().filter(|g| !g.separator)?;
+        let right = *g.edges.last()?;
+        let top = line.y + g.top;
+        let row_h = g.row_h(line);
+        let in_row = p.y >= top && p.y < top + row_h;
+        if g.last && p.y >= top + row_h && p.x >= px(0.) && p.x <= right {
+            return Some(TableHit::AddRow { offset: line.start });
+        }
+        if g.header && in_row && p.x >= right + px(6.) && p.x <= right + px(6. + TABLE_ADD) {
+            return Some(TableHit::AddCol { offset: line.end });
+        }
+        if in_row {
+            for (i, e) in g.edges.iter().enumerate().skip(1) {
+                if (p.x - *e).abs() <= px(3.) {
+                    return Some(TableHit::Resize {
+                        col: i - 1,
+                        offset: line.start,
+                        left: g.edges[i - 1],
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Obere und untere Kante der Tabelle, zu der die Zeile mit `offset` gehört.
+    fn table_extent(&self, offset: usize) -> (Pixels, Pixels) {
+        let ix = self.line_at_offset(offset);
+        let mut a = ix;
+        while a > 0 && self.lines[a - 1].grid.is_some() {
+            a -= 1;
+        }
+        let mut b = ix;
+        while b + 1 < self.lines.len() && self.lines[b + 1].grid.is_some() {
+            b += 1;
+        }
+        let (first, last) = (&self.lines[a], &self.lines[b]);
+        let g = last.grid.as_ref();
+        (
+            first.y,
+            last.y + last.height - g.map_or(px(0.), |g| g.bottom),
+        )
+    }
+
     fn line_at_offset(&self, offset: usize) -> usize {
         self.lines
             .partition_point(|l| l.start <= offset)
@@ -827,6 +2028,19 @@ impl Flow {
     fn point_for_offset(&self, offset: usize) -> (Point<Pixels>, Pixels) {
         let line = &self.lines[self.line_at_offset(offset)];
         let local = offset.saturating_sub(line.start).min(line.end - line.start);
+        if let Some(g) = &line.grid {
+            if g.separator || g.spans.is_empty() {
+                return (point(px(0.), line.y), line.line_height);
+            }
+            let c = g.cell_for(local);
+            return (
+                point(
+                    g.x_for(c, local),
+                    line.y + g.top + (g.row_h(line) - g.text_h) / 2.,
+                ),
+                g.text_h,
+            );
+        }
         let Some(w) = &line.wrapped else {
             return (point(px(0.), line.y), line.line_height);
         };
@@ -847,6 +2061,12 @@ impl Flow {
             .partition_point(|l| l.y + l.height <= p.y)
             .min(self.lines.len() - 1);
         let line = &self.lines[ix];
+        if let Some(g) = &line.grid {
+            if g.separator || g.spans.is_empty() {
+                return line.start;
+            }
+            return line.start + g.local_for_x(p.x).min(line.end - line.start);
+        }
         let Some(w) = &line.wrapped else {
             return line.start;
         };
@@ -920,6 +2140,26 @@ impl Flow {
             let a = range.start.max(line.start) - line.start;
             let b = range.end.min(line.end) - line.start;
             let past_end = range.end > line.end;
+            if let Some(g) = &line.grid {
+                if g.separator || g.spans.is_empty() || (a == b && !past_end) {
+                    continue;
+                }
+                let (ca, cb) = (g.cell_for(a), g.cell_for(b));
+                if ca == cb && g.caret_cell == Some(ca) && !past_end {
+                    let (x0, x1) = (g.x_for(ca, a), g.x_for(ca, b));
+                    out.push(Bounds::new(
+                        point(x0, line.y + g.top + (g.row_h(line) - g.text_h) / 2.),
+                        size((x1 - x0).max(px(1.)), g.text_h),
+                    ));
+                } else {
+                    let last = if past_end { g.spans.len() - 1 } else { cb };
+                    out.push(Bounds::new(
+                        point(g.edges[ca], line.y + g.top),
+                        size(g.edges[last + 1] - g.edges[ca], g.row_h(line)),
+                    ));
+                }
+                continue;
+            }
             let Some(w) = &line.wrapped else {
                 if past_end {
                     out.push(Bounds::new(
@@ -960,6 +2200,8 @@ impl Flow {
 
 struct FlowElement {
     view: Entity<EditorView>,
+    /// Führungslinie beim Ziehen einer Spaltengrenze: x, oben, unten (Flusskoordinaten).
+    table_guide: Option<(Pixels, Pixels, Pixels)>,
     text: SharedString,
     spans: Rc<Vec<StyledSpan>>,
     marked: Option<Range<usize>>,
@@ -992,6 +2234,97 @@ struct GutterPaint {
 }
 
 impl FlowElement {
+    /// Zeilennummern links neben dem Code-Kasten (nur der Quelltext, nicht die Zäune).
+    // shortcut: die Nummern stehen im Seitenrand und werden dort abgeschnitten, wenn er fehlt.
+    /// Breite des Streifens links vom Code für die Zeilennummern (Ziffern plus Polster).
+    fn line_number_gutter(&self, run: &[FlowLine]) -> Pixels {
+        let count = run.iter().filter(|l| !l.fence).count().max(1);
+        let digits = count.to_string().len() as f32;
+        let font = run
+            .iter()
+            .find(|l| !l.fence)
+            .map_or(self.style.body, |l| l.font_size);
+        px(digits * f32::from(font) * 0.85 * 0.62 + 12.)
+    }
+
+    fn paint_line_numbers(
+        &self,
+        flow: &Flow,
+        run: Range<usize>,
+        origin: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut n = 0;
+        for l in flow.lines[run].iter().filter(|l| !l.fence) {
+            n += 1;
+            let text = SharedString::from(n.to_string());
+            let style = TextRun {
+                len: text.len(),
+                font: Font {
+                    family: self.style.mono.clone(),
+                    features: FontFeatures::default(),
+                    fallbacks: None,
+                    weight: FontWeight::NORMAL,
+                    style: FontStyle::Normal,
+                },
+                color: self.style.muted,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window
+                .text_system()
+                .shape_line(text, l.font_size * 0.85, &[style], None);
+            let at = point(origin.x - px(12.) - shaped.width(), origin.y + l.y);
+            shaped
+                .paint(at, l.line_height, TextAlign::Left, None, window, cx)
+                .ok();
+        }
+    }
+
+    /// Senkrechte Linien an jeder Tabstufe der Einrückung im Code-Block.
+    fn paint_indent_guides(
+        &self,
+        flow: &Flow,
+        run: Range<usize>,
+        origin: Point<Pixels>,
+        window: &mut Window,
+    ) {
+        let lines = &flow.lines[run];
+        let tab = lines
+            .iter()
+            .find(|l| l.fence)
+            .and_then(|l| crate::editor::markdown::fence_info(&self.text[l.start..l.end]))
+            .and_then(|i| crate::editor::markdown::info_value(i, "tab"))
+            .unwrap_or(self.style.tab_width)
+            .clamp(1, 16);
+        let visible = window.content_mask().bounds;
+        let color = self.style.muted.opacity(0.22);
+        let mut lead = 0;
+        for l in lines.iter().filter(|l| !l.fence) {
+            let text = &self.text[l.start..l.end];
+            // Leere Zeilen setzen die Linien der Zeile davor fort.
+            if !text.trim().is_empty() {
+                lead = text.bytes().take_while(|b| *b == b' ').count();
+            }
+            let (top, bottom) = (origin.y + l.y, origin.y + l.y + l.height);
+            if bottom < visible.top() || top > visible.bottom() {
+                continue;
+            }
+            for col in (0..lead).step_by(tab) {
+                let x = flow
+                    .caret_rect(l.start + col, l.start + col, self.shape)
+                    .origin
+                    .x;
+                window.paint_quad(fill(
+                    Bounds::new(point(origin.x + x, top), size(px(1.), l.height)),
+                    color,
+                ));
+            }
+        }
+    }
+
     fn flow_for(&self, width: Option<Pixels>, window: &Window) -> Rc<Flow> {
         if let Some(f) = &*self.cache.borrow() {
             if width.is_none_or(|w| f.width == w) {
@@ -1034,6 +2367,7 @@ impl gpui::Element for FlowElement {
         self.cache.borrow_mut().take();
         let probe = FlowElement {
             view: self.view.clone(),
+            table_guide: self.table_guide,
             text: self.text.clone(),
             spans: self.spans.clone(),
             marked: self.marked.clone(),
@@ -1066,7 +2400,8 @@ impl gpui::Element for FlowElement {
             });
             let width = if wrap { width } else { None };
             let flow = probe.flow_for(width, window);
-            size(width.unwrap_or(flow.width), flow.height)
+            // Platz unter dem letzten Block für das „+“ zum Hinzufügen.
+            size(width.unwrap_or(flow.width), flow.height + px(48.))
         });
         (id, ())
     }
@@ -1100,15 +2435,52 @@ impl gpui::Element for FlowElement {
             cx,
         );
         let origin = bounds.origin;
-        for line in &flow.lines {
+        let mut i = 0;
+        while i < flow.lines.len() {
+            let line = &flow.lines[i];
             match line.block {
-                Block::Code => window.paint_quad(fill(
-                    Bounds::new(
-                        point(origin.x - px(8.), origin.y + line.y),
-                        size(bounds.size.width + px(16.), line.height),
-                    ),
-                    self.style.code_bg,
-                )),
+                Block::Code => {
+                    // Ein zusammenhängender Code-Block: ein Kasten, Sprache oben rechts.
+                    let mut j = i;
+                    j += 1;
+                    while j < flow.lines.len()
+                        && flow.lines[j].block == Block::Code
+                        && !flow.lines[j].opens
+                    {
+                        j += 1;
+                    }
+                    let last = &flow.lines[j - 1];
+                    let top = line.y + top_margin(line);
+                    let bottom = last.y + last.height - bottom_margin(last);
+                    let numbered = flow
+                        .code_boxes
+                        .iter()
+                        .any(|c| c.top == top && c.fence.is_some() && c.ln_on);
+                    // Mit Zeilennummern wächst der Kasten nach links, damit die Zahlen darin stehen.
+                    let gutter = if numbered {
+                        self.line_number_gutter(&flow.lines[i..j])
+                    } else {
+                        px(0.)
+                    };
+                    let width = bounds.size.width + px(16.) + gutter;
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(origin.x - px(8.) - gutter, origin.y + top),
+                            size(width, bottom - top),
+                        ),
+                        self.style.code_bg,
+                    ));
+                    if numbered {
+                        self.paint_line_numbers(flow, i..j, origin, window, cx);
+                    }
+                    // Führungslinien nur im Block, in dem der Cursor steht.
+                    let (from, to) = (flow.lines[i].start, flow.lines[j - 1].end);
+                    if !self.style.raw && (from..=to).contains(&self.selection.head) {
+                        self.paint_indent_guides(flow, i..j, origin, window);
+                    }
+                    i = j;
+                    continue;
+                }
                 Block::Quote if !self.style.raw => window.paint_quad(fill(
                     Bounds::new(
                         point(origin.x - px(10.), origin.y + line.y),
@@ -1118,10 +2490,12 @@ impl gpui::Element for FlowElement {
                 )),
                 Block::Quote | Block::Plain => {}
             }
+            i += 1;
         }
         if let Some(g) = &self.gutter {
             paint_gutter(g, flow, origin, window);
         }
+        paint_inline_diff(&self.style, flow, bounds, window, cx);
         // Treffer der Suche; nur die sichtbaren werden gezeichnet.
         let visible = window.content_mask().bounds;
         for (i, range) in self.highlights.iter().enumerate() {
@@ -1139,6 +2513,16 @@ impl gpui::Element for FlowElement {
                 window.paint_quad(fill(Bounds::new(origin + r.origin, r.size), color));
             }
         }
+        // Fläche der gesetzten Formeln unter der Markierung (sonst verdeckte sie diese).
+        for l in &flow.lines {
+            if let Some(m) = l.math.as_ref().filter(|m| !m.below) {
+                let frame = Bounds::new(
+                    point(origin.x - px(4.), origin.y + l.y + px(3.)),
+                    size(bounds.size.width + px(8.), m.area_h.max(l.height) - px(6.)),
+                );
+                window.paint_quad(fill(frame, self.style.math_bg));
+            }
+        }
         if !self.selection.is_empty() {
             for r in flow.selection_rects(self.selection.range()) {
                 window.paint_quad(fill(
@@ -1147,8 +2531,54 @@ impl gpui::Element for FlowElement {
                 ));
             }
         }
+        // Eine markierte gesetzte Formel: die Markierung liegt auf der Formel, nicht auf den
+        // versteckten Quelltextzeilen darunter.
+        if !self.selection.is_empty() {
+            let sel = self.selection.range();
+            for (i, l) in flow.lines.iter().enumerate() {
+                let Some(m) = l.math.as_ref().filter(|m| !m.below) else {
+                    continue;
+                };
+                let end = flow.lines[i + 1..]
+                    .iter()
+                    .take_while(|n| n.height == px(0.) && n.math.is_none())
+                    .last()
+                    .map_or(l.end, |n| n.end);
+                if sel.start <= end && sel.end > l.start {
+                    let frame = Bounds::new(
+                        point(origin.x - px(4.), origin.y + l.y + px(3.)),
+                        size(bounds.size.width + px(8.), m.area_h.max(l.height) - px(6.)),
+                    );
+                    window.paint_quad(fill(frame, self.selection_color));
+                }
+            }
+        }
+        // Klammerpaare nur im Code-Block, in dem der Cursor steht.
+        let in_code = flow.lines.iter().any(|l| {
+            l.block == Block::Code
+                && !l.fence
+                && l.start <= self.selection.head
+                && self.selection.head <= l.end
+        });
+        if self.selection.is_empty() && in_code {
+            if let Some((a, b)) = crate::editor::brackets::matching(&self.text, self.selection.head)
+            {
+                for at in [a, b] {
+                    let end = at + 1;
+                    for r in flow.selection_rects(at..end) {
+                        let bounds = Bounds::new(origin + r.origin, r.size);
+                        window.paint_quad(fill(bounds, self.style.accent.opacity(0.25)));
+                        window.paint_quad(gpui::outline(
+                            bounds,
+                            self.style.accent.opacity(0.7),
+                            gpui::BorderStyle::Solid,
+                        ));
+                    }
+                }
+            }
+        }
         let caret = flow.caret_rect(self.selection.head, self.caret_end, self.shape);
-        let show_caret = self.cursor_on && focus.is_focused(window);
+        let show_caret = self.cursor_on && focus.is_focused(window) && window.is_window_active();
         if show_caret && self.shape == CursorShape::Block {
             // Der Block liegt unter dem Text, damit der Buchstabe lesbar bleibt.
             window.paint_quad(fill(
@@ -1157,6 +2587,12 @@ impl gpui::Element for FlowElement {
             ));
         }
         for line in &flow.lines {
+            if let Some(g) = &line.grid {
+                paint_grid_row(g, line, origin, &self.style, window, cx);
+            }
+            if let Some(mr) = &line.math {
+                paint_math_row(mr, line, origin, bounds.size.width, &self.style, window, cx);
+            }
             if let Some(w) = &line.wrapped {
                 let at = point(origin.x, origin.y + line.y);
                 w.paint_background(at, line.line_height, TextAlign::Left, None, window, cx)
@@ -1172,6 +2608,15 @@ impl gpui::Element for FlowElement {
                 self.style.fg,
             ));
         }
+        if let Some((x, y0, y1)) = self.table_guide {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(origin.x + x - px(1.), origin.y + y0),
+                    size(px(2.), y1 - y0),
+                ),
+                self.style.accent,
+            ));
+        }
         if let Some(at) = self.drop_caret {
             let (p, lh) = flow.point_for_offset(at);
             window.paint_quad(fill(
@@ -1184,6 +2629,12 @@ impl gpui::Element for FlowElement {
         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
             if phase == gpui::DispatchPhase::Bubble {
                 view.update(cx, |v, cx| v.drag_move(ev, window, cx));
+            }
+        });
+        let view = self.view.clone();
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+            if phase == gpui::DispatchPhase::Bubble {
+                view.update(cx, |v, cx| v.link_hover(ev, cx));
             }
         });
         if self.gutter.is_some() {
@@ -1218,6 +2669,70 @@ impl gpui::Element for FlowElement {
     }
 }
 
+/// Inline-Diff: grüner Streifen hinter neuen und geänderten Zeilen, roter
+/// Grund mit dem alten Text (Mono, nicht wählbar) in den Lücken über den Zeilen.
+fn paint_inline_diff(
+    st: &FlowStyle,
+    flow: &Flow,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if st.ghosts.is_empty() && st.tinted.is_empty() {
+        return;
+    }
+    let origin = bounds.origin;
+    let full = |y: Pixels, h: Pixels| {
+        Bounds::new(
+            point(origin.x - px(8.), origin.y + y),
+            size(bounds.size.width + px(16.), h),
+        )
+    };
+    for r in &st.tinted {
+        let end = r.end.min(flow.lines.len());
+        for l in flow.lines.get(r.start.min(end)..end).unwrap_or(&[]) {
+            window.paint_quad(fill(full(l.y, l.height), st.added_bg));
+        }
+    }
+    let (row_h, font_size) = (st.ghost_row(), st.ghost_size());
+    for (top, ix) in &flow.ghosts {
+        let block = &st.ghosts[*ix];
+        let area = full(*top, row_h * block.lines.len() as f32);
+        window.paint_quad(fill(area, st.ghost_bg));
+        window.with_content_mask(Some(gpui::ContentMask { bounds: area }), |window| {
+            for (i, line) in block.lines.iter().enumerate() {
+                if line.is_empty() {
+                    continue;
+                }
+                let run = TextRun {
+                    len: line.len(),
+                    font: Font {
+                        family: st.mono.clone(),
+                        features: FontFeatures::default(),
+                        fallbacks: None,
+                        weight: FontWeight::NORMAL,
+                        style: FontStyle::Normal,
+                    },
+                    color: st.ghost_fg,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(line.clone()),
+                    font_size,
+                    &[run],
+                    None,
+                );
+                let at = point(origin.x, origin.y + *top + row_h * i as f32);
+                shaped
+                    .paint(at, row_h, TextAlign::Left, None, window, cx)
+                    .ok();
+            }
+        });
+    }
+}
+
 /// Zeichnet die Marken in den Seitenrand links vom Text: Leisten für neue
 /// und geänderte Zeilen, ein Dreieck (Pfad, keine runde Form) für Lücken.
 fn paint_gutter(g: &GutterPaint, flow: &Flow, origin: Point<Pixels>, window: &mut Window) {
@@ -1228,8 +2743,9 @@ fn paint_gutter(g: &GutterPaint, flow: &Flow, origin: Point<Pixels>, window: &mu
         .lines
         .iter()
         .map(|l| LineBox {
-            y: f32::from(l.y),
-            height: f32::from(l.height),
+            // Der alte Text über der Zeile gehört zur Marke.
+            y: f32::from(l.y - l.gap),
+            height: f32::from(l.height + l.gap),
         })
         .collect();
     let alpha = g.options.mode.opacity();
@@ -1286,16 +2802,36 @@ pub struct EditorView {
     reveal: bool,
     /// Fokus der Schaltflächen der Konfliktleiste.
     banner_focus: [FocusHandle; 3],
-    spans: Option<(u64, SharedString, Rc<Vec<StyledSpan>>)>,
+    spans: Option<(SpanKey, SharedString, Rc<Vec<StyledSpan>>)>,
+    /// Links der Notiz je Stand des Textes.
+    link_list: Option<(u64, Rc<Vec<crate::notes::links::Link>>)>,
+    link_popup: Option<crate::notes::link_suggest::LinkPopup>,
+    link_rows: Option<linkui::LinkRows>,
+    link_headings: Option<(PathBuf, Rc<Vec<crate::notes::headings::OutlineItem>>)>,
+    link_scroll: ScrollHandle,
+    /// Link unter der Maus und Zeigerstelle.
+    hover_link: Option<linkui::HoverLink>,
+    hover_pos: Point<Pixels>,
+    /// Ob ein Klick jetzt dem Link unter der Maus folgen würde.
+    hover_follow: bool,
     _note_sub: Subscription,
     /// Phase des blinkenden Cursors und der Takt dahinter.
     cursor_on: bool,
     blink: Option<Task<()>>,
     /// Ob der Editor beim letzten Zeichnen den Fokus hatte.
     focused: bool,
+    /// Auswahl, für die die Formatleiste mit Esc weggeschickt wurde.
+    toolbar_dismissed: Option<Selection>,
     /// Maus: Stelle des letzten Ereignisses, Ziehen von Text, Auto-Scrollen.
     last_mouse: Point<Pixels>,
     drag_text: Option<DragText>,
+    table_drag: Option<TableDrag>,
+    /// Zellen für eine Formel per Maus gewählt (wie in Excel).
+    ref_pick: Option<RefPick>,
+    table_hover: Option<TableHit>,
+    /// Tabelle unter dem Zeiger (für die `+`-Knöpfe).
+    table_over: Option<usize>,
+    /// Code-Block (Beginn des Textes), der eben kopiert wurde; verschwindet nach kurzer Zeit.
     drop_at: Option<usize>,
     autoscroll: Option<Task<()>>,
     find: Option<Entity<FindBar>>,
@@ -1307,6 +2843,10 @@ pub struct EditorView {
     find_subs: Vec<Subscription>,
     /// Offenes Slash-Menü.
     slash: Option<SlashState>,
+    /// Vorschläge für Formeln und LaTeX (Auswahl in `selected`).
+    completion: Option<Completion>,
+    /// Mit Esc geschlossen: für diese Startstelle nicht wieder öffnen.
+    completion_dismissed: Option<usize>,
     slash_scroll: ScrollHandle,
     /// Änderungsmarken: Basis, Treffer, Popover.
     gutter: GutterState,
@@ -1321,6 +2861,8 @@ pub struct EditorView {
 struct GutterState {
     base: GutterBase,
     changes: Rc<Vec<LineChange>>,
+    /// Alter Text der Änderungen für den Inline-Diff (leer, wenn aus).
+    ghosts: Rc<Vec<gutter::GhostBlock>>,
     /// Revision des Textes, zu der `changes` gehört.
     diffed_rev: Option<u64>,
     /// Zuletzt gesehene Revision (löst den entprellten Vergleich aus).
@@ -1342,6 +2884,59 @@ struct GutterPopover {
 
 /// Das offene Slash-Menü: Ort des `/`, gewählte Zeile und die bisherige
 /// Eingabe (zum Zurücksetzen der Auswahl, wenn sie sich ändert).
+/// Art des Blocks unter dem Cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockKind {
+    Table,
+    Code,
+    Math,
+}
+
+/// Öffnender Zaun (Byte-Bereich der Zeile) und Quelltext (ohne Zäune) des Codeblocks an `caret`.
+/// Ob der Knopf der Blockleiste nur ein Symbol trägt (quadratisch).
+fn text_less(icon: &str) -> bool {
+    !matches!(icon, "" | "text-indent")
+}
+
+fn code_block_at(text: &str, caret: usize) -> Option<(Range<usize>, Range<usize>)> {
+    let mut fence = crate::editor::markdown::FenceTracker::default();
+    let mut open: Option<(usize, usize)> = None; // Zeilenanfang und -ende des öffnenden Zauns
+    let mut pos = 0;
+    for line in text.split('\n') {
+        let end = pos + line.len();
+        let was_open = fence.is_open();
+        let inside = fence.feed(line);
+        if inside && !was_open {
+            open = Some((pos, end));
+        }
+        if let Some((os, oe)) = open {
+            let closed = inside && was_open && !fence.is_open();
+            if closed || end >= text.len() {
+                if caret >= os && caret <= end {
+                    let body_start = (oe + 1).min(text.len());
+                    let body_end = if closed {
+                        pos.saturating_sub(1).max(body_start)
+                    } else {
+                        end
+                    };
+                    return Some((os..oe, body_start..body_end));
+                }
+                open = None;
+            }
+        }
+        pos = end + 1;
+    }
+    None
+}
+
+/// Offene Vorschlagsliste.
+struct Completion {
+    offer: complete::Offer,
+    selected: usize,
+    /// Textstelle, an der die Liste hängt, wenn nicht am Cursor (Titelleiste eines Blocks).
+    anchor: Option<usize>,
+}
+
 struct SlashState {
     start: usize,
     selected: usize,
@@ -1349,6 +2944,41 @@ struct SlashState {
 }
 
 /// Markierter Text, der mit der Maus verschoben oder kopiert wird.
+/// Was unter dem Zeiger an einer Tabelle zu greifen ist.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TableHit {
+    /// Knopf „Zeile hinzufügen“ unter der Tabelle; `offset` liegt in der letzten Zeile.
+    AddRow { offset: usize },
+    /// Knopf „Spalte hinzufügen“ rechts am Kopf; `offset` liegt in der letzten Spalte.
+    AddCol { offset: usize },
+    /// Griff an einer Spaltengrenze; `left` ist die linke Kante der Spalte.
+    Resize {
+        col: usize,
+        offset: usize,
+        left: Pixels,
+    },
+}
+
+/// Laufende Zellwahl: Tabelle, erste Ecke und der eingefügte Bezug im Text.
+#[derive(Clone, Copy)]
+struct RefPick {
+    table: usize,
+    anchor: (usize, usize),
+    start: usize,
+    len: usize,
+}
+
+/// Laufendes Ziehen einer Spaltengrenze.
+struct TableDrag {
+    col: usize,
+    offset: usize,
+    left: Pixels,
+    /// Aktuelle Lage der Grenze im Fluss und die Höhe der Tabelle (Führungslinie).
+    x: Pixels,
+    y0: Pixels,
+    y1: Pixels,
+}
+
 struct DragText {
     range: Range<usize>,
     start: Point<Pixels>,
@@ -1398,12 +3028,25 @@ impl EditorView {
             reveal: false,
             banner_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             spans: None,
+            link_list: None,
+            link_popup: None,
+            link_rows: None,
+            link_headings: None,
+            link_scroll: ScrollHandle::new(),
+            hover_link: None,
+            hover_pos: Point::default(),
+            hover_follow: false,
             _note_sub: sub,
             cursor_on: true,
             blink: None,
             focused: false,
+            toolbar_dismissed: None,
             last_mouse: Point::default(),
             drag_text: None,
+            table_drag: None,
+            ref_pick: None,
+            table_hover: None,
+            table_over: None,
             drop_at: None,
             autoscroll: None,
             find: None,
@@ -1412,6 +3055,8 @@ impl EditorView {
             find_fade_task: None,
             find_subs: Vec::new(),
             slash: None,
+            completion: None,
+            completion_dismissed: None,
             slash_scroll: ScrollHandle::new(),
             gutter: GutterState::default(),
             gutter_task: None,
@@ -1487,6 +3132,8 @@ impl EditorView {
         self.reveal = true;
         let out = self.note.update(cx, |n, cx| n.edit(cx, f));
         self.slash_sync(cx);
+        self.completion_sync(cx);
+        self.link_popup_sync(cx);
         self.restart_blink(cx);
         out
     }
@@ -1528,7 +3175,7 @@ impl EditorView {
     fn focus_changed(&mut self, focused: bool, cx: &mut Context<Self>) {
         if self.focused != focused {
             self.focused = focused;
-            if !focused && self.slash.take().is_some() {
+            if !focused && (self.slash.take().is_some() || self.link_popup.take().is_some()) {
                 cx.notify();
             }
             self.restart_blink(cx);
@@ -1550,7 +3197,91 @@ impl EditorView {
         Some(Bounds::new(self.text_bounds.origin + r.origin, r.size))
     }
 
+    /// Zeigt die Formatleiste: eingeschaltet, Text markiert, Fokus im Editor,
+    /// nicht mit Esc weggeschickt (für diese Auswahl).
+    fn toolbar_shown(&self, cx: &App) -> bool {
+        if !self.options.selection_toolbar || !self.focused {
+            return false;
+        }
+        let sel = self.note.read(cx).buffer().selection();
+        sel.anchor != sel.head && self.toolbar_dismissed != Some(sel)
+    }
+
+    fn toolbar_element(
+        &mut self,
+        theme: &Theme,
+        text: &str,
+        spans: &[StyledSpan],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.toolbar_shown(cx) {
+            return None;
+        }
+        let flow = self.flow.as_ref()?;
+        let b = self.note.read(cx).buffer();
+        let range = b.selection().range();
+        let r = flow.caret_rect(
+            range.start,
+            b.next_grapheme(range.start),
+            self.options.cursor_style,
+        );
+        let at = Bounds::new(self.text_bounds.origin + r.origin, r.size);
+        let active = ops::active_formats(text, spans, range);
+        let placement =
+            crate::views::selection_toolbar::toolbar_placement(at, window.viewport_size());
+        let weak = cx.weak_entity();
+        let on_action: crate::views::selection_toolbar::OnAction =
+            Rc::new(move |action, window, cx| {
+                weak.update(cx, |t, cx| t.toolbar_action(action, window, cx))
+                    .ok();
+            });
+        Some(
+            crate::views::selection_toolbar::selection_toolbar(active, placement, theme, on_action)
+                .into_any_element(),
+        )
+    }
+
+    fn toolbar_action(
+        &mut self,
+        action: crate::views::selection_toolbar::ToolbarAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::views::selection_toolbar::ToolbarAction as A;
+        match action {
+            A::Bold => self.command(|b, s| Some(ops::toggle_inline(b, s, "**")), window, cx),
+            A::Italic => self.command(|b, s| Some(ops::toggle_inline(b, s, "*")), window, cx),
+            A::Strike => self.command(|b, s| Some(ops::toggle_inline(b, s, "~~")), window, cx),
+            A::Code => self.command(|b, s| Some(ops::toggle_inline(b, s, "`")), window, cx),
+            A::Link => self.command(|b, s| Some(ops::insert_link(b, s)), window, cx),
+            A::PageLink => {
+                let r = self.selection(cx).range();
+                let picked = self.note.read(cx).buffer().slice(r.clone());
+                self.open_link_popup_for(r, &picked, window, cx)
+            }
+            A::TextColor => self.open_tint_picker(TintKind::Text, None, window, cx),
+            A::TextBackground => self.open_tint_picker(TintKind::Background, None, window, cx),
+            A::Heading(l) => self.set_heading(l, window, cx),
+            A::Bullet => self.command(|b, s| Some(ops::toggle_line_prefix(b, s, "- ")), window, cx),
+            A::Numbered => self.command(
+                |b, s| Some(ops::toggle_line_prefix(b, s, "1. ")),
+                window,
+                cx,
+            ),
+            A::Quote => self.command(|b, s| Some(ops::toggle_line_prefix(b, s, "> ")), window, cx),
+        }
+    }
+
     fn set_selection(&mut self, sel: Selection, window: &Window, cx: &mut Context<Self>) {
+        // Code- und Formelblöcke sind eigene Blöcke: der Cursor ruht nie auf ihren Zaunzeilen.
+        let sel = if sel.is_empty() && !self.mode.is_raw() {
+            let b = self.note.read(cx).buffer();
+            let at = fences::snap(&b.text(), sel.head, b.selection().head);
+            Selection::caret(at)
+        } else {
+            sel
+        };
         self.edit(cx, |b| b.set_selection(sel));
         window.notify_text_selection_changed(&self.focus);
         cx.notify();
@@ -1584,6 +3315,15 @@ impl EditorView {
             lh + px(1.)
         };
         let y = p.y + dy;
+        // Alter Text (Inline-Diff) ist kein Ziel des Cursors.
+        let y = px(gutter::skip_gap(
+            flow.lines
+                .iter()
+                .filter(|l| l.gap > px(0.))
+                .map(|l| (f32::from(l.y - l.gap), f32::from(l.y))),
+            f32::from(y),
+            rows < 0,
+        ));
         if y < px(0.) {
             return 0;
         }
@@ -1591,6 +3331,322 @@ impl EditorView {
             return buffer.len();
         }
         buffer.floor(flow.offset_for_point(point(x, y)))
+    }
+
+    /// Tabellenzelle: Tab, Enter und Pfeile an den Zellrändern springen zwischen Zellen.
+    /// `true`, wenn die Taste verbraucht ist. Nicht in der Markdown-Ansicht.
+    fn table_nav(&mut self, nav: table::Nav, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(r) = self.table_nav_target(nav, cx) else {
+            return false;
+        };
+        if let Some((range, text)) = r.edit {
+            self.replace_range(range, &text, window, cx);
+        }
+        self.end_composition(cx);
+        self.set_selection(
+            Selection {
+                anchor: r.anchor,
+                head: r.head,
+            },
+            window,
+            cx,
+        );
+        true
+    }
+
+    /// Block unter dem Cursor (nicht in der Markdown-Ansicht).
+    fn block_kind(&self, cx: &App) -> Option<BlockKind> {
+        if self.mode.is_raw() {
+            return None;
+        }
+        if self.in_table_cell(cx) {
+            return Some(BlockKind::Table);
+        }
+        let b = self.note.read(cx).buffer();
+        let text = b.text();
+        let head = b.selection().head;
+        if code_block_at(&text, head).is_some() {
+            return Some(BlockKind::Code);
+        }
+        let lines: Vec<&str> = text.split('\n').collect();
+        let mut fence = crate::editor::markdown::FenceTracker::default();
+        let fenced: Vec<bool> = lines.iter().map(|l| fence.feed(l)).collect();
+        let line = text[..head].matches('\n').count();
+        math::find_blocks(&lines, &fenced)
+            .iter()
+            .any(|m| m.lines.contains(&line))
+            .then_some(BlockKind::Math)
+    }
+
+    /// Werkzeugleiste für den Block unter dem Cursor.
+    fn block_bar_element(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        use gpui_kit::component::button::ButtonVariants as _;
+        use gpui_kit::component::toolbar::Toolbar;
+        if !self.options.block_toolbar || !self.focused {
+            return None;
+        }
+        let kind = self.block_kind(cx)?;
+        type Item = (&'static str, &'static str, Box<dyn gpui::Action>);
+        // Sprache und Zeilennummern des Code-Blocks unter dem Cursor.
+        let (lang, lines_on, tab_width) = {
+            let text = self.note.read(cx).buffer().text();
+            let head = self.selection(cx).head;
+            code_block_at(&text, head).map_or((String::new(), false, 0), |(f, _)| {
+                let line = &text[f];
+                let l = crate::editor::markdown::language_range(line)
+                    .map_or("", |r| &line[r])
+                    .to_string();
+                (
+                    l,
+                    crate::editor::markdown::info_has(line, "ln"),
+                    self.tab_width_at(head, cx),
+                )
+            })
+        };
+        let math_align = {
+            let text = self.note.read(cx).buffer().text();
+            fences::math_open_at(&text, self.selection(cx).head)
+                .map_or_else(Default::default, |(_, a)| a)
+        };
+        let groups: Vec<(&'static str, Vec<Item>)> = match kind {
+            BlockKind::Table => vec![
+                (
+                    "Einfügen",
+                    vec![
+                        ("arrow-line-up", "Zeile darüber", Box::new(TableRowAbove)),
+                        ("arrow-line-down", "Zeile darunter", Box::new(TableRowBelow)),
+                        ("arrow-line-left", "Spalte links", Box::new(TableColLeft)),
+                        ("arrow-line-right", "Spalte rechts", Box::new(TableColRight)),
+                    ],
+                ),
+                (
+                    "Ausrichtung",
+                    vec![
+                        ("text-align-left", "Linksbündig", Box::new(TableAlignLeft)),
+                        ("text-align-center", "Zentriert", Box::new(TableAlignCenter)),
+                        (
+                            "text-align-right",
+                            "Rechtsbündig",
+                            Box::new(TableAlignRight),
+                        ),
+                        ("text-columns", "A1-Namen zeigen", Box::new(TableToggleRefs)),
+                    ],
+                ),
+                (
+                    "Löschen",
+                    vec![
+                        (
+                            "arrows-in-line-vertical",
+                            "Zeile löschen",
+                            Box::new(TableDeleteRow),
+                        ),
+                        (
+                            "arrows-in-line-horizontal",
+                            "Spalte löschen",
+                            Box::new(TableDeleteCol),
+                        ),
+                    ],
+                ),
+            ],
+            BlockKind::Code => vec![(
+                "Code",
+                vec![
+                    ("", "Sprache wählen", Box::new(CodeLanguage)),
+                    ("hash-straight", "Zeilennummern", Box::new(CodeToggleLines)),
+                    (
+                        "text-indent",
+                        "Tabbreite wechseln (2, 4, 8)",
+                        Box::new(CodeTabWidth),
+                    ),
+                    ("copy", "Code kopieren", Box::new(CodeCopy)),
+                ],
+            )],
+            BlockKind::Math => vec![
+                (
+                    "Ausrichtung",
+                    vec![
+                        ("text-align-left", "Links", Box::new(MathAlignLeft)),
+                        ("text-align-center", "Mitte", Box::new(MathAlignCenter)),
+                        ("text-align-right", "Rechts", Box::new(MathAlignRight)),
+                    ],
+                ),
+                (
+                    "Formel",
+                    vec![("function", "LaTeX-Befehle", Box::new(MathCommands))],
+                ),
+            ],
+        };
+        // Unter dem Block, links bündig mit dem Kasten.
+        let flow = self.flow.as_ref()?;
+        let head = self.selection(cx).head;
+        let bottom = flow.block_bottom(head)?;
+        let at = self.text_bounds.origin + point(px(-8.), bottom + px(4.));
+        let width = self.text_bounds.size.width + px(16.);
+        let mut bar = Toolbar::new("block-bar");
+        let h = px(crate::ui::controls::CONTROL_H);
+        for (gi, (label, items)) in groups.into_iter().enumerate() {
+            if gi > 0 {
+                bar = bar.content(div().w(px(1.)).h(px(16.)).mx_1().bg(theme.border_default));
+            }
+            let buttons: Vec<gpui::AnyElement> = items
+                .into_iter()
+                .enumerate()
+                .map(|(i, (icon, tip, action))| {
+                    use gpui_kit::component::button::Button;
+                    let id = ("block-bar-item", gi * 10 + i);
+                    let on = (icon == "hash-straight" && lines_on)
+                        || (kind == BlockKind::Math
+                            && matches!(
+                                (icon, math_align),
+                                ("text-align-left", math::MathAlign::Left)
+                                    | ("text-align-center", math::MathAlign::Center)
+                                    | ("text-align-right", math::MathAlign::Right)
+                            ));
+                    let tint = if on { theme.accent } else { theme.fg_default };
+                    // Symbol, optional Beschriftung (Sprache, Tabbreite) und Pfeil bei Auswahllisten.
+                    let (glyph, text, caret) = match icon {
+                        "" => (
+                            complete::lang_icon(&lang),
+                            Some(if lang.is_empty() {
+                                "Sprache".to_string()
+                            } else {
+                                lang.clone()
+                            }),
+                            true,
+                        ),
+                        "text-indent" => (icon, Some(tab_width.to_string()), false),
+                        _ => (icon, None, false),
+                    };
+                    let b = Button::new(id).ghost().h(h).child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(crate::icons::icon(glyph).size(px(14.)).color(tint))
+                            .children(text)
+                            .children(caret.then(|| {
+                                crate::icons::icon("caret-down")
+                                    .size(px(10.))
+                                    .color(theme.fg_muted)
+                            })),
+                    );
+                    let b = if text_less(icon) { b.w(h) } else { b };
+                    let b = b.on_click(move |_, window, cx| {
+                        window.dispatch_action(action.boxed_clone(), cx)
+                    });
+                    // Kits eigener Tooltip braucht dessen `Root`; die App hat den Tooltip aus `ui::tooltip`.
+                    div()
+                        .id(("block-tip", gi * 10 + i))
+                        .when(on, |d| d.bg(theme.accent.opacity(0.18)))
+                        .tooltip(crate::ui::controls::text_tooltip(tip))
+                        .child(b)
+                        .into_any_element()
+                })
+                .collect();
+            bar = bar.content(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .debug_selector(move || format!("block-group-{label}"))
+                    .children(buttons),
+            );
+        }
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(at)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        div().w(width).flex().justify_center().child(
+                            crate::ui::overlay::panel_surface(theme, false)
+                                .id("block-bar")
+                                .debug_selector(|| "block-bar".into())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(bar),
+                        ),
+                    ),
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// „+“ unter dem letzten Block, rechtsbündig: öffnet die Blockauswahl (Slash-Menü) in einer neuen Zeile am Ende.
+    fn add_block_element(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if self.mode.is_raw() || self.text_bounds.size.width <= px(0.) {
+            return None;
+        }
+        let flow = self.flow.as_ref()?;
+        let size = px(crate::ui::controls::CONTROL_H);
+        let at = self.text_bounds.origin
+            + point(self.text_bounds.size.width - size, flow.height + px(8.));
+        let button = crate::ui::controls::tipped(
+            "Block hinzufügen",
+            crate::ui::controls::icon_button("add-block", "plus", false, cx)
+                .on_click(cx.listener(|this, _, window, cx| this.add_block(window, cx))),
+        );
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(at)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        div()
+                            .id("add-block-wrap")
+                            .debug_selector(|| "add-block".into())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(button),
+                    ),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
+    /// Neue Zeile am Ende mit `/`: das Slash-Menü bietet Text, Tabelle, Formel, Code …
+    fn add_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (len, eol, ends_line) = {
+            let b = self.note.read(cx).buffer();
+            let t = b.text();
+            (
+                t.len(),
+                b.eol().to_string(),
+                t.is_empty() || t.ends_with('\n'),
+            )
+        };
+        let insert = if ends_line {
+            "/".to_string()
+        } else {
+            format!("{eol}/")
+        };
+        self.focus.focus(window, cx);
+        self.replace_range(len..len, &insert, window, cx);
+        self.set_selection(Selection::caret(len + insert.len()), window, cx);
+        self.slash_open(cx);
+    }
+
+    /// Steht der Cursor in einer als Gitter gezeigten Tabellenzelle?
+    fn in_table_cell(&self, cx: &App) -> bool {
+        self.table_nav_target(table::Nav::Down, cx).is_some()
+    }
+
+    fn table_nav_target(&self, nav: table::Nav, cx: &App) -> Option<table::NavResult> {
+        if self.mode.is_raw() {
+            return None;
+        }
+        let sel = self.selection(cx);
+        if !sel.is_empty() && matches!(nav, table::Nav::Left | table::Nav::Right) {
+            return None;
+        }
+        let b = self.note.read(cx).buffer();
+        if !b
+            .line_text(b.line_of(sel.head))
+            .trim_start()
+            .starts_with('|')
+        {
+            return None;
+        }
+        table::navigate(&b.text(), sel.head, nav)
     }
 
     fn motion(&mut self, m: Motion, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1644,6 +3700,42 @@ impl EditorView {
         };
         self.end_composition(cx);
         self.set_selection(next, window, cx);
+        self.open_math_block(window, cx);
+    }
+
+    /// Rücktaste oder Entf an der Grenze eines Code- oder Formelblocks: die Zaunzeile bleibt heil,
+    /// ein leerer Block verschwindet. `true`, wenn nichts weiter zu tun ist.
+    fn block_edge(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.mode.is_raw() {
+            return false;
+        }
+        let b = self.note.read(cx).buffer();
+        match fences::edge(&b.text(), b.selection().head, forward) {
+            fences::Edge::None => false,
+            fences::Edge::Keep => true,
+            fences::Edge::Remove(r) => {
+                let at = r.start;
+                self.replace_range(r, "", window, cx);
+                self.set_selection(Selection::caret(at), window, cx);
+                true
+            }
+        }
+    }
+
+    /// Eine einzeilige Formel `$$ … $$`, in der der Cursor steht, wird zum Block (Zeile, Titelleiste).
+    fn open_math_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode.is_raw() || !self.selection(cx).is_empty() {
+            return;
+        }
+        let b = self.note.read(cx).buffer();
+        let text = b.text();
+        if !b.line_text(b.line_of(b.selection().head)).contains("$$") {
+            return;
+        }
+        if let Some((range, new, caret)) = fences::expand_single_math(&text, b.selection().head) {
+            self.replace_range(range, &new, window, cx);
+            self.set_selection(Selection::caret(caret), window, cx);
+        }
     }
 
     // ------------------------------------------------------------- Eingabe
@@ -1657,6 +3749,31 @@ impl EditorView {
     ) {
         self.end_composition(cx);
         self.replace_raw(range, text, window, cx);
+    }
+
+    /// Ersetzt eine Zeile über dem Cursor (Zaun) und lässt den Cursor, wo er war.
+    fn replace_keep_caret(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sel = self.selection(cx);
+        let delta = text.len() as isize - range.len() as isize;
+        let at = |p: usize| {
+            if p >= range.end {
+                (p as isize + delta) as usize
+            } else {
+                p
+            }
+        };
+        self.replace_range(range.clone(), text, window, cx);
+        let kept = Selection {
+            anchor: at(sel.anchor),
+            head: at(sel.head),
+        };
+        self.set_selection(kept, window, cx);
     }
 
     /// Ersetzt, ohne eine laufende IME-Eingabe zu beenden.
@@ -1733,10 +3850,67 @@ impl EditorView {
         self.replace_range(range, &text, window, cx);
     }
 
+    /// Shift+Enter in einem Code- oder Formelblock: Cursor hinter den Block (Zeile bei Bedarf anhängen).
+    fn exit_block(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let sel = self.selection(cx);
+        if self.mode.is_raw() {
+            return false;
+        }
+        {
+            let (text, eol) = {
+                let b = self.note.read(cx).buffer();
+                (b.text(), b.eol().to_string())
+            };
+            if let Some((at, add)) = crate::editor::fences::exit(&text, sel.head) {
+                let mut at = at;
+                if add {
+                    self.replace_range(text.len()..text.len(), &eol, window, cx);
+                    at = text.len() + eol.len();
+                }
+                self.set_selection(Selection::caret(at), window, cx);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Fensterposition des Textstücks bei `offset` (für Tests, die dorthin klicken).
+    #[cfg(test)]
+    pub(crate) fn window_point_of(&self, offset: usize) -> Option<Point<Pixels>> {
+        let (p, lh) = self.flow.as_ref()?.point_for_offset(offset);
+        Some(self.text_bounds.origin + p + point(px(2.), lh / 2.))
+    }
+
+    /// Setzt die Ausrichtung des Formelblocks unter dem Cursor (`$$`, `$$ left`, `$$ right`).
+    fn set_math_align(&mut self, align: math::MathAlign, w: &mut Window, cx: &mut Context<Self>) {
+        let text = self.note.read(cx).buffer().text();
+        let head = self.selection(cx).head;
+        if let Some((line, _)) = fences::math_open_at(&text, head) {
+            let indent = &text[line.clone()]
+                [..text[line.clone()].len() - text[line.clone()].trim_start().len()];
+            let new = match align.word() {
+                "" => format!("{indent}$$"),
+                word => format!("{indent}$$ {word}"),
+            };
+            self.replace_keep_caret(line, &new, w, cx);
+        }
+    }
+
+    /// Einrückung an `offset`: die `tab=`-Angabe des Code-Blocks dort, sonst die Einstellung.
+    fn tab_width_at(&self, offset: usize, cx: &App) -> usize {
+        let text = self.note.read(cx).buffer().text();
+        code_block_at(&text, offset)
+            .and_then(|(fence, _)| {
+                crate::editor::markdown::fence_info(&text[fence])
+                    .and_then(|i| crate::editor::markdown::info_value(i, "tab"))
+            })
+            .map_or(self.options.tab_width, |w| w.clamp(1, 16))
+    }
+
     /// Rückt die Zeilen der Auswahl um eine Stufe ein oder aus.
     fn shift_lines(&mut self, out: bool, window: &mut Window, cx: &mut Context<Self>) {
         let sel = self.selection(cx);
-        let width = self.options.tab_width;
+        let width = self.tab_width_at(sel.range().start, cx);
         let note = self.note.clone();
         let (edits, new_sel) = {
             let b = note.read(cx).buffer();
@@ -1820,7 +3994,7 @@ impl EditorView {
         if multi_line || list_line {
             self.shift_lines(false, window, cx);
         } else {
-            let spaces = " ".repeat(self.options.tab_width);
+            let spaces = " ".repeat(self.tab_width_at(sel.head, cx));
             self.replace_range(sel.range(), &spaces, window, cx);
         }
     }
@@ -1918,10 +4092,88 @@ impl EditorView {
         }
     }
 
+    /// Knopf oder Griff einer Tabelle unter dem Zeiger.
+    fn table_hit_at(&self, position: Point<Pixels>) -> Option<TableHit> {
+        if self.mode.is_raw() {
+            return None;
+        }
+        self.flow
+            .as_ref()?
+            .table_hit(position - self.text_bounds.origin)
+    }
+
+    /// Tabellenbefehl an der Cursorstelle (Menü, Palette).
+    fn table_op_selected(&mut self, op: table::Op, window: &mut Window, cx: &mut Context<Self>) {
+        let head = self.selection(cx).head;
+        self.table_op_at(head, op, window, cx);
+    }
+
+    /// Wendet einen Tabellenbefehl an der Stelle `offset` an (Knöpfe, Menü, Palette).
+    fn table_op_at(
+        &mut self,
+        offset: usize,
+        op: table::Op,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let text = self.note.read(cx).buffer().text();
+        let Some(r) = table::edit_table(&text, offset, op) else {
+            return false;
+        };
+        if let Some((range, ins)) = r.edit {
+            self.replace_range(range, &ins, window, cx);
+        }
+        self.set_selection(
+            Selection {
+                anchor: r.anchor,
+                head: r.head,
+            },
+            window,
+            cx,
+        );
+        true
+    }
+
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
+        if ev.click_count <= 1 && !ev.modifiers.shift {
+            match self.table_hit_at(ev.position) {
+                Some(TableHit::AddRow { offset }) => {
+                    self.table_op_at(offset, table::Op::RowBelow, window, cx);
+                    return;
+                }
+                Some(TableHit::AddCol { offset }) => {
+                    self.table_op_at(offset, table::Op::ColRight, window, cx);
+                    return;
+                }
+                Some(TableHit::Resize { col, offset, left }) => {
+                    let (y0, y1) = self
+                        .flow
+                        .as_ref()
+                        .map_or((px(0.), px(0.)), |f| f.table_extent(offset));
+                    self.table_drag = Some(TableDrag {
+                        col,
+                        offset,
+                        left,
+                        x: ev.position.x - self.text_bounds.origin.x,
+                        y0,
+                        y1,
+                    });
+                    cx.notify();
+                    return;
+                }
+                None => {}
+            }
+        }
+        if ev.click_count <= 1
+            && !ev.modifiers.shift
+            && self.start_ref_pick(ev.position, window, cx)
+        {
+            return;
+        }
         // Ein Klick in den Text beendet das Menü, auch wenn der Cursor am Befehl bleibt.
         self.slash = None;
+        self.link_popup = None;
         self.gutter.popover = None;
         self.preferred_x = None;
         self.end_composition(cx);
@@ -1929,14 +4181,21 @@ impl EditorView {
         let offset = self.offset_at(ev.position, cx);
         let sel = self.selection(cx);
         // Strg-Klick auf einen Link folgt ihm (wie F12).
+        // Render: jeder Link per Klick. Vorschau: Notiz-Links (`[[…]]`) ebenfalls, Weblinks nur mit Strg.
+        let plain_follow =
+            self.options.link_click_plain && !self.mode.is_raw() && !ev.modifiers.secondary(cx);
         if ev.click_count <= 1
-            && ev.modifiers.secondary(cx)
+            && (ev.modifiers.secondary(cx) || plain_follow)
             && !ev.modifiers.shift
             && !ev.modifiers.alt
         {
             let on_link = {
                 let text = self.note.read(cx).buffer().text();
-                crate::notes::links::link_at(&text, offset).is_some()
+                crate::notes::links::link_at(&text, offset).is_some_and(|l| {
+                    ev.modifiers.secondary(cx)
+                        || self.mode.hides_syntax()
+                        || l.kind == crate::notes::links::LinkKind::Wiki
+                })
             };
             if on_link {
                 self.set_selection(Selection::caret(offset), window, cx);
@@ -2019,6 +4278,7 @@ impl EditorView {
         };
         self.selecting = Some((origin, grain));
         self.set_selection(next, window, cx);
+        self.open_math_block(window, cx);
         self.start_autoscroll(cx);
     }
 
@@ -2048,7 +4308,99 @@ impl EditorView {
 
     /// Mausbewegung im ganzen Fenster: Auswahl ziehen, Text ziehen, Griff der
     /// Scrollleiste.
+    /// Klick auf eine Zelle, während der Cursor in einer Formel an einer Bezugsstelle steht:
+    /// der Bezug (`B2`) wird eingefügt, Ziehen macht daraus einen Bereich (`B2:C5`).
+    fn start_ref_pick(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let sel = self.selection(cx);
+        if self.mode.is_raw() || !sel.is_empty() {
+            return false;
+        }
+        let text = self.note.read(cx).buffer().text();
+        let Some((table, r0, c0)) = table::pick_context(&text, sel.head) else {
+            return false;
+        };
+        let offset = self.offset_at(position, cx);
+        let Some((t, r, c)) = table::cell_at(&text, offset) else {
+            return false;
+        };
+        if t != table || (r, c) == (r0, c0) {
+            return false;
+        }
+        let s = table::ref_text((r, c), (r, c));
+        self.end_composition(cx);
+        self.replace_range(sel.head..sel.head, &s, window, cx);
+        self.set_selection(Selection::caret(sel.head + s.len()), window, cx);
+        self.ref_pick = Some(RefPick {
+            table,
+            anchor: (r, c),
+            start: sel.head,
+            len: s.len(),
+        });
+        true
+    }
+
+    fn drag_ref_pick(
+        &mut self,
+        mut p: RefPick,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.note.read(cx).buffer().text();
+        let offset = self.offset_at(ev.position, cx);
+        let Some((t, r, c)) = table::cell_at(&text, offset) else {
+            return;
+        };
+        if t != p.table {
+            return;
+        }
+        let s = table::ref_text(p.anchor, (r, c));
+        if s.len() == p.len && text.get(p.start..p.start + p.len) == Some(s.as_str()) {
+            return;
+        }
+        self.replace_range(p.start..p.start + p.len, &s, window, cx);
+        p.len = s.len();
+        self.set_selection(Selection::caret(p.start + p.len), window, cx);
+        self.ref_pick = Some(p);
+    }
+
     fn drag_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.ref_pick {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                self.drag_ref_pick(p, ev, window, cx);
+            } else {
+                self.ref_pick = None;
+            }
+            return;
+        }
+        if let Some(d) = &mut self.table_drag {
+            if ev.pressed_button != Some(MouseButton::Left) {
+                self.table_drag = None;
+            } else {
+                d.x = (ev.position.x - self.text_bounds.origin.x)
+                    .max(d.left + px(TABLE_DASH_PX * 3.));
+            }
+            cx.notify();
+            return;
+        }
+        let over = self
+            .flow
+            .as_ref()
+            .and_then(|f| f.table_over(ev.position - self.text_bounds.origin));
+        if over != self.table_over {
+            self.table_over = over;
+            cx.notify();
+        }
+        let hover = self.table_hit_at(ev.position);
+        if hover != self.table_hover {
+            self.table_hover = hover;
+            cx.notify();
+        }
         if self.selecting.is_none() && self.drag_text.is_none() {
             return;
         }
@@ -2082,6 +4434,20 @@ impl EditorView {
     }
 
     fn drag_end(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ref_pick.take().is_some() {
+            return;
+        }
+        if let Some(d) = self.table_drag.take() {
+            let dashes = (f32::from(d.x - d.left) / TABLE_DASH_PX).round().max(3.) as usize;
+            self.table_op_at(
+                d.offset,
+                table::Op::Width { col: d.col, dashes },
+                window,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         if let Some(d) = self.drag_text.take() {
             let target = self.offset_at(ev.position, cx);
             self.drop_at = None;
@@ -2235,14 +4601,29 @@ impl EditorView {
     }
 
     fn spans(&mut self, cx: &App) -> (SharedString, Rc<Vec<StyledSpan>>) {
-        let note = self.note.read(cx);
-        let rev = note.buffer().revision();
+        let rev = self.note.read(cx).buffer().revision();
+        let key = (rev, crate::editor::linkenv::env_rev(cx), self.mode.is_raw());
         match &self.spans {
-            Some((r, t, s)) if *r == rev => (t.clone(), s.clone()),
+            Some((k, t, s)) if *k == key => (t.clone(), s.clone()),
             _ => {
-                let text: SharedString = note.buffer().text().into();
-                let spans = Rc::new(style_spans(&text));
-                self.spans = Some((rev, text.clone(), spans.clone()));
+                let text: SharedString = self.note.read(cx).buffer().text().into();
+                let mut spans = style_spans(&text);
+                if !key.2 {
+                    let list = self.link_list(cx);
+                    let env = cx.try_global::<crate::editor::linkenv::LinkEnv>();
+                    let from = self.note.read(cx).path().to_path_buf();
+                    spans.extend(linkui::decorate(&text, &list, &|l| {
+                        env.map(|e| linkui::is_broken(&e.index, l, &from))
+                    }));
+                    spans.sort_by(|a, b| {
+                        a.range
+                            .start
+                            .cmp(&b.range.start)
+                            .then(b.range.end.cmp(&a.range.end))
+                    });
+                }
+                let spans = Rc::new(spans);
+                self.spans = Some((key, text.clone(), spans.clone()));
                 (text, spans)
             }
         }
@@ -2463,6 +4844,206 @@ fn local_stamp() -> Stamp {
 }
 
 impl EditorView {
+    /// Hält die Vorschlagsliste zum Cursor passend (Formelfunktionen, LaTeX-Befehle).
+    fn completion_sync(&mut self, cx: &App) {
+        let keep = self
+            .completion
+            .as_ref()
+            .map(|c| (c.offer.start, c.selected));
+        self.completion = None;
+        if self.slash.is_some() || self.link_popup.is_some() || self.marked.is_some() {
+            return;
+        }
+        let b = self.note.read(cx).buffer();
+        let sel = b.selection();
+        if !sel.is_empty() {
+            return;
+        }
+        let line = b.line_text(b.line_of(sel.head));
+        let fence = line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~");
+        if !(line.contains('\\')
+            || line.contains(':')
+            || (line.contains('|') && line.contains('='))
+            || fence)
+        {
+            return;
+        }
+        let Some(offer) = complete::offer(&b.text(), sel.head) else {
+            return;
+        };
+        if self.completion_dismissed == Some(offer.start) {
+            return;
+        }
+        self.completion_dismissed = None;
+        let selected = match keep {
+            Some((start, sel)) if start == offer.start => sel.min(offer.items.len() - 1),
+            _ => 0,
+        };
+        self.completion = Some(Completion {
+            offer,
+            selected,
+            anchor: None,
+        });
+    }
+
+    /// Pfeil in der Vorschlagsliste; `false`, wenn keine offen ist.
+    fn completion_step(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        let Some(c) = self.completion.as_mut() else {
+            return false;
+        };
+        let n = c.offer.items.len() as isize;
+        c.selected = (c.selected as isize + delta).rem_euclid(n) as usize;
+        self.slash_scroll.scroll_to_item(c.selected);
+        cx.notify();
+        true
+    }
+
+    /// Enter oder Tab übernimmt den gewählten Vorschlag; `false`, wenn keine Liste offen ist.
+    fn completion_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(c) = self.completion.as_ref() else {
+            return false;
+        };
+        self.completion_pick(c.selected, window, cx);
+        true
+    }
+
+    fn completion_pick(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.completion.take() else {
+            return;
+        };
+        let Some(item) = c.offer.items.get(ix).cloned() else {
+            return;
+        };
+        // Die Sprachwahl der Titelleiste ersetzt das Sprachwort, wo auch der Cursor steht.
+        let to = c.offer.end.unwrap_or(self.selection(cx).head);
+        if c.anchor.is_some() {
+            // Aus der Titelleiste gewählt: der Cursor bleibt im Code.
+            self.replace_keep_caret(c.offer.start..to, &item.insert, window, cx);
+            return;
+        }
+        self.replace_range(c.offer.start..to, &item.insert, window, cx);
+        let mut at = c.offer.start + item.caret;
+        if c.offer.kind == complete::Kind::Language {
+            // Der Zaun verschwindet wieder: der Cursor geht in die erste Codezeile.
+            let b = self.note.read(cx).buffer();
+            let next = b.line_of(at) + 1;
+            if next < b.line_count() {
+                at = b.line_start(next);
+            }
+        }
+        self.set_selection(Selection::caret(at), window, cx);
+    }
+
+    fn completion_element(
+        &mut self,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let c = self.completion.as_ref()?;
+        let selected = c.selected;
+        let icon = match c.offer.kind {
+            complete::Kind::Formula => "function",
+            complete::Kind::Math => "function",
+            complete::Kind::Language => "code",
+            complete::Kind::Icon => "smiley",
+        };
+        let rows: Vec<SlashRow> = c
+            .offer
+            .items
+            .iter()
+            .map(|i| SlashRow {
+                label: i.label.clone().into(),
+                icon: match c.offer.kind {
+                    complete::Kind::Language => complete::lang_icon(&i.label),
+                    // Icons zeigen sich selbst; Emojis tragen ihr Zeichen im Namen.
+                    complete::Kind::Icon => crate::icon_index::index()
+                        .get(&i.label)
+                        .map_or(icon, |e| e.name),
+                    _ => icon,
+                },
+                detail: i.detail.clone().into(),
+            })
+            .collect();
+        let at = match c.anchor {
+            Some(offset) => {
+                let flow = self.flow.as_ref()?;
+                let r = flow.caret_rect(offset, offset, self.options.cursor_style);
+                Bounds::new(self.text_bounds.origin + r.origin, r.size)
+            }
+            None => self.caret_bounds(cx)?,
+        };
+        let placement = slash_placement(at, rows.len(), window.viewport_size());
+        let weak = cx.weak_entity();
+        let pick: OnPick = {
+            let weak = weak.clone();
+            Rc::new(move |ix, window, cx| {
+                weak.update(cx, |this, cx| this.completion_pick(ix, window, cx))
+                    .ok();
+            })
+        };
+        let hover: OnPick = {
+            let weak = weak.clone();
+            Rc::new(move |ix, _, cx| {
+                weak.update(cx, |this, cx| {
+                    if let Some(c) = this.completion.as_mut() {
+                        if c.selected != ix {
+                            c.selected = ix;
+                            cx.notify();
+                        }
+                    }
+                })
+                .ok();
+            })
+        };
+        let close: OnClose = Rc::new(move |_, cx| {
+            weak.update(cx, |this, cx| {
+                this.completion_dismiss();
+                cx.notify();
+            })
+            .ok();
+        });
+        let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
+        Some(
+            slash_menu(
+                &rows,
+                selected,
+                placement,
+                theme,
+                ui_size,
+                &self.slash_scroll,
+                SlashHandlers {
+                    on_pick: pick,
+                    on_hover: hover,
+                    on_close: close,
+                    motion: crate::ui::motion::Motion::of(cx),
+                },
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// Öffnet die Sprachliste für den Zaun `fence` (Titelleiste), ohne den Cursor zu bewegen.
+    fn open_language_list(&mut self, fence: Range<usize>, cx: &mut Context<Self>) {
+        let text = self.note.read(cx).buffer().text();
+        if let Some(offer) = complete::languages_at(&text, fence.start) {
+            self.completion = Some(Completion {
+                offer,
+                selected: 0,
+                anchor: Some(fence.start),
+            });
+            self.completion_dismissed = None;
+            cx.notify();
+        }
+    }
+
+    /// Schließt die Liste bis zur nächsten Eingabe an anderer Stelle (Esc).
+    fn completion_dismiss(&mut self) {
+        if let Some(c) = self.completion.take() {
+            self.completion_dismissed = Some(c.offer.start);
+        }
+    }
+
     /// Ob das Slash-Menü offen ist.
     #[cfg(test)]
     fn slash_open_now(&self) -> bool {
@@ -2560,6 +5141,9 @@ impl EditorView {
 
     /// Pfeil im Menü; `false`, wenn keins offen ist (dann bewegt sich der Text).
     fn slash_step(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        if self.link_popup.is_some() {
+            return self.link_step(delta, cx);
+        }
         if self.slash.is_none() {
             return false;
         }
@@ -2577,6 +5161,9 @@ impl EditorView {
     /// Enter/Tab im Menü; `false`, wenn keins offen ist oder nichts passt
     /// (das Menü schließt dann, und die Taste wirkt im Text).
     fn slash_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.link_popup.is_some() {
+            return self.link_confirm(window, cx);
+        }
         let Some(st) = self.slash.as_ref() else {
             return false;
         };
@@ -2632,7 +5219,14 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         match block {
+            InsertBlock::PageLink => self.open_link_popup(range, window, cx),
             InsertBlock::Icon => self.open_icon_picker(range, window, cx),
+            InsertBlock::TextColor => {
+                self.open_tint_picker(TintKind::Text, Some(range), window, cx)
+            }
+            InsertBlock::TextBackground => {
+                self.open_tint_picker(TintKind::Background, Some(range), window, cx)
+            }
             InsertBlock::Emoji => {
                 if !range.is_empty() {
                     self.replace_range(range, "", window, cx);
@@ -2648,6 +5242,159 @@ impl EditorView {
                 }
             }
         }
+    }
+
+    /// Öffnet den Farbwähler für Textfarbe oder Texthintergrund. `slash` ist der
+    /// Bereich des getippten Slash-Befehls, der danach entfällt.
+    fn open_tint_picker(
+        &mut self,
+        kind: TintKind,
+        slash: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(overlay) = cx.try_global::<ContextMenuEnv>().map(|e| e.overlay.clone()) else {
+            return;
+        };
+        let anchor = match self.caret_bounds(cx) {
+            Some(b) => MenuAnchor::AtPoint(point(b.origin.x, b.origin.y + b.size.height)),
+            None => MenuAnchor::AtPoint(Point::default()),
+        };
+        // Die Farbe der Auswahl (falls einheitlich) ist der Ausgangswert.
+        let b = self.note.read(cx).buffer();
+        let range = b.selection().range();
+        let current = colorspan::tint_of_range(&b.text(), range);
+        let initial = match kind {
+            TintKind::Text => current.fg,
+            TintKind::Background => current.bg,
+        };
+        let this = cx.entity().downgrade();
+        crate::ui::color_picker::ColorPopover::open(
+            &overlay,
+            crate::ui::color_picker::PopoverConfig {
+                id: match kind {
+                    TintKind::Text => "text-color",
+                    TintKind::Background => "text-background",
+                },
+                title: match kind {
+                    TintKind::Text => "Textfarbe".into(),
+                    TintKind::Background => "Texthintergrund".into(),
+                },
+                initial,
+                with_alpha: kind == TintKind::Background,
+                allow_none: true,
+            },
+            anchor,
+            self.focus.clone(),
+            window,
+            cx,
+            move |result, window, cx| {
+                this.update(cx, |this, cx| {
+                    this.apply_tint(kind, result, slash.clone(), window, cx)
+                })
+                .ok();
+            },
+        );
+    }
+
+    /// Wendet die gewählte Farbe an: auf die Auswahl, im Span unter dem Cursor
+    /// oder als leere Spanne mit dem Cursor darin (ein Undo-Schritt).
+    fn apply_tint(
+        &mut self,
+        kind: TintKind,
+        result: PopoverResult,
+        slash: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let edit = match (kind, result) {
+            (TintKind::Text, PopoverResult::Color(c)) => colorspan::TintEdit::text_color(c),
+            (TintKind::Background, PopoverResult::Color(c)) => colorspan::TintEdit::background(c),
+            (TintKind::Text, PopoverResult::None) => colorspan::TintEdit::clear_text_color(),
+            (TintKind::Background, PopoverResult::None) => colorspan::TintEdit::clear_background(),
+        };
+        let outcome = self.with_buffer(cx, |b, sel| {
+            if let Some(r) = slash.clone() {
+                // Slash-Befehl: Text des Befehls ersetzen.
+                let start = b.floor(r.start.min(b.len()));
+                let end = b.floor(r.end.min(b.len())).max(start);
+                let tint = match edit {
+                    colorspan::TintEdit {
+                        fg: colorspan::Set::To(c),
+                        ..
+                    } => colorspan::Tint {
+                        fg: Some(c),
+                        bg: None,
+                    },
+                    colorspan::TintEdit {
+                        bg: colorspan::Set::To(c),
+                        ..
+                    } => colorspan::Tint {
+                        fg: None,
+                        bg: Some(c),
+                    },
+                    _ => colorspan::Tint::default(),
+                };
+                let open = tint.open_tag().unwrap_or_default();
+                let text = format!(
+                    "{open}{}",
+                    if open.is_empty() {
+                        ""
+                    } else {
+                        colorspan::CLOSE_TAG
+                    }
+                );
+                return Some(Outcome {
+                    selection: Selection::caret(start + open.len()),
+                    edits: vec![Edit {
+                        range: start..end,
+                        text,
+                    }],
+                });
+            }
+            if let Some(o) = colorspan::apply_to_buffer(b, sel, edit) {
+                return Some(o);
+            }
+            // Cursor ohne Auswahl außerhalb eines Spans: leere Spanne einfügen,
+            // in die man gleich weitertippt.
+            if sel.is_empty() {
+                let tint = match edit {
+                    colorspan::TintEdit {
+                        fg: colorspan::Set::To(c),
+                        ..
+                    } => colorspan::Tint {
+                        fg: Some(c),
+                        bg: None,
+                    },
+                    colorspan::TintEdit {
+                        bg: colorspan::Set::To(c),
+                        ..
+                    } => colorspan::Tint {
+                        fg: None,
+                        bg: Some(c),
+                    },
+                    _ => return None,
+                };
+                let open = tint.open_tag()?;
+                let at = sel.head;
+                return Some(Outcome {
+                    selection: Selection::caret(at + open.len()),
+                    edits: vec![Edit {
+                        range: at..at,
+                        text: format!("{open}{}", colorspan::CLOSE_TAG),
+                    }],
+                });
+            }
+            None
+        });
+        match outcome {
+            Some(o) => {
+                self.apply_outcome(o, window, cx);
+                self.edit(cx, |b| b.seal());
+            }
+            None => window.play_system_bell(),
+        }
+        window.focus(&self.focus, cx);
     }
 
     /// Öffnet die Icon-Auswahl und ersetzt danach `range` durch `:ph-<name>:`.
@@ -2722,6 +5469,7 @@ impl EditorView {
             .map(|c| SlashRow {
                 label: c.label.into(),
                 icon: c.icon,
+                detail: SharedString::default(),
             })
             .collect();
         let placement = slash_placement(at, rows.len(), window.viewport_size());
@@ -2805,7 +5553,9 @@ impl EditorView {
     }
 
     fn gutter_active(&self) -> bool {
-        self.options.gutter.mode != gutter::GutterMode::Off && self.gutter.base != GutterBase::Off
+        (self.options.gutter.mode != gutter::GutterMode::Off
+            || self.options.gutter.inline != gutter::InlineDiff::Off)
+            && self.gutter.base != GutterBase::Off
     }
 
     /// Vergleicht den Text im Hintergrund mit der Basis (nach `delay`); ein
@@ -2815,6 +5565,7 @@ impl EditorView {
         if !self.gutter_active() {
             if !self.gutter.changes.is_empty() {
                 self.gutter.changes = Rc::default();
+                self.gutter.ghosts = Rc::default();
                 cx.notify();
             }
             return;
@@ -2823,22 +5574,37 @@ impl EditorView {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
             }
-            let Ok((base, text, rev)) = this.update(cx, |v, cx| {
+            let Ok((base, text, rev, inline)) = this.update(cx, |v, cx| {
                 let b = v.note.read(cx).buffer();
                 let text = (b.len() <= gutter::MAX_NOTE_BYTES).then(|| b.text());
-                (v.gutter.base.clone(), text, b.revision())
+                (
+                    v.gutter.base.clone(),
+                    text,
+                    b.revision(),
+                    v.options.gutter.inline != gutter::InlineDiff::Off,
+                )
             }) else {
                 return;
             };
-            let changes = match text {
+            // Der alte Text (nur mit Inline-Diff) entsteht mit im Hintergrund.
+            let (changes, ghosts) = match text {
                 Some(t) => {
-                    cx.background_spawn(async move { gutter::compute(&base, &t) })
-                        .await
+                    cx.background_spawn(async move {
+                        let changes = gutter::compute(&base, &t);
+                        let ghosts = if inline {
+                            gutter::ghost_blocks(&base, &changes)
+                        } else {
+                            Vec::new()
+                        };
+                        (changes, ghosts)
+                    })
+                    .await
                 }
-                None => Vec::new(),
+                None => (Vec::new(), Vec::new()),
             };
             this.update(cx, |v, cx| {
                 v.gutter.changes = Rc::new(changes);
+                v.gutter.ghosts = Rc::new(ghosts);
                 v.gutter.diffed_rev = Some(rev);
                 cx.notify();
             })
@@ -2869,7 +5635,8 @@ impl EditorView {
             return None;
         }
         let line = flow.line_at_offset(flow.offset_for_point(point(px(0.), local.y)));
-        let top = flow.lines.get(line).map_or(px(0.), |l| l.y);
+        // Das Dreieck sitzt über dem alten Text, wenn der erscheint.
+        let top = flow.lines.get(line).map_or(px(0.), |l| l.y - l.gap);
         self.gutter.changes.iter().position(|c| {
             c.covers(line)
                 && match c.kind {
@@ -3077,7 +5844,7 @@ impl EditorView {
                 anchored()
                     .position(placement.origin)
                     .child(crate::ui::motion::fade_in(
-                        div()
+                        crate::ui::overlay::panel_surface(theme, false)
                             .id("gutter-popover")
                             .debug_selector(|| "gutter-popover".into())
                             .w(placement.size.width)
@@ -3085,10 +5852,6 @@ impl EditorView {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .bg(theme.bg_overlay)
-                            .border_1()
-                            .border_color(theme.border_default)
-                            .shadow(theme.popover_shadow())
                             .text_size(ui)
                             .text_color(theme.fg_default)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3142,10 +5905,27 @@ impl ContextMenuProvider for EditorView {
             MenuItem::from_action(id, &*overrides, mac)
                 .unwrap_or_else(|| unreachable!("{id} steht in der Aktionstabelle"))
         };
-        vec![
-            item("editor::Cut"),
-            item("editor::Copy"),
-            item("editor::Paste"),
+        let mut menu = self.link_menu_items(&*overrides, mac, cx);
+        if self.in_table_cell(cx) {
+            menu.extend(vec![
+                item("editor::TableRowAbove").with_icon("arrow-line-up"),
+                item("editor::TableRowBelow").with_icon("arrow-line-down"),
+                item("editor::TableColLeft").with_icon("arrow-line-left"),
+                item("editor::TableColRight").with_icon("arrow-line-right"),
+                item("editor::TableDeleteRow").with_icon("arrows-in-line-vertical"),
+                item("editor::TableDeleteCol").with_icon("arrows-in-line-horizontal"),
+                MenuItem::Separator,
+                item("editor::TableAlignLeft").with_icon("text-align-left"),
+                item("editor::TableAlignCenter").with_icon("text-align-center"),
+                item("editor::TableAlignRight").with_icon("text-align-right"),
+                item("editor::TableToggleRefs").with_icon("text-columns"),
+                MenuItem::Separator,
+            ]);
+        }
+        menu.extend(vec![
+            item("editor::Cut").with_icon("scissors"),
+            item("editor::Copy").with_icon("copy"),
+            item("editor::Paste").with_icon("clipboard"),
             item("editor::PasteAsPlainText"),
             item("editor::SelectAll"),
             MenuItem::Separator,
@@ -3155,8 +5935,13 @@ impl ContextMenuProvider for EditorView {
                 items: vec![
                     item("editor::ToggleBold"),
                     item("editor::ToggleItalic"),
+                    item("editor::ToggleStrike"),
+                    item("editor::ToggleCode"),
                     item("editor::InsertLink"),
                     item("editor::ToggleCheckbox"),
+                    MenuItem::Separator,
+                    item("editor::TextColor"),
+                    item("editor::TextBackground"),
                     MenuItem::Separator,
                     item("editor::Heading1"),
                     item("editor::Heading2"),
@@ -3194,7 +5979,8 @@ impl ContextMenuProvider for EditorView {
             MenuItem::Separator,
             item("editor::Find"),
             item("editor::Replace"),
-        ]
+        ]);
+        menu
     }
 }
 
@@ -3258,6 +6044,12 @@ impl EntityInputHandler for EditorView {
                 .unwrap_or_else(|| b.selection().range())
         };
         let composing = self.marked.take().is_some();
+        // Ein getipptes `|` in einer Tabellenzelle bleibt Zelltext: `\\|`.
+        if !composing && plain && text == "|" && self.in_table_cell(cx) {
+            let r = r.clone();
+            self.replace_range(r, "\\|", window, cx);
+            return;
+        }
         // Ein getipptes Zeichen kann Auswahl umschließen, Klammern schließen oder überschreiben.
         if !composing && plain {
             let mut chars = text.chars();
@@ -3267,6 +6059,9 @@ impl EntityInputHandler for EditorView {
                 });
                 if let Some(o) = typed {
                     self.apply_outcome(o, window, cx);
+                    if ch == '[' {
+                        self.link_popup_open(cx);
+                    }
                     return;
                 }
             }
@@ -3276,6 +6071,8 @@ impl EntityInputHandler for EditorView {
             self.edit(cx, |b| b.end_group());
         } else if plain && text == "/" {
             self.slash_open(cx);
+        } else if plain && text == "[" {
+            self.link_popup_open(cx);
         }
     }
 
@@ -3360,7 +6157,7 @@ fn paint_icons(
     window: &mut Window,
     cx: &mut App,
 ) {
-    for (slot, color) in line.slots.slots.iter().zip(&line.icon_colors) {
+    for (slot, color) in line.slots.icons().zip(&line.icon_colors) {
         let Some(pos) = w.position_for_index(slot.shaped, line.line_height) else {
             continue;
         };
@@ -3390,7 +6187,13 @@ fn paint_icons(
 
 // --------------------------------------------------------------------- Render
 
-fn style_for(theme: &Theme, fonts: &Fonts, options: &EditorOptions, mode: ViewMode) -> FlowStyle {
+fn style_for(
+    theme: &Theme,
+    fonts: &Fonts,
+    options: &EditorOptions,
+    mode: ViewMode,
+    reveal: Option<usize>,
+) -> FlowStyle {
     let body = fonts.scale.body;
     FlowStyle {
         editor: fonts.families.editor.clone(),
@@ -3401,26 +6204,60 @@ fn style_for(theme: &Theme, fonts: &Fonts, options: &EditorOptions, mode: ViewMo
         fg: theme.fg_default,
         muted: theme.fg_muted,
         accent: theme.accent,
-        code_bg: theme.bg_overlay,
+        danger: theme.danger,
+        tok: [
+            theme.syntax_keyword,
+            theme.syntax_string,
+            theme.syntax_comment,
+            theme.syntax_number,
+        ],
+        hover_table: None,
+        code_bg: theme.code_bg,
+        note_bg: theme.accent_subtle,
+        math_bg: theme.math_bg,
         raw: mode.is_raw(),
+        hide_syntax: mode.hides_syntax(),
+        reveal,
+        caret: 0..0,
+        table_refs: options.table_refs,
+        tab_width: options.tab_width,
         emphasis: theme.git_modified,
         code: theme.git_added,
+        adapt_tints: (options.adapt_text_colors).then_some(theme.bg_canvas.l < 0.5),
+        ghosts: Vec::new(),
+        tinted: Vec::new(),
+        ghost_bg: theme.git_deleted.opacity(0.12),
+        ghost_fg: Theme::mix(theme.fg_default, theme.git_deleted, 0.55),
+        added_bg: theme.git_added.opacity(0.10),
     }
 }
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let style = Rc::new(style_for(
+        let (text, spans) = self.spans(cx);
+        let text_for_toolbar = text.clone();
+        let spans_for_toolbar = spans.clone();
+        let selection = self.selection(cx);
+        // Render-Ansicht: Syntaxzeichen sind überall ausgeblendet, auch in der Cursorzeile
+        // (zum Bearbeiten der Zeichen: Markdown-Ansicht).
+        let reveal = None;
+        let mut style = style_for(
             &theme,
             cx.global::<Fonts>(),
             &self.options,
             self.mode,
-        ));
-        let (text, spans) = self.spans(cx);
-        let selection = self.selection(cx);
-        let page = px(self.options.page_width);
-        let accent = theme.accent;
+            reveal,
+        );
+        style.caret = selection.range();
+        style.hover_table = self.table_over;
+        if self.gutter_active() && self.options.gutter.inline != gutter::InlineDiff::Off {
+            let (mode, hover) = (self.options.gutter.inline, self.gutter.hover);
+            style.ghosts = gutter::visible_blocks(&self.gutter.ghosts, mode, hover);
+            style.tinted = gutter::tinted_lines(&self.gutter.changes, mode, hover);
+        }
+        let style = Rc::new(style);
+        let page = px(self.options.text_width());
         let (highlights, current_highlight) = match &self.find {
             Some(f) => {
                 let f = f.read(cx);
@@ -3435,6 +6272,7 @@ impl Render for EditorView {
         let wrap = self.options.wrap;
         let flow = FlowElement {
             view: cx.entity(),
+            table_guide: self.table_drag.as_ref().map(|d| (d.x, d.y0, d.y1)),
             text,
             spans,
             marked: self.marked.clone(),
@@ -3463,6 +6301,15 @@ impl Render for EditorView {
             }),
         };
         let slash = self.slash_element(&theme, window, cx);
+        let completion = self.completion_element(&theme, window, cx);
+        let link_popup = self.link_element(&theme, window, cx);
+        let link_hover = self.link_hover_element(window, cx);
+        let toolbar = {
+            let t = text_for_toolbar.clone();
+            self.toolbar_element(&theme, &t, &spans_for_toolbar, window, cx)
+        };
+        let block_bar = self.block_bar_element(&theme, cx);
+        let add_block = self.add_block_element(cx);
         let gutter_popover = self.gutter_popover_element(&theme, window, cx);
         let banner = self.banner(cx);
         let motion = crate::ui::motion::Motion::of(cx);
@@ -3490,16 +6337,47 @@ impl Render for EditorView {
             .flex_col()
             .border_2()
             .border_color(gpui::transparent_black())
-            .focus_visible(move |s| s.border_color(accent))
-            .cursor(CursorStyle::IBeam)
+            .cursor(match self.table_hover {
+                Some(TableHit::Resize { .. }) => CursorStyle::ResizeLeftRight,
+                Some(_) => CursorStyle::PointingHand,
+                None if self.hover_follow => CursorStyle::PointingHand,
+                None => CursorStyle::IBeam,
+            })
             .on_action(cx.listener(|this, _: &Backspace, w, cx| {
+                if this.selection(cx).is_empty() {
+                    if this.block_edge(false, w, cx) {
+                        return;
+                    }
+                    // Leere Tabellenzeile: Rücktaste löscht die Zeile.
+                    if this.table_nav(table::Nav::Backspace, w, cx) {
+                        return;
+                    }
+                    // Am Anfang einer Tabellenzelle nichts löschen: der Trennstrich bleibt.
+                    if this.table_nav_target(table::Nav::Left, cx).is_some() {
+                        return;
+                    }
+                }
                 if let Some(r) = this.with_buffer(cx, ops::backspace_pair) {
+                    this.replace_range(r, "", w, cx);
+                    return;
+                }
+                // In der Einrückung verschwindet eine ganze Tabstufe.
+                let width = this.tab_width_at(this.selection(cx).head, cx);
+                if let Some(r) = this.with_buffer(cx, |b, s| ops::backspace_indent(b, s, width)) {
                     this.replace_range(r, "", w, cx);
                     return;
                 }
                 this.delete_selection_or(|b, h| b.prev_grapheme(h)..h, w, cx)
             }))
             .on_action(cx.listener(|this, _: &DeleteForward, w, cx| {
+                if this.selection(cx).is_empty() && this.block_edge(true, w, cx) {
+                    return;
+                }
+                if this.selection(cx).is_empty()
+                    && this.table_nav_target(table::Nav::Right, cx).is_some()
+                {
+                    return;
+                }
                 this.delete_selection_or(|b, h| h..b.next_grapheme(h), w, cx)
             }))
             .on_action(cx.listener(|this, _: &DeleteWordLeft, w, cx| {
@@ -3508,15 +6386,29 @@ impl Render for EditorView {
             .on_action(cx.listener(|this, _: &DeleteWordRight, w, cx| {
                 this.delete_selection_or(|b, h| h..b.next_word(h), w, cx)
             }))
-            .on_action(cx.listener(|t, _: &MoveLeft, w, cx| t.motion(Motion::Left, false, w, cx)))
-            .on_action(cx.listener(|t, _: &MoveRight, w, cx| t.motion(Motion::Right, false, w, cx)))
+            .on_action(cx.listener(|t, _: &MoveLeft, w, cx| {
+                if !t.table_nav(table::Nav::Left, w, cx) {
+                    t.motion(Motion::Left, false, w, cx)
+                }
+            }))
+            .on_action(cx.listener(|t, _: &MoveRight, w, cx| {
+                if !t.table_nav(table::Nav::Right, w, cx) {
+                    t.motion(Motion::Right, false, w, cx)
+                }
+            }))
             .on_action(cx.listener(|t, _: &MoveUp, w, cx| {
-                if !t.slash_step(-1, cx) {
+                if !t.slash_step(-1, cx)
+                    && !t.completion_step(-1, cx)
+                    && !t.table_nav(table::Nav::ArrowUp, w, cx)
+                {
                     t.motion(Motion::Up, false, w, cx)
                 }
             }))
             .on_action(cx.listener(|t, _: &MoveDown, w, cx| {
-                if !t.slash_step(1, cx) {
+                if !t.slash_step(1, cx)
+                    && !t.completion_step(1, cx)
+                    && !t.table_nav(table::Nav::ArrowDown, w, cx)
+                {
                     t.motion(Motion::Down, false, w, cx)
                 }
             }))
@@ -3571,6 +6463,29 @@ impl Render for EditorView {
                 cx.listener(|t, _: &SelectPageDown, w, cx| t.motion(Motion::PageDown, true, w, cx)),
             )
             .on_action(cx.listener(|this, _: &SelectAll, w, cx| {
+                // In einem Code- oder Formelblock zuerst nur dessen Inhalt, beim zweiten Mal alles.
+                let (text, sel) = {
+                    let b = this.note.read(cx).buffer();
+                    (b.text(), b.selection())
+                };
+                if !this.mode.is_raw() {
+                    if let Some(body) = crate::editor::fences::body_at(&text, sel.range().start) {
+                        if body.start <= sel.range().start
+                            && sel.range().end <= body.end
+                            && sel.range() != body
+                        {
+                            this.set_selection(
+                                Selection {
+                                    anchor: body.start,
+                                    head: body.end,
+                                },
+                                w,
+                                cx,
+                            );
+                            return;
+                        }
+                    }
+                }
                 let len = this.note.read(cx).buffer().len();
                 this.set_selection(
                     Selection {
@@ -3603,6 +6518,27 @@ impl Render for EditorView {
             .on_action(cx.listener(|t, _: &ToggleItalic, w, cx| {
                 t.command(|b, s| Some(ops::toggle_inline(b, s, "*")), w, cx)
             }))
+            .on_action(cx.listener(|t, _: &ToggleStrike, w, cx| {
+                t.command(|b, s| Some(ops::toggle_inline(b, s, "~~")), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TextColor, w, cx| {
+                t.open_tint_picker(TintKind::Text, None, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TextBackground, w, cx| {
+                t.open_tint_picker(TintKind::Background, None, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &ToggleCode, w, cx| {
+                t.command(|b, s| Some(ops::toggle_inline(b, s, "`")), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &BulletList, w, cx| {
+                t.command(|b, s| Some(ops::toggle_line_prefix(b, s, "- ")), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &NumberedList, w, cx| {
+                t.command(|b, s| Some(ops::toggle_line_prefix(b, s, "1. ")), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &QuoteBlock, w, cx| {
+                t.command(|b, s| Some(ops::toggle_line_prefix(b, s, "> ")), w, cx)
+            }))
             .on_action(cx.listener(|t, _: &InsertLink, w, cx| {
                 t.command(|b, s| Some(ops::insert_link(b, s)), w, cx)
             }))
@@ -3626,23 +6562,45 @@ impl Render for EditorView {
             .on_action(cx.listener(|t, _: &Undo, w, cx| t.undo(false, w, cx)))
             .on_action(cx.listener(|t, _: &Redo, w, cx| t.undo(true, w, cx)))
             .on_action(cx.listener(|t, _: &Enter, w, cx| {
-                if !t.slash_confirm(w, cx) {
+                if !t.slash_confirm(w, cx)
+                    && !t.completion_confirm(w, cx)
+                    && !t.table_nav(table::Nav::Down, w, cx)
+                {
+                    t.enter(w, cx)
+                }
+            }))
+            .on_action(cx.listener(|t, _: &EnterBelow, w, cx| {
+                if !t.slash_confirm(w, cx)
+                    && !t.completion_confirm(w, cx)
+                    && !t.exit_block(w, cx)
+                    && !t.table_nav(table::Nav::Down, w, cx)
+                {
                     t.enter(w, cx)
                 }
             }))
             .on_action(cx.listener(|t, _: &Indent, w, cx| {
-                if !t.slash_confirm(w, cx) {
+                if !t.slash_confirm(w, cx)
+                    && !t.completion_confirm(w, cx)
+                    && !t.table_nav(table::Nav::Next, w, cx)
+                {
                     t.indent(w, cx)
                 }
             }))
             .on_action(cx.listener(|t, _: &Outdent, w, cx| {
-                if !t.slash_step(-1, cx) {
+                if !t.slash_step(-1, cx) && !t.table_nav(table::Nav::Prev, w, cx) {
                     t.shift_lines(true, w, cx)
                 }
             }))
             .on_action(cx.listener(|t, _: &SlashClose, _, cx| {
-                if t.slash.is_some() {
+                if t.completion.is_some() {
+                    t.completion_dismiss();
+                    cx.notify();
+                } else if t.slash.is_some() || t.link_popup.is_some() {
                     t.slash = None;
+                    t.link_popup = None;
+                    cx.notify();
+                } else if t.toolbar_shown(cx) {
+                    t.toolbar_dismissed = Some(t.note.read(cx).buffer().selection());
                     cx.notify();
                 } else if t.gutter.popover.take().is_some() {
                     cx.notify();
@@ -3664,11 +6622,116 @@ impl Render for EditorView {
                 cx.listener(|t, _: &InsertDivider, w, cx| t.insert_command("divider", w, cx)),
             )
             .on_action(cx.listener(|t, _: &InsertTable, w, cx| t.insert_command("table", w, cx)))
+            .on_action(cx.listener(|t, _: &InsertMath, w, cx| t.insert_command("math", w, cx)))
+            .on_action(cx.listener(|t, _: &TableRowAbove, w, cx| {
+                t.table_op_selected(table::Op::RowAbove, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TableRowBelow, w, cx| {
+                t.table_op_selected(table::Op::RowBelow, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TableColLeft, w, cx| {
+                t.table_op_selected(table::Op::ColLeft, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TableColRight, w, cx| {
+                t.table_op_selected(table::Op::ColRight, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TableDeleteRow, w, cx| {
+                t.table_op_selected(table::Op::DeleteRow, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TableAlignLeft, w, cx| {
+                t.table_op_selected(table::Op::Align(table::Align::Left), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TableAlignCenter, w, cx| {
+                t.table_op_selected(table::Op::Align(table::Align::Center), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &TableAlignRight, w, cx| {
+                t.table_op_selected(table::Op::Align(table::Align::Right), w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &CodeToggleLines, w, cx| {
+                let text = t.note.read(cx).buffer().text();
+                let head = t.selection(cx).head;
+                if let Some((fence, _)) = code_block_at(&text, head) {
+                    if let Some(new) =
+                        crate::editor::markdown::toggle_info_flag(&text[fence.clone()], "ln")
+                    {
+                        t.replace_keep_caret(fence, &new, w, cx);
+                    }
+                }
+            }))
+            .on_action(cx.listener(|t, _: &CodeTabWidth, w, cx| {
+                let text = t.note.read(cx).buffer().text();
+                let head = t.selection(cx).head;
+                if let Some((fence, _)) = code_block_at(&text, head) {
+                    let line = &text[fence.clone()];
+                    let cur = crate::editor::markdown::fence_info(line)
+                        .and_then(|i| crate::editor::markdown::info_value(i, "tab"))
+                        .unwrap_or(t.options.tab_width);
+                    let next = match cur {
+                        2 => 4,
+                        4 => 8,
+                        _ => 2,
+                    };
+                    if let Some(new) =
+                        crate::editor::markdown::set_info_value(line, "tab", Some(next))
+                    {
+                        t.replace_keep_caret(fence, &new, w, cx);
+                    }
+                }
+            }))
+            .on_action(cx.listener(|t, _: &CodeLanguage, _w, cx| {
+                let text = t.note.read(cx).buffer().text();
+                let head = t.selection(cx).head;
+                if let Some((fence, _)) = code_block_at(&text, head) {
+                    t.open_language_list(fence, cx);
+                }
+            }))
+            .on_action(cx.listener(|t, _: &CodeCopy, _, cx| {
+                let text = t.note.read(cx).buffer().text();
+                let head = t.selection(cx).head;
+                if let Some((_, body)) = code_block_at(&text, head) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        text[body.clone()].to_string(),
+                    ));
+                }
+            }))
+            .on_action(cx.listener(|t, _: &MathAlignLeft, w, cx| {
+                t.set_math_align(math::MathAlign::Left, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &MathAlignCenter, w, cx| {
+                t.set_math_align(math::MathAlign::Center, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &MathAlignRight, w, cx| {
+                t.set_math_align(math::MathAlign::Right, w, cx)
+            }))
+            .on_action(cx.listener(|t, _: &MathCommands, w, cx| {
+                let head = t.selection(cx).head;
+                t.replace_range(head..head, "\\", w, cx);
+            }))
+            .on_action(cx.listener(|t, _: &TableToggleRefs, _, cx| {
+                t.options.table_refs = !t.options.table_refs;
+                cx.notify()
+            }))
+            .on_action(cx.listener(|t, _: &TableDeleteCol, w, cx| {
+                t.table_op_selected(table::Op::DeleteCol, w, cx)
+            }))
             .on_action(cx.listener(|t, _: &InsertImage, w, cx| t.insert_command("image", w, cx)))
             .on_action(
-                cx.listener(|t, _: &InsertDocumentLink, w, cx| t.insert_command("document", w, cx)),
+                cx.listener(|t, _: &InsertWebLink, w, cx| t.insert_command("weblink", w, cx)),
             )
-            .on_action(cx.listener(|t, _: &InsertPageLink, w, cx| t.insert_command("page", w, cx)))
+            .on_action(cx.listener(|t, _: &InsertPageLink, w, cx| {
+                let at = t.selection(cx).range().end;
+                t.open_link_popup(at..at, w, cx)
+            }))
+            .on_action(
+                cx.listener(|t, _: &crate::actions::editor::OpenLinkInNewTab, _, cx| {
+                    t.follow_link_event(true, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|t, _: &crate::actions::editor::RemoveLink, w, cx| {
+                    t.remove_link(w, cx)
+                }),
+            )
             .on_action(cx.listener(|t, _: &InsertIcon, w, cx| t.insert_command("icon", w, cx)))
             .on_action(cx.listener(|t, _: &InsertEmoji, w, cx| t.insert_command("emoji", w, cx)))
             .on_action(
@@ -3689,6 +6752,7 @@ impl Render for EditorView {
                         .when(!wrap, |d| d.overflow_scroll().flex().items_start())
                         .track_scroll(&self.scroll)
                         .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                        .on_mouse_down(MouseButton::Right, cx.listener(Self::right_down))
                         .child(
                             div()
                                 .flex()
@@ -3724,8 +6788,14 @@ impl Render for EditorView {
             .flex_col()
             .children(banner)
             .children(find_bar)
+            .children(block_bar)
+            .children(add_block)
             .child(editor)
             .children(slash)
+            .children(completion)
+            .children(link_popup)
+            .children(link_hover)
+            .children(toolbar)
             .children(gutter_popover)
     }
 }
@@ -3733,13 +6803,13 @@ impl Render for EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{init_fonts, ActiveTheme};
+    use crate::theme::init_fonts;
     use gpui::{TestAppContext, VisualTestContext, WindowHandle};
     use std::cell::Cell;
 
     fn setup(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            cx.set_global(ActiveTheme(Theme::dark()));
+            crate::theme::set_theme(Theme::dark(), cx);
             init_fonts(cx);
             let (bindings, conflicts) = crate::keymap::build_keymap(&|_| None, cx);
             assert!(conflicts.is_empty(), "{conflicts:?}");
@@ -3891,13 +6961,13 @@ mod tests {
         assert_eq!(text(&w, cx), "hallo");
         cx.simulate_keystrokes(w.into(), "backspace");
         assert_eq!(text(&w, cx), "hall");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "hallo", "Rückwärtslöschen ist eigene Gruppe");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "");
-        cx.simulate_keystrokes(w.into(), "ctrl-y");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-y"));
         assert_eq!(text(&w, cx), "hallo");
-        cx.simulate_keystrokes(w.into(), "ctrl-y ctrl-y");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-y ctrl-y"));
         assert_eq!(text(&w, cx), "hall", "Redo bis zum Ende, dann nichts mehr");
     }
 
@@ -3908,19 +6978,19 @@ mod tests {
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "ein zwei\ndrei äö", cx);
         let head = |cx: &mut TestAppContext| selection(&w, cx).head;
-        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home"));
         assert_eq!(head(cx), 0);
-        cx.simulate_keystrokes(w.into(), "ctrl-right");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-right"));
         assert_eq!(head(cx), 4);
-        cx.simulate_keystrokes(w.into(), "ctrl-right ctrl-left");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-right ctrl-left"));
         assert_eq!(head(cx), 4);
-        cx.simulate_keystrokes(w.into(), "end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("end"));
         assert_eq!(head(cx), 8);
         cx.simulate_keystrokes(w.into(), "right");
         assert_eq!(head(cx), 9, "über den Zeilenumbruch");
-        cx.simulate_keystrokes(w.into(), "ctrl-end left");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end left"));
         assert_eq!(head(cx), "ein zwei\ndrei ä".len());
-        cx.simulate_keystrokes(w.into(), "home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("home"));
         assert_eq!(head(cx), 9);
         cx.simulate_keystrokes(w.into(), "shift-right shift-right");
         assert_eq!(
@@ -3936,7 +7006,7 @@ mod tests {
             Selection::caret(9),
             "Links löst die Auswahl am Anfang"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-right");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-right"));
         assert_eq!(selection(&w, cx).range(), 9..14);
     }
 
@@ -3946,7 +7016,10 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "abcd\nx\nefgh", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home right right right");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-home right right right"),
+        );
         assert_eq!(selection(&w, cx).head, 3);
         cx.simulate_keystrokes(w.into(), "down");
         assert_eq!(selection(&w, cx).head, 6, "kurze Zeile: ans Ende");
@@ -3964,13 +7037,13 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "eins zwei drei", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-backspace");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-backspace"));
         assert_eq!(text(&w, cx), "eins zwei ");
-        cx.simulate_keystrokes(w.into(), "ctrl-left ctrl-delete");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-left ctrl-delete"));
         assert_eq!(text(&w, cx), "eins ");
-        cx.simulate_keystrokes(w.into(), "ctrl-home delete");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home delete"));
         assert_eq!(text(&w, cx), "ins ");
-        cx.simulate_keystrokes(w.into(), "ctrl-a backspace");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a backspace"));
         assert_eq!(text(&w, cx), "");
         cx.simulate_keystrokes(w.into(), "backspace delete");
         assert_eq!(text(&w, cx), "");
@@ -3982,21 +7055,21 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "alpha beta", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-a ctrl-c");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a ctrl-c"));
         assert_eq!(
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
             Some("alpha beta")
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-x");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-x"));
         assert_eq!(text(&w, cx), "");
         cx.write_to_clipboard(ClipboardItem::new_string("a\r\nb".into()));
-        cx.simulate_keystrokes(w.into(), "ctrl-v");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-v"));
         assert_eq!(
             text(&w, cx),
             "a\nb",
             "Windows-Zeilenenden werden normalisiert"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "", "Einfügen ist eine Gruppe");
     }
 
@@ -4043,16 +7116,16 @@ mod tests {
         put(&w, "text", cx);
         cx.simulate_keystrokes(w.into(), "tab");
         assert_eq!(text(&w, cx), "text    ");
-        cx.simulate_keystrokes(w.into(), "ctrl-a backspace");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a backspace"));
         put(&w, "- a\nb", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-a tab");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a tab"));
         assert_eq!(text(&w, cx), "    - a\n    b");
         cx.simulate_keystrokes(w.into(), "shift-tab");
         assert_eq!(text(&w, cx), "- a\nb");
         assert_eq!(selection(&w, cx).range(), 0..5, "Auswahl wandert mit");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "    - a\n    b", "Ausrücken war eine Gruppe");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "- a\nb");
     }
 
@@ -4240,10 +7313,26 @@ mod tests {
             fg: gpui::hsla(0., 0., 1., 1.),
             muted: gpui::hsla(0., 0., 0.5, 1.),
             accent: gpui::hsla(0.6, 1., 0.5, 1.),
+            danger: gpui::hsla(0., 1., 0.5, 1.),
+            tok: [gpui::hsla(0.6, 1., 0.5, 1.); 4],
+            hover_table: None,
             code_bg: gpui::hsla(0., 0., 0.1, 1.),
+            note_bg: gpui::hsla(0.6, 0.5, 0.2, 1.),
+            math_bg: gpui::hsla(0., 0., 0., 0.),
             raw: true,
+            hide_syntax: false,
+            reveal: None,
+            caret: 0..0,
+            table_refs: false,
+            tab_width: 4,
             emphasis: gpui::hsla(0.1, 1., 0.5, 1.),
             code: gpui::hsla(0.3, 1., 0.5, 1.),
+            adapt_tints: None,
+            ghosts: Vec::new(),
+            tinted: Vec::new(),
+            ghost_bg: gpui::hsla(0., 1., 0.5, 0.1),
+            ghost_fg: gpui::hsla(0., 1., 0.7, 1.),
+            added_bg: gpui::hsla(0.3, 1., 0.5, 0.1),
         };
         let none = Flags::default();
         assert_eq!(raw_color(&none, Block::Plain, 0, &st), st.fg);
@@ -4298,6 +7387,808 @@ mod tests {
     }
 
     #[gpui::test]
+    fn render_mode_hides_syntax_everywhere_even_on_the_cursor_line(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("# Titel\nText **fett** und `code`\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        // Vorschau: alle Zeichen sichtbar.
+        let hidden = |w: &WindowHandle<EditorView>, cx: &mut TestAppContext| {
+            w.read_with(cx, |v, _| {
+                v.flow
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .map(|l| l.slots.slots.iter().filter(|s| s.is_hidden()).count())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+        };
+        assert_eq!(hidden(&w, cx), [0, 0, 0]);
+        w.update(cx, |v, _, cx| v.set_view_mode(ViewMode::Render, cx))
+            .unwrap();
+        draw(&w, cx);
+        // Der Cursor steht in Zeile 0 (Überschrift): auch dort ist `# ` ausgeblendet.
+        let counts = hidden(&w, cx);
+        assert!(counts[0] > 0, "Cursorzeile zeigt keine Syntax");
+        assert_eq!(counts[1], 4, "fett (2) und Code (2) ausgeblendet");
+        w.update(cx, |v, _, cx| v.set_view_mode(ViewMode::Markdown, cx))
+            .unwrap();
+        draw(&w, cx);
+        assert_eq!(hidden(&w, cx), [0, 0, 0]);
+    }
+
+    #[gpui::test]
+    fn a_table_stays_a_grid_while_editing_and_the_caret_cell_shows_its_source(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        let (_d, p) = note_file("Text\n\n| A | B |\n| --- | --- |\n| 1 | =A2+1 |\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        draw(&w, cx);
+        let grid_lines = |w: &WindowHandle<EditorView>, cx: &mut TestAppContext| {
+            w.read_with(cx, |v, _| {
+                v.flow
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .map(|l| l.grid.is_some())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+        };
+        let caret_cell = |w: &WindowHandle<EditorView>, cx: &mut TestAppContext| {
+            w.read_with(cx, |v, _| {
+                v.flow
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .find_map(|l| l.grid.as_ref().and_then(|g| g.caret_cell))
+            })
+            .unwrap()
+        };
+        assert_eq!(grid_lines(&w, cx), [false, false, true, true, true, false]);
+        assert_eq!(caret_cell(&w, cx), None);
+        let sep_h = w
+            .read_with(cx, |v, _| v.flow.as_ref().unwrap().lines[3].height)
+            .unwrap();
+        assert_eq!(sep_h, px(0.), "Trennzeile ohne Höhe");
+        // Cursor in die Formelzelle: weiter ein Gitter, die Zelle zeigt ihre Formel.
+        let at = "Text\n\n| A | B |\n| --- | --- |\n| 1 | =A2".len();
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(at), window, cx)
+        })
+        .unwrap();
+        draw(&w, cx);
+        assert_eq!(grid_lines(&w, cx), [false, false, true, true, true, false]);
+        assert_eq!(caret_cell(&w, cx), Some(1));
+        let (x_end, x_start) = w
+            .read_with(cx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                let line = &f.lines[4];
+                let g = line.grid.as_ref().unwrap();
+                (g.x_for(1, line.end - line.start), g.x_for(1, 0))
+            })
+            .unwrap();
+        assert!(x_end > x_start, "der Cursor wandert im Zelltext");
+        // Markdown-Ansicht: nie ein Gitter.
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(0), window, cx);
+            v.set_view_mode(ViewMode::Markdown, cx)
+        })
+        .unwrap();
+        draw(&w, cx);
+        assert_eq!(grid_lines(&w, cx), [false; 6]);
+    }
+
+    #[gpui::test]
+    fn tab_enter_and_pipes_work_inside_table_cells(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("| A | B |\n| --- | --- |\n| 1 | 2 |\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let sel_text = |w: &WindowHandle<EditorView>, vcx: &mut VisualTestContext| {
+            let s = selection(w, vcx);
+            text(w, vcx)[s.range()].to_string()
+        };
+        // Cursor am Dokumentanfang (vor `| A`): Tab wählt zuerst B, dann die erste Datenzelle.
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(Selection::caret(3), window, cx);
+            v.table_nav(table::Nav::Next, window, cx);
+        })
+        .unwrap();
+        assert_eq!(sel_text(&w, &mut vcx), "B");
+        w.update(&mut vcx, |v, window, cx| {
+            v.table_nav(table::Nav::Next, window, cx);
+        })
+        .unwrap();
+        assert_eq!(sel_text(&w, &mut vcx), "1");
+        // Zeichen tippen ersetzt die gewählte Zelle; ein `|` bleibt Zelltext.
+        vcx.simulate_input("x|");
+        assert_eq!(
+            text(&w, &mut vcx),
+            "| A | B |\n| --- | --- |\n| x\\| | 2 |\n"
+        );
+        // Enter in der letzten Zeile verlässt die Tabelle und ändert sie nicht.
+        let before_enter = text(&w, &mut vcx);
+        w.update(&mut vcx, |v, window, cx| {
+            v.table_nav(table::Nav::Down, window, cx);
+        })
+        .unwrap();
+        assert_eq!(text(&w, &mut vcx), before_enter);
+        // Tab in der letzten Zelle hängt eine neue Zeile an.
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(
+                Selection::caret(before_enter.find("2 |").unwrap()),
+                window,
+                cx,
+            );
+            v.table_nav(table::Nav::Next, window, cx);
+        })
+        .unwrap();
+        let t = text(&w, &mut vcx);
+        assert!(t.ends_with("|  |  |\n") || t.ends_with("|  |  |"), "{t:?}");
+        // Rücktaste in der leeren Zeile löscht sie (der Kopf und gefüllte Zeilen bleiben).
+        vcx.simulate_keystrokes("backspace");
+        assert_eq!(
+            text(&w, &mut vcx),
+            "| A | B |\n| --- | --- |\n| x\\| | 2 |\n"
+        );
+        // Am Anfang einer gefüllten Zelle löscht die Rücktaste nichts.
+        let before = text(&w, &mut vcx);
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(Selection::caret(before.find("x\\|").unwrap()), window, cx)
+        })
+        .unwrap();
+        vcx.simulate_keystrokes("backspace");
+        assert_eq!(text(&w, &mut vcx), before);
+    }
+
+    #[gpui::test]
+    fn clicking_and_dragging_cells_inside_a_formula_inserts_a_reference_or_range(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | =SUMME() |\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = text(&w, &mut vcx).find("()").unwrap() + 1;
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(Selection::caret(at), window, cx)
+        })
+        .unwrap();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        // Mitte der Zellen aus dem Fluss: Zeile 2 (`1 | 2`).
+        let cell =
+            |w: &WindowHandle<EditorView>, vcx: &mut VisualTestContext, line: usize, col: usize| {
+                w.read_with(vcx, |v, _| {
+                    let f = v.flow.as_ref().unwrap();
+                    let l = &f.lines[line];
+                    let g = l.grid.as_ref().unwrap();
+                    v.text_bounds.origin
+                        + point((g.edges[col] + g.edges[col + 1]) / 2., l.y + l.height / 2.)
+                })
+                .unwrap()
+            };
+        let a = cell(&w, &mut vcx, 2, 0);
+        vcx.simulate_click(a, gpui::Modifiers::none());
+        assert!(
+            text(&w, &mut vcx).contains("=SUMME(A2)"),
+            "{:?}",
+            text(&w, &mut vcx)
+        );
+    }
+
+    #[gpui::test]
+    fn dragging_over_cells_inside_a_formula_inserts_a_range(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | =SUMME() |\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = text(&w, &mut vcx).find("()").unwrap() + 1;
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(Selection::caret(at), window, cx)
+        })
+        .unwrap();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let cell = |w: &WindowHandle<EditorView>, vcx: &mut VisualTestContext, line: usize| {
+            w.read_with(vcx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                let l = &f.lines[line];
+                let g = l.grid.as_ref().unwrap();
+                v.text_bounds.origin + point((g.edges[0] + g.edges[1]) / 2., l.y + l.height / 2.)
+            })
+            .unwrap()
+        };
+        let (a, b) = (cell(&w, &mut vcx, 2), cell(&w, &mut vcx, 3));
+        vcx.simulate_mouse_down(a, MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_move(b, Some(MouseButton::Left), gpui::Modifiers::none());
+        vcx.simulate_mouse_up(b, MouseButton::Left, gpui::Modifiers::none());
+        assert!(
+            text(&w, &mut vcx).contains("=SUMME(A2:A3)"),
+            "{:?}",
+            text(&w, &mut vcx)
+        );
+    }
+
+    #[gpui::test]
+    fn table_buttons_add_rows_and_columns_and_dragging_an_edge_sets_the_width(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("x\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nEnde\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        // Fensterposition aus Flussposition.
+        let abs = |w: &WindowHandle<EditorView>, vcx: &mut VisualTestContext, p: Point<Pixels>| {
+            w.read_with(vcx, |v, _| v.text_bounds.origin + p).unwrap()
+        };
+        // Knopf unter der letzten Zeile.
+        let (below, edge, right_btn) = w
+            .read_with(&vcx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                let last = f
+                    .lines
+                    .iter()
+                    .rev()
+                    .find(|l| l.grid.as_ref().is_some_and(|g| g.last))
+                    .unwrap();
+                let g = last.grid.as_ref().unwrap();
+                let header = f
+                    .lines
+                    .iter()
+                    .find(|l| l.grid.as_ref().is_some_and(|g| g.header))
+                    .unwrap();
+                let right = *g.edges.last().unwrap();
+                (
+                    point(g.edges[1], last.y + last.height - px(5.)),
+                    point(g.edges[1], header.y + px(8.)),
+                    point(right + px(6. + TABLE_ADD / 2.), header.y + px(8.)),
+                )
+            })
+            .unwrap();
+        // Zeile hinzufügen.
+        let at = abs(&w, &mut vcx, below);
+        assert!(matches!(
+            w.read_with(&vcx, |v, _| v.table_hit_at(at)).unwrap(),
+            Some(TableHit::AddRow { .. })
+        ));
+        vcx.simulate_click(at, gpui::Modifiers::none());
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            text(&w, &mut vcx).contains("| 1 | 2 |\n|  |  |\n"),
+            "{:?}",
+            text(&w, &mut vcx)
+        );
+        // Spalte hinzufügen.
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let right_btn = w
+            .read_with(&vcx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                let header = f
+                    .lines
+                    .iter()
+                    .find(|l| l.grid.as_ref().is_some_and(|g| g.header))
+                    .unwrap();
+                let g = header.grid.as_ref().unwrap();
+                point(
+                    *g.edges.last().unwrap() + px(6. + TABLE_ADD / 2.),
+                    header.y + px(8.),
+                )
+            })
+            .unwrap_or(right_btn);
+        let at = abs(&w, &mut vcx, right_btn);
+        assert!(matches!(
+            w.read_with(&vcx, |v, _| v.table_hit_at(at)).unwrap(),
+            Some(TableHit::AddCol { .. })
+        ));
+        vcx.simulate_click(at, gpui::Modifiers::none());
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            text(&w, &mut vcx).starts_with("x\n\n| A | B |  |"),
+            "{:?}",
+            text(&w, &mut vcx)
+        );
+        // Spaltengrenze ziehen: die Breite wandert in die Trennzeile.
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let edge = w
+            .read_with(&vcx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                let header = f
+                    .lines
+                    .iter()
+                    .find(|l| l.grid.as_ref().is_some_and(|g| g.header))
+                    .unwrap();
+                point(header.grid.as_ref().unwrap().edges[1], header.y + px(8.))
+            })
+            .unwrap_or(edge);
+        let from = abs(&w, &mut vcx, edge);
+        assert!(matches!(
+            w.read_with(&vcx, |v, _| v.table_hit_at(from)).unwrap(),
+            Some(TableHit::Resize { col: 0, .. })
+        ));
+        vcx.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_move(
+            from + point(px(120.), px(0.)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.simulate_mouse_up(
+            from + point(px(120.), px(0.)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let t = text(&w, &mut vcx);
+        let sep = t.lines().nth(3).unwrap().to_string();
+        let first = sep.split('|').nth(1).unwrap().trim().len();
+        assert!(first > 3, "Breite in der Trennzeile: {sep:?}");
+    }
+
+    #[gpui::test]
+    fn typing_equals_in_a_cell_offers_functions_and_tab_inserts_one(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("| A | B |\n| --- | --- |\n| 1 |  |\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = "| A | B |\n| --- | --- |\n| 1 | ".len();
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(Selection::caret(at), window, cx)
+        })
+        .unwrap();
+        let count = |w: &WindowHandle<EditorView>, vcx: &mut VisualTestContext| {
+            w.read_with(vcx, |v, _| {
+                v.completion.as_ref().map(|c| c.offer.items.len())
+            })
+            .unwrap()
+        };
+        assert_eq!(count(&w, &mut vcx), None);
+        vcx.simulate_input("=");
+        assert_eq!(count(&w, &mut vcx), Some(5), "nach `=` alle Funktionen");
+        vcx.simulate_input("SU");
+        assert_eq!(count(&w, &mut vcx), Some(1));
+        vcx.simulate_keystrokes("tab");
+        assert!(
+            text(&w, &mut vcx).contains("| 1 | =SUMME() |"),
+            "{:?}",
+            text(&w, &mut vcx)
+        );
+        assert_eq!(count(&w, &mut vcx), None);
+        // Der Cursor steht in der Klammer.
+        let s = selection(&w, &mut vcx);
+        assert_eq!(&text(&w, &mut vcx)[s.head - 1..s.head + 1], "()");
+        // Esc schließt die Liste, bis man weitertippt.
+        vcx.simulate_input("+SU");
+        assert_eq!(count(&w, &mut vcx), Some(1));
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(count(&w, &mut vcx), None);
+    }
+
+    #[gpui::test]
+    fn a_backslash_in_a_formula_block_offers_latex_commands(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("$$\n\n$$\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(Selection::caret(3), window, cx)
+        })
+        .unwrap();
+        vcx.simulate_input("\\fr");
+        let first = w
+            .read_with(&vcx, |v, _| {
+                v.completion
+                    .as_ref()
+                    .map(|c| c.offer.items[0].label.clone())
+            })
+            .unwrap();
+        assert_eq!(first.as_deref(), Some("\\frac"));
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(text(&w, &mut vcx), "$$\n\\frac{}{}\n$$\n");
+        let s = selection(&w, &mut vcx);
+        assert_eq!(
+            &text(&w, &mut vcx)[s.head - 1..s.head + 1],
+            "{}",
+            "Cursor in der ersten Klammer"
+        );
+    }
+
+    #[gpui::test]
+    fn the_line_number_action_toggles_and_the_language_action_opens_a_list(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("a\n```rust\nlet x = 1;\n```\nb\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(Selection::caret(12), window, cx)
+        })
+        .unwrap();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.dispatch_action(CodeToggleLines);
+        assert_eq!(text(&w, &mut vcx), "a\n```rust ln\nlet x = 1;\n```\nb\n");
+        vcx.dispatch_action(CodeToggleLines);
+        assert_eq!(text(&w, &mut vcx), "a\n```rust\nlet x = 1;\n```\nb\n");
+        // Die Sprachliste öffnet die Werkzeugleiste (Aktion), ohne den Cursor zu bewegen.
+        vcx.dispatch_action(CodeLanguage);
+        assert!(w.read_with(&vcx, |v, _| v.completion.is_some()).unwrap());
+        // Eine Sprache wählen ersetzt das Sprachwort im Zaun.
+        w.update(&mut vcx, |v, window, cx| {
+            let ix = v
+                .completion
+                .as_ref()
+                .unwrap()
+                .offer
+                .items
+                .iter()
+                .position(|i| i.label == "python")
+                .unwrap();
+            v.completion_pick(ix, window, cx)
+        })
+        .unwrap();
+        assert_eq!(text(&w, &mut vcx), "a\n```python\nlet x = 1;\n```\nb\n");
+    }
+
+    #[test]
+    fn code_blocks_are_found_by_their_fences_and_unclosed_ones_run_to_the_end() {
+        let doc = "a\n```rust\nlet x;\nlet y;\n```\nb\n";
+        let (fence, body) = code_block_at(doc, doc.find("let y").unwrap()).unwrap();
+        assert_eq!(&doc[fence], "```rust");
+        assert_eq!(&doc[body], "let x;\nlet y;");
+        assert!(code_block_at(doc, 0).is_none(), "Text davor");
+        assert!(code_block_at(doc, doc.len() - 2).is_none(), "Text danach");
+        let open = "```\nx\ny";
+        let (_, body) = code_block_at(open, 6).unwrap();
+        assert_eq!(&open[body], "x\ny");
+    }
+
+    #[gpui::test]
+    fn code_actions_toggle_line_numbers_and_copy_the_block(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("a\n```rust\nlet x = 1;\n```\nb\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(Selection::caret(12), window, cx);
+            assert_eq!(v.block_kind(cx), Some(BlockKind::Code));
+        })
+        .unwrap();
+        w.update(&mut vcx, |_, window, cx| {
+            window.dispatch_action(Box::new(CodeToggleLines), cx)
+        })
+        .unwrap();
+        assert!(
+            text(&w, &mut vcx).contains("```rust ln"),
+            "{:?}",
+            text(&w, &mut vcx)
+        );
+        w.update(&mut vcx, |_, window, cx| {
+            window.dispatch_action(Box::new(CodeCopy), cx)
+        })
+        .unwrap();
+        let copied = vcx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied.as_deref(), Some("let x = 1;"));
+    }
+
+    #[gpui::test]
+    fn code_fences_disappear_into_a_box_with_a_language_label_until_the_caret_is_on_them(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        let (_d, p) = note_file("a\n```rust\nlet x = 1;\n```\nb\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        draw(&w, cx);
+        let state = |w: &WindowHandle<EditorView>, cx: &mut TestAppContext| {
+            w.read_with(cx, |v, _| {
+                v.flow
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .map(|l| (l.fence, l.height > px(0.)))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+        };
+        let s = state(&w, cx);
+        assert_eq!(s[1], (true, true), "öffnender Zaun trägt nur Polster");
+        assert_eq!(s[2], (false, true), "Code");
+        assert_eq!(s[3], (true, true), "schließender Zaun trägt nur Polster");
+        // Der Cursor kann nicht auf den Zaun: er springt in die erste Codezeile, der Zaun bleibt Titelleiste.
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(3), window, cx)
+        })
+        .unwrap();
+        draw(&w, cx);
+        let s = state(&w, cx);
+        assert!(s[1].0, "Zaun bleibt ausgeblendet: {s:?}");
+        let head = w.read_with(cx, |v, cx| v.selection(cx).head).unwrap();
+        assert_eq!(head, "a\n```rust\n".len(), "Cursor in der Codezeile");
+        // Markdown-Ansicht: alle Zäune sichtbar.
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(0), window, cx);
+            v.set_view_mode(ViewMode::Markdown, cx)
+        })
+        .unwrap();
+        draw(&w, cx);
+        assert!(state(&w, cx).iter().all(|(fence, _)| !fence));
+    }
+
+    #[gpui::test]
+    fn shift_enter_leaves_a_code_block_and_the_plus_starts_a_new_block(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("```rust\nlet a;\n```\nnext\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        draw(&w, cx);
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(10), window, cx)
+        })
+        .unwrap();
+        cx.simulate_keystrokes(w.into(), "shift-enter");
+        assert_eq!(selection(&w, cx), Selection::caret(19), "hinter dem Block");
+        assert_eq!(
+            text(&w, cx),
+            "```rust\nlet a;\n```\nnext\n",
+            "kein neuer Text"
+        );
+        // „+“: neue Zeile am Ende mit `/`, Menü offen.
+        w.update(cx, |v, window, cx| v.add_block(window, cx))
+            .unwrap();
+        assert!(text(&w, cx).ends_with("next\n/"));
+        assert!(slash_open(&w, cx));
+    }
+
+    #[gpui::test]
+    fn an_empty_formula_block_keeps_a_frame_and_a_hint(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\n$$\n\n$$\nb\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        draw(&w, cx);
+        let hint = w
+            .read_with(cx, |v, _| {
+                v.flow
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .any(|l| l.math.as_ref().is_some_and(|m| m.hint.is_some()))
+            })
+            .unwrap();
+        assert!(hint, "der leere Formelblock bleibt sichtbar");
+    }
+
+    #[gpui::test]
+    fn toggling_line_numbers_keeps_the_caret_in_the_code(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("```rust\nlet a;\n```\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        draw(&w, cx);
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(12), window, cx);
+            v.replace_keep_caret(0..7, "```rust ln", window, cx);
+        })
+        .unwrap();
+        assert_eq!(text(&w, cx), "```rust ln\nlet a;\n```\n");
+        assert_eq!(
+            selection(&w, cx),
+            Selection::caret(15),
+            "Cursor bleibt im Code"
+        );
+    }
+
+    #[gpui::test]
+    fn backspace_in_the_indent_removes_a_whole_tab_stop(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("```rust\n        x\n```\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        draw(&w, cx);
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(16), window, cx)
+        })
+        .unwrap();
+        cx.simulate_keystrokes(w.into(), "backspace");
+        assert_eq!(
+            text(&w, cx),
+            "```rust\n    x\n```\n",
+            "vier Leerzeichen weg"
+        );
+        cx.simulate_keystrokes(w.into(), "backspace");
+        assert_eq!(text(&w, cx), "```rust\nx\n```\n");
+    }
+
+    #[gpui::test]
+    fn code_blocks_that_touch_each_other_stay_separate_boxes(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("```rust\na\n```\n```py\nb\n```\n$$\nx\n$$\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(0), window, cx)
+        })
+        .unwrap();
+        draw(&w, cx);
+        let boxes = w
+            .read_with(cx, |v, _| v.flow.as_ref().unwrap().code_boxes.len())
+            .unwrap();
+        assert_eq!(boxes, 2, "zwei Kästen statt einem verbundenen");
+    }
+
+    #[gpui::test]
+    fn select_all_in_a_block_takes_its_content_first(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\n```\nx\ny\n```\nb\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        draw(&w, cx);
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(6), window, cx)
+        })
+        .unwrap();
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a"));
+        assert_eq!(selection(&w, cx).range(), 6..9, "nur der Code");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a"));
+        assert_eq!(
+            selection(&w, cx).range(),
+            0..text(&w, cx).len(),
+            "dann alles"
+        );
+    }
+
+    #[gpui::test]
+    fn typing_a_colon_and_a_word_offers_icons_and_emojis_and_enter_inserts(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        let (_d, p) = note_file("");
+        let w = open_view(cx, &p, EditorOptions::default());
+        draw(&w, cx);
+        cx.simulate_input(w.into(), "Ein :stern");
+        let open = w.read_with(cx, |v, _| v.completion.is_some()).unwrap();
+        assert!(open, "Liste öffnet sich");
+        cx.simulate_keystrokes(w.into(), "enter");
+        let t = text(&w, cx);
+        assert!(t.starts_with("Ein :ph-") && t.ends_with(':'), "{t}");
+    }
+
+    #[gpui::test]
+    fn the_toolbar_turns_a_selection_into_a_note_link_with_the_popup_open(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("Siehe Plan hier");
+        let w = open_view(cx, &p, EditorOptions::default());
+        draw(&w, cx);
+        w.update(cx, |v, window, cx| {
+            v.set_selection(
+                Selection {
+                    anchor: 6,
+                    head: 10,
+                },
+                window,
+                cx,
+            );
+            v.toolbar_action(
+                crate::views::selection_toolbar::ToolbarAction::PageLink,
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+        assert_eq!(text(&w, cx), "Siehe [[Plan]] hier");
+        assert!(w.read_with(cx, |v, _| v.link_popup.is_some()).unwrap());
+    }
+
+    #[gpui::test]
+    fn math_blocks_render_as_a_formula_until_the_caret_enters_them(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\n$$\n\\frac{1}{2} + x^2\n$$\nb\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        draw(&w, cx);
+        let rows = |w: &WindowHandle<EditorView>, cx: &mut TestAppContext| {
+            w.read_with(cx, |v, _| {
+                v.flow
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .map(|l| (l.math.is_some(), l.height > px(0.)))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+        };
+        // Zeilen: a | $$ | Formel | $$ | b | leer. Block = Zeilen 1 bis 3.
+        let s = rows(&w, cx);
+        assert_eq!(s[1], (true, true), "Formel in der ersten Blockzeile: {s:?}");
+        assert_eq!(s[2], (false, false), "übrige Blockzeilen ausgeblendet");
+        assert_eq!(s[3], (false, false));
+        // Cursor in den Block: Quelltext.
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(5), window, cx)
+        })
+        .unwrap();
+        draw(&w, cx);
+        let s = rows(&w, cx);
+        // Titelleiste statt `$$`, Quelltext sichtbar, Vorschau an der Quelltextzeile.
+        assert_eq!(s[1], (false, true), "Titelleiste: {s:?}");
+        assert_eq!(s[2], (true, true), "Quelltext mit Vorschau: {s:?}");
+        assert_eq!(
+            s[3],
+            (false, true),
+            "schließendes `$$` ohne Text, nur Polster"
+        );
+        // Markdown-Ansicht: nie gesetzt.
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(0), window, cx);
+            v.set_view_mode(ViewMode::Markdown, cx)
+        })
+        .unwrap();
+        draw(&w, cx);
+        assert!(rows(&w, cx).iter().all(|(m, _)| !m));
+    }
+
+    #[gpui::test]
+    fn selection_toolbar_shows_for_a_selection_applies_formats_and_hides_with_escape(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("Hallo Welt\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            vcx.debug_bounds("selection-toolbar").is_none(),
+            "ohne Auswahl keine Leiste"
+        );
+        vcx.simulate_keystrokes("shift-right shift-right shift-right shift-right shift-right");
+        vcx.run_until_parked();
+        let bar = vcx
+            .debug_bounds("selection-toolbar")
+            .expect("Leiste bei Auswahl");
+        let vp = vcx.update(|window, _| window.viewport_size());
+        assert!(bar.origin.x >= px(0.) && bar.origin.x + bar.size.width <= vp.width);
+        // Fett über die Leiste; der Fokus bleibt im Text.
+        let b = vcx.debug_bounds("sel-tool-0").unwrap();
+        vcx.simulate_click(b.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(text(&w, &mut vcx), "**Hallo** Welt\n");
+        vcx.simulate_keystrokes("shift-right");
+        assert_eq!(
+            selection(&w, &mut vcx).range().len(),
+            6,
+            "Tastatur geht weiter im Text"
+        );
+        // Esc blendet sie aus, solange die Auswahl gleich bleibt.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("selection-toolbar").is_none());
+        // Ausgeschaltet in den Einstellungen: nie.
+        w.update(&mut vcx, |v, _, cx| {
+            v.toolbar_dismissed = None;
+            v.options.selection_toolbar = false;
+            cx.notify();
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("selection-toolbar").is_none());
+    }
+
+    #[gpui::test]
     fn style_uses_the_editor_family_and_scale_from_fonts(cx: &mut TestAppContext) {
         setup(cx);
         let st = cx.update(|cx| {
@@ -4306,6 +8197,7 @@ mod tests {
                 cx.global::<Fonts>(),
                 &EditorOptions::default(),
                 ViewMode::Preview,
+                None,
             )
         });
         let fonts = cx.update(|cx| cx.global::<Fonts>().families.clone());
@@ -4325,7 +8217,9 @@ mod tests {
         assert_eq!(flow_lines, Some(1), "leere Datei hat eine Zeile");
         cx.simulate_keystrokes(
             w.into(),
-            "up down left right home end pageup pagedown backspace delete enter ctrl-z ctrl-y",
+            &crate::test_keys::editor_keys(
+                "up down left right home end pageup pagedown backspace delete enter ctrl-z ctrl-y",
+            ),
         );
         let (_d2, p2) = note_file(&format!("{}\n# ä😀 **x**", "wort ".repeat(8_000)));
         let w2 = open_view(cx, &p2, EditorOptions::default());
@@ -4333,7 +8227,10 @@ mod tests {
             .read_with(cx, |v, _| v.flow.as_ref().unwrap().lines[0].rows.len())
             .unwrap();
         assert!(rows > 100, "lange Zeile bricht um: {rows}");
-        cx.simulate_keystrokes(w2.into(), "ctrl-end up pageup ctrl-home pagedown");
+        cx.simulate_keystrokes(
+            w2.into(),
+            &crate::test_keys::keys("ctrl-end up pageup ctrl-home pagedown"),
+        );
         assert!(selection(&w2, cx).head > 0);
     }
 
@@ -4352,13 +8249,16 @@ mod tests {
             .read_with(cx, |v, _| v.flow.as_ref().unwrap().lines[0].rows.clone())
             .unwrap();
         assert!(rows.len() > 2, "bricht um: {rows:?}");
-        cx.simulate_keystrokes(w.into(), "ctrl-home down home");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::editor_keys("ctrl-home down home"),
+        );
         assert_eq!(
             selection(&w, cx).head,
             rows[1],
             "Pos1 der zweiten sichtbaren Zeile"
         );
-        cx.simulate_keystrokes(w.into(), "end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("end"));
         assert!(selection(&w, cx).head < rows[2], "Ende bleibt in der Zeile");
         cx.simulate_keystrokes(w.into(), "up");
         assert!(selection(&w, cx).head < rows[1]);
@@ -4592,7 +8492,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         cx.simulate_input(w.into(), "a");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "");
         cx.simulate_input(w.into(), "a");
         w.update(cx, |v, window, cx| {
@@ -4603,9 +8503,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!(text(&w, cx), "aké");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "a", "Eingabe und Bestätigung zusammen");
-        cx.simulate_keystrokes(w.into(), "ctrl-y");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-y"));
         assert_eq!(text(&w, cx), "aké");
     }
 
@@ -4633,11 +8533,11 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, &"zeile\n".repeat(300), cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end"));
         cx.run_until_parked();
         let offset = w.read_with(cx, |v, _| v.scroll.offset()).unwrap();
         assert!(offset.y < px(-100.), "nach unten gescrollt: {offset:?}");
-        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home"));
         cx.run_until_parked();
         let offset = w.read_with(cx, |v, _| v.scroll.offset()).unwrap();
         assert_eq!(offset.y, px(0.), "und wieder nach oben");
@@ -4797,7 +8697,7 @@ mod tests {
         let lh = w
             .read_with(cx, |v, _| v.flow.as_ref().unwrap().lines[0].line_height)
             .unwrap();
-        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home"));
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
         let m = gpui::Modifiers::default();
         mouse(&mut vcx, "down", origin + point(px(10.), lh * 0.5), 1, m);
@@ -4807,7 +8707,7 @@ mod tests {
         assert_eq!(sel.anchor, 1);
         assert!(sel.head > 20, "bis in die dritte Zeile: {sel:?}");
         // Ziehen weit außerhalb des Fensters behält die Auswahl bei.
-        vcx.simulate_keystrokes("ctrl-home");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-home"));
         let len = text(&w, &mut vcx).len();
         mouse(&mut vcx, "down", origin + point(px(10.), lh * 0.5), 1, m);
         mouse(&mut vcx, "move", point(px(5000.), px(5000.)), 1, m);
@@ -4885,7 +8785,7 @@ mod tests {
         mouse(&mut vcx, "move", drop, 1, none);
         mouse(&mut vcx, "up", drop, 1, none);
         assert_eq!(text(&w, &mut vcx), "eins  dreizwei");
-        vcx.simulate_keystrokes("ctrl-z");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, &mut vcx), "eins zwei drei", "ein Undo-Schritt");
         w.update(&mut vcx, |v, _, cx| {
             v.edit(cx, |b| b.set_selection(Selection { anchor: 5, head: 9 }))
@@ -4935,15 +8835,15 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "eins\nzwei\ndrei", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home down ctrl-c");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home down ctrl-c"));
         assert_eq!(
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
             Some("zwei\n")
         );
         assert_eq!(text(&w, cx), "eins\nzwei\ndrei");
-        cx.simulate_keystrokes(w.into(), "ctrl-x");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-x"));
         assert_eq!(text(&w, cx), "eins\ndrei");
-        cx.simulate_keystrokes(w.into(), "ctrl-v");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-v"));
         assert_eq!(
             text(&w, cx),
             "eins\nzwei\ndrei",
@@ -4957,17 +8857,20 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "eins\nzwei\ndrei", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home down right alt-up");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-home down right alt-up"),
+        );
         assert_eq!(text(&w, cx), "zwei\neins\ndrei");
         assert_eq!(selection(&w, cx), Selection::caret(1));
         cx.simulate_keystrokes(w.into(), "alt-down alt-down");
         assert_eq!(text(&w, cx), "eins\ndrei\nzwei");
         assert_eq!(selection(&w, cx), Selection::caret(11));
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-d");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-d"));
         assert_eq!(text(&w, cx), "eins\ndrei\nzwei\nzwei");
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-k");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-k"));
         assert_eq!(text(&w, cx), "eins\ndrei\nzwei");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(
             text(&w, cx),
             "eins\ndrei\nzwei\nzwei",
@@ -4983,7 +8886,7 @@ mod tests {
         put(&w, "ein wort", cx);
         cx.simulate_keystrokes(
             w.into(),
-            "ctrl-end shift-left shift-left shift-left shift-left",
+            &crate::test_keys::keys("ctrl-end shift-left shift-left shift-left shift-left"),
         );
         cx.simulate_input(w.into(), "[");
         assert_eq!(text(&w, cx), "ein [wort]");
@@ -4993,7 +8896,7 @@ mod tests {
             "ein [*wort*]",
             "Auswahl bleibt für die nächste Hülle"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-z ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z ctrl-z"));
         assert_eq!(text(&w, cx), "ein wort");
     }
 
@@ -5028,12 +8931,12 @@ mod tests {
         cx.write_to_clipboard(ClipboardItem::new_string("https://example.org/a".into()));
         cx.simulate_keystrokes(
             w.into(),
-            "ctrl-end shift-left shift-left shift-left shift-left ctrl-v",
+            &crate::test_keys::keys("ctrl-end shift-left shift-left shift-left shift-left ctrl-v"),
         );
         assert_eq!(text(&w, cx), "siehe [Doku](https://example.org/a)");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "siehe Doku");
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-v");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-v"));
         assert_eq!(
             text(&w, cx),
             "siehe https://example.org/a",
@@ -5047,9 +8950,9 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "- [ ] eins\n- [x] zwei", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home ctrl-enter");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home ctrl-enter"));
         assert_eq!(text(&w, cx), "- [x] eins\n- [x] zwei");
-        cx.simulate_keystrokes(w.into(), "down ctrl-enter");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("down ctrl-enter"));
         assert_eq!(text(&w, cx), "- [x] eins\n- [ ] zwei");
         // Klick auf das Kästchen schaltet ebenfalls um.
         let origin = w.read_with(cx, |v, _| v.text_bounds.origin).unwrap();
@@ -5073,11 +8976,11 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "wort", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-a ctrl-shift-b");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a ctrl-b"));
         assert_eq!(text(&w, cx), "**wort**");
-        cx.simulate_keystrokes(w.into(), "ctrl-shift-b ctrl-i");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-b ctrl-i"));
         assert_eq!(text(&w, cx), "*wort*");
-        cx.simulate_keystrokes(w.into(), "ctrl-i ctrl-shift-l");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-i ctrl-shift-l"));
         assert_eq!(text(&w, cx), "[wort]()");
         assert_eq!(selection(&w, cx), Selection::caret(7));
         let action = crate::actions::action_by_id("editor::Heading2").unwrap();
@@ -5128,10 +9031,13 @@ mod tests {
             src.as_bytes(),
             "unverändert gespeichert"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-end up end enter");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::editor_keys("ctrl-end up end enter"),
+        );
         cx.simulate_input(w.into(), "drei");
         cx.write_to_clipboard(ClipboardItem::new_string("a\nb".into()));
-        cx.simulate_keystrokes(w.into(), "ctrl-end ctrl-v");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end ctrl-v"));
         let t = text(&w, cx);
         assert_eq!(
             t.matches('\n').count(),
@@ -5140,7 +9046,7 @@ mod tests {
         );
         assert!(t.contains("- drei\r\n"));
         // Cursor-Bewegung über CRLF zählt ein Zeichen.
-        cx.simulate_keystrokes(w.into(), "ctrl-home down right");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home down right"));
         assert_eq!(
             selection(&w, cx),
             Selection::caret(9 + 2),
@@ -5174,7 +9080,7 @@ mod tests {
             ]);
         });
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end"));
         // Windows meldet AltGr als Strg+Alt und bevorzugt die Zeicheneingabe;
         // die Plattform reicht das Zeichen danach an den Eingabe-Handler.
         for (keys, ch) in [
@@ -5221,7 +9127,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "Haus und haus und HAUS", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-f"));
         cx.simulate_input(w.into(), "haus");
         cx.run_until_parked();
         let (count, label, hl) = w
@@ -5259,7 +9165,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "a b a b a", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-h");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-h"));
         cx.simulate_input(w.into(), "a");
         w.update(cx, |v, _, cx| {
             let fb = v.find.clone().unwrap();
@@ -5271,7 +9177,7 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert_eq!(text(&w, cx), "xyz b xyz b xyz");
-        cx.simulate_keystrokes(w.into(), "escape ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("escape ctrl-z"));
         assert_eq!(text(&w, cx), "a b a b a", "ein einziger Undo-Schritt");
     }
 
@@ -5281,7 +9187,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "a(b", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-f"));
         w.update(cx, |v, _, cx| {
             let fb = v.find.clone().unwrap();
             fb.update(cx, |fb, cx| {
@@ -5337,7 +9243,10 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "ab ab ab", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home right right right right ctrl-f");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-home right right right right ctrl-f"),
+        );
         cx.simulate_input(w.into(), "ab");
         assert_eq!(
             selection(&w, cx).range(),
@@ -5351,7 +9260,7 @@ mod tests {
         // Ein Suchwort ohne Treffer: Esc stellt den alten Cursor wieder her.
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(selection(&w, cx).range(), 0..2, "mit Treffer bleibt er");
-        cx.simulate_keystrokes(w.into(), "ctrl-end ctrl-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end ctrl-f"));
         cx.simulate_input(w.into(), "zzz");
         cx.simulate_keystrokes(w.into(), "escape");
         assert_eq!(
@@ -5374,9 +9283,15 @@ mod tests {
             })
             .unwrap()
         };
-        cx.simulate_keystrokes(w.into(), "ctrl-f");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-f"));
         cx.simulate_input(w.into(), "hello wor");
-        cx.simulate_keystrokes(w.into(), "ctrl-backspace");
+        // Textfelder löschen ein Wort mit Strg (auf dem Mac mit Alt) + Rücktaste.
+        let word_back = if cfg!(target_os = "macos") {
+            "alt-backspace"
+        } else {
+            "ctrl-backspace"
+        };
+        cx.simulate_keystrokes(w.into(), word_back);
         assert_eq!(
             query(&w, cx),
             "hello ",
@@ -5391,12 +9306,15 @@ mod tests {
         cx.simulate_input(w.into(), "!");
         assert_eq!(query(&w, cx), "ellX!");
         cx.write_to_clipboard(ClipboardItem::new_string("AB\nCD".into()));
-        cx.simulate_keystrokes(w.into(), "home right ctrl-v");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("home right ctrl-v"));
         assert_eq!(query(&w, cx), "eABllX!", "erste Zeile, am Cursor");
-        cx.simulate_keystrokes(w.into(), "ctrl-a");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a"));
         cx.simulate_input(w.into(), "ü");
         assert_eq!(query(&w, cx), "ü");
-        cx.simulate_keystrokes(w.into(), "ctrl-left ctrl-right ctrl-a ctrl-x");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-left ctrl-right ctrl-a ctrl-x"),
+        );
         assert_eq!(query(&w, cx), "");
         assert_eq!(
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
@@ -5410,7 +9328,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, options(|o| o.wrap = false));
         put(&w, &"wort ".repeat(80), cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end"));
         cx.run_until_parked();
         let x = w.read_with(cx, |v, _| v.scroll.offset().x).unwrap();
         assert!(x < px(-200.), "seitlich gescrollt: {x:?}");
@@ -5421,7 +9339,7 @@ mod tests {
             x2 < x,
             "tippen über den rechten Rand hinaus folgt dem Cursor"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home"));
         cx.run_until_parked();
         assert_eq!(w.read_with(cx, |v, _| v.scroll.offset().x).unwrap(), px(0.));
         // Umschalt+Mausrad und waagerechtes Rad scrollen seitwärts.
@@ -5485,7 +9403,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "äx\r\nüx€\r\nx", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-h");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-h"));
         w.update(cx, |v, _, cx| {
             let fb = v.find.clone().unwrap();
             fb.update(cx, |fb, cx| {
@@ -5504,7 +9422,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(text(&w, cx), "ä1\r\n2\r\nü1\r\n2€\r\n1\r\n2");
         assert_eq!(selection(&w, cx), Selection::caret(text(&w, cx).len()));
-        cx.simulate_keystrokes(w.into(), "escape ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("escape ctrl-z"));
         assert_eq!(text(&w, cx), "äx\r\nüx€\r\nx");
     }
 
@@ -5514,7 +9432,7 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, &"zeile\n".repeat(300), cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-home");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home"));
         let (view_h, lh) = w
             .read_with(cx, |v, _| {
                 (
@@ -5569,6 +9487,77 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "enter");
         cx.simulate_input(w.into(), "```\n/");
         assert!(!slash_open(&w, cx), "nicht im Code-Block");
+    }
+
+    fn link_env(cx: &mut TestAppContext, root: &Path, names: &[&str]) {
+        let notes: Vec<PathBuf> = names.iter().map(|n| root.join(format!("{n}.md"))).collect();
+        let index = std::sync::Arc::new(crate::notes::links::NoteIndex::new(root, notes));
+        let entries = std::sync::Arc::new(crate::notes::link_suggest::entries(&index));
+        cx.update(|cx| {
+            cx.set_global(crate::editor::linkenv::LinkEnv {
+                index,
+                entries,
+                recent: Vec::new(),
+                rev: 1,
+            })
+        });
+    }
+
+    fn link_labels(w: &WindowHandle<EditorView>, cx: &mut TestAppContext) -> Vec<String> {
+        w.update(cx, |v, _, cx| {
+            v.link_rows(cx).iter().map(|s| s.label()).collect()
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn typing_double_bracket_opens_the_link_popup_and_enter_inserts(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p) = note_file("");
+        for n in ["Plan", "Planung", "Küche"] {
+            std::fs::write(d.path().join(format!("{n}.md")), "# Ziele\n## Rückblick").unwrap();
+        }
+        link_env(cx, d.path(), &["n", "Plan", "Planung", "Küche"]);
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "[");
+        assert!(
+            w.read_with(cx, |v, _| v.link_popup.is_none()).unwrap(),
+            "ein [ genügt nicht"
+        );
+        cx.simulate_input(w.into(), "[");
+        assert_eq!(text(&w, cx), "[[]]");
+        assert!(w.read_with(cx, |v, _| v.link_popup.is_some()).unwrap());
+        assert_eq!(link_labels(&w, cx), ["Küche", "Plan", "Planung"]);
+        cx.simulate_input(w.into(), "plan");
+        assert_eq!(link_labels(&w, cx)[0], "Plan");
+        cx.simulate_keystrokes(w.into(), "down enter");
+        assert_eq!(text(&w, cx), "[[Planung]]");
+        assert!(w.read_with(cx, |v, _| v.link_popup.is_none()).unwrap());
+        assert_eq!(selection(&w, cx).head, "[[Planung]]".len());
+    }
+
+    #[gpui::test]
+    fn link_popup_switches_to_headings_stops_at_pipe_and_escape_closes(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p) = note_file("");
+        std::fs::write(d.path().join("Plan.md"), "# Ziele\n## Rückblick\n").unwrap();
+        link_env(cx, d.path(), &["n", "Plan"]);
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "[[Plan#");
+        assert_eq!(link_labels(&w, cx), ["Ziele", "Rückblick"]);
+        cx.simulate_input(w.into(), "rück");
+        cx.simulate_keystrokes(w.into(), "tab");
+        assert_eq!(text(&w, cx), "[[Plan#Rückblick]]");
+        cx.simulate_input(w.into(), " [[Plan|");
+        assert!(
+            w.read_with(cx, |v, _| v.link_popup.is_none()).unwrap(),
+            "| stoppt"
+        );
+        cx.simulate_input(w.into(), " [[x");
+        assert!(w.read_with(cx, |v, _| v.link_popup.is_some()).unwrap());
+        assert_eq!(link_labels(&w, cx), ["Neue Notiz „x“ anlegen"]);
+        cx.simulate_keystrokes(w.into(), "escape");
+        assert!(w.read_with(cx, |v, _| v.link_popup.is_none()).unwrap());
     }
 
     #[gpui::test]
@@ -5635,13 +9624,13 @@ mod tests {
         cx.simulate_input(w.into(), "/code");
         cx.simulate_keystrokes(w.into(), "enter");
         assert_eq!(text(&w, cx), "```\n\n```");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(
             text(&w, cx),
             "/code",
             "ein Schritt macht das Einfügen rückgängig"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-y");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-y"));
         assert_eq!(text(&w, cx), "```\n\n```");
     }
 
@@ -5722,7 +9711,7 @@ mod tests {
         // Im Code-Block.
         let (_d, p) = note_file("```\n");
         let w = open_view(cx, &p, EditorOptions::default());
-        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end"));
         cx.simulate_input(w.into(), "/");
         assert!(!slash_open(&w, cx), "Code-Block");
         // Ein normaler Fall bleibt ein Menü: Befehl, dann Text dahinter.
@@ -5802,7 +9791,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(n, 0, "im Code-Block kein Icon");
-        cx.simulate_keystrokes(w.into(), "ctrl-home down end backspace");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::editor_keys("ctrl-home down end backspace"),
+        );
         assert_eq!(text(&w, cx), "```\n:ph-star\n```", "nur ein Zeichen");
     }
 
@@ -5856,13 +9848,13 @@ mod tests {
         let (_d, p) = note_file("");
         let w = open_view(cx, &p, EditorOptions::default());
         put(&w, "Text", cx);
-        cx.simulate_keystrokes(w.into(), "ctrl-end");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-end"));
         let action = crate::actions::action_by_id("editor::InsertTable").unwrap();
         w.update(cx, |_, window, cx| window.dispatch_action(action, cx))
             .unwrap();
         let t = text(&w, cx);
         assert!(t.starts_with("Text\n| Spalte 1 |"), "{t}");
-        cx.simulate_keystrokes(w.into(), "ctrl-z");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
         assert_eq!(text(&w, cx), "Text");
         let action = crate::actions::action_by_id("editor::InsertDateTime").unwrap();
         w.update(cx, |_, window, cx| window.dispatch_action(action, cx))
@@ -5939,7 +9931,7 @@ mod tests {
             shaped, "\u{2003} Stern",
             "der Platzhalter ersetzt die Syntax"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-home right");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home right"));
         assert_eq!(selection(&w, cx), Selection::caret(9), "ein Zeichen");
         cx.simulate_keystrokes(w.into(), "left");
         assert_eq!(selection(&w, cx), Selection::caret(0));
@@ -5973,13 +9965,16 @@ mod tests {
         setup(cx);
         let (_d, p) = note_file("x :ph-star: y");
         let w = open_view(cx, &p, EditorOptions::default());
-        cx.simulate_keystrokes(w.into(), "ctrl-home right right shift-right");
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-home right right shift-right"),
+        );
         assert_eq!(
             selection(&w, cx).range(),
             2..11,
             "Umschalt+Rechts wählt das Icon"
         );
-        cx.simulate_keystrokes(w.into(), "ctrl-c");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-c"));
         assert_eq!(
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
             Some(":ph-star:")
@@ -5994,7 +9989,7 @@ mod tests {
         let (n, shaped) = line_slots(&w, cx);
         assert_eq!(n, 0);
         assert_eq!(shaped, ":ph-gibtesnicht: x");
-        cx.simulate_keystrokes(w.into(), "ctrl-home right");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-home right"));
         assert_eq!(selection(&w, cx), Selection::caret(1));
     }
 
@@ -6136,6 +10131,94 @@ mod tests {
         assert_eq!(caret_on, caret_off);
     }
 
+    fn gaps(w: &WindowHandle<EditorView>, cx: &mut TestAppContext) -> Vec<Pixels> {
+        w.read_with(cx, |v, _| {
+            v.flow
+                .clone()
+                .unwrap()
+                .lines
+                .iter()
+                .map(|l| l.gap)
+                .collect()
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn inline_diff_inserts_old_text_above_the_changed_line_only(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\nNEU\nc\n");
+        let inline = |m| options(move |o| o.gutter.inline = m);
+        // Aus: keine Lücke.
+        let off = open_view(&mut *cx, &p, inline(gutter::InlineDiff::Off));
+        set_base(&off, GutterBase::Text("a\nALT\nc\n".into()), cx);
+        draw(&off, cx);
+        assert!(gaps(&off, cx).iter().all(|g| *g == px(0.)));
+        // Immer: eine Zeile alten Textes über Zeile 1, der Text selbst bleibt.
+        let on = open_view(&mut *cx, &p, inline(gutter::InlineDiff::Always));
+        set_base(&on, GutterBase::Text("a\nALT\nc\n".into()), cx);
+        draw(&on, cx);
+        let g = gaps(&on, cx);
+        assert_eq!(g[0], px(0.));
+        assert!(g[1] > px(0.), "Platz für den alten Text: {g:?}");
+        assert_eq!(g[2], px(0.));
+        assert_eq!(text(&on, cx), "a\nNEU\nc\n", "der Text bleibt unberührt");
+        let (y0, y1) = on
+            .read_with(cx, |v, _| {
+                let f = v.flow.clone().unwrap();
+                (f.lines[0].y, f.lines[1].y)
+            })
+            .unwrap();
+        assert_eq!(
+            y1 - y0,
+            px(15.) * 1.6 + g[1],
+            "Zeile 1 rückt um die Lücke nach unten"
+        );
+        // Bei Hover ohne Zeiger im Streifen: nichts.
+        let hover = open_view(&mut *cx, &p, inline(gutter::InlineDiff::Hover));
+        set_base(&hover, GutterBase::Text("a\nALT\nc\n".into()), cx);
+        draw(&hover, cx);
+        assert!(gaps(&hover, cx).iter().all(|g| *g == px(0.)));
+        // Ohne Zeilenmarken (Aus) funktioniert der Inline-Diff trotzdem.
+        let only = open_view(
+            &mut *cx,
+            &p,
+            options(|o| {
+                o.gutter.mode = gutter::GutterMode::Off;
+                o.gutter.inline = gutter::InlineDiff::Always;
+            }),
+        );
+        set_base(&only, GutterBase::Text("a\nALT\nc\n".into()), cx);
+        draw(&only, cx);
+        assert!(gaps(&only, cx)[1] > px(0.));
+    }
+
+    #[gpui::test]
+    fn cursor_skips_the_old_text_when_moving_up_and_down(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a\nNEU\nc\n");
+        let w = open_view(
+            &mut *cx,
+            &p,
+            options(|o| o.gutter.inline = gutter::InlineDiff::Always),
+        );
+        set_base(&w, GutterBase::Text("a\nALT\nc\n".into()), cx);
+        draw(&w, cx);
+        w.update(cx, |v, _, cx| {
+            v.note.update(cx, |n, cx| {
+                n.edit(cx, |b| b.set_selection(Selection::caret(2)))
+            })
+        })
+        .unwrap();
+        draw(&w, cx);
+        cx.simulate_keystrokes(w.into(), "up");
+        assert_eq!(selection(&w, cx), Selection::caret(0), "Zeile davor");
+        cx.simulate_keystrokes(w.into(), "down");
+        assert_eq!(selection(&w, cx), Selection::caret(2), "wieder Zeile 1");
+        cx.simulate_keystrokes(w.into(), "down");
+        assert_eq!(selection(&w, cx), Selection::caret(6), "Zeile 2");
+    }
+
     #[gpui::test]
     fn next_change_jumps(cx: &mut TestAppContext) {
         setup(cx);
@@ -6226,5 +10309,158 @@ mod tests {
         // alt-F3 öffnet es an der Cursorzeile ohne Zeiger.
         vcx.simulate_keystrokes("down alt-f3");
         assert!(w.read_with(&vcx, |v, _| v.gutter_popover_open()).unwrap());
+    }
+
+    // ------------------------------------------------ Textfarbe (Task 39)
+
+    fn red() -> crate::ui::colour::Rgba {
+        crate::ui::colour::Rgba::rgb(255, 0, 0)
+    }
+
+    fn select(w: &WindowHandle<EditorView>, a: usize, b: usize, cx: &mut TestAppContext) {
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection { anchor: a, head: b }, window, cx)
+        })
+        .unwrap();
+    }
+
+    fn tint(
+        w: &WindowHandle<EditorView>,
+        kind: TintKind,
+        r: PopoverResult,
+        slash: Option<Range<usize>>,
+        cx: &mut TestAppContext,
+    ) {
+        w.update(cx, |v, window, cx| v.apply_tint(kind, r, slash, window, cx))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn text_colour_wraps_the_selection_and_undo_is_one_step(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("hallo welt\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        select(&w, 6, 10, cx);
+        tint(&w, TintKind::Text, PopoverResult::Color(red()), None, cx);
+        assert_eq!(
+            text(&w, cx),
+            "hallo <span style=\"color:#FF0000\">welt</span>\n"
+        );
+        assert_eq!(
+            selection(&w, cx).range().len(),
+            4,
+            "Auswahl bleibt auf dem Text"
+        );
+        // Hintergrund kommt in dieselbe Spanne.
+        tint(
+            &w,
+            TintKind::Background,
+            PopoverResult::Color(crate::ui::colour::Rgba::rgb(255, 255, 0)),
+            None,
+            cx,
+        );
+        assert_eq!(
+            text(&w, cx),
+            "hallo <span style=\"color:#FF0000;background:#FFFF00\">welt</span>\n"
+        );
+        // Ein Undo nimmt genau den letzten Schritt zurück.
+        w.update(cx, |v, window, cx| v.undo(false, window, cx))
+            .unwrap();
+        assert_eq!(
+            text(&w, cx),
+            "hallo <span style=\"color:#FF0000\">welt</span>\n"
+        );
+        w.update(cx, |v, window, cx| v.undo(false, window, cx))
+            .unwrap();
+        assert_eq!(text(&w, cx), "hallo welt\n");
+    }
+
+    #[gpui::test]
+    fn keine_removes_the_colour_and_a_caret_alone_opens_an_empty_span(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a <span style=\"color:#FF0000\">b</span> c\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        select(&w, 30, 31, cx);
+        tint(&w, TintKind::Text, PopoverResult::None, None, cx);
+        assert_eq!(text(&w, cx), "a b c\n");
+        // Cursor ohne Auswahl: leere Spanne, der Cursor steht darin.
+        select(&w, 5, 5, cx);
+        tint(&w, TintKind::Text, PopoverResult::Color(red()), None, cx);
+        assert_eq!(text(&w, cx), "a b c<span style=\"color:#FF0000\"></span>\n");
+        let open = "<span style=\"color:#FF0000\">".len();
+        assert_eq!(selection(&w, cx), Selection::caret(5 + open));
+        cx.simulate_input(w.into(), "x");
+        assert!(text(&w, cx).contains("\">x</span>"));
+    }
+
+    #[gpui::test]
+    fn the_slash_command_text_is_replaced_by_an_empty_coloured_span(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("/farbe\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        select(&w, 6, 6, cx);
+        tint(
+            &w,
+            TintKind::Background,
+            PopoverResult::Color(red()),
+            Some(0..6),
+            cx,
+        );
+        assert_eq!(text(&w, cx), "<span style=\"background:#FF0000\"></span>\n");
+        // „Keine“ über Slash entfernt nur den Befehlstext.
+        let (_d2, p2) = note_file("/farbe\n");
+        let w2 = open_view(cx, &p2, EditorOptions::default());
+        select(&w2, 6, 6, cx);
+        tint(&w2, TintKind::Text, PopoverResult::None, Some(0..6), cx);
+        assert_eq!(text(&w2, cx), "\n");
+    }
+
+    #[gpui::test]
+    fn the_toolbar_offers_colour_buttons_and_shows_the_active_colour(cx: &mut TestAppContext) {
+        use crate::views::selection_toolbar::{is_active, ToolbarAction, ITEMS};
+        assert!(ITEMS.iter().any(|i| i.0 == ToolbarAction::TextColor));
+        assert!(ITEMS.iter().any(|i| i.0 == ToolbarAction::TextBackground));
+        let src = "<span style=\"color:#FF0000\">ab</span>";
+        let at = src.find("ab").unwrap();
+        let spans = style_spans(src);
+        let f = ops::active_formats(src, &spans, at..at + 2);
+        assert!(is_active(ToolbarAction::TextColor, &f));
+        assert!(!is_active(ToolbarAction::TextBackground, &f));
+        let _ = cx;
+    }
+
+    #[gpui::test]
+    fn coloured_text_lays_out_in_all_three_modes_with_the_tags_as_syntax(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a <span style=\"color:#FF0000\">**b**</span> c\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        for mode in [ViewMode::Preview, ViewMode::Markdown, ViewMode::Render] {
+            w.update(cx, |v, _, cx| v.set_view_mode(mode, cx)).unwrap();
+            let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+            let shaped = w
+                .read_with(&vcx, |v, _| {
+                    v.flow.as_ref().map(|f| {
+                        f.lines[0]
+                            .wrapped
+                            .as_ref()
+                            .map(|w| w.text.to_string())
+                            .unwrap_or_default()
+                    })
+                })
+                .unwrap()
+                .unwrap_or_default();
+            match mode {
+                // Quelltext bleibt vollständig lesbar.
+                ViewMode::Markdown | ViewMode::Preview => {
+                    assert!(
+                        shaped.contains("<span style=\"color:#FF0000\">"),
+                        "{mode:?}"
+                    )
+                }
+                // Render blendet die Tags aus (Cursor steht in Zeile 0, dort ist sie offen).
+                ViewMode::Render => {}
+            }
+        }
     }
 }

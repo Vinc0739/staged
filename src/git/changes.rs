@@ -59,7 +59,7 @@ pub fn changed_files(git: &Git) -> Result<Vec<ChangedFile>> {
         .into_iter()
         .filter(|e| {
             let n = e.path.to_string_lossy().replace('\\', "/");
-            !is_transient(&e.path) && !n.starts_with(".staged/trash/")
+            !is_transient(&e.path) && !n.starts_with(".staged/")
         })
         .map(|e| {
             let name = e.path.to_string_lossy().replace('\\', "/");

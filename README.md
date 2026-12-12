@@ -39,7 +39,16 @@ Notes are text, and text belongs in version control. Staged stores every note as
 - **Git sync.** Sign in with GitHub or GitLab (or paste a token), pick a repository name, done. Local use works without any account.
 - **Automatic commits.** "Automatic" mode commits, pulls (merge, never rebase) and pushes in the background; "Manual" mode collects changes in a review view.
 - **Branches, history and diff.** Per-note status, history, comparison of versions, conflict handling that never loses text.
-- **Editor.** One continuous text: tables with spreadsheet formulas (`=SUMME(B2:B9)`), LaTeX formulas, code blocks, outline, find in all notes, tabs and split view.
+- **Editor.** One continuous text with real blocks, like Notion:
+  - **Tables** edited as a grid with spreadsheet formulas (`=SUMME(B2:B9)`), alignment per column, A1 labels on demand.
+  - **Formulas** in LaTeX (`$$ … $$`, `\begin{equation}`, `align`, `\[ … \]`): fractions, roots, matrices, `cases`, accents, arrows, `\mathbb`; aligned left, centre or right.
+  - **Code** as boxes with syntax colours, language icons, line numbers, tab width, indent guides and matching brackets.
+  - A toolbar under the block offers the tools for that block; the "+" below the last block adds one.
+  - Outline, find in all notes, tabs, and split view (drag a tab to an edge like in VS Code, a title and close button per pane).
+- **Links and icons.** `[[Note]]` links look different from web links and open on click; `:` autocompletes Phosphor icons and emoji.
+- **Properties.** Your own properties (room, teacher …) with optional icons for notes and folders, inherited from folders.
+- **Themes.** Import and export themes as files; Night Owl, Catppuccin, Dracula and Nord are included, plus your own colours for code and formula blocks.
+- **Text colours.** Colour and background of selected text (colour picker with HEX, RGB and HSL). Stored as plain inline HTML in the Markdown: `<span style="color:#RRGGBB">text</span>`, `<span style="background:#RRGGBB">text</span>` or both in one `style`. Only these two properties are recognised; every other tag stays plain text.
 - **Command palette.** Every action is searchable (`Ctrl K`).
 - **Keyboard first.** Everything is reachable without a mouse; context menu on every object.
 - **Trash and recovery.** Deleted notes can be restored; unsaved tabs are backed up when closed.
@@ -121,3 +130,16 @@ Issues and pull requests are welcome, see [docs/CONTRIBUTING.md](docs/CONTRIBUTI
 ## License
 
 [Apache License 2.0](LICENSE). Contributions are licensed the same way.
+
+### Credits
+
+Bundled fonts, all under the SIL Open Font License 1.1 (texts in `assets/fonts` and in the app under Über Staged / Lizenzen):
+
+- [Geist Sans, Geist Mono and Geist Pixel](https://github.com/vercel/geist-font) (Square, Grid, Circle, Triangle, Line): Copyright (c) 2023 Vercel, in collaboration with basement.studio
+- [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono): Copyright (c) JetBrains s.r.o.
+
+Icons: [Phosphor Icons](https://phosphoricons.com) (MIT).
+
+## Bekannte Fehler
+
+- **Notiz-Links `[[…]]` und „Verlinkt von“ unter Windows:** Der Klick auf einen Notiz-Link öffnet die Notiz noch nicht, und „Verlinkt von“ bleibt leer (der Tooltip löst den Link richtig auf). Unter Linux laufen die Tests; der Pfadvergleich ist vermutlich die Ursache, bisher unbestätigt. Wird als Nächstes untersucht.

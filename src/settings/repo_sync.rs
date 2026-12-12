@@ -197,9 +197,23 @@ pub fn watch(paths: Vec<PathBuf>, on_change: impl Fn() + Send + 'static) -> Watc
         w
     });
     let shared = known.clone();
+    // Manche Plattformen melden kanonische Pfade (macOS: `/private/var/...`
+    // statt `/var/...`): auch diese Schreibweise gilt als bekannt.
+    let canonical: Vec<PathBuf> = paths
+        .iter()
+        .filter_map(|p| {
+            let name = p.file_name()?;
+            Some(p.parent()?.canonicalize().ok()?.join(name))
+        })
+        .collect();
     thread::spawn(move || {
         let relevant = |ev: &notify::Result<notify::Event>| match ev {
-            Ok(e) => e.paths.is_empty() || e.paths.iter().any(|p| paths.contains(p)),
+            Ok(e) => {
+                e.paths.is_empty()
+                    || e.paths
+                        .iter()
+                        .any(|p| paths.contains(p) || canonical.contains(p))
+            }
             Err(_) => true,
         };
         while let Ok(first) = rx.recv() {

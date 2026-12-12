@@ -101,6 +101,8 @@ pub struct FrontMatter {
     pub icon_color: Option<String>,
     /// Muster dieser Seite (`none`, `dots`, `grid`, `lines`, `crosses`); überstimmt die Einstellung.
     pub background: Option<String>,
+    /// Eigene Eigenschaften der Notiz.
+    pub props: Vec<Prop>,
 }
 
 /// Zerlegt Text in (Zeilen des Front-Matters, Rest). `None`, wenn kein
@@ -176,6 +178,7 @@ pub fn parse_front_matter(text: &str) -> (FrontMatter, &str) {
             Some(("icon_color", v)) => {
                 fm.icon_color = crate::icon_color::normalize(&parse_value(v))
             }
+            Some(("props", v)) => fm.props = decode_props(v),
             Some(("background", v)) => {
                 fm.background =
                     crate::appearance::Pattern::parse(&parse_value(v)).map(|p| p.id().to_string())
@@ -212,6 +215,18 @@ pub fn with_front_matter(text: &str, fm: &FrontMatter) -> String {
             (None, None) => {}
         }
     }
+    let props = (!fm.props.is_empty()).then(|| format!("props: {}", encode_props(&fm.props)));
+    let pos = lines
+        .iter()
+        .position(|l| key_of(l).is_some_and(|(k, _)| k == "props"));
+    match (pos, props) {
+        (Some(p), Some(n)) => lines[p] = n,
+        (Some(p), None) => {
+            lines.remove(p);
+        }
+        (None, Some(n)) => lines.push(n),
+        (None, None) => {}
+    }
     if lines.is_empty() {
         return body.to_string();
     }
@@ -242,6 +257,46 @@ pub fn read_page_background(path: &Path) -> Option<String> {
 
 // ------------------------------------------------------------------ Metadatei
 
+/// Eigene Eigenschaft einer Notiz oder eines Ordners (z. B. Raum = 204), optional mit Icon.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Prop {
+    pub k: String,
+    pub v: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i: Option<String>,
+}
+
+/// Eigenschaften einer Notiz stehen in einer Zeile des Front-Matters:
+/// `props: [{ k = "Raum", v = "204", i = "door" }]`.
+pub fn encode_props(props: &[Prop]) -> String {
+    let items: Vec<String> = props
+        .iter()
+        .map(|p| {
+            let icon =
+                p.i.as_ref()
+                    .map(|i| format!(", i = {}", quote_value(i)))
+                    .unwrap_or_default();
+            format!(
+                "{{ k = {}, v = {}{icon} }}",
+                quote_value(&p.k),
+                quote_value(&p.v)
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
+/// Gegenstück zu `encode_props`; kaputte Zeilen ergeben keine Eigenschaften.
+pub fn decode_props(raw: &str) -> Vec<Prop> {
+    #[derive(serde::Deserialize)]
+    struct W {
+        p: Vec<Prop>,
+    }
+    toml::from_str::<W>(&format!("p = {}", raw.trim()))
+        .map(|w| w.p)
+        .unwrap_or_default()
+}
+
 /// Inhalt von `.tree.toml` eines Ordners.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TreeMeta {
@@ -255,6 +310,9 @@ pub struct TreeMeta {
     /// Manuelle Reihenfolge als Dateinamen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<String>,
+    /// Eigene Eigenschaften des Ordners.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub props: Vec<Prop>,
 }
 
 /// Liest die Metadatei; fehlt sie oder ist sie kaputt, gilt der Standard.
@@ -310,6 +368,7 @@ pub struct DiskEntry {
     pub title: String,
     pub icon: Option<String>,
     pub icon_color: Option<String>,
+    pub props: Vec<Prop>,
     pub modified: SystemTime,
 }
 
@@ -322,10 +381,67 @@ fn utf8_prefix_ok(bytes: &[u8]) -> bool {
     }
 }
 
+/// Erste Zeile der von Staged erzeugten README; daran erkennt man sie.
+pub const README_MARKER: &str = "<!-- staged:readme -->";
+
+/// Ist `path` die von Staged angelegte README (Name ohne Beachtung der
+/// Groß-/Kleinschreibung, erste Zeile ist die Markierung)? Eine selbst
+/// geschriebene `README.md` ist es nie.
+pub fn is_staged_readme(path: &Path) -> bool {
+    use std::io::Read as _;
+    let named = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("readme.md"));
+    if !named {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 64];
+    let n = f.read(&mut buf).unwrap_or(0);
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.trim_start_matches('\u{feff}')
+        .lines()
+        .next()
+        .is_some_and(|l| l.trim() == README_MARKER)
+}
+
+static SHOW_ROOT_README: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Einstellung `notes.show_root_readme` (gilt für Baum, Suche, Schnellsuche).
+pub fn set_show_root_readme(show: bool) {
+    SHOW_ROOT_README.store(show, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn show_root_readme() -> bool {
+    SHOW_ROOT_README.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Ob `path` als README unsichtbar bleibt: die `README.md` direkt im
+/// Notizordner (Groß-/Kleinschreibung egal, mit oder ohne Markierung), solange
+/// die Einstellung sie nicht zeigt; in Unterordnern nur die Staged-README.
+pub fn is_hidden_readme(root: &Path, path: &Path) -> bool {
+    hidden_readme(root, path, show_root_readme())
+}
+
+fn hidden_readme(root: &Path, path: &Path, show: bool) -> bool {
+    if path.parent() == Some(root) {
+        !show
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("readme.md"))
+    } else {
+        is_staged_readme(path)
+    }
+}
+
 /// Liest die sichtbaren Einträge eines Ordners. Versteckte Namen (`.git`,
 /// `.staged`), Symlinks, Namen ohne UTF-8, Nicht-Markdown-Dateien und Dateien
 /// mit ungültigem UTF-8 werden übersprungen; einzelne Fehler sind nie fatal.
-pub fn read_dir_entries(dir: &Path) -> Result<Vec<DiskEntry>> {
+pub fn read_dir_entries(dir: &Path, root: &Path) -> Result<Vec<DiskEntry>> {
     use std::io::Read;
     let mut out = Vec::new();
     let meta_of_dir = |p: &Path| read_meta(p);
@@ -355,11 +471,25 @@ pub fn read_dir_entries(dir: &Path) -> Result<Vec<DiskEntry>> {
                     .icon_color
                     .as_deref()
                     .and_then(crate::icon_color::normalize),
+                props: m.props,
                 file_name,
                 kind: DiskKind::Dir,
                 modified,
             });
+        } else if ft.is_file() && is_pdf_name(&file_name) {
+            out.push(DiskEntry {
+                title: file_name[..file_name.len() - 4].to_string(),
+                icon: None,
+                icon_color: None,
+                props: Vec::new(),
+                file_name,
+                kind: DiskKind::File,
+                modified,
+            });
         } else if ft.is_file() && file_name.ends_with(".md") && file_name.len() > 3 {
+            if is_hidden_readme(root, &path) {
+                continue;
+            }
             let mut buf = vec![0u8; 4096];
             let Ok(mut f) = std::fs::File::open(&path) else {
                 continue;
@@ -376,6 +506,7 @@ pub fn read_dir_entries(dir: &Path) -> Result<Vec<DiskEntry>> {
                 title: fm.title.unwrap_or(stem),
                 icon: fm.icon,
                 icon_color: fm.icon_color,
+                props: fm.props,
                 file_name,
                 kind: DiskKind::File,
                 modified,
@@ -390,10 +521,26 @@ pub fn existing_stems(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir)
         .map(|rd| {
             rd.filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .map(|n| n.strip_suffix(".md").map(String::from).unwrap_or(n))
+                .map(|n| strip_note_ext(&n))
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Ob der Dateiname ein PDF ist (`x.pdf`, Groß-/Kleinschreibung egal).
+pub fn is_pdf_name(name: &str) -> bool {
+    name.len() > 4
+        && name.is_char_boundary(name.len() - 4)
+        && name[name.len() - 4..].eq_ignore_ascii_case(".pdf")
+}
+
+/// Name ohne `.md` oder `.pdf`.
+pub fn strip_note_ext(name: &str) -> String {
+    if is_pdf_name(name) {
+        name[..name.len() - 4].to_string()
+    } else {
+        name.strip_suffix(".md").unwrap_or(name).to_string()
+    }
 }
 
 /// Alle Namen im Ordner (auch versteckte), unverändert.
@@ -964,6 +1111,7 @@ mod tests {
                 icon: Some("star".into()),
                 icon_color: Some("#ff8800".into()),
                 background: None,
+                props: Vec::new(),
             },
         );
         assert!(out.starts_with(
@@ -1008,6 +1156,11 @@ mod tests {
             icon: None,
             icon_color: Some("#4493f8".into()),
             order: vec!["x.md".into()],
+            props: vec![Prop {
+                k: "Raum".into(),
+                v: "204".into(),
+                i: None,
+            }],
         };
         write_meta(d.path(), &m).unwrap();
         assert_eq!(read_meta(d.path()), m);
@@ -1117,6 +1270,42 @@ mod tests {
     }
 
     #[test]
+    fn the_staged_readme_is_hidden_but_a_users_readme_is_not() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("README.md"),
+            format!("{README_MARKER}\n# Meine Notizen\n"),
+        )
+        .unwrap();
+        std::fs::write(d.path().join("Eins.md"), "x").unwrap();
+        let names = |p: &Path| {
+            let mut n: Vec<_> = read_dir_entries(p, p)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.file_name)
+                .collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names(d.path()), ["Eins.md"]);
+        // Auch ohne Markierung bleibt die README im Wurzelordner verborgen.
+        std::fs::write(d.path().join("README.md"), "# Mein Text\n").unwrap();
+        assert_eq!(names(d.path()), ["Eins.md"]);
+        let root = d.path();
+        let own = root.join("readme.MD");
+        assert!(hidden_readme(root, &own, false));
+        assert!(!hidden_readme(root, &own, true), "Einstellung zeigt sie");
+        assert!(!hidden_readme(root, &root.join("Eins.md"), false));
+        // Unterordner: eine eigene README bleibt sichtbar, die markierte nicht.
+        let sub = root.join("Sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("README.md"), "# Eigene\n").unwrap();
+        assert!(!hidden_readme(root, &sub.join("README.md"), false));
+        std::fs::write(sub.join("README.md"), format!("{README_MARKER}\nx")).unwrap();
+        assert!(hidden_readme(root, &sub.join("README.md"), false));
+    }
+
+    #[test]
     fn read_dir_skips_hidden_binary_symlink_and_non_markdown() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path();
@@ -1129,7 +1318,7 @@ mod tests {
         std::fs::write(p.join(".versteckt.md"), "x").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("/etc", p.join("link")).unwrap();
-        let mut names: Vec<_> = read_dir_entries(p)
+        let mut names: Vec<_> = read_dir_entries(p, d.path())
             .unwrap()
             .into_iter()
             .map(|e| e.file_name)
@@ -1200,5 +1389,30 @@ mod tests {
         assert_eq!(back, d.path().join("a 2.md"));
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "neu");
         assert_eq!(std::fs::read_to_string(back).unwrap(), "alt");
+    }
+
+    #[test]
+    fn props_round_trip_through_front_matter_and_keep_other_keys() {
+        let props = vec![
+            Prop {
+                k: "Raum".into(),
+                v: "204".into(),
+                i: Some("door".into()),
+            },
+            Prop {
+                k: "Lehrer \"in\"".into(),
+                v: "Frau B".into(),
+                i: None,
+            },
+        ];
+        let text = "---\ntitle: \"Mathe\"\nfremd: 1\n---\nText";
+        let (mut fm, _) = parse_front_matter(text);
+        fm.props = props.clone();
+        let out = with_front_matter(text, &fm);
+        assert!(out.contains("fremd: 1") && out.ends_with("Text"), "{out:?}");
+        assert_eq!(parse_front_matter(&out).0.props, props);
+        fm.props.clear();
+        assert!(!with_front_matter(&out, &fm).contains("props"));
+        assert!(decode_props("kaputt").is_empty());
     }
 }

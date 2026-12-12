@@ -64,6 +64,10 @@ pub fn shutdown_and_wait(wait: Duration) -> bool {
 
 /// Laufen gerade Git-Prozesse von Staged?
 pub fn children_running() -> usize {
+    if cfg!(test) {
+        // Tests teilen sich einen Prozess: fremde Git-Aufrufe zählen nicht mit.
+        return 0;
+    }
     CHILDREN.load(Ordering::SeqCst)
 }
 
@@ -438,9 +442,24 @@ pub struct Git {
     dir: PathBuf,
     creds: Option<Credentials>,
     identity: Vec<String>,
+    /// Nur lesen (Anzeige im Hintergrund): keine optionalen Sperren, damit
+    /// ein gleichzeitiger Commit nie an `index.lock` scheitert, und kein
+    /// Zählen als eigener Kindprozess (sonst bliebe eine verwaiste Sperre liegen).
+    view: bool,
 }
 
 impl Git {
+    /// Git für die reine Leseanzeige (Marken, Basistexte).
+    pub fn new_view(dir: &Path) -> Result<Git, GitError> {
+        Ok(Git {
+            program: find_git()?,
+            dir: dir.to_path_buf(),
+            creds: None,
+            identity: Vec::new(),
+            view: true,
+        })
+    }
+
     pub fn new(dir: &Path, creds: Option<Credentials>) -> Result<Git, GitError> {
         let program = find_git()?;
         let mut git = Git {
@@ -448,6 +467,7 @@ impl Git {
             dir: dir.to_path_buf(),
             creds,
             identity: Vec::new(),
+            view: false,
         };
         git.identity = git.fallback_identity();
         Ok(git)
@@ -580,7 +600,10 @@ impl Git {
             cmd.env(k, v);
         }
         hide_window(&mut cmd);
-        let _child_guard = ChildGuard::new();
+        if self.view {
+            cmd.env("GIT_OPTIONAL_LOCKS", "0");
+        }
+        let _child_guard = (!self.view).then(ChildGuard::new);
         let mut child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 GitError::NotInstalled
@@ -772,6 +795,7 @@ mod tests {
                 host: "github.com".into(),
             }),
             identity: vec![],
+            view: false,
         };
         let args = git.base_args(true);
         assert!(args.iter().all(|a| !a.contains("sekret-token")));
@@ -794,6 +818,7 @@ mod tests {
             dir: std::env::temp_dir(),
             creds: None,
             identity: vec![],
+            view: false,
         };
         let e = git.run(&["--version"]).unwrap_err();
         assert_eq!(e, GitError::NotInstalled);

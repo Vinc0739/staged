@@ -363,6 +363,19 @@ impl Render for DiffView {
             (bg, sign)
         };
         let selected = self.hunk;
+        // Unified: lange Zeilen brechen nicht um, die Fläche scrollt waagerecht.
+        // Alle Zeilen teilen eine Mindestbreite, damit die Tönung gleich weit reicht.
+        let unified = self.mode == DiffMode::Unified;
+        let row_w = unified.then(|| {
+            let chars = diff
+                .hunks
+                .iter()
+                .flat_map(|h| h.lines.iter())
+                .map(|l| l.text.chars().count())
+                .max()
+                .unwrap_or(0);
+            px(unified_row_width(chars, f32::from(small)))
+        });
         let header_row = |ix: usize, h: &Hunk| {
             let on = selected == Some(ix);
             div()
@@ -371,6 +384,7 @@ impl Render for DiffView {
                 .gap_2()
                 .px_2()
                 .min_h(line_h)
+                .when_some(row_w, |d, w| d.min_w(w))
                 .bg(if on { theme.bg_hover } else { theme.bg_sidebar })
                 .text_color(theme.accent)
                 .border_l_2()
@@ -402,6 +416,7 @@ impl Render for DiffView {
                             div()
                                 .flex()
                                 .min_h(line_h)
+                                .when_some(row_w, |d, w| d.min_w(w))
                                 .when_some(bg, |d, b| d.bg(b))
                                 .child(gutter(l.old_no))
                                 .child(gutter(l.new_no))
@@ -409,7 +424,8 @@ impl Render for DiffView {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .min_w_0()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .child(SharedString::from(l.text.clone())),
                                 )
                                 .when(l.no_eol, |d| {
@@ -470,6 +486,7 @@ impl Render for DiffView {
                                     div()
                                         .flex()
                                         .min_h(line_h)
+                                        .overflow_hidden()
                                         .child(half(left, true))
                                         .child(half(right, false))
                                         .into_any_element(),
@@ -489,7 +506,8 @@ impl Render for DiffView {
         };
         let mut body = div()
             .id(SharedString::from(format!("{}-scroll", self.id)))
-            .overflow_y_scroll()
+            .when(unified, |d| d.overflow_scroll())
+            .when(!unified, |d| d.overflow_y_scroll())
             .track_scroll(&self.scroll)
             .when_some(mono, |d, m| d.font_family(m))
             .text_size(small);
@@ -538,11 +556,12 @@ impl Render for DiffView {
                     ),
             );
         }
-        root = root.child(crate::ui::scrollbar::scroll_pane(
-            SharedString::from(format!("{}-scrollbar", self.id)),
-            &self.scroll,
-            body,
-        ));
+        let id = SharedString::from(format!("{}-scrollbar", self.id));
+        root = root.child(if unified {
+            crate::ui::scrollbar::scroll_pane_xy(id, &self.scroll, body)
+        } else {
+            crate::ui::scrollbar::scroll_pane(id, &self.scroll, body)
+        });
 
         // ---- Fußzeile: Position und Tasten
         let n = diff.hunks.len();
@@ -588,9 +607,27 @@ impl Render for DiffView {
     }
 }
 
+/// Mindestbreite einer Zeile der Unified-Ansicht für `chars` Zeichen bei
+/// Schriftgröße `font_px` (Nummern, Vorzeichen und etwas Luft eingerechnet).
+/// Gedeckelt, damit eine einzige riesige Zeile die Fläche nicht sprengt.
+pub fn unified_row_width(chars: usize, font_px: f32) -> f32 {
+    const FIXED: f32 = 40. + 40. + 16. + 16.;
+    const MAX: f32 = 30_000.;
+    (FIXED + chars as f32 * font_px * 0.62).min(MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unified_rows_grow_with_the_longest_line_up_to_a_cap() {
+        let short = unified_row_width(10, 12.);
+        let long = unified_row_width(200, 12.);
+        assert!(long > short && short > 96.);
+        assert_eq!(unified_row_width(10_000_000, 12.), 30_000.);
+        assert_eq!(unified_row_width(0, 12.), 112.);
+    }
     use crate::git::diff::parse_unified;
     use gpui::{TestAppContext, VisualTestContext};
     use std::cell::RefCell;
@@ -608,7 +645,7 @@ mod tests {
         &mut VisualTestContext,
     ) {
         cx.update(|cx| {
-            cx.set_global(crate::theme::ActiveTheme(crate::theme::Theme::dark()));
+            crate::theme::set_theme(crate::theme::Theme::dark(), cx);
             crate::theme::init_fonts(cx);
         });
         let w = cx.add_window(|_, cx| DiffView::new("test-diff", cx));
