@@ -635,6 +635,8 @@ struct FlowLine {
     /// Ausgeblendete Zaunzeile eines Code-Blocks (Höhe 0); die Tests lesen es.
     #[allow(dead_code)]
     fence: bool,
+    /// Erste Zeile eines Code- oder Formelblocks: hier beginnt ein neuer Kasten.
+    opens: bool,
     /// Sprache des Code-Blocks, oben rechts im Kasten.
     label: Option<ShapedLine>,
 }
@@ -1480,6 +1482,7 @@ fn build_flow(
                 rows: vec![0],
                 grid: Some(grid),
                 fence: false,
+                opens: false,
                 label: None,
                 math: None,
             });
@@ -1510,6 +1513,7 @@ fn build_flow(
                 rows: vec![0],
                 grid: None,
                 fence: math.is_none(),
+                opens: false,
                 label: None,
                 math,
             });
@@ -1545,6 +1549,7 @@ fn build_flow(
                 rows: vec![0],
                 grid: None,
                 fence: true,
+                opens: opening,
                 label: None,
                 math: None,
             });
@@ -1639,6 +1644,7 @@ fn build_flow(
                         rows: vec![0],
                         grid: None,
                         fence: true,
+                        opens: !was_open,
                         label: None,
                         math: None,
                     });
@@ -1857,6 +1863,7 @@ fn build_flow(
             rows,
             grid: None,
             fence: false,
+            opens: (in_fence && !was_open) || maths.first.contains(&line_ix),
             label: pending_label.take(),
             math: preview,
         });
@@ -1878,7 +1885,8 @@ fn build_flow(
             continue;
         }
         let mut j = i;
-        while j < lines.len() && lines[j].block == Block::Code {
+        j += 1;
+        while j < lines.len() && lines[j].block == Block::Code && !lines[j].opens {
             j += 1;
         }
         let body: Vec<&FlowLine> = lines[i..j].iter().filter(|l| !l.fence).collect();
@@ -1998,7 +2006,10 @@ impl Flow {
             return None;
         }
         let mut j = ix;
-        while j + 1 < self.lines.len() && self.lines[j + 1].block == Block::Code {
+        while j + 1 < self.lines.len()
+            && self.lines[j + 1].block == Block::Code
+            && !self.lines[j + 1].opens
+        {
             j += 1;
         }
         let last = &self.lines[j];
@@ -2471,7 +2482,11 @@ impl gpui::Element for FlowElement {
                 Block::Code => {
                     // Ein zusammenhängender Code-Block: ein Kasten, Sprache oben rechts.
                     let mut j = i;
-                    while j < flow.lines.len() && flow.lines[j].block == Block::Code {
+                    j += 1;
+                    while j < flow.lines.len()
+                        && flow.lines[j].block == Block::Code
+                        && !flow.lines[j].opens
+                    {
                         j += 1;
                     }
                     let last = &flow.lines[j - 1];
@@ -7932,6 +7947,22 @@ mod tests {
         );
         cx.simulate_keystrokes(w.into(), "backspace");
         assert_eq!(text(&w, cx), "```rust\nx\n```\n");
+    }
+
+    #[gpui::test]
+    fn code_blocks_that_touch_each_other_stay_separate_boxes(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("```rust\na\n```\n```py\nb\n```\n$$\nx\n$$\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        w.update(cx, |v, window, cx| {
+            v.set_selection(Selection::caret(0), window, cx)
+        })
+        .unwrap();
+        draw(&w, cx);
+        let boxes = w
+            .read_with(cx, |v, _| v.flow.as_ref().unwrap().code_boxes.len())
+            .unwrap();
+        assert_eq!(boxes, 2, "zwei Kästen statt einem verbundenen");
     }
 
     #[gpui::test]

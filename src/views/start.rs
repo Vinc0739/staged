@@ -415,6 +415,8 @@ impl Render for StartView {
                 div()
                     .w_full()
                     .max_w(px(PAGE_MAX))
+                    // Automatische Ränder zentrieren senkrecht und lassen bei viel Inhalt das Scrollen zu.
+                    .my_auto()
                     .flex()
                     .flex_col()
                     .gap_8()

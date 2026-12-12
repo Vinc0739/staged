@@ -86,6 +86,20 @@ pub fn scan(lines: &[&str]) -> Vec<Fenced> {
 /// Wohin der Cursor soll, wenn er auf einer Rahmenzeile gelandet ist. `prev` ist die Stelle davor:
 /// kam sie aus dem Block, verlässt der Cursor ihn, sonst geht er hinein.
 pub fn snap(text: &str, caret: usize, prev: usize) -> usize {
+    // Grenzen zwei Blöcke aneinander, landet der erste Schritt auf der Rahmenzeile des Nachbarn:
+    // weiter, bis der Cursor in einem Inhalt ruht.
+    let (mut at, mut from) = (caret, prev);
+    for _ in 0..4 {
+        let next = snap_once(text, at, from);
+        if next == at {
+            break;
+        }
+        (from, at) = (at, next);
+    }
+    at
+}
+
+fn snap_once(text: &str, caret: usize, prev: usize) -> usize {
     let (lines, starts) = lines_of(text);
     let line_of = |at: usize| starts.partition_point(|s| *s <= at).saturating_sub(1);
     let end_of = |i: usize| starts[i] + lines[i].len();
@@ -274,5 +288,22 @@ mod tests {
         assert_eq!(exit("```rust\nlet a;\n```\nnext", 10), Some((19, false)));
         assert_eq!(exit("$$\nx\n$$", 4), Some((8, true)));
         assert_eq!(exit("plain\n```\nx\n```", 2), None);
+    }
+
+    #[test]
+    fn adjacent_blocks_never_leave_the_caret_on_a_fence() {
+        let t = "```
+ab
+```
+$$
+x
+$$
+";
+        // Nach unten aus dem Code in den Nachbarblock: erst die Formelzeile, nie `$$`.
+        let down = snap(t, 7, 5);
+        assert_eq!(&t[down..down + 1], "x", "{down}");
+        // Von der Formel nach oben: ins Ende des Codes.
+        let up = snap(t, 11, 14);
+        assert_eq!(&t[up - 2..up], "ab", "{up}");
     }
 }
