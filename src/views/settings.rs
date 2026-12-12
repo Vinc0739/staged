@@ -2177,14 +2177,13 @@ impl SettingsView {
                         .mt_3()
                         .child(div().flex_1().child(format!("Farben · {changed} geändert")))
                         .child(
-                            segmented(
+                            div().debug_selector(|| "colors-theme".into()).child(segmented(
                                 "colors-theme",
                                 &["Dunkel", "Hell"],
                                 usize::from(!dark),
                                 Some(on_select),
                                 cx,
-                            )
-                            .debug_selector(|| "colors-theme".into()),
+                            )),
                         )
                         .when(changed > 0, |d| {
                             d.child(

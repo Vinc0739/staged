@@ -3,7 +3,7 @@
 //! eigenen Zustand; der Aufrufer hängt Handler und Werte an.
 
 use crate::theme::{Theme, ThemeExt};
-use gpui_kit::component::{button::{Button, ButtonVariants}, switch::Switch, tag::Tag};
+use gpui_kit::component::{Disableable, Selectable, button::{Button, ButtonGroup, ButtonVariants}, switch::Switch, tag::Tag};
 use gpui::{div, prelude::*, px, App, Div, ElementId, FocusHandle, SharedString, Stateful};
 
 /// `control-h` aus den Design-Tokens.
@@ -80,7 +80,7 @@ pub fn segmented(
     selected: usize,
     on_select: Option<OnSelect>,
     cx: &App,
-) -> Div {
+) -> ButtonGroup {
     segmented_with_disabled(id, labels, selected, &[], on_select, cx)
 }
 
@@ -92,49 +92,29 @@ pub fn segmented_with_disabled(
     selected: usize,
     disabled: &[usize],
     on_select: Option<OnSelect>,
-    cx: &App,
-) -> Div {
-    let theme = cx.theme();
+    _cx: &App,
+) -> ButtonGroup {
     let id: SharedString = id.into();
-    let last = labels.len().saturating_sub(1);
-    div()
-        .flex()
-        .h(px(CONTROL_H))
-        .border_1()
-        .border_color(theme.border_strong)
-        .overflow_hidden()
-        .children(labels.iter().enumerate().map(|(ix, label)| {
-            let active = ix == selected;
-            let off = disabled.contains(&ix);
+    let group = ButtonGroup::new(id.clone()).outline().children(
+        labels.iter().enumerate().map(|(ix, label)| {
             let seg_id = SharedString::from(format!("{id}-{ix}"));
             let sel = seg_id.clone();
-            let seg = ring(
-                div()
-                    .id(seg_id)
-                    .debug_selector(move || sel.to_string())
-                    .tab_stop(!off)
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .when(off, |d| d.text_color(theme.fg_disabled).cursor_default())
-                    .when(!off, |d| d.cursor_pointer())
-                    .when(ix != last, |d| {
-                        d.border_r_1().border_color(theme.border_strong)
-                    })
-                    .when(active, |d| {
-                        d.bg(theme.accent_subtle).text_color(theme.accent)
-                    })
-                    .child(SharedString::from(label.to_string())),
-                theme,
-            );
-            match &on_select {
-                Some(f) if !off => {
-                    let f = f.clone();
-                    seg.on_click(move |_, window, cx| f(ix, window, cx))
-                }
-                _ => seg,
+            Button::new(seg_id)
+                .label(SharedString::from(label.to_string()))
+                .h(px(CONTROL_H))
+                .selected(ix == selected)
+                .disabled(disabled.contains(&ix))
+                .debug_selector(move || sel.to_string())
+        }),
+    );
+    match on_select {
+        Some(f) => group.on_click(move |picked, window, cx| {
+            if let Some(&ix) = picked.first() {
+                f(ix, window, cx)
             }
-        }))
+        }),
+        None => group,
+    }
 }
 
 /// Alias auf den gemeinsamen Tooltip (`ui::tooltip`).
