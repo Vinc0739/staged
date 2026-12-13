@@ -239,13 +239,17 @@ impl Workspace {
         };
         let idx = self.links.index.clone();
         let indexing = self.links.indexing;
+        let debug = crate::debug::enabled(cx);
         self.links.back = Some(cx.spawn(async move |this, cx| {
             let target = shown.clone();
-            let found = cx
+            let (found, keys) = cx
                 .background_executor()
                 .spawn(async move {
                     idx.lock()
-                        .map(|mut g| g.backlinks(&target))
+                        .map(|mut g| {
+                            let keys = debug.then(|| g.debug_keys(&target, cfg!(windows), 8));
+                            (g.backlinks(&target), keys.unwrap_or_default())
+                        })
                         .unwrap_or_default()
                 })
                 .await;
@@ -262,6 +266,7 @@ impl Workspace {
                 if this.shown.as_deref() != Some(shown.as_path()) {
                     return;
                 }
+                crate::debug::set_link_keys(keys, cx);
                 this.links.backlinks = rows.len();
                 this.outline
                     .update(cx, |o, cx| o.set_backlinks(rows, indexing, cx));

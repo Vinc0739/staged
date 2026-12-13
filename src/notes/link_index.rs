@@ -222,6 +222,23 @@ impl LinkIndex {
         out
     }
 
+    /// Vergleichsschlüssel von Ziel und Index-Einträgen (Debug-Modus): gleichnamige
+    /// Einträge zuerst, dann der Rest, höchstens `max`.
+    pub fn debug_keys(&self, target: &Path, fold: bool, max: usize) -> Vec<String> {
+        use crate::notes::links::path_key;
+        let key = path_key(target, fold);
+        let name = |k: &str| k.rsplit('/').next().unwrap_or_default().to_lowercase();
+        let mut keys: Vec<String> = self.files.keys().map(|p| path_key(p, fold)).collect();
+        keys.sort_by_key(|k| (name(k) != name(&key), k.clone()));
+        let found = if keys.contains(&key) { "ja" } else { "nein" };
+        let mut out = vec![
+            format!("Ziel: {key}"),
+            format!("Index: {} Notizen, Ziel darin: {found}", keys.len()),
+        ];
+        out.extend(keys.into_iter().take(max).map(|k| format!("  {k}")));
+        out
+    }
+
     /// Alle Notizen im Index, die `prefix` selbst sind oder darunter liegen.
     pub fn files_under(&self, prefix: &Path) -> Vec<PathBuf> {
         self.files

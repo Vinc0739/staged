@@ -499,6 +499,7 @@ impl Render for TabBar {
                         .pl_3()
                         .pr_2()
                         .relative()
+                        .children(crate::debug::frame("Tab", false, cx))
                         .border_r_1()
                         .border_color(theme.border_default)
                         .text_size(ui)
@@ -551,6 +552,8 @@ impl Render for TabBar {
                         .child(
                             div()
                                 .id(("tab-close", ix))
+                                .relative()
+                                .children(crate::debug::frame("Tab zu", false, cx))
                                 .flex_none()
                                 .w(px(18.))
                                 .h(px(18.))
@@ -650,6 +653,7 @@ impl Render for TabBar {
             .child(
                 div()
                     .id("all-tabs")
+                    .children(crate::debug::frame("Alle Tabs", false, cx))
                     .flex_none()
                     .w(px(TAB_H))
                     .h_full()

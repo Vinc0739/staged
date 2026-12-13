@@ -920,6 +920,8 @@ impl Workspace {
             _sidebar_events: None,
             _subs: subs,
         };
+        ws._subs
+            .push(cx.observe_keystrokes(|_, ev, _, cx| crate::debug::record_keystroke(ev, cx)));
         ws.say_conflicts(conflicts, cx);
         ws.drain_reported(cx);
         ws.apply_zoom(cx);
@@ -2089,6 +2091,29 @@ impl Workspace {
         .into_iter()
         .filter(|r| self.region_handle(*r, cx).is_some())
         .collect()
+    }
+
+    /// Das Feld des Debug-Modus mit Fokusziel und Zustand des Editors.
+    fn debug_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !crate::debug::enabled(cx) {
+            return None;
+        }
+        let context: Vec<String> = window
+            .context_stack()
+            .iter()
+            .filter_map(|c| c.primary().map(|e| e.key.to_string()))
+            .collect();
+        let mut state = vec![format!("Fokus: {}", context.join(" > "))];
+        if let Some(editor) = &self.editor {
+            state.extend(editor.read(cx).debug_lines(cx));
+        }
+        let env = |k: &str| std::env::var(k).ok();
+        let log = user_settings_path(&env).map(|p| p.with_file_name("debug.log"));
+        crate::debug::panel(state, log, window, cx)
     }
 
     /// Bereich, der gerade den Fokus hat.
@@ -3793,6 +3818,10 @@ impl Render for Workspace {
         self.titlebar
             .update(cx, |bar, _| bar.set_page(page_title, page_dirty));
         let resize_layer = titlebar::resize_layer(window);
+        let region = crate::debug::enabled(cx)
+            .then(|| self.focused_region(window, cx))
+            .flatten();
+        let debug_panel = self.debug_panel(window, cx);
         let fonts = cx.global::<Fonts>();
         let ui_font = fonts.families.ui.clone();
         let display_font = fonts.families.display.clone();
@@ -4066,8 +4095,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &SaveAll, _, cx| this.save_all_notes(cx)))
             .on_action(cx.listener(|_, _: &ToggleFullscreen, window, _| window.toggle_fullscreen()))
             .on_action(cx.listener(|this, _: &ToggleZen, window, cx| this.toggle_zen(window, cx)))
-            .on_action(cx.listener(|_, _: &ToggleDebug, _, cx| {
+            .on_action(cx.listener(|this, _: &ToggleDebug, _, cx| {
                 crate::debug::toggle(cx);
+                this.refresh_backlinks(cx);
             }))
             .on_action(cx.listener(|this, _: &EditorZoomIn, _, cx| this.zoom(false, 1, cx)))
             .on_action(cx.listener(|this, _: &EditorZoomOut, _, cx| this.zoom(false, -1, cx)))
@@ -4118,6 +4148,10 @@ impl Render for Workspace {
         .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
             if ev.position == crate::ui::pointer::parked() {
                 return;
+            }
+            // Maße und Lage des Debug-Felds folgen dem Zeiger.
+            if crate::debug::enabled(cx) {
+                cx.notify();
             }
             if this.resizing {
                 this.set_sidebar_width(f32::from(ev.position.x), false, cx);
@@ -4181,7 +4215,12 @@ impl Render for Workspace {
         .bg(theme.bg_canvas)
         .text_color(theme.fg_default)
         .font_family(ui_font)
-        .child(self.titlebar.clone())
+        .child(
+            div()
+                .relative()
+                .child(self.titlebar.clone())
+                .children(crate::debug::frame("Titelleiste", false, cx)),
+        )
         .child(
             div()
                 .flex_1()
@@ -4196,19 +4235,37 @@ impl Render for Workspace {
                             .bg(theme.bg_sidebar)
                             .flex()
                             .flex_col()
-                            .child(div().flex_1().min_h_0().children(self.sidebar.clone()))
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .children(self.sidebar.clone())
+                                    .children(crate::debug::frame(
+                                        "Seitenleiste",
+                                        region == Some(Region::Sidebar),
+                                        cx,
+                                    )),
+                            )
                             .when(self.outline_visible, |d| {
                                 d.child(
                                     div()
                                         .flex_none()
+                                        .relative()
                                         .h(px(OUTLINE_H))
-                                        .child(self.outline.clone()),
+                                        .child(self.outline.clone())
+                                        .children(crate::debug::frame(
+                                            "Gliederung",
+                                            region == Some(Region::Outline),
+                                            cx,
+                                        )),
                                 )
                             }),
                     )
                     .child(
                         div()
                             .id("sidebar-resize")
+                            .children(crate::debug::frame("Griff Seitenleiste", false, cx))
                             .w(px(4.))
                             .h_full()
                             .flex_none()
@@ -4298,10 +4355,20 @@ impl Render for Workspace {
                                                 .text_color(close_hint)
                                                 .children(editor),
                                         )
+                                        .children(crate::debug::frame(
+                                            "Seite",
+                                            active_side && region == Some(Region::Editor),
+                                            cx,
+                                        ))
                                         .when(has_split, |d| {
                                             d.child(
                                             div()
                                                 .id(("close-pane", active_side as usize))
+                                                .children(crate::debug::frame(
+                                                    "Seite schließen",
+                                                    false,
+                                                    cx,
+                                                ))
                                                 .absolute()
                                                 .top_1()
                                                 .right_1()
@@ -4380,6 +4447,7 @@ impl Render for Workspace {
                                 };
                                 let h = div()
                                     .id("split-handle")
+                                    .children(crate::debug::frame("Griff Teilung", false, cx))
                                     .flex_none()
                                     .flex()
                                     .items_center()
@@ -4468,6 +4536,7 @@ impl Render for Workspace {
                         d.child(
                             div()
                                 .id("changes-resize")
+                                .children(crate::debug::frame("Griff Änderungen", false, cx))
                                 .w(px(CHANGES_HANDLE_W))
                                 .h_full()
                                 .flex_none()
@@ -4495,11 +4564,15 @@ impl Render for Workspace {
                                     }),
                                 ),
                         )
-                        .children(
-                            self.changes
-                                .clone()
-                                .map(|p| div().h_full().w(px(width)).flex_none().child(p)),
-                        )
+                        .children(self.changes.clone().map(|p| {
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(width))
+                                .flex_none()
+                                .child(p)
+                                .children(crate::debug::frame("Änderungen", false, cx))
+                        }))
                     },
                 ),
         )
@@ -4510,6 +4583,7 @@ impl Render for Workspace {
         .children(cycle)
         .children(resize_layer)
         .child(self.overlay.clone())
+        .children(debug_panel)
     }
 }
 
@@ -4824,6 +4898,27 @@ mod tests {
     fn install_settings(cx: &mut TestAppContext, dir: &Path) {
         let (store, _) = SettingsStore::load(dir.join("settings.toml"), None);
         cx.update(|cx| cx.set_global(AppSettings(store)));
+    }
+
+    #[gpui::test]
+    fn debug_mode_logs_actions_and_frames_without_typed_text(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
+        let w = open_window(cx, d.path());
+        open_note(cx, w, "Eins");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-alt-shift-d"));
+        cx.simulate_keystrokes(w.into(), "f6 q");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let (actions, links) = crate::debug::test_data(cx);
+            assert!(
+                actions.iter().any(|a| a.starts_with("f6 → ")),
+                "{actions:?}"
+            );
+            assert!(!actions.iter().any(|a| a.starts_with("q ")), "{actions:?}");
+            assert!(links.iter().any(|l| l.starts_with("Ziel: ")), "{links:?}");
+        });
     }
 
     #[gpui::test]

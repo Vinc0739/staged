@@ -454,6 +454,7 @@ impl Palette {
         match item.kind {
             PaletteKind::Action => {
                 if let Some(action) = crate::actions::action_by_id(&item.id) {
+                    crate::debug::record(format!("Palette → {}", action.name()), cx);
                     window.dispatch_action(action, cx);
                 }
             }

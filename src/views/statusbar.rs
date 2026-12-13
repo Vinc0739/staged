@@ -971,6 +971,7 @@ impl Render for StatusBar {
         .into();
         div()
             .id("statusbar")
+            .children(crate::debug::frame("Statusleiste", false, cx))
             .track_focus(&self.focus)
             .tab_stop(true)
             .relative()

@@ -718,6 +718,8 @@ struct Flow {
     ghosts: Vec<(Pixels, usize)>,
     width: Pixels,
     height: Pixels,
+    /// Wie lange `build_flow` brauchte (Debug-Modus).
+    took: std::time::Duration,
     /// Code-Blöcke mit Knopf „Kopieren“.
     code_boxes: Vec<CodeBox>,
 }
@@ -1873,6 +1875,7 @@ fn build_flow(
         ghosts,
         width: width.unwrap_or(widest),
         height: y,
+        took: Default::default(),
         code_boxes,
     }
 }
@@ -2331,14 +2334,17 @@ impl FlowElement {
                 return f.clone();
             }
         }
-        let flow = Rc::new(build_flow(
+        let began = std::time::Instant::now();
+        let mut flow = build_flow(
             &self.text,
             &self.spans,
             self.marked.as_ref(),
             &self.style,
             width,
             window,
-        ));
+        );
+        flow.took = began.elapsed();
+        let flow = Rc::new(flow);
         *self.cache.borrow_mut() = Some(flow.clone());
         flow
     }
@@ -3354,6 +3360,52 @@ impl EditorView {
         true
     }
 
+    /// Zustand für das Debug-Feld: nur Stellen und Arten, nie Text der Notiz.
+    pub fn debug_lines(&self, cx: &App) -> Vec<String> {
+        let sel = self.selection(cx);
+        let range = sel.range();
+        let block = match self.block_kind(cx) {
+            Some(BlockKind::Table) => "Tabelle",
+            Some(BlockKind::Code) => "Code",
+            Some(BlockKind::Math) => "Formel",
+            None => "Text",
+        };
+        let mut out = vec![format!(
+            "Cursor {} · Auswahl {}..{} · Block: {block}",
+            sel.head, range.start, range.end
+        )];
+        if let Some(flow) = &self.flow {
+            if let Some((n, l)) = flow
+                .lines
+                .iter()
+                .enumerate()
+                .rfind(|(_, l)| l.start <= sel.head)
+            {
+                let kind = if l.fence {
+                    "Zaun"
+                } else if l.math.is_some() {
+                    "Formel"
+                } else if l.grid.is_some() {
+                    "Tabelle"
+                } else {
+                    "Text"
+                };
+                out.push(format!(
+                    "Zeile {}: {kind} ({:?}) · touches: {}",
+                    n + 1,
+                    l.block,
+                    touches(&range, l.start, l.end)
+                ));
+            }
+            out.push(format!(
+                "build_flow: {:.2} ms · {} Zeilen",
+                flow.took.as_secs_f64() * 1000.,
+                flow.lines.len()
+            ));
+        }
+        out
+    }
+
     /// Block unter dem Cursor (nicht in der Markdown-Ansicht).
     fn block_kind(&self, cx: &App) -> Option<BlockKind> {
         if self.mode.is_raw() {
@@ -3563,7 +3615,8 @@ impl EditorView {
                                 .id("block-bar")
                                 .debug_selector(|| "block-bar".into())
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(bar),
+                                .child(bar)
+                                .children(crate::debug::frame("Blockleiste", false, cx)),
                         ),
                     ),
             )
