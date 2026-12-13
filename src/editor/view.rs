@@ -2667,6 +2667,12 @@ impl gpui::Element for FlowElement {
         let (hp, lh) = flow.point_for_offset(self.selection.head);
         let p = origin + hp;
         self.view.update(cx, |v, cx| {
+            // Das Debug-Feld entsteht vor dem Zeichnen: nach neuem Text noch einmal.
+            let rev = v.note.read(cx).buffer().revision();
+            if crate::debug::enabled(cx) && v.flow_rev != rev {
+                cx.defer(|cx| cx.refresh_windows());
+            }
+            v.flow_rev = rev;
             v.flow = Some(flow);
             v.text_bounds = bounds;
             v.focus_changed(focus.is_focused(window), cx);
@@ -2798,6 +2804,8 @@ pub struct EditorView {
     options: EditorOptions,
     marked: Option<Range<usize>>,
     flow: Option<Rc<Flow>>,
+    /// Textstand, zu dem `flow` gehört.
+    flow_rev: u64,
     text_bounds: Bounds<Pixels>,
     scroll: ScrollHandle,
     /// Auswahl vor dem Öffnen der Suche (Esc ohne Treffer stellt sie wieder her).
@@ -3028,6 +3036,7 @@ impl EditorView {
             options,
             marked: None,
             flow: None,
+            flow_rev: 0,
             text_bounds: Bounds::default(),
             scroll: ScrollHandle::new(),
             find_origin: Selection::default(),
