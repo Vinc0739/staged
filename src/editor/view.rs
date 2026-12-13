@@ -4257,28 +4257,18 @@ impl EditorView {
         self.last_mouse = ev.position;
         let offset = self.offset_at(ev.position, cx);
         let sel = self.selection(cx);
-        // Strg-Klick auf einen Link folgt ihm (wie F12).
-        // Render: jeder Link per Klick. Vorschau: Notiz-Links (`[[…]]`) ebenfalls, Weblinks nur mit Strg.
-        let plain_follow =
-            self.options.link_click_plain && !self.mode.is_raw() && !ev.modifiers.secondary(cx);
+        // Strg-Klick auf einen Link folgt ihm (wie F12); ein einfacher Klick nur in Render.
+        let follows = ev.modifiers.secondary(cx)
+            || (self.options.link_click_plain && self.mode.hides_syntax());
         if ev.click_count <= 1
-            && (ev.modifiers.secondary(cx) || plain_follow)
+            && follows
             && !ev.modifiers.shift
             && !ev.modifiers.alt
+            && self.link_at_point(ev.position, cx).is_some()
         {
-            let on_link = {
-                let text = self.note.read(cx).buffer().text();
-                crate::notes::links::link_at(&text, offset).is_some_and(|l| {
-                    ev.modifiers.secondary(cx)
-                        || self.mode.hides_syntax()
-                        || l.kind == crate::notes::links::LinkKind::Wiki
-                })
-            };
-            if on_link {
-                self.set_selection(Selection::caret(offset), window, cx);
-                window.dispatch_action(Box::new(crate::actions::FollowLink), cx);
-                return;
-            }
+            self.set_selection(Selection::caret(offset), window, cx);
+            window.dispatch_action(Box::new(crate::actions::FollowLink), cx);
+            return;
         }
         let plain = !ev.modifiers.shift && !ev.modifiers.alt;
         // Klick auf das Kästchen einer Aufgabe schaltet sie um.

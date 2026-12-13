@@ -8071,12 +8071,27 @@ mod tests {
     }
 
     #[gpui::test]
-    fn clicking_a_note_link_in_render_and_preview_opens_the_note(cx: &mut TestAppContext) {
+    fn a_note_link_opens_on_click_only_in_render_and_only_on_its_text(cx: &mut TestAppContext) {
         use gpui::{Modifiers, VisualTestContext};
-        for mode in [ViewMode::Render, ViewMode::Preview] {
+        let ctrl = Modifiers {
+            control: !cfg!(target_os = "macos"),
+            platform: cfg!(target_os = "macos"),
+            ..Modifiers::none()
+        };
+        let none = Modifiers::none();
+        // (Ansicht, Tasten, Abstand rechts vom Linkende, öffnet)
+        for (mode, keys, past, opens) in [
+            (ViewMode::Render, none, None, true),
+            (ViewMode::Preview, none, None, false),
+            (ViewMode::Preview, ctrl, None, true),
+            (ViewMode::Markdown, none, None, false),
+            // Der Link steht am Zeilenende: rechts davon ist kein Link mehr.
+            (ViewMode::Render, none, Some(200.), false),
+            (ViewMode::Preview, ctrl, Some(200.), false),
+        ] {
             init(cx);
             let d = crate::test_keys::tempdir();
-            std::fs::write(d.path().join("Eins.md"), "Vor [[Zwei]] nach").unwrap();
+            std::fs::write(d.path().join("Eins.md"), "Vor [[Zwei]]").unwrap();
             std::fs::write(d.path().join("Zwei.md"), "Ziel").unwrap();
             let w = open_window(cx, d.path());
             click_note(cx, w, "Eins", 2);
@@ -8085,16 +8100,19 @@ mod tests {
             vcx.run_until_parked();
             vcx.update(|window, cx| window.draw(cx).clear(cx));
             let editor = w.read_with(&vcx, |s, _| s.editor.clone()).unwrap().unwrap();
-            // Mitten im Linktext, hinter den (ausgeblendeten) Klammern.
-            let at = editor
-                .read_with(&vcx, |e, _| e.window_point_of(9))
+            let mut at = editor
+                .read_with(&vcx, |e, _| {
+                    e.window_point_of(if past.is_some() { 12 } else { 7 })
+                })
                 .expect("Position");
-            vcx.simulate_click(at, Modifiers::none());
+            at.x += gpui::px(past.unwrap_or(0.));
+            vcx.simulate_click(at, keys);
             vcx.run_until_parked();
             assert_eq!(
                 shown_note(&mut vcx, w).as_deref(),
-                Some("Zwei"),
-                "Klick im Modus {mode:?} öffnet die Notiz"
+                Some(if opens { "Zwei" } else { "Eins" }),
+                "{mode:?}, Strg: {}, daneben: {past:?}",
+                keys != none
             );
         }
     }
