@@ -240,7 +240,7 @@ Weiter geht es mit `2026-12-14-python-und-terminal-block.md` und der Checkliste 
 Alle hängen am bestehenden Umschalter (Strg+Alt+Umschalt+D), kosten im Aus-Zustand nichts und gelten nur für die Sitzung.
 
 1. **Etikett der Menüzone** wandert nach oben, wenn der Zeiger in der unteren Fensterhälfte ist (verdeckte vorher den untersten Menüeintrag). ✅
-2. **Link-Spur:** bei Klick auf einen Notiz-Link eine Zeile in der Statusleiste: Linktext, aufgelöster Pfad, Pfad im Notizbaum (gefunden ja/nein), Ergebnis von `open_path_as`. Gedacht für den Fehler „Klick öffnet nichts“ unter Windows.
+2. ✅ **Link-Spur:** bei Klick auf einen Notiz-Link eine Zeile in der Statusleiste: Linktext, aufgelöster Pfad, Pfad im Notizbaum (gefunden ja/nein), Ergebnis von `open_path_as`. Gedacht für den Fehler „Klick öffnet nichts“ unter Windows.
 3. **Pfad-Vergleich:** für „Verlinkt von“ die Schlüssel (`path_key`) von Ziel und Index-Einträgen auflisten, damit Pfadformen sichtbar sind.
 4. **Hit-Test-Rahmen:** alle Klickflächen (Tabs, Griffe, Blockleisten, Panels) als farbige Umrisse mit Namen; zeigt verdeckte und überlappende Flächen.
 5. **Aktionsprotokoll:** die letzten 20 ausgelösten Aktionen samt Tastenkürzel und Fokusziel (Tippfehler im Kürzel, Aktion kommt nicht an).

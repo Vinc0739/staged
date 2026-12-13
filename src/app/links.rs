@@ -392,6 +392,26 @@ impl Workspace {
         };
         match index.resolve_link(&link, &from) {
             LinkTarget::Note(path) => {
+                if crate::debug::enabled(cx) {
+                    let found = self
+                        .sidebar
+                        .as_ref()
+                        .map(|sb| sb.read(cx).tree().find(&path).is_some());
+                    self.say(
+                        Notice::info(
+                            format!(
+                                "Link „{}“ → {} · von {} · im Baum: {:?} · Schlüssel {}",
+                                link.target,
+                                path.display(),
+                                from.display(),
+                                found,
+                                crate::notes::links::path_key(&path, cfg!(windows)),
+                            ),
+                            vec![],
+                        ),
+                        cx,
+                    );
+                }
                 let line = self.anchor_line(&path, anchor.as_deref(), cx);
                 self.jump_to(&path, line, mode, window, cx);
             }
