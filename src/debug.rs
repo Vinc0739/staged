@@ -2,13 +2,13 @@
 //! (Sicherheitszone der Untermenüs, Zeigerweg, Wartezeiten). Aus: kein Zeichenaufwand.
 //! shortcut: der Zustand gilt nur für die laufende Sitzung und wird nicht gespeichert.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
 
 use gpui::{
     canvas, deferred, div, prelude::*, px, AnyElement, App, Bounds, Global, KeystrokeEvent, Pixels,
-    Point, Size, Window,
+    Point, Size, Window, WindowId,
 };
 
 use crate::theme::ThemeExt as _;
@@ -20,16 +20,44 @@ const ACTIONS: usize = 20;
 #[derive(Default)]
 struct DebugData {
     actions: VecDeque<String>,
-    /// Klickflächen des letzten Zeichnens: Name und Lage.
-    frames: Vec<(&'static str, Bounds<Pixels>)>,
+    /// Klickflächen des laufenden Zeichnens, je Fenster.
+    frames: HashMap<WindowId, Vec<Frame>>,
+    /// Flächen und Anzeige des zuletzt gebauten Felds, je Fenster.
+    shown: HashMap<WindowId, (Vec<Frame>, View)>,
     /// Vergleichsschlüssel für „Verlinkt von“.
     links: Vec<String>,
     /// Zuletzt gezeigte Zustandszeilen (Editor, Fokus), für die Datei.
     state: Vec<String>,
+    /// Die Zustandszeilen, die schon in der Datei stehen.
+    written: Vec<String>,
     file: Option<PathBuf>,
 }
 
 impl Global for DebugData {}
+
+type Frame = (&'static str, Bounds<Pixels>);
+
+/// Was am Feld vom Zeiger abhängt: Maßzeile und ob es oben steht.
+type View = (Option<String>, bool);
+
+fn view(frames: &[Frame], at: Point<Pixels>, window: Size<Pixels>) -> View {
+    (measure(frames, at, window), at.y > window.height / 2.)
+}
+
+/// Ohne Doppelte: ein Fenster ohne Feld leert die Liste nie.
+fn add_frame(frames: &mut Vec<Frame>, frame: Frame) {
+    if !frames.contains(&frame) {
+        frames.push(frame);
+    }
+}
+
+/// Ob die Zeigerbewegung das Feld ändert; nur dann lohnt neues Zeichnen.
+pub fn pointer_moved(at: Point<Pixels>, window: &Window, cx: &App) -> bool {
+    let id = window.window_handle().window_id();
+    cx.try_global::<DebugData>()
+        .and_then(|d| d.shown.get(&id))
+        .is_none_or(|(frames, shown)| view(frames, at, window.viewport_size()) != *shown)
+}
 
 /// Umriss mit Namen über einer Klickfläche; `focused` hebt den Bereich mit dem
 /// Fokus hervor. Aus: nichts. Kein Zeiger-Handler, verdeckt also keine Klicks.
@@ -53,8 +81,10 @@ pub fn frame(name: &'static str, focused: bool, cx: &App) -> Option<AnyElement> 
             .border_color(color)
             .child(
                 canvas(
-                    move |bounds, _, cx| {
-                        cx.default_global::<DebugData>().frames.push((name, bounds));
+                    move |bounds, window, cx| {
+                        let id = window.window_handle().window_id();
+                        let data = cx.default_global::<DebugData>();
+                        add_frame(data.frames.entry(id).or_default(), (name, bounds));
                     },
                     |_, _, _, _| {},
                 )
@@ -76,13 +106,20 @@ pub fn frame(name: &'static str, focused: bool, cx: &App) -> Option<AnyElement> 
 }
 
 /// Zeile für das Protokoll. Getippter Text kommt nie hinein (Notizinhalt):
-/// ohne Aktion nur Kürzel mit Strg oder Cmd, die nicht als Zeichen gelten.
+/// Zeicheneingaben gar nicht, bloße Zeichentasten mit Aktion ohne das Zeichen,
+/// ohne Aktion nur Kürzel mit Strg oder Cmd.
 fn keystroke_line(
     keys: &str,
     action: Option<&str>,
     shortcut: bool,
+    typed: bool,
+    bare_char: bool,
     context: &str,
 ) -> Option<String> {
+    if typed {
+        return None;
+    }
+    let keys = if bare_char { "(Zeichen)" } else { keys };
     match action {
         Some(a) => Some(format!("{keys} → {a} · {context}")),
         None if shortcut => Some(format!("{keys} → (keine Aktion) · {context}")),
@@ -109,7 +146,9 @@ pub fn record_keystroke(ev: &KeystrokeEvent, cx: &mut App) {
             gpui::OperatingSystem::Windows
         }),
         ev.action.as_ref().map(|a| a.name()),
-        (m.control || m.platform) && !typed,
+        m.control || m.platform,
+        typed,
+        ev.keystroke.key.chars().count() == 1 && !(m.control || m.platform),
         &context.join(" > "),
     ) {
         record(line, cx);
@@ -123,14 +162,20 @@ pub fn record(line: String, cx: &mut App) {
     }
     let data = cx.default_global::<DebugData>();
     if let Some(path) = &data.file {
+        let state: &[String] = if data.state == data.written {
+            &[]
+        } else {
+            &data.state
+        };
         let text = std::iter::once(&line)
-            .chain(&data.state)
+            .chain(state)
             .fold(String::new(), |all, l| all + l + "\n");
         let written = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
             .and_then(|mut f| f.write_all(text.as_bytes()));
+        data.written.clone_from(&data.state);
         if let Err(e) = written {
             data.file = None;
             data.actions
@@ -192,10 +237,14 @@ pub fn panel(
     let at = window.mouse_position();
     let viewport = window.viewport_size();
     let data = cx.default_global::<DebugData>();
-    let frames = std::mem::take(&mut data.frames);
+    let id = window.window_handle().window_id();
+    let frames = data.frames.remove(&id).unwrap_or_default();
+    let shown = view(&frames, at, viewport);
+    let (size_line, on_top) = shown.clone();
+    data.shown.insert(id, (frames, shown));
     data.state = state.clone();
     let mut lines = state;
-    lines.extend(measure(&frames, at, viewport));
+    lines.extend(size_line);
     lines.extend(data.links.iter().cloned());
     lines.extend(data.actions.iter().cloned());
     let logging = data.file.is_some();
@@ -213,7 +262,6 @@ pub fn panel(
             cx.default_global::<DebugData>().file = (!logging).then(|| log_path.clone()).flatten();
             cx.refresh_windows();
         });
-    let on_top = at.y > viewport.height / 2.;
     let panel = div()
         .id("debug-panel")
         .absolute()
@@ -262,13 +310,25 @@ mod tests {
 
     #[test]
     fn typed_text_never_reaches_the_log() {
-        assert_eq!(keystroke_line("a", None, false, "Editor"), None);
         assert_eq!(
-            keystroke_line("ctrl-q", None, true, "Editor").as_deref(),
+            keystroke_line("a", None, false, false, true, "Editor"),
+            None
+        );
+        // AltGr-Zeichen: getippt, auch wenn Strg gemeldet wird oder eine Aktion greift.
+        assert_eq!(
+            keystroke_line("ctrl-alt-q", Some("X"), true, true, false, "Editor"),
+            None
+        );
+        assert_eq!(
+            keystroke_line("?", Some("ShowHotkeys"), false, false, true, "Tree").as_deref(),
+            Some("(Zeichen) → ShowHotkeys · Tree")
+        );
+        assert_eq!(
+            keystroke_line("ctrl-q", None, true, false, false, "Editor").as_deref(),
             Some("ctrl-q → (keine Aktion) · Editor")
         );
         assert_eq!(
-            keystroke_line("f6", Some("NextRegion"), false, "Workspace").as_deref(),
+            keystroke_line("f6", Some("NextRegion"), false, false, false, "Workspace").as_deref(),
             Some("f6 → NextRegion · Workspace")
         );
     }
@@ -286,6 +346,14 @@ mod tests {
             "Tab: 80 × 30 · Rand L 10 O 10 R 710 U 560"
         );
         assert_eq!(measure(&frames, gpui::point(px(500.), px(20.)), win), None);
+        // Bewegung in derselben Fläche und Fensterhälfte: nichts neu zu zeichnen.
+        let seen = |x, y| view(&frames, gpui::point(px(x), px(y)), win);
+        assert_eq!(seen(20., 20.), seen(30., 25.));
+        assert_ne!(seen(20., 20.), seen(150., 20.));
+        assert_ne!(seen(500., 20.), seen(500., 400.));
+        let mut list = frames.to_vec();
+        add_frame(&mut list, frames[0]);
+        assert_eq!(list.len(), 2);
     }
 
     #[gpui::test]
@@ -304,6 +372,14 @@ mod tests {
             assert_eq!(data.actions[0], "Zeile 5");
         });
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 25);
+        // Unveränderter Zustand steht nur einmal in der Datei.
+        cx.update(|cx| {
+            cx.default_global::<DebugData>().state = vec!["Fokus: Editor".into()];
+            record("a".into(), cx);
+            record("b".into(), cx);
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("Fokus: Editor").count(), 1, "{text}");
     }
 
     #[gpui::test]

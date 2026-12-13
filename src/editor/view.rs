@@ -2826,6 +2826,8 @@ pub struct EditorView {
     blink: Option<Task<()>>,
     /// Ob der Editor beim letzten Zeichnen den Fokus hatte.
     focused: bool,
+    /// Blockart fürs Debug-Feld je (Textstand, Cursor, Ansicht): `block_kind` liest die ganze Notiz.
+    debug_block: std::cell::Cell<Option<(u64, usize, bool, &'static str)>>,
     /// Auswahl, für die die Formatleiste mit Esc weggeschickt wurde.
     toolbar_dismissed: Option<Selection>,
     /// Maus: Stelle des letzten Ereignisses, Ziehen von Text, Auto-Scrollen.
@@ -3046,6 +3048,7 @@ impl EditorView {
             cursor_on: true,
             blink: None,
             focused: false,
+            debug_block: Default::default(),
             toolbar_dismissed: None,
             last_mouse: Point::default(),
             drag_text: None,
@@ -3364,11 +3367,23 @@ impl EditorView {
     pub fn debug_lines(&self, cx: &App) -> Vec<String> {
         let sel = self.selection(cx);
         let range = sel.range();
-        let block = match self.block_kind(cx) {
-            Some(BlockKind::Table) => "Tabelle",
-            Some(BlockKind::Code) => "Code",
-            Some(BlockKind::Math) => "Formel",
-            None => "Text",
+        let key = (
+            self.note.read(cx).buffer().revision(),
+            sel.head,
+            self.mode.is_raw(),
+        );
+        let block = match self.debug_block.get() {
+            Some((rev, head, raw, block)) if (rev, head, raw) == key => block,
+            _ => {
+                let block = match self.block_kind(cx) {
+                    Some(BlockKind::Table) => "Tabelle",
+                    Some(BlockKind::Code) => "Code",
+                    Some(BlockKind::Math) => "Formel",
+                    None => "Text",
+                };
+                self.debug_block.set(Some((key.0, key.1, key.2, block)));
+                block
+            }
         };
         let mut out = vec![format!(
             "Cursor {} · Auswahl {}..{} · Block: {block}",

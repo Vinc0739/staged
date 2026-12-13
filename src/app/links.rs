@@ -33,6 +33,15 @@ pub(super) struct LinkState {
     pub backlinks: usize,
 }
 
+/// „nein“ nur, wenn der Baum wirklich befragt wurde.
+fn tree_label(found: Option<bool>) -> &'static str {
+    match found {
+        Some(true) => "ja",
+        Some(false) => "nein",
+        None => "nicht geprüft",
+    }
+}
+
 impl Default for LinkState {
     fn default() -> Self {
         LinkState {
@@ -242,17 +251,31 @@ impl Workspace {
         let debug = crate::debug::enabled(cx);
         self.links.back = Some(cx.spawn(async move |this, cx| {
             let target = shown.clone();
-            let (found, keys) = cx
+            let index = idx.clone();
+            let found = cx
                 .background_executor()
                 .spawn(async move {
-                    idx.lock()
-                        .map(|mut g| {
-                            let keys = debug.then(|| g.debug_keys(&target, cfg!(windows), 8));
-                            (g.backlinks(&target), keys.unwrap_or_default())
-                        })
+                    index
+                        .lock()
+                        .map(|mut g| g.backlinks(&target))
                         .unwrap_or_default()
                 })
                 .await;
+            let current = this
+                .read_with(cx, |this, _| this.shown.as_deref() == Some(shown.as_path()))
+                .unwrap_or(false);
+            let keys = if debug && current {
+                let target = shown.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        idx.lock()
+                            .map(|g| g.debug_keys(&target, cfg!(windows), 8))
+                            .unwrap_or_default()
+                    })
+                    .await
+            } else {
+                Vec::new()
+            };
             let rows: Vec<BacklinkRow> = found
                 .into_iter()
                 .map(|b| BacklinkRow {
@@ -405,11 +428,11 @@ impl Workspace {
                     self.say(
                         Notice::info(
                             format!(
-                                "Link „{}“ → {} · von {} · im Baum: {:?} · Schlüssel {}",
+                                "Link „{}“ → {} · von {} · im Baum: {} · Schlüssel {}",
                                 link.target,
                                 path.display(),
                                 from.display(),
-                                found,
+                                tree_label(found),
                                 crate::notes::links::path_key(&path, cfg!(windows)),
                             ),
                             vec![],
@@ -679,5 +702,14 @@ impl Workspace {
             )
         };
         self.say(Notice::info(text, vec![]), cx);
+    }
+}
+
+#[cfg(test)]
+mod tree_label_tests {
+    #[test]
+    fn a_missing_sidebar_is_not_reported_as_missing_note() {
+        assert_eq!(super::tree_label(None), "nicht geprüft");
+        assert_eq!(super::tree_label(Some(false)), "nein");
     }
 }
