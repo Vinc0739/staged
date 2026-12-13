@@ -175,7 +175,9 @@ pub fn record(line: String, cx: &mut App) {
             .append(true)
             .open(path)
             .and_then(|mut f| f.write_all(text.as_bytes()));
-        data.written.clone_from(&data.state);
+        if written.is_ok() {
+            data.written.clone_from(&data.state);
+        }
         if let Err(e) = written {
             data.file = None;
             data.actions
@@ -199,6 +201,13 @@ pub fn set_link_keys(lines: Vec<String>, cx: &mut App) {
 pub fn test_data(cx: &mut App) -> (Vec<String>, Vec<String>) {
     let data = cx.default_global::<DebugData>();
     (data.actions.iter().cloned().collect(), data.links.clone())
+}
+
+fn toggle_log(file: &mut Option<PathBuf>, path: &Option<PathBuf>) {
+    *file = match file {
+        Some(_) => None,
+        None => path.clone(),
+    };
 }
 
 /// Die kleinste Fläche unter dem Zeiger mit Größe und Abständen zum Fensterrand.
@@ -259,7 +268,7 @@ pub fn panel(
             "Protokoll in Datei (debug.log): aus"
         })
         .on_click(move |_, _, cx| {
-            cx.default_global::<DebugData>().file = (!logging).then(|| log_path.clone()).flatten();
+            toggle_log(&mut cx.default_global::<DebugData>().file, &log_path);
             cx.refresh_windows();
         });
     let panel = div()
@@ -307,6 +316,31 @@ pub fn toggle(cx: &mut App) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_clicks_without_a_redraw_switch_the_log_on_and_off() {
+        let path = Some(PathBuf::from("debug.log"));
+        let mut file = None;
+        toggle_log(&mut file, &path);
+        assert_eq!(file, path);
+        toggle_log(&mut file, &path);
+        assert_eq!(file, None);
+    }
+
+    #[gpui::test]
+    fn a_failed_write_keeps_the_state_for_the_next_try(cx: &mut gpui::TestAppContext) {
+        let dir = crate::test_keys::tempdir();
+        cx.update(|cx| {
+            toggle(cx);
+            let data = cx.default_global::<DebugData>();
+            data.state = vec!["Fokus: Editor".into()];
+            // Ein Ordner als Ziel: das Schreiben scheitert.
+            data.file = Some(dir.path().to_path_buf());
+            record("a".into(), cx);
+            let data = cx.default_global::<DebugData>();
+            assert!(data.file.is_none() && data.written.is_empty());
+        });
+    }
 
     #[test]
     fn typed_text_never_reaches_the_log() {
