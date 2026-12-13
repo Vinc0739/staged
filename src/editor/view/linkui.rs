@@ -458,20 +458,24 @@ impl EditorView {
         cx.notify();
     }
 
-    /// Der Link genau unter `position` (nicht dahinter) mit Hover-Text.
-    fn link_under(&mut self, position: Point<Pixels>, cx: &App) -> Option<(Link, String)> {
-        let offset = self.offset_at(position, cx);
+    /// Der Link, dessen gezeichneter Text unter `position` liegt. Nicht über den
+    /// Textversatz: der wird rechts vom Zeilenende auf das Zeilenende gezogen.
+    pub(super) fn link_at_point(&mut self, position: Point<Pixels>, cx: &App) -> Option<Link> {
         let list = self.link_list(cx);
-        let link = list
-            .iter()
-            .find(|l| l.range.start <= offset && offset < l.range.end)?
-            .clone();
         let flow = self.flow.as_ref()?;
-        let (p, lh) = flow.point_for_offset(offset);
-        let top = self.text_bounds.origin.y + p.y;
-        if position.y < top || position.y > top + lh {
-            return None;
-        }
+        let at = position - self.text_bounds.origin;
+        list.iter()
+            .find(|l| {
+                flow.selection_rects(l.range.clone())
+                    .iter()
+                    .any(|r| r.contains(&at))
+            })
+            .cloned()
+    }
+
+    /// Der Link unter `position` mit Hover-Text.
+    fn link_under(&mut self, position: Point<Pixels>, cx: &App) -> Option<(Link, String)> {
+        let link = self.link_at_point(position, cx)?;
         let env = cx.try_global::<LinkEnv>()?;
         let from = self.note.read(cx).path();
         let target = env.index.resolve_link(&link, from);
