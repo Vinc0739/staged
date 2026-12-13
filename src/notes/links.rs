@@ -850,10 +850,12 @@ mod tests {
         assert_eq!(&text[ls[1].target_range.clone()], "b.md");
     }
 
+    #[cfg(unix)]
     fn index(paths: &[&str]) -> NoteIndex {
         NoteIndex::new(Path::new("/n"), paths.iter().map(PathBuf::from))
     }
 
+    #[cfg(unix)]
     fn wiki(ix: &NoteIndex, name: &str, from: &str) -> LinkTarget {
         ix.resolve_wiki(name, Path::new(from))
     }

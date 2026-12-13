@@ -463,6 +463,7 @@ mod tests {
         PathBuf::from(s)
     }
 
+    #[cfg(unix)]
     fn built(files: &[(&str, &str)]) -> LinkIndex {
         let mut ix = LinkIndex::new(Path::new("/n"));
         for (path, text) in files {
@@ -572,6 +573,7 @@ mod tests {
         assert!(index_text(&long)[0].snippet.chars().count() <= SNIPPET_CHARS + 1);
     }
 
+    #[cfg(unix)]
     fn plan(moves: &[(&str, &str)], now: &[&str], files: &[(&str, &str)]) -> Vec<(String, String)> {
         let moves: Vec<(PathBuf, PathBuf)> = moves.iter().map(|(a, b)| (p(a), p(b))).collect();
         let notes: Vec<PathBuf> = now.iter().map(|s| p(s)).collect();
