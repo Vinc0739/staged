@@ -702,24 +702,20 @@ struct Reply {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout(HTTP_TIMEOUT)
+    ureq::Agent::config_builder()
+        .timeout_global(Some(HTTP_TIMEOUT))
         .user_agent("Staged")
+        // 4xx/5xx sind Antworten mit Fehlertext, kein Transportfehler.
+        .http_status_as_error(false)
         .build()
+        .into()
 }
 
-fn finish(res: Result<ureq::Response, ureq::Error>) -> Result<Reply, ApiError> {
+fn finish(res: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Reply, ApiError> {
     match res {
-        Ok(r) => {
-            let status = r.status();
-            Ok(Reply {
-                status,
-                body: r.into_string().unwrap_or_default(),
-            })
-        }
-        Err(ureq::Error::Status(status, r)) => Ok(Reply {
-            status,
-            body: r.into_string().unwrap_or_default(),
+        Ok(mut r) => Ok(Reply {
+            status: r.status().as_u16(),
+            body: r.body_mut().read_to_string().unwrap_or_default(),
         }),
         Err(e) => Err(ApiError::Offline(e.to_string())),
     }
@@ -761,12 +757,10 @@ impl Api {
     fn get(&self, path: &str, token: &Token) -> Result<Reply, ApiError> {
         let mut req = agent()
             .get(&format!("{}{path}", self.ep.api))
-            .set("Authorization", &format!("Bearer {}", token.expose()))
-            .set("Accept", "application/json");
+            .header("Authorization", &format!("Bearer {}", token.expose()))
+            .header("Accept", self.accept());
         if self.provider == Provider::GitHub {
-            req = req
-                .set("Accept", "application/vnd.github+json")
-                .set("X-GitHub-Api-Version", "2022-11-28");
+            req = req.header("X-GitHub-Api-Version", "2022-11-28");
         }
         finish(req.call())
     }
@@ -774,15 +768,22 @@ impl Api {
     fn post_json(&self, path: &str, token: &Token, body: &Value) -> Result<Reply, ApiError> {
         let mut req = agent()
             .post(&format!("{}{path}", self.ep.api))
-            .set("Authorization", &format!("Bearer {}", token.expose()))
-            .set("Content-Type", "application/json")
-            .set("Accept", "application/json");
+            .header("Authorization", &format!("Bearer {}", token.expose()))
+            .header("Content-Type", "application/json")
+            .header("Accept", self.accept());
         if self.provider == Provider::GitHub {
-            req = req
-                .set("Accept", "application/vnd.github+json")
-                .set("X-GitHub-Api-Version", "2022-11-28");
+            req = req.header("X-GitHub-Api-Version", "2022-11-28");
         }
-        finish(req.send_string(&body.to_string()))
+        finish(req.send(body.to_string()))
+    }
+
+    /// Ein einziger Accept-Header (ureq 3 hängt Header an, statt sie zu ersetzen).
+    fn accept(&self) -> &'static str {
+        if self.provider == Provider::GitHub {
+            "application/vnd.github+json"
+        } else {
+            "application/json"
+        }
     }
 
     fn checked(reply: Reply) -> Result<Reply, ApiError> {
@@ -964,13 +965,13 @@ impl Api {
     pub fn start_device_flow(&self, client_id: &str) -> Result<DeviceCode, ApiError> {
         let req = agent()
             .post(&self.ep.device_code_url)
-            .set("Accept", "application/json");
+            .header("Accept", "application/json");
         // GitHub Apps bekommen ihre Rechte von der App: kein `scope`.
         let mut form = vec![("client_id", client_id)];
         if !self.provider.scope().is_empty() {
             form.push(("scope", self.provider.scope()));
         }
-        let r = finish(req.send_form(&form))?;
+        let r = finish(req.send_form(form))?;
         if !(200..=299).contains(&r.status) {
             return Err(ApiError::Http {
                 status: r.status,
@@ -992,8 +993,8 @@ impl Api {
         };
         let req = agent()
             .post(&self.ep.token_url)
-            .set("Accept", "application/json");
-        let r = finish(req.send_form(&[
+            .header("Accept", "application/json");
+        let r = finish(req.send_form([
             ("client_id", client_id),
             ("grant_type", "refresh_token"),
             ("refresh_token", rt),
@@ -1027,8 +1028,8 @@ impl Api {
     ) -> Result<PollOutcome, ApiError> {
         let req = agent()
             .post(&self.ep.token_url)
-            .set("Accept", "application/json");
-        let r = finish(req.send_form(&[
+            .header("Accept", "application/json");
+        let r = finish(req.send_form([
             ("client_id", client_id),
             ("device_code", &code.device_code),
             ("grant_type", GRANT_DEVICE),

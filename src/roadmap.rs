@@ -54,7 +54,12 @@ mod tests {
     fn embedded_roadmap_has_the_three_states_and_the_known_plans() {
         let s = sections();
         let titles: Vec<_> = s.iter().map(|s| s.title.as_str()).collect();
-        assert_eq!(titles, ["In Arbeit", "Geplant", "Fertig"]);
+        // Danach darf optional „Bekannte Fehler“ folgen.
+        assert_eq!(titles[..3], ["In Arbeit", "Geplant", "Fertig"]);
+        assert!(
+            titles[3..].iter().all(|t| *t == "Bekannte Fehler"),
+            "{titles:?}"
+        );
         let planned = s[1].items.join(" ").to_lowercase();
         for w in [
             "repositories",
