@@ -713,10 +713,16 @@ fn agent() -> ureq::Agent {
 
 fn finish(res: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Reply, ApiError> {
     match res {
-        Ok(mut r) => Ok(Reply {
-            status: r.status().as_u16(),
-            body: r.body_mut().read_to_string().unwrap_or_default(),
-        }),
+        Ok(mut r) => {
+            let status = r.status().as_u16();
+            // Ein abgebrochener oder zu großer Rumpf ist ein Verbindungsfehler,
+            // kein leerer Rumpf (sonst folgt eine irreführende Parse-Meldung).
+            let body = r
+                .body_mut()
+                .read_to_string()
+                .map_err(|e| ApiError::Offline(e.to_string()))?;
+            Ok(Reply { status, body })
+        }
         Err(e) => Err(ApiError::Offline(e.to_string())),
     }
 }
@@ -1031,7 +1037,7 @@ impl Api {
             .header("Accept", "application/json");
         let r = finish(req.send_form([
             ("client_id", client_id),
-            ("device_code", &code.device_code),
+            ("device_code", code.device_code.as_str()),
             ("grant_type", GRANT_DEVICE),
         ]))?;
         // Die Anbieter melden „noch nicht“ als 400; der Rumpf entscheidet.
@@ -1389,6 +1395,21 @@ mod tests {
             a.current_user(&Token::new("t")),
             Err(ApiError::Offline(_))
         ));
+    }
+
+    #[test]
+    fn requests_send_exactly_one_accept_header() {
+        let (base, seen) = mock(vec![(200, r#"{"login":"v"}"#)]);
+        let a = api(Provider::GitHub, &base);
+        let _ = a.current_user(&Token::new("t"));
+        let seen = seen.lock().unwrap();
+        let accepts = seen[0]
+            .1
+            .lines()
+            .filter(|l| l.to_lowercase().starts_with("accept:"))
+            .count();
+        assert_eq!(accepts, 1, "{}", seen[0].1);
+        assert!(seen[0].1.contains("application/vnd.github+json"));
     }
 
     #[test]
