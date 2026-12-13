@@ -147,6 +147,7 @@ pub fn record(line: String, cx: &mut App) {
 /// Schlüssel für „Verlinkt von“ (nur Anzeige, nie in der Datei: Pfade).
 pub fn set_link_keys(lines: Vec<String>, cx: &mut App) {
     cx.default_global::<DebugData>().links = lines;
+    cx.refresh_windows();
 }
 
 #[cfg(test)]
@@ -177,7 +178,7 @@ fn measure(
     ))
 }
 
-/// Das Debug-Feld: rechts, auf der Fensterhälfte ohne Zeiger. `state` sind die
+/// Das Debug-Feld: auf der Fensterhälfte ohne Zeiger (oben rechts, unten links). `state` sind die
 /// Zeilen zu Editor und Fokus, `log_path` das Ziel der Protokolldatei.
 pub fn panel(
     state: Vec<String>,
@@ -216,12 +217,12 @@ pub fn panel(
     let panel = div()
         .id("debug-panel")
         .absolute()
-        .right(px(8.))
+        // Unten links: rechts unten stehen die Meldungen (Link-Spur).
         .map(|d| {
             if on_top {
-                d.top(px(40.))
+                d.top(px(40.)).right(px(8.))
             } else {
-                d.bottom(px(40.))
+                d.bottom(px(40.)).left(px(8.))
             }
         })
         .max_w(px(520.))

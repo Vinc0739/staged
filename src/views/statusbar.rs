@@ -971,7 +971,6 @@ impl Render for StatusBar {
         .into();
         div()
             .id("statusbar")
-            .children(crate::debug::frame("Statusleiste", false, cx))
             .track_focus(&self.focus)
             .tab_stop(true)
             .relative()
@@ -1017,6 +1016,7 @@ impl Render for StatusBar {
                     }))
                     .child(div().px_2().text_color(theme.fg_muted).child(words)),
             )
+            .children(crate::debug::frame("Statusleiste", false, cx))
     }
 }
 
