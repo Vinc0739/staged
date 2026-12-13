@@ -1016,6 +1016,7 @@ impl Render for StatusBar {
                     }))
                     .child(div().px_2().text_color(theme.fg_muted).child(words)),
             )
+            .children(crate::debug::frame("Statusleiste", false, cx))
     }
 }
 

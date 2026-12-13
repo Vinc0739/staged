@@ -139,7 +139,3 @@ Bundled fonts, all under the SIL Open Font License 1.1 (texts in `assets/fonts` 
 - [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono): Copyright (c) JetBrains s.r.o.
 
 Icons: [Phosphor Icons](https://phosphoricons.com) (MIT).
-
-## Bekannte Fehler
-
-- **Notiz-Links `[[…]]` und „Verlinkt von“ unter Windows:** Der Klick auf einen Notiz-Link öffnet die Notiz noch nicht, und „Verlinkt von“ bleibt leer (der Tooltip löst den Link richtig auf). Unter Linux laufen die Tests; der Pfadvergleich ist vermutlich die Ursache, bisher unbestätigt. Wird als Nächstes untersucht.

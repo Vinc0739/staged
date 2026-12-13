@@ -222,6 +222,24 @@ impl LinkIndex {
         out
     }
 
+    /// Vergleichsschlüssel von Ziel und Index-Einträgen (Debug-Modus): gleichnamige
+    /// Einträge zuerst, dann der Rest, höchstens `max`.
+    pub fn debug_keys(&self, target: &Path, fold: bool, max: usize) -> Vec<String> {
+        use crate::notes::links::path_key;
+        let key = path_key(target, fold);
+        // Die Schlüssel sind bei `fold` schon klein geschrieben.
+        let name = |k: &str| k.rsplit('/').next().unwrap_or_default().to_string();
+        let mut keys: Vec<String> = self.files.keys().map(|p| path_key(p, fold)).collect();
+        keys.sort_by_key(|k| (name(k) != name(&key), k.clone()));
+        let found = if keys.contains(&key) { "ja" } else { "nein" };
+        let mut out = vec![
+            format!("Ziel: {key}"),
+            format!("Index: {} Notizen, Ziel darin: {found}", keys.len()),
+        ];
+        out.extend(keys.into_iter().take(max).map(|k| format!("  {k}")));
+        out
+    }
+
     /// Alle Notizen im Index, die `prefix` selbst sind oder darunter liegen.
     pub fn files_under(&self, prefix: &Path) -> Vec<PathBuf> {
         self.files
@@ -749,5 +767,19 @@ mod tests {
             },
         ];
         assert_eq!(apply_edits("abcdef", &edits), "bcdXXf");
+    }
+}
+
+#[cfg(test)]
+mod debug_keys_tests {
+    use super::*;
+
+    #[test]
+    fn without_folding_the_case_of_a_name_counts() {
+        let mut ix = LinkIndex::new(Path::new("/n"));
+        ix.set(Path::new("/n/a/note.md"), "");
+        ix.set(Path::new("/n/z/Note.md"), "");
+        let out = ix.debug_keys(Path::new("/n/x/Note.md"), false, 8);
+        assert_eq!(out[2], "  /n/z/Note.md", "{out:?}");
     }
 }

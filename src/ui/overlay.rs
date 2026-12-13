@@ -624,18 +624,24 @@ impl Render for OverlayStack {
                     .track_focus(&entry.panel_focus)
                     .text_size(ui_size)
                     .when_some(ui_family.clone(), |d, f| d.font_family(f))
-                    .child(entry.view.clone());
+                    .child(entry.view.clone())
+                    .children(crate::debug::frame("Panel", false, cx));
                 if entry.closable {
                     panel = panel.relative().child(close_button(ix, &theme, cx));
                     if entry.placement.is_some() {
                         let handle = |id: &'static str, mode: DragMode, cursor: CursorStyle| {
-                            div().id((id, ix)).absolute().cursor(cursor).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    this.begin_drag(ix, mode, ev.position, cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
+                            div()
+                                .id((id, ix))
+                                .absolute()
+                                .cursor(cursor)
+                                .children(crate::debug::frame(id, false, cx))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        this.begin_drag(ix, mode, ev.position, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
                         };
                         // Griff zum Verschieben am oberen Rand mit sichtbarem Strich in der Mitte.
                         panel = panel

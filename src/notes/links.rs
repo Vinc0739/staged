@@ -673,7 +673,9 @@ mod tests {
     }
 
     use super::*;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    #[cfg(unix)]
+    use std::path::PathBuf;
 
     #[test]
     fn links_are_found_with_text_target_and_range() {

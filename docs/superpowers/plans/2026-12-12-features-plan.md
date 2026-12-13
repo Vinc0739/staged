@@ -240,14 +240,14 @@ Weiter geht es mit `2026-12-14-python-und-terminal-block.md` und der Checkliste 
 Alle hängen am bestehenden Umschalter (Strg+Alt+Umschalt+D), kosten im Aus-Zustand nichts und gelten nur für die Sitzung.
 
 1. **Etikett der Menüzone** wandert nach oben, wenn der Zeiger in der unteren Fensterhälfte ist (verdeckte vorher den untersten Menüeintrag). ✅
-2. **Link-Spur:** bei Klick auf einen Notiz-Link eine Zeile in der Statusleiste: Linktext, aufgelöster Pfad, Pfad im Notizbaum (gefunden ja/nein), Ergebnis von `open_path_as`. Gedacht für den Fehler „Klick öffnet nichts“ unter Windows.
-3. **Pfad-Vergleich:** für „Verlinkt von“ die Schlüssel (`path_key`) von Ziel und Index-Einträgen auflisten, damit Pfadformen sichtbar sind.
-4. **Hit-Test-Rahmen:** alle Klickflächen (Tabs, Griffe, Blockleisten, Panels) als farbige Umrisse mit Namen; zeigt verdeckte und überlappende Flächen.
-5. **Aktionsprotokoll:** die letzten 20 ausgelösten Aktionen samt Tastenkürzel und Fokusziel (Tippfehler im Kürzel, Aktion kommt nicht an).
-6. **Fokus-Anzeige:** Umriss um das fokussierte Element und Name des Fokus-Handles.
-7. **Layout-Messung:** Größe unter dem Zeiger (Breite × Höhe, Abstand zum Rand), nützlich für Panels und Fußleisten.
-8. **Editor-Zustand:** Cursor, Auswahl, Zeilentyp (`FlowLine`: Fence, Math, Tabelle), Block unter dem Cursor und `touches()`-Ergebnis.
-9. **Frame-Zeit:** letzte Renderdauer und Zeilenzahl von `build_flow`; zeigt langsame Notizen.
-10. **Protokoll in Datei:** schaltbar, schreibt die Debug-Zeilen nach `debug.log` im Konfigurationsordner (keine Notizinhalte, keine Zugangsdaten).
+2. ✅ **Link-Spur:** bei Klick auf einen Notiz-Link eine Zeile in der Statusleiste: Linktext, aufgelöster Pfad, Pfad im Notizbaum (gefunden ja/nein), Ergebnis von `open_path_as`. Gedacht für den Fehler „Klick öffnet nichts“ unter Windows.
+3. ✅ **Pfad-Vergleich:** für „Verlinkt von“ die Schlüssel (`path_key`) von Ziel und Index-Einträgen auflisten, damit Pfadformen sichtbar sind.
+4. ✅ **Hit-Test-Rahmen:** alle Klickflächen (Tabs, Griffe, Blockleisten, Panels) als farbige Umrisse mit Namen; zeigt verdeckte und überlappende Flächen.
+5. ✅ **Aktionsprotokoll:** die letzten 20 ausgelösten Aktionen samt Tastenkürzel und Fokusziel (Tippfehler im Kürzel, Aktion kommt nicht an).
+6. ✅ **Fokus-Anzeige:** Umriss um das fokussierte Element und Name des Fokus-Handles.
+7. ✅ **Layout-Messung:** Größe unter dem Zeiger (Breite × Höhe, Abstand zum Rand), nützlich für Panels und Fußleisten.
+8. ✅ **Editor-Zustand:** Cursor, Auswahl, Zeilentyp (`FlowLine`: Fence, Math, Tabelle), Block unter dem Cursor und `touches()`-Ergebnis.
+9. ✅ **Frame-Zeit:** letzte Renderdauer und Zeilenzahl von `build_flow`; zeigt langsame Notizen.
+10. ✅ **Protokoll in Datei:** schaltbar, schreibt die Debug-Zeilen nach `debug.log` im Konfigurationsordner (keine Notizinhalte, keine Zugangsdaten).
 
-Reihenfolge: 2 und 3 zuerst (Link-Fehler), dann 4 bis 6, der Rest nach Bedarf.
+Stand: alle zehn umgesetzt, im echten Fenster noch nicht angesehen. Die Werte stehen im Debug-Feld am rechten Rand, dort auch der Dateischalter (`debug.log` neben `settings.toml`). Das Aktionsprotokoll erfasst Kürzel, Menü und Palette, keine Mausklicks auf Knöpfe.

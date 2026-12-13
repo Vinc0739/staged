@@ -37,6 +37,3 @@
 - Debug-Modus (Strg+Alt+Umschalt+D): zeigt die Sicherheitszone der Untermenüs
 - Papierkorb mit Wiederherstellung
 
-## Bekannte Fehler
-
-- **Notiz-Links `[[…]]` und „Verlinkt von“ unter Windows:** Der Klick auf einen Notiz-Link öffnet die Notiz noch nicht, und „Verlinkt von“ bleibt leer (der Tooltip löst den Link richtig auf). Unter Linux laufen die Tests; der Pfadvergleich ist vermutlich die Ursache, bisher unbestätigt. Wird als Nächstes untersucht.

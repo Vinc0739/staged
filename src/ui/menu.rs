@@ -1145,6 +1145,7 @@ impl MenuView {
         }
         // Erst nach dem Schließen: die Action trifft den Kontext des Öffners.
         if let Some(action) = run.and_then(crate::actions::action_by_id) {
+            crate::debug::record(format!("Menü → {}", action.name()), cx);
             window.dispatch_action(action, cx);
         }
     }

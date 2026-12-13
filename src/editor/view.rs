@@ -718,6 +718,8 @@ struct Flow {
     ghosts: Vec<(Pixels, usize)>,
     width: Pixels,
     height: Pixels,
+    /// Wie lange `build_flow` brauchte (Debug-Modus).
+    took: std::time::Duration,
     /// Code-Blöcke mit Knopf „Kopieren“.
     code_boxes: Vec<CodeBox>,
 }
@@ -1873,6 +1875,7 @@ fn build_flow(
         ghosts,
         width: width.unwrap_or(widest),
         height: y,
+        took: Default::default(),
         code_boxes,
     }
 }
@@ -2331,14 +2334,17 @@ impl FlowElement {
                 return f.clone();
             }
         }
-        let flow = Rc::new(build_flow(
+        let began = std::time::Instant::now();
+        let mut flow = build_flow(
             &self.text,
             &self.spans,
             self.marked.as_ref(),
             &self.style,
             width,
             window,
-        ));
+        );
+        flow.took = began.elapsed();
+        let flow = Rc::new(flow);
         *self.cache.borrow_mut() = Some(flow.clone());
         flow
     }
@@ -2661,6 +2667,12 @@ impl gpui::Element for FlowElement {
         let (hp, lh) = flow.point_for_offset(self.selection.head);
         let p = origin + hp;
         self.view.update(cx, |v, cx| {
+            // Das Debug-Feld entsteht vor dem Zeichnen: nach neuem Text noch einmal.
+            let rev = v.note.read(cx).buffer().revision();
+            if crate::debug::enabled(cx) && v.flow_rev != rev {
+                cx.defer(|cx| cx.refresh_windows());
+            }
+            v.flow_rev = rev;
             v.flow = Some(flow);
             v.text_bounds = bounds;
             v.focus_changed(focus.is_focused(window), cx);
@@ -2792,6 +2804,8 @@ pub struct EditorView {
     options: EditorOptions,
     marked: Option<Range<usize>>,
     flow: Option<Rc<Flow>>,
+    /// Textstand, zu dem `flow` gehört.
+    flow_rev: u64,
     text_bounds: Bounds<Pixels>,
     scroll: ScrollHandle,
     /// Auswahl vor dem Öffnen der Suche (Esc ohne Treffer stellt sie wieder her).
@@ -2820,6 +2834,8 @@ pub struct EditorView {
     blink: Option<Task<()>>,
     /// Ob der Editor beim letzten Zeichnen den Fokus hatte.
     focused: bool,
+    /// Blockart fürs Debug-Feld je (Textstand, Cursor, Ansicht): `block_kind` liest die ganze Notiz.
+    debug_block: std::cell::Cell<Option<(u64, usize, bool, &'static str)>>,
     /// Auswahl, für die die Formatleiste mit Esc weggeschickt wurde.
     toolbar_dismissed: Option<Selection>,
     /// Maus: Stelle des letzten Ereignisses, Ziehen von Text, Auto-Scrollen.
@@ -3020,6 +3036,7 @@ impl EditorView {
             options,
             marked: None,
             flow: None,
+            flow_rev: 0,
             text_bounds: Bounds::default(),
             scroll: ScrollHandle::new(),
             find_origin: Selection::default(),
@@ -3040,6 +3057,7 @@ impl EditorView {
             cursor_on: true,
             blink: None,
             focused: false,
+            debug_block: Default::default(),
             toolbar_dismissed: None,
             last_mouse: Point::default(),
             drag_text: None,
@@ -3354,6 +3372,64 @@ impl EditorView {
         true
     }
 
+    /// Zustand für das Debug-Feld: nur Stellen und Arten, nie Text der Notiz.
+    pub fn debug_lines(&self, cx: &App) -> Vec<String> {
+        let sel = self.selection(cx);
+        let range = sel.range();
+        let key = (
+            self.note.read(cx).buffer().revision(),
+            sel.head,
+            self.mode.is_raw(),
+        );
+        let block = match self.debug_block.get() {
+            Some((rev, head, raw, block)) if (rev, head, raw) == key => block,
+            _ => {
+                let block = match self.block_kind(cx) {
+                    Some(BlockKind::Table) => "Tabelle",
+                    Some(BlockKind::Code) => "Code",
+                    Some(BlockKind::Math) => "Formel",
+                    None => "Text",
+                };
+                self.debug_block.set(Some((key.0, key.1, key.2, block)));
+                block
+            }
+        };
+        let mut out = vec![format!(
+            "Cursor {} · Auswahl {}..{} · Block: {block}",
+            sel.head, range.start, range.end
+        )];
+        if let Some(flow) = &self.flow {
+            if let Some((n, l)) = flow
+                .lines
+                .iter()
+                .enumerate()
+                .rfind(|(_, l)| l.start <= sel.head)
+            {
+                let kind = if l.fence {
+                    "Zaun"
+                } else if l.math.is_some() {
+                    "Formel"
+                } else if l.grid.is_some() {
+                    "Tabelle"
+                } else {
+                    "Text"
+                };
+                out.push(format!(
+                    "Zeile {}: {kind} ({:?}) · touches: {}",
+                    n + 1,
+                    l.block,
+                    touches(&range, l.start, l.end)
+                ));
+            }
+            out.push(format!(
+                "build_flow: {:.2} ms · {} Zeilen",
+                flow.took.as_secs_f64() * 1000.,
+                flow.lines.len()
+            ));
+        }
+        out
+    }
+
     /// Block unter dem Cursor (nicht in der Markdown-Ansicht).
     fn block_kind(&self, cx: &App) -> Option<BlockKind> {
         if self.mode.is_raw() {
@@ -3563,7 +3639,8 @@ impl EditorView {
                                 .id("block-bar")
                                 .debug_selector(|| "block-bar".into())
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(bar),
+                                .child(bar)
+                                .children(crate::debug::frame("Blockleiste", false, cx)),
                         ),
                     ),
             )
