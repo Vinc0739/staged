@@ -4150,7 +4150,7 @@ impl Render for Workspace {
                 return;
             }
             // Maße und Lage des Debug-Felds folgen dem Zeiger.
-            if crate::debug::enabled(cx) {
+            if crate::debug::enabled(cx) && crate::debug::pointer_moved(ev.position, window, cx) {
                 cx.notify();
             }
             if this.resizing {
