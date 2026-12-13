@@ -636,6 +636,23 @@ pub struct DebugZone {
     pub misses: u8,
 }
 
+/// Höhe des Randstreifens, den das Debug-Etikett unten belegt (Etikett samt Abstand).
+const DEBUG_LABEL_BAND: f32 = 40.;
+
+/// Soll das Debug-Etikett oben statt unten stehen? Ja, wenn eine Menüebene in den unteren
+/// Randstreifen reicht oder der Zeiger in der unteren Fensterhälfte ist.
+fn debug_label_on_top(
+    menus: &[Bounds<Pixels>],
+    pointer: Option<Point<Pixels>>,
+    window_height: Pixels,
+) -> bool {
+    let band_top = f32::from(window_height) - DEBUG_LABEL_BAND;
+    let menu_low = menus
+        .iter()
+        .any(|b| b.size.height > px(0.) && f32::from(b.bottom()) > band_top);
+    menu_low || pointer.is_some_and(|p| p.y * 2. > window_height)
+}
+
 /// Zeichnet die Zone über dem Fenster. Nur im Debug-Modus.
 fn paint_debug_zone(z: &DebugZone, window: &mut Window) {
     let green = gpui::hsla(0.38, 0.8, 0.5, 1.);
@@ -1448,17 +1465,18 @@ impl Render for MenuView {
             .size_0()
         };
         let debug_zone = crate::debug::enabled(cx).then(|| self.model.debug_zone());
+        let menus: Vec<Bounds<Pixels>> = std::iter::once(self.root_area)
+            .chain(self.areas.borrow().iter().copied())
+            .collect();
         div()
             .id("menu")
             .track_focus(&self.focus)
             .size_full()
             .child(outside_guard)
             .children(debug_zone.map(|z| {
-                // Unten links, außer der Zeiger ist in der unteren Hälfte: dann oben, damit das
-                // Etikett nie den untersten Eintrag verdeckt.
-                let low = z
-                    .pointer
-                    .is_some_and(|p| p.y * 2. > window_bounds.size.height);
+                // Unten links, außer ein Menü reicht in den unteren Rand oder der Zeiger ist in
+                // der unteren Hälfte: dann oben, damit das Etikett nie einen Eintrag verdeckt.
+                let low = debug_label_on_top(&menus, z.pointer, window_bounds.size.height);
                 let label = format!(
                     "Zone: {} · wartet: {} · Fehlschritte: {}/{}",
                     if z.active { "im Dreieck" } else { "außerhalb" },
@@ -1605,6 +1623,27 @@ impl MenuView {
 mod tests {
     use super::*;
     use gpui::{point, px, size};
+
+    #[test]
+    fn debug_label_moves_up_when_a_menu_reaches_the_bottom() {
+        let h = px(600.);
+        let high = Bounds::new(point(px(10.), px(20.)), size(px(200.), px(300.)));
+        let low = Bounds::new(point(px(10.), px(300.)), size(px(200.), px(290.)));
+        let up = Some(point(px(50.), px(40.)));
+        assert!(!debug_label_on_top(&[high], up, h));
+        assert!(!debug_label_on_top(&[high], None, h));
+        // Zeiger oben, aber das Menü reicht bis an den unteren Rand.
+        assert!(debug_label_on_top(&[low], up, h));
+        assert!(debug_label_on_top(&[high, low], None, h));
+        // Zeiger unten.
+        assert!(debug_label_on_top(
+            &[high],
+            Some(point(px(50.), px(500.))),
+            h
+        ));
+        // Leere (noch nicht vermessene) Ebenen zählen nicht.
+        assert!(!debug_label_on_top(&[high, Bounds::default()], up, h));
+    }
 
     fn act(id: &'static str, label: &'static str) -> MenuItem {
         MenuItem::Action {
