@@ -4,7 +4,7 @@
 /// Der Quelltext der Roadmap, zur Übersetzungszeit eingebettet.
 pub const ROADMAP_MD: &str = include_str!("../docs/roadmap.md");
 
-/// Ein Abschnitt der Roadmap („In Arbeit“, „Geplant“, „Fertig“).
+/// Ein Abschnitt der Roadmap („In progress“, „Planned“, „Later“, „Done“).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Section {
     pub title: String,
@@ -51,23 +51,21 @@ mod tests {
     }
 
     #[test]
-    fn embedded_roadmap_has_the_three_states_and_the_known_plans() {
+    fn embedded_roadmap_has_the_states_and_the_known_plans() {
         let s = sections();
         let titles: Vec<_> = s.iter().map(|s| s.title.as_str()).collect();
-        // Danach darf optional „Bekannte Fehler“ folgen.
-        assert_eq!(titles[..3], ["In Arbeit", "Geplant", "Fertig"]);
-        assert!(
-            titles[3..].iter().all(|t| *t == "Bekannte Fehler"),
-            "{titles:?}"
+        assert_eq!(
+            titles,
+            ["In progress", "Planned for 0.1.0", "Later", "Done"]
         );
-        let planned = s[1].items.join(" ").to_lowercase();
-        for w in [
-            "repositories",
-            "werkzeugleiste",
-            "merge",
-            "gitlab",
-            "canvas",
-        ] {
+        let planned = s[1..3]
+            .iter()
+            .flat_map(|s| &s.items)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        for w in ["repositories", "toolbar", "merging", "gitlab", "canvas"] {
             assert!(planned.contains(w), "{w}");
         }
     }
