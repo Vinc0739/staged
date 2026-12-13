@@ -16,7 +16,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-CI runs the same checks on Windows, macOS and Linux (tests via `cargo nextest`), plus `cargo deny` and `cargo audit`.
+CI checks formatting, `cargo deny` and `cargo audit` on every pull request. Clippy and the tests (via `cargo nextest`) run on Windows, macOS and Linux for `main` and manual runs.
 
 Changes to documentation only skip the heavy jobs.
 
