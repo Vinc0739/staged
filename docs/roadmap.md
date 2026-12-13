@@ -1,39 +1,39 @@
 # Roadmap
 
-## In Arbeit
+## In progress
 
-- Ausführbarer Python-Block mit Interpreter-Wahl, Ruff und basedpyright
-- Terminal-Block mit wählbarer Shell (zuerst PowerShell und cmd)
+- Runnable Python block with interpreter choice, Ruff and basedpyright
+- Terminal block with selectable shell (PowerShell and cmd first)
 
-## Geplant
+## Planned for 0.1.0
 
-- Mehrere Repositories und weitere Anbieter
-- Frei konfigurierbare Werkzeugleiste (heute je Block fest, nur ein oder aus)
-- Zusammenführen (Merge) von Branches
-- GitLab-Anmeldung und GitHub-Anmeldung mit Rückleitung in die App
-- Canvas für freie Anordnung von Notizen
-- LaTeX-Formeln im Fließtext (`$…$`) und Formelnummern
-- Mehr als zwei Seiten in der Teilung, eigene Tab-Leiste je Seite
-- Eigenschaften mit Typen, Filtern und Sortierung
-- Text markieren und suchen im PDF
-- Rechtschreibprüfung
-- Vim-Bewegungen im Editor
+- Inline LaTeX (`$…$`), equation numbers, theorem blocks
+- Block menu, configurable toolbar, table alignment per cell
+- More than two panes with their own tab bars, saved layout
+- PDF text selection and search, PowerPoint view
+- Property types with filtering and sorting
+- Spell checking
+- GitHub sign-in with redirect back into the app
+- Tested Windows, macOS and Linux releases
+- English user interface
 
-## Fertig
+## Later
 
-- Notizbaum mit Ordnern, Icons und Farben; eigene Eigenschaften (Raum, Lehrer …) für Notizen und Ordner
-- Echte Blöcke: Tabelle (Gitter wie in Notion, Formeln, Ausrichtung), Formel (LaTeX mit Brüchen, Matrizen, `equation`, `align`, Akzenten, Schriften; links, Mitte, rechts) und Code (Syntaxfarben, Zeilennummern, Tabbreite, Einrückungslinien, Klammerpaare, Sprach-Icons)
-- Werkzeugleiste je Block mit Tooltips; „+“ unter dem letzten Block wählt die Blockart
-- Splitview mit zwei Notizen, ziehbare Trennlinie, Tabs an den Rand ziehen, Titel und Schließen je Seite
-- Startseite nur ohne offene Notiz, schlicht und mittig
-- Themes als Dateien (Import, Export) mit Night Owl, Catppuccin, Dracula und Nord; eigene Farben für Code, Formeln und Syntax
-- Notiz-Links `[[…]]` mit eigenem Stil, Link hinzufügen, `:`-Autocomplete für Icons und Emojis
-- Verschiebbare und in der Größe änderbare Panels, einheitliche Menüs
-- Seitenbreite fest oder voll (Statusleiste)
-- PDF und PowerPoint als Dokument-Nodes, PDF mit Zoom
-- Git-Sicherung mit History, Diff und Branches
-- Tabs, Befehlspalette und Volltextsuche
-- Ansichtsmodi je Notiz: Vorschau, Markdown und Render
-- Debug-Modus (Strg+Alt+Umschalt+D): zeigt die Sicherheitszone der Untermenüs
-- Papierkorb mit Wiederherstellung
+- GitLab sign-in and several repositories
+- Merging branches
+- Canvas for free arrangement of notes
+- Vim motions
 
+## Done
+
+- Note tree with folders, icons and colours; custom properties for notes and folders
+- Blocks: tables with formulas, LaTeX formulas, code with syntax colours
+- Toolbar per block and "+" to add a block
+- Split view with two notes, drag a tab to an edge
+- Themes as files with Night Owl, Catppuccin, Dracula and Nord
+- Note links `[[…]]` with backlinks, `:` autocomplete for icons and emoji
+- PDF documents with zoom
+- Git backup with history, diff and branches
+- Tabs, command palette and search in all notes
+- View modes per note: preview, Markdown and render
+- Trash with restore, debug mode
