@@ -64,8 +64,14 @@ pub enum TabBarEvent {
 /// Ordner der Notiz für Anzeigen: relativ zum Notizordner, mit `/` getrennt, ohne Dateiname und
 /// Endung. `None` im Wurzelordner. Ohne Notizordner bleibt der volle Ordnerpfad.
 pub fn folder_label(path: &Path, root: Option<&Path>) -> Option<String> {
-    let dir = path.parent()?;
-    let rel = root.and_then(|r| dir.strip_prefix(r).ok()).unwrap_or(dir);
+    // Unter Windows trägt nur einer der beiden Pfade `\\?\`: ohne vergleichen.
+    let plain = |p: &Path| crate::notes::storage::strip_verbatim(p.to_path_buf());
+    let dir = plain(path.parent()?);
+    let root = root.map(plain);
+    let rel = root
+        .as_deref()
+        .and_then(|r| dir.strip_prefix(r).ok())
+        .unwrap_or(&dir);
     let text = rel.to_string_lossy().replace('\\', "/");
     (!text.is_empty()).then_some(text)
 }
@@ -752,6 +758,16 @@ mod tests {
         assert!(!render.contains("border_t_2"));
         assert!(!render.contains("border_l_2") && !render.contains("border_r_2"));
         assert!(!render.contains("border_color(accent)"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tooltip_folder_ignores_the_verbatim_prefix() {
+        let label = folder_label(
+            Path::new(r"\\?\C:\n\Mathe\Plan.md"),
+            Some(Path::new(r"C:\n")),
+        );
+        assert_eq!(label.as_deref(), Some("Mathe"));
     }
 
     #[test]

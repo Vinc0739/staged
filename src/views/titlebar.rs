@@ -235,12 +235,22 @@ const PAGE_BG: &[Entry] = &[
     A("PageBackgroundCrosses"),
 ];
 
+const TOOLBAR: &[Entry] = &[
+    A("ToggleToolbar"),
+    Sep,
+    A("DockToolbarLeft"),
+    A("DockToolbarRight"),
+    A("DockToolbarTop"),
+    A("DockToolbarBottom"),
+];
+
 const VIEW: &[Entry] = &[
     A("ToggleSidebar"),
     A("ToggleOutline"),
     A("TogglePageWidth"),
     A("ToggleViewMode"),
     Sub("Seitenhintergrund", PAGE_BG),
+    Sub("Werkzeugleiste", TOOLBAR),
     Sep,
     A("SplitRight"),
     A("SplitDown"),

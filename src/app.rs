@@ -12,20 +12,21 @@ use crate::action_table::ACTIONS;
 use crate::actions::ImportDocument;
 use crate::actions::{
     CloseAllTabs, CloseOtherTabs, ClosePane, CloseTab, CloseTabsToRight, ConnectGit,
-    CopyBreadcrumb, CopyPath, DeleteBranch, DisconnectGit, EditorZoomIn, EditorZoomOut,
-    EditorZoomReset, EmptyTrash, FocusEditor, FocusMenuBar, FocusNextPane, FocusNextRegion,
-    FocusPrevRegion, FocusSidebar, FollowLink, GitCommit, GitFetch, GitLogout,
-    GitManagePermissions, GitManageRepoOnGitHub, GitPull, GitPush, GitSwitchAccount, GitSwitchRepo,
-    GlobalSearch, GoBack, GoForward, GotoHeading, GotoLine, GotoTab1, GotoTab2, GotoTab3, GotoTab4,
-    GotoTab5, GotoTab6, GotoTab7, GotoTab8, GotoTab9, ManageGitFolder, MoveTabLeft, MoveTabRight,
-    NewBranch, NewNote, NewTree, NextTab, OpenFileDiff, OpenPalette, OpenRepoInBrowser,
-    OpenSettings, OpenStart, PageBackgroundCrosses, PageBackgroundDefault, PageBackgroundDots,
-    PageBackgroundGrid, PageBackgroundLines, PageBackgroundNone, PinTab, PrevTab, QuickOpen,
-    RecentNotes, RenameBranch, ReopenClosedTab, RestoreFileVersion, RestoreFromTrash, RevealInTree,
-    RevertCommit, SaveAll, ShowAllTabs, ShowBacklinks, ShowHistory, ShowHotkeys, ShowLicenses,
-    ShowNoteHistory, ShowTrash, SplitDown, SplitRight, SwitchBranch, SyncNow, TabLeft, TabRight,
-    ToggleChanges, ToggleDebug, ToggleFullscreen, ToggleInlineDiff, ToggleOutline, TogglePageWidth,
-    ToggleSidebar, ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
+    CopyBreadcrumb, CopyPath, DeleteBranch, DisconnectGit, DockToolbarBottom, DockToolbarLeft,
+    DockToolbarRight, DockToolbarTop, EditorZoomIn, EditorZoomOut, EditorZoomReset, EmptyTrash,
+    FocusEditor, FocusMenuBar, FocusNextPane, FocusNextRegion, FocusPrevRegion, FocusSidebar,
+    FollowLink, GitCommit, GitFetch, GitLogout, GitManagePermissions, GitManageRepoOnGitHub,
+    GitPull, GitPush, GitSwitchAccount, GitSwitchRepo, GlobalSearch, GoBack, GoForward,
+    GotoHeading, GotoLine, GotoTab1, GotoTab2, GotoTab3, GotoTab4, GotoTab5, GotoTab6, GotoTab7,
+    GotoTab8, GotoTab9, ManageGitFolder, MoveTabLeft, MoveTabRight, NewBranch, NewNote, NewTree,
+    NextTab, OpenFileDiff, OpenPalette, OpenRepoInBrowser, OpenSettings, OpenStart,
+    PageBackgroundCrosses, PageBackgroundDefault, PageBackgroundDots, PageBackgroundGrid,
+    PageBackgroundLines, PageBackgroundNone, PinTab, PrevTab, QuickOpen, RecentNotes, RenameBranch,
+    ReopenClosedTab, RestoreFileVersion, RestoreFromTrash, RevealInTree, RevertCommit, SaveAll,
+    ShowAllTabs, ShowBacklinks, ShowHistory, ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash,
+    SplitDown, SplitRight, SwitchBranch, SyncNow, TabLeft, TabRight, ToggleChanges, ToggleDebug,
+    ToggleFullscreen, ToggleInlineDiff, ToggleOutline, TogglePageWidth, ToggleSidebar,
+    ToggleToolbar, ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
 };
 use crate::actions::{
     SetSyncInterval, SyncModeAuto, SyncModeManual, SyncTriggerInterval, SyncTriggerOnClose,
@@ -3471,6 +3472,27 @@ impl Workspace {
         cx.notify();
     }
 
+    fn dock_toolbar(&mut self, dock: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_toolbar(
+            "editor.toolbar_dock",
+            Value::String(dock.into()),
+            window,
+            cx,
+        );
+    }
+
+    fn set_toolbar(
+        &mut self,
+        key: &str,
+        value: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.persist(key, value, cx);
+        self.apply_settings(window, cx);
+        cx.notify();
+    }
+
     fn toggle_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.outline_visible = !self.outline_visible;
         if self.outline_visible {
@@ -3672,6 +3694,7 @@ impl Workspace {
         let Some(path) = self.active_note() else {
             return;
         };
+        let path = crate::notes::storage::strip_verbatim(path);
         cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
         self.say(Notice::info("Pfad kopiert.", vec![]), cx);
     }
@@ -4082,7 +4105,25 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(|this, _: &TogglePageWidth, window, cx| {
                 this.toggle_page_width(window, cx)
-            }));
+            }))
+            .on_action(cx.listener(|this, _: &ToggleToolbar, window, cx| {
+                let on = !this.editor_options.block_toolbar;
+                this.set_toolbar("editor.block_toolbar", Value::Boolean(on), window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &DockToolbarLeft, w, cx| this.dock_toolbar("left", w, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &DockToolbarRight, w, cx| this.dock_toolbar("right", w, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &DockToolbarTop, w, cx| this.dock_toolbar("top", w, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &DockToolbarBottom, w, cx| {
+                    this.dock_toolbar("bottom", w, cx)
+                }),
+            );
         let root = root
             .on_action(
                 cx.listener(|this, _: &RecentNotes, window, cx| this.show_recent(window, cx)),
@@ -5230,6 +5271,11 @@ mod tests {
     /// Aktionen ohne Tastaturweg im Arbeitsbereich, mit Grund. Alles andere
     /// ohne Tastenkontext muss unten per Standardkürzel etwas bewirken.
     const NOT_IN_WORKSPACE: &[(&str, &str)] = &[
+        ("ToggleToolbar", "per Menü Ansicht > Werkzeugleiste und Befehlspalette; Test: app::tests::toolbar_actions_are_saved"),
+        ("DockToolbarLeft", "per Menü Ansicht > Werkzeugleiste und Befehlspalette; Test: app::tests::toolbar_actions_are_saved"),
+        ("DockToolbarRight", "per Menü Ansicht > Werkzeugleiste und Befehlspalette; Test: app::tests::toolbar_actions_are_saved"),
+        ("DockToolbarTop", "per Menü Ansicht > Werkzeugleiste und Befehlspalette; Test: app::tests::toolbar_actions_are_saved"),
+        ("DockToolbarBottom", "per Menü Ansicht > Werkzeugleiste und Befehlspalette; Test: app::tests::toolbar_actions_are_saved"),
         ("ImportDocument", "öffnet den Dateidialog des Systems; Kopieren: sidebar::import_paths_copies_into_the_selected_folder"),
         (
             "ToggleChanges",
@@ -5605,6 +5651,23 @@ mod tests {
             assert!(!why.is_empty());
             assert!(crate::action_table::find(id).is_some(), "{id}");
         }
+    }
+
+    #[gpui::test]
+    fn toolbar_actions_are_saved(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        let cfg = crate::test_keys::tempdir();
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        cx.dispatch_action(w.into(), DockToolbarBottom);
+        cx.dispatch_action(w.into(), ToggleToolbar);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let store = &cx.global::<AppSettings>().0;
+            assert_eq!(store.get_str("editor.toolbar_dock"), "bottom");
+            assert!(!store.get_bool("editor.block_toolbar"));
+        });
     }
 
     #[gpui::test]

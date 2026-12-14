@@ -56,8 +56,8 @@ use gpui::{
     Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontFeatures,
     FontStyle, FontWeight, Global, GlobalElementId, Hsla, InspectorElementId, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
-    ShapedLine, SharedString, Style, Subscription, Task, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, WeakEntity, Window, WrappedLine,
+    ShapedLine, SharedString, StrikethroughStyle, Style, Subscription, Task, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, WeakEntity, Window, WrappedLine,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -71,6 +71,8 @@ pub const BLINK: Duration = Duration::from_millis(530);
 
 /// Eine Pause im Tippen schließt die Undo-Gruppe.
 pub const UNDO_PAUSE: Duration = Duration::from_millis(1000);
+
+pub mod toolbar;
 
 // ------------------------------------------------------------------ Optionen
 
@@ -90,8 +92,12 @@ pub struct EditorOptions {
     pub cursor_blink: bool,
     /// Schwebende Formatleiste an der Auswahl (`editor.selection_toolbar`).
     pub selection_toolbar: bool,
-    /// Leiste über dem Text mit Werkzeugen für den Block unter dem Cursor (`editor.block_toolbar`).
+    /// Werkzeugleiste (`editor.block_toolbar`).
     pub block_toolbar: bool,
+    /// Immer am Editorrand statt nur neben Blöcken (`editor.toolbar_mode`).
+    pub toolbar_always: bool,
+    /// Kante, an der die Werkzeugleiste liegt (`editor.toolbar_dock`).
+    pub toolbar_dock: toolbar::Dock,
     /// Geschriebene Textfarben dem Theme anpassen (`editor.adapt_text_colors`).
     pub adapt_text_colors: bool,
     pub cursor_style: CursorShape,
@@ -125,6 +131,8 @@ impl Default for EditorOptions {
             cursor_blink: true,
             selection_toolbar: true,
             block_toolbar: true,
+            toolbar_always: false,
+            toolbar_dock: toolbar::Dock::Left,
             adapt_text_colors: false,
             cursor_style: CursorShape::Bar,
             link_click_plain: true,
@@ -157,6 +165,8 @@ impl EditorOptions {
             cursor_blink: store.get_bool("editor.cursor_blink"),
             selection_toolbar: store.get_bool("editor.selection_toolbar"),
             block_toolbar: store.get_bool("editor.block_toolbar"),
+            toolbar_always: store.get_str("editor.toolbar_mode") == "always",
+            toolbar_dock: toolbar::Dock::parse(store.get_str("editor.toolbar_dock")),
             adapt_text_colors: store.get_bool("editor.adapt_text_colors"),
             link_click_plain: store.get_str("editor.link_click") != "ctrl_click",
             cursor_style: match store.get_str("editor.cursor_style") {
@@ -734,7 +744,8 @@ struct CodeBox {
 
 /// Abstand über dem Kasten in der Öffnungszeile eines Blocks (sonst 0).
 fn top_margin(line: &FlowLine) -> Pixels {
-    if line.fence && line.height == px(CODE_TITLE_H + CODE_TOP_M) {
+    let title = [CODE_TITLE_H, CODE_HEADER_H].map(|h| px(h + CODE_TOP_M));
+    if line.fence && title.contains(&line.height) {
         px(CODE_TOP_M)
     } else {
         px(0.)
@@ -752,6 +763,8 @@ fn bottom_margin(line: &FlowLine) -> Pixels {
 
 /// Höhe der Titelleiste eines Code-Blocks (die ausgeblendete Öffnungszeile).
 const CODE_TITLE_H: f32 = 6.;
+/// Titelzeile eines Code-Blocks mit der Sprachauswahl.
+const CODE_HEADER_H: f32 = crate::ui::controls::CONTROL_H;
 /// Abstand über der Titelleiste und unter dem Block (außerhalb des Kastens) und Polster darunter (innen):
 /// so überlappen Blöcke einander nie.
 const CODE_TOP_M: f32 = 6.;
@@ -762,6 +775,7 @@ const CODE_TAIL: f32 = 8.;
 struct Flags {
     bold: bool,
     italic: bool,
+    strike: bool,
     code: bool,
     link: bool,
     /// Link auf eine Notiz: Akzentfarbe auf blassem Grund, ohne Unterstreichung.
@@ -782,6 +796,7 @@ fn flags_for(spans: &[&StyledSpan]) -> (Flags, Block, u8) {
             SpanKind::Heading(l) => heading = l,
             SpanKind::Bold => f.bold = true,
             SpanKind::Italic => f.italic = true,
+            SpanKind::Strike => f.strike = true,
             SpanKind::Code => f.code = true,
             SpanKind::Link => f.link = true,
             SpanKind::NoteLink => f.note = true,
@@ -1619,7 +1634,7 @@ fn build_flow(
                     let title_h = if was_open {
                         px(CODE_TAIL + CODE_MARGIN)
                     } else {
-                        px(CODE_TITLE_H + CODE_TOP_M)
+                        px(CODE_HEADER_H + CODE_TOP_M)
                     };
                     lines.push(FlowLine {
                         start,
@@ -1770,7 +1785,13 @@ fn build_flow(
                             color: Some(color),
                             wavy: false,
                         }),
-                        strikethrough: None,
+                        // Markdown-Ansicht zeigt den Quelltext unverändert.
+                        strikethrough: (f.strike && !f.marker && !st.raw).then_some(
+                            StrikethroughStyle {
+                                thickness: px(1.),
+                                color: Some(color),
+                            },
+                        ),
                     })
                 })
                 .collect();
@@ -1947,25 +1968,20 @@ impl Flow {
         (p.x >= px(-4.) && p.x <= right + px(6. + TABLE_ADD + 6.)).then_some(line.start)
     }
 
-    /// Unterkante (Fluss-y) des Blocks, zu dem `offset` gehört: Code, Formel oder Tabelle.
-    fn block_bottom(&self, offset: usize) -> Option<Pixels> {
-        let ix = self.line_at_offset(offset);
+    /// Oberkante (Fluss-y) des Blocks, zu dem `offset` gehört: Code, Formel oder Tabelle.
+    fn block_top(&self, offset: usize) -> Option<Pixels> {
+        let mut ix = self.line_at_offset(offset);
         let line = self.lines.get(ix)?;
         if line.grid.is_some() {
-            return Some(self.table_extent(offset).1);
+            return Some(self.table_extent(offset).0);
         }
         if line.block != Block::Code {
             return None;
         }
-        let mut j = ix;
-        while j + 1 < self.lines.len()
-            && self.lines[j + 1].block == Block::Code
-            && !self.lines[j + 1].opens
-        {
-            j += 1;
+        while ix > 0 && !self.lines[ix].opens && self.lines[ix - 1].block == Block::Code {
+            ix -= 1;
         }
-        let last = &self.lines[j];
-        Some(last.y + last.height - bottom_margin(last))
+        Some(self.lines[ix].y)
     }
 
     /// Knopf oder Griff einer Tabelle an Flussposition `p`.
@@ -2799,6 +2815,8 @@ fn paint_gutter(g: &GutterPaint, flow: &Flow, origin: Point<Pixels>, window: &mu
 // ---------------------------------------------------------------- EditorView
 
 pub struct EditorView {
+    /// Die Werkzeugleiste wird gezogen: Kante, an der sie einrasten würde.
+    toolbar_drag: Option<toolbar::Dock>,
     note: Entity<NoteBuffer>,
     focus: FocusHandle,
     options: EditorOptions,
@@ -2909,11 +2927,6 @@ enum BlockKind {
 }
 
 /// Öffnender Zaun (Byte-Bereich der Zeile) und Quelltext (ohne Zäune) des Codeblocks an `caret`.
-/// Ob der Knopf der Blockleiste nur ein Symbol trägt (quadratisch).
-fn text_less(icon: &str) -> bool {
-    !matches!(icon, "" | "text-indent")
-}
-
 fn code_block_at(text: &str, caret: usize) -> Option<(Range<usize>, Range<usize>)> {
     let mut fence = crate::editor::markdown::FenceTracker::default();
     let mut open: Option<(usize, usize)> = None; // Zeilenanfang und -ende des öffnenden Zauns
@@ -3069,6 +3082,7 @@ impl EditorView {
             autoscroll: None,
             find: None,
             find_closing: None,
+            toolbar_drag: None,
             find_serial: 0,
             find_fade_task: None,
             find_subs: Vec::new(),
@@ -3454,198 +3468,64 @@ impl EditorView {
             .then_some(BlockKind::Math)
     }
 
-    /// Werkzeugleiste für den Block unter dem Cursor.
-    fn block_bar_element(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        use gpui_kit::component::button::ButtonVariants as _;
-        use gpui_kit::component::toolbar::Toolbar;
-        if !self.options.block_toolbar || !self.focused {
-            return None;
-        }
-        let kind = self.block_kind(cx)?;
-        type Item = (&'static str, &'static str, Box<dyn gpui::Action>);
-        // Sprache und Zeilennummern des Code-Blocks unter dem Cursor.
-        let (lang, lines_on, tab_width) = {
-            let text = self.note.read(cx).buffer().text();
-            let head = self.selection(cx).head;
-            code_block_at(&text, head).map_or((String::new(), false, 0), |(f, _)| {
-                let line = &text[f];
-                let l = crate::editor::markdown::language_range(line)
+    /// Titelzeile jedes Code-Blocks: die Sprache, ein Klick wählt eine andere.
+    fn code_header_elements(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
+        let Some(flow) = self.flow.as_ref() else {
+            return Vec::new();
+        };
+        let text = self.note.read(cx).buffer().text();
+        flow.code_boxes
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, code)| {
+                let fence = code.fence.clone()?;
+                let line = text.get(fence.clone())?;
+                let lang = crate::editor::markdown::language_range(line)
                     .map_or("", |r| &line[r])
                     .to_string();
-                (
-                    l,
-                    crate::editor::markdown::info_has(line, "ln"),
-                    self.tab_width_at(head, cx),
-                )
-            })
-        };
-        let math_align = {
-            let text = self.note.read(cx).buffer().text();
-            fences::math_open_at(&text, self.selection(cx).head)
-                .map_or_else(Default::default, |(_, a)| a)
-        };
-        let groups: Vec<(&'static str, Vec<Item>)> = match kind {
-            BlockKind::Table => vec![
-                (
-                    "Einfügen",
-                    vec![
-                        ("arrow-line-up", "Zeile darüber", Box::new(TableRowAbove)),
-                        ("arrow-line-down", "Zeile darunter", Box::new(TableRowBelow)),
-                        ("arrow-line-left", "Spalte links", Box::new(TableColLeft)),
-                        ("arrow-line-right", "Spalte rechts", Box::new(TableColRight)),
-                    ],
-                ),
-                (
-                    "Ausrichtung",
-                    vec![
-                        ("text-align-left", "Linksbündig", Box::new(TableAlignLeft)),
-                        ("text-align-center", "Zentriert", Box::new(TableAlignCenter)),
-                        (
-                            "text-align-right",
-                            "Rechtsbündig",
-                            Box::new(TableAlignRight),
-                        ),
-                        ("text-columns", "A1-Namen zeigen", Box::new(TableToggleRefs)),
-                    ],
-                ),
-                (
-                    "Löschen",
-                    vec![
-                        (
-                            "arrows-in-line-vertical",
-                            "Zeile löschen",
-                            Box::new(TableDeleteRow),
-                        ),
-                        (
-                            "arrows-in-line-horizontal",
-                            "Spalte löschen",
-                            Box::new(TableDeleteCol),
-                        ),
-                    ],
-                ),
-            ],
-            BlockKind::Code => vec![(
-                "Code",
-                vec![
-                    ("", "Sprache wählen", Box::new(CodeLanguage)),
-                    ("hash-straight", "Zeilennummern", Box::new(CodeToggleLines)),
-                    (
-                        "text-indent",
-                        "Tabbreite wechseln (2, 4, 8)",
-                        Box::new(CodeTabWidth),
-                    ),
-                    ("copy", "Code kopieren", Box::new(CodeCopy)),
-                ],
-            )],
-            BlockKind::Math => vec![
-                (
-                    "Ausrichtung",
-                    vec![
-                        ("text-align-left", "Links", Box::new(MathAlignLeft)),
-                        ("text-align-center", "Mitte", Box::new(MathAlignCenter)),
-                        ("text-align-right", "Rechts", Box::new(MathAlignRight)),
-                    ],
-                ),
-                (
-                    "Formel",
-                    vec![("function", "LaTeX-Befehle", Box::new(MathCommands))],
-                ),
-            ],
-        };
-        // Unter dem Block, links bündig mit dem Kasten.
-        let flow = self.flow.as_ref()?;
-        let head = self.selection(cx).head;
-        let bottom = flow.block_bottom(head)?;
-        let at = self.text_bounds.origin + point(px(-8.), bottom + px(4.));
-        let width = self.text_bounds.size.width + px(16.);
-        let mut bar = Toolbar::new("block-bar");
-        let h = px(crate::ui::controls::CONTROL_H);
-        for (gi, (label, items)) in groups.into_iter().enumerate() {
-            if gi > 0 {
-                bar = bar.content(div().w(px(1.)).h(px(16.)).mx_1().bg(theme.border_default));
-            }
-            let buttons: Vec<gpui::AnyElement> = items
-                .into_iter()
-                .enumerate()
-                .map(|(i, (icon, tip, action))| {
-                    use gpui_kit::component::button::Button;
-                    let id = ("block-bar-item", gi * 10 + i);
-                    let on = (icon == "hash-straight" && lines_on)
-                        || (kind == BlockKind::Math
-                            && matches!(
-                                (icon, math_align),
-                                ("text-align-left", math::MathAlign::Left)
-                                    | ("text-align-center", math::MathAlign::Center)
-                                    | ("text-align-right", math::MathAlign::Right)
-                            ));
-                    let tint = if on { theme.accent } else { theme.fg_default };
-                    // Symbol, optional Beschriftung (Sprache, Tabbreite) und Pfeil bei Auswahllisten.
-                    let (glyph, text, caret) = match icon {
-                        "" => (
-                            complete::lang_icon(&lang),
-                            Some(if lang.is_empty() {
-                                "Sprache".to_string()
-                            } else {
-                                lang.clone()
-                            }),
-                            true,
-                        ),
-                        "text-indent" => (icon, Some(tab_width.to_string()), false),
-                        _ => (icon, None, false),
-                    };
-                    let b = Button::new(id).ghost().h(h).child(
+                let glyph = complete::lang_icon(&lang);
+                let name = if lang.is_empty() {
+                    "Sprache".to_string()
+                } else {
+                    lang
+                };
+                let button = Button::new(("code-language", ix))
+                    .ghost()
+                    .h(px(CODE_HEADER_H))
+                    .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(crate::icons::icon(glyph).size(px(14.)).color(tint))
-                            .children(text)
-                            .children(caret.then(|| {
+                            .text_color(theme.fg_muted)
+                            .child(
+                                crate::icons::icon(glyph)
+                                    .size(crate::icons::ICON_SM)
+                                    .color(theme.fg_muted),
+                            )
+                            .child(name)
+                            .child(
                                 crate::icons::icon("caret-down")
                                     .size(px(10.))
-                                    .color(theme.fg_muted)
-                            })),
-                    );
-                    let b = if text_less(icon) { b.w(h) } else { b };
-                    let b = b.on_click(move |_, window, cx| {
-                        window.dispatch_action(action.boxed_clone(), cx)
-                    });
-                    // Kits eigener Tooltip braucht dessen `Root`; die App hat den Tooltip aus `ui::tooltip`.
+                                    .color(theme.fg_muted),
+                            ),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_language_list(fence.clone(), cx)
+                    }));
+                Some(
                     div()
-                        .id(("block-tip", gi * 10 + i))
-                        .when(on, |d| d.bg(theme.accent.opacity(0.18)))
-                        .tooltip(crate::ui::controls::text_tooltip(tip))
-                        .child(b)
-                        .into_any_element()
-                })
-                .collect();
-            bar = bar.content(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_0p5()
-                    .debug_selector(move || format!("block-group-{label}"))
-                    .children(buttons),
-            );
-        }
-        Some(
-            gpui::deferred(
-                gpui::anchored()
-                    .position(at)
-                    .snap_to_window_with_margin(px(8.))
-                    .child(
-                        div().w(width).flex().justify_center().child(
-                            crate::ui::overlay::panel_surface(theme, false)
-                                .id("block-bar")
-                                .debug_selector(|| "block-bar".into())
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(bar)
-                                .children(crate::debug::frame("Blockleiste", false, cx)),
-                        ),
-                    ),
-            )
-            .into_any_element(),
-        )
+                        .absolute()
+                        .top(code.top)
+                        .left(px(-6.))
+                        .debug_selector(|| "code-header".into())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(button)
+                        .into_any_element(),
+                )
+            })
+            .collect()
     }
 
     /// „+“ unter dem letzten Block, rechtsbündig: öffnet die Blockauswahl (Slash-Menü) in einer neuen Zeile am Ende.
@@ -6375,8 +6255,11 @@ impl Render for EditorView {
             let t = text_for_toolbar.clone();
             self.toolbar_element(&theme, &t, &spans_for_toolbar, window, cx)
         };
-        let block_bar = self.block_bar_element(&theme, cx);
+        let (block_bar, docked_bar) = self.toolbar_elements(&theme, cx);
+        let toolbar_drag = self.toolbar_drag_element(&theme, cx);
+        let dock = self.options.toolbar_dock;
         let add_block = self.add_block_element(cx);
+        let code_headers = self.code_header_elements(&theme, cx);
         let gutter_popover = self.gutter_popover_element(&theme, window, cx);
         let banner = self.banner(cx);
         let motion = crate::ui::motion::Motion::of(cx);
@@ -6806,7 +6689,13 @@ impl Render for EditorView {
             )
             .child(
                 with_context_menu(
-                    div().relative().flex_1().min_h_0().flex().flex_col(),
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex()
+                        .flex_col(),
                     "editor-menu",
                     weak,
                     || Box::new(()),
@@ -6838,7 +6727,9 @@ impl Render for EditorView {
                                         // Ohne Umbruch bestimmt der längste Text die Breite;
                                         // der Rand `auto` zentriert, solange er hineinpasst.
                                         .when(!wrap, |d| d.flex_none().min_w(page).mx_auto())
-                                        .child(flow),
+                                        .relative()
+                                        .child(flow)
+                                        .children(code_headers),
                                 ),
                         ),
                 )
@@ -6857,7 +6748,8 @@ impl Render for EditorView {
             .children(find_bar)
             .children(block_bar)
             .children(add_block)
-            .child(editor)
+            .child(toolbar::beside(editor, docked_bar, dock))
+            .children(toolbar_drag)
             .children(slash)
             .children(completion)
             .children(link_popup)
@@ -7978,6 +7870,13 @@ mod tests {
         };
         let s = state(&w, cx);
         assert_eq!(s[1], (true, true), "öffnender Zaun trägt nur Polster");
+        draw(&w, cx);
+        assert!(
+            VisualTestContext::from_window(w.into(), cx)
+                .debug_bounds("code-header")
+                .is_some(),
+            "Sprachauswahl steht im Titel des Blocks"
+        );
         assert_eq!(s[2], (false, true), "Code");
         assert_eq!(s[3], (true, true), "schließender Zaun trägt nur Polster");
         // Der Cursor kann nicht auf den Zaun: er springt in die erste Codezeile, der Zaun bleibt Titelleiste.
@@ -9387,6 +9286,36 @@ mod tests {
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
             Some("ü")
         );
+    }
+
+    #[gpui::test]
+    fn the_toolbar_shows_in_blocks_only_unless_set_to_always(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("Text\n\n```rust\nfn a() {}\n```\n");
+        for always in [false, true] {
+            let w = open_view(cx, &p, options(|o| o.toolbar_always = always));
+            let shown = |cx: &mut TestAppContext, at: usize| {
+                w.update(cx, |v, window, cx| {
+                    window.focus(&v.focus_handle(cx), cx);
+                    v.set_selection(
+                        Selection {
+                            anchor: at,
+                            head: at,
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+                draw(&w, cx);
+                draw(&w, cx);
+                VisualTestContext::from_window(w.into(), cx)
+                    .debug_bounds("block-bar")
+                    .is_some()
+            };
+            assert_eq!(shown(cx, 0), always, "im Fließtext");
+            assert!(shown(cx, 14), "im Code-Block");
+        }
     }
 
     #[gpui::test]

@@ -17,6 +17,25 @@ const SVG_HEAD: &str =
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="currentColor">"#;
 const PACK: &str = include_str!("../assets/icons/phosphor/regular.pack");
 
+/// Eigene Symbole im Raster des Packs, wo Phosphor nichts Eindeutiges hat.
+const OWN: &[(&str, &str)] = &[
+    // Zeile (liegend) mit Kreuz darunter.
+    (
+        "row-delete",
+        r#"<path d="M32,40H224a8,8,0,0,1,8,8v64a8,8,0,0,1-8,8H32a8,8,0,0,1-8-8V48A8,8,0,0,1,32,40Zm8,16v48H216V56ZM93.7,146.3,128,180.7l34.3-34.4,11.4,11.4L139.3,192l34.4,34.3-11.4,11.4L128,203.3,93.7,237.7,82.3,226.3,116.7,192,82.3,157.7Z"/>"#,
+    ),
+    // Spalte (stehend) mit Kreuz rechts daneben.
+    (
+        "column-delete",
+        r#"<path d="M48,24h64a8,8,0,0,1,8,8V224a8,8,0,0,1-8,8H48a8,8,0,0,1-8-8V32A8,8,0,0,1,48,24Zm8,16V216h48V40ZM157.7,82.3,192,116.7l34.3-34.4,11.4,11.4L203.3,128l34.4,34.3-11.4,11.4L192,139.3l-34.3,34.4-11.4-11.4L180.7,128,146.3,93.7Z"/>"#,
+    ),
+    // „A1“: die Zellnamen.
+    (
+        "cell-names",
+        r#"<path d="M64,48H80l52,160H115L103,171H41L29,208H12ZM46,155H98L72,75ZM176,48h24V192h24v16H152V192h32V72l-30,15-7-14Z"/>"#,
+    ),
+];
+
 /// Name zu SVG-Innenleben, einmal aus dem Pack gelesen.
 fn pack() -> &'static HashMap<&'static str, &'static str> {
     static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
@@ -36,6 +55,12 @@ pub fn warm_up() {
 pub fn icon_svg(name: &str) -> Option<String> {
     pack()
         .get(name)
+        .copied()
+        .or_else(|| {
+            OWN.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, inner)| *inner)
+        })
         .map(|inner| format!("{SVG_HEAD}{inner}</svg>"))
 }
 
@@ -94,6 +119,14 @@ mod tests {
         assert!(!icon_exists("no-such-icon"));
         assert!(!icon_exists("../logo-dark"));
         assert!(!icon_exists(""));
+    }
+
+    #[test]
+    fn own_icons_load_and_do_not_shadow_the_pack() {
+        for (name, _) in OWN {
+            assert!(!pack().contains_key(name), "{name}");
+            assert!(icon_svg(name).is_some(), "{name}");
+        }
     }
 
     #[test]

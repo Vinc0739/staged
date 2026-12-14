@@ -33,6 +33,8 @@ const BATCH: usize = 64;
 pub const MAX_HITS: usize = 500;
 /// Zeichen je Trefferzeile.
 const EXCERPT: usize = 110;
+/// Breite der Zeilennummer vor einem Treffer.
+const HIT_NUMBER_W: f32 = 40.;
 
 /// Was die Suche dem Arbeitsbereich meldet.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -679,10 +681,12 @@ impl Render for SearchView {
                     font_weight: Some(FontWeight::BOLD),
                     ..HighlightStyle::default()
                 };
+                // Leere Nachbarzeilen zeigen nichts; die Nummer steht neben dem Treffer.
                 let context = |line: &Option<String>| {
-                    line.as_ref().map(|l| {
+                    line.as_ref().filter(|l| !l.trim().is_empty()).map(|l| {
                         let (t, _) = excerpt(l, 0, 0, EXCERPT);
                         div()
+                            .pl(px(HIT_NUMBER_W + 12.))
                             .truncate()
                             .text_size(small)
                             .text_color(theme.fg_muted)
@@ -694,7 +698,7 @@ impl Render for SearchView {
                 div()
                     .id(("search-hit", ix))
                     .flex()
-                    .gap_3()
+                    .flex_col()
                     .px_3()
                     .py_1()
                     .cursor_pointer()
@@ -708,25 +712,23 @@ impl Render for SearchView {
                         this.selected = Some(ix);
                         this.open_selected(window, cx);
                     }))
+                    .children(before)
                     .child(
                         div()
-                            .flex_none()
-                            .w(px(40.))
-                            .text_color(theme.fg_muted)
-                            .child((hit.line + 1).to_string()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
                             .flex()
-                            .flex_col()
-                            .children(before)
-                            .child(div().truncate().child(
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(HIT_NUMBER_W))
+                                    .text_color(theme.fg_muted)
+                                    .child((hit.line + 1).to_string()),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().child(
                                 StyledText::new(text).with_highlights(vec![(range, highlight)]),
-                            ))
-                            .children(after),
+                            )),
                     )
+                    .children(after)
                     .into_any_element()
             }
         });
