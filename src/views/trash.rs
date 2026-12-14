@@ -405,7 +405,7 @@ impl Render for TrashView {
                     .text_size(small)
                     .text_color(theme.fg_muted)
                     // Der Hinweis passt sich an: kürzer bei wenig Platz, ganz weg bei sehr wenig.
-                    .child(if self.width.at_least(520.) {
+                    .child(if self.width.at_least(700.) {
                         "↑↓ wählen · Eingabe wiederherstellen · Entf endgültig löschen · Strg Entf leeren · Esc schließen"
                     } else if self.width.at_least(300.) {
                         "Eingabe wiederherstellen · Entf löschen · Esc"

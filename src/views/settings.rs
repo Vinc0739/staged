@@ -14,6 +14,7 @@ use gpui::{
     ScrollHandle, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle,
     WeakEntity, Window,
 };
+use gpui_kit::component::Disableable as _;
 use toml::Value;
 
 use crate::actions::{menu, OpenSettings};
@@ -38,8 +39,8 @@ const NAV_W: f32 = 208.;
 const FONT_ROW_H: f32 = 28.;
 /// Vorschauzeile hinter jedem Eintrag der Schriftliste, in der Schrift des Eintrags.
 const FONT_PREVIEW: &str = "Aa Gg 0123";
-const KEY_CELL_W: f32 = 176.;
-const KEY_RESET_W: f32 = 112.;
+const KEY_CELL_W: f32 = 200.;
+const KEY_RESET_W: f32 = 96.;
 /// Feste Zeilenhöhe der Kürzel-Tabelle (Voraussetzung der virtuellen Liste).
 const KEY_ROW_H: f32 = 40.;
 const GITHUB_URL: &str = "https://github.com/Vinc0739/staged";
@@ -1476,6 +1477,8 @@ impl SettingsView {
             .collect();
         div()
             .w(px(NAV_W))
+            // Im schmalen Fenster bleibt den Einstellungen der größere Teil.
+            .max_w(gpui::relative(0.3))
             .flex_none()
             .flex()
             .flex_col()
@@ -1497,8 +1500,9 @@ impl SettingsView {
         div()
             .flex()
             .items_center()
-            .gap_3()
-            .h(px(44.))
+            .flex_wrap()
+            .gap_x_3()
+            .min_h(px(44.))
             .px_3()
             .child(
                 div()
@@ -3248,7 +3252,12 @@ impl SettingsView {
                    kind: ButtonKind,
                    cx: &mut Context<Self>,
                    make: fn() -> Box<dyn gpui::Action>| {
+            // Wie im Menü: ohne Konto oder Repo ausgegraut.
+            let name = make().name();
+            let name = name.rsplit("::").next().unwrap_or(name);
+            let off = crate::gitsvc::account_availability(cx, name).and_then(|a| a.disabled);
             button(id, label, kind, cx)
+                .disabled(off.is_some())
                 .debug_selector(move || id.to_string())
                 .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
                     window.dispatch_action(make(), cx);
@@ -3974,7 +3983,9 @@ impl Render for SettingsView {
                     .border_color(theme.border_default)
                     .text_size(small)
                     .text_color(theme.fg_muted)
-                    .child("Änderungen wirken sofort · ↑↓ Zeilen · ←→ ändern · Eingabe wählt · Esc schließt"),
+                    .child(div().min_w_0().truncate().child(
+                        "Änderungen wirken sofort · ↑↓ Zeilen · ←→ ändern · Eingabe wählt · Esc schließt",
+                    )),
             )
     }
 }

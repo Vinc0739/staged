@@ -136,6 +136,13 @@ const CURSOR_STYLE: &[(&str, &str)] = &[
     ("underline", "Unterstrich"),
 ];
 const LINK_CLICK: &[(&str, &str)] = &[("click", "Klick"), ("ctrl_click", "Strg+Klick")];
+const TOOLBAR_MODE: &[(&str, &str)] = &[("blocks", "Nur in Blöcken"), ("always", "Immer")];
+const TOOLBAR_DOCK: &[(&str, &str)] = &[
+    ("left", "Links"),
+    ("right", "Rechts"),
+    ("top", "Oben"),
+    ("bottom", "Unten"),
+];
 const SEPARATOR: &[(&str, &str)] = &[(";", "Semikolon (;)"), (",", "Komma (,)")];
 const MENU_SIZE: &[(&str, &str)] = &[("small", "Klein"), ("normal", "Normal"), ("large", "Groß")];
 const TREE_SORT: &[(&str, &str)] = &[
@@ -239,7 +246,9 @@ fn build_registry() -> Vec<SettingDef> {
         def("editor.cursor_blink", EDI, "Blinkender Cursor", "Der Textcursor blinkt, solange nichts markiert ist.", Bool, Value::Boolean(true), Syncable, &["cursor", "blinken", "caret"]),
         def("editor.adapt_text_colors", EDI, "Textfarben dem Theme anpassen", "Farben aus „Textfarbe“ und „Texthintergrund“ werden im dunklen Theme heller und im hellen dunkler dargestellt, damit sie lesbar bleiben. Aus: genau so, wie sie in der Notiz stehen. Die Notiz selbst ändert sich nie.", Bool, Value::Boolean(false), Syncable, &["farbe", "textfarbe", "hintergrund", "theme", "dunkel", "hell", "lesbar", "anpassen"]),
         def("editor.selection_toolbar", EDI, "Formatleiste bei Auswahl", "Markierter Text zeigt eine schwebende Leiste für Fett, Kursiv, Überschrift, Liste und mehr.", Bool, Value::Boolean(true), Syncable, &["leiste", "toolbar", "auswahl", "format", "markieren"]),
-        def("editor.block_toolbar", EDI, "Blockleiste", "Eine schmale Leiste über dem Text zeigt Werkzeuge für den Block unter dem Cursor: Tabelle (Zeilen, Spalten, Ausrichtung), Code (Sprache, Zeilennummern, Kopieren), Formel (Befehle).", Bool, Value::Boolean(true), Syncable, &["leiste", "toolbar", "block", "tabelle", "code", "formel"]),
+        def("editor.block_toolbar", EDI, "Werkzeugleiste", "Leiste mit Werkzeugen, passend zum Block unter dem Cursor: Tabelle, Code oder Formel. Am Griff ziehen rastet sie an einer Kante ein.", Bool, Value::Boolean(true), Syncable, &["leiste", "toolbar", "block", "tabelle", "code", "formel"]),
+        def("editor.toolbar_mode", EDI, "Werkzeugleiste zeigen", "„Nur in Blöcken“ stellt sie senkrecht neben Tabelle, Code oder Formel. „Immer“ hält sie am Rand des Editors, mit Format und Einfügen.", Choice(TOOLBAR_MODE), s("blocks"), Syncable, &["leiste", "toolbar", "immer", "block"]),
+        def("editor.toolbar_dock", EDI, "Platz der Werkzeugleiste", "Kante, an der die Leiste einrastet. Neben Blöcken gibt es nur links und rechts.", Choice(TOOLBAR_DOCK), s("left"), Syncable, &["leiste", "toolbar", "links", "rechts", "oben", "unten", "andocken"]),
         def("editor.cursor_style", EDI, "Cursor-Form", "Strich, Block oder Unterstrich.", Choice(CURSOR_STYLE), s("bar"), Syncable, &["cursor", "block", "strich", "unterstrich", "caret"]),
         def("editor.link_click", EDI, "Links öffnen mit", "Strg+Klick (auf dem Mac Cmd+Klick) folgt einem Link immer. Mit „Klick“ öffnet in der Render-Ansicht schon ein einfacher Klick den Link.", Choice(LINK_CLICK), s("click"), Syncable, &["link", "klick", "verweis", "öffnen", "wiki"]),
         def("editor.tab_width", EDI, "Tabulatorbreite", "Anzahl der Leerzeichen pro Einrückung.", Int { min: 2, max: 8 }, Value::Integer(4), Syncable, &["tab", "einrückung", "indent"]),

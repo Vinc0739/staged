@@ -7,6 +7,7 @@ pub enum SpanKind {
     Heading(u8),
     Bold,
     Italic,
+    Strike,
     Code,
     Link,
     /// Ein Link auf eine andere Notiz (`[[Notiz]]`): eigener Stil, nicht wie ein Weblink.
@@ -369,6 +370,20 @@ fn inline(text: &str, base: usize, out: &mut Vec<StyledSpan>) {
                 }
                 None => i += 1,
             },
+            b'~' => {
+                let k = run_len(b, i);
+                let opener_ok = k == 2 && b.get(i + k).is_some_and(|x| !x.is_ascii_whitespace());
+                match opener_ok.then(|| find_closer(b, i + k, b'~', k)).flatten() {
+                    Some(j) => {
+                        push(out, base + i..base + j + k, SpanKind::Strike);
+                        push(out, base + i..base + i + k, SpanKind::Marker);
+                        push(out, base + j..base + j + k, SpanKind::Marker);
+                        inline(&text[i + k..j], base + i + k, out);
+                        i = j + k;
+                    }
+                    None => i += k,
+                }
+            }
             c @ (b'*' | b'_') => {
                 let k = run_len(b, i);
                 let opener_ok = k <= 3
@@ -435,7 +450,7 @@ fn find_closer(b: &[u8], from: usize, c: u8, k: usize) -> Option<usize> {
             }
             x if x == c => {
                 let len = run_len(b, j);
-                let after_ok = c == b'*' || b.get(j + len).is_none_or(|x| !is_alnum_byte(*x));
+                let after_ok = c != b'_' || b.get(j + len).is_none_or(|x| !is_alnum_byte(*x));
                 if len == k && j > from && !b[j - 1].is_ascii_whitespace() && after_ok {
                     return Some(j);
                 }
@@ -659,6 +674,15 @@ impl IconSlots {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn double_tilde_strikes_through_and_hides_its_markers() {
+        let t = "a ~~weg **fett**~~ b ~einzeln~ ~~ offen";
+        let s = style_spans(t);
+        assert!(has(&s, t, SpanKind::Strike, "~~weg **fett**~~"));
+        assert!(has(&s, t, SpanKind::Bold, "**fett**"));
+        assert_eq!(s.iter().filter(|x| x.kind == SpanKind::Strike).count(), 1);
+    }
+
     #[test]
     fn a_web_link_hides_everything_but_its_text() {
         let t = "a [Text](https://x.de) b";
