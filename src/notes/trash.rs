@@ -2,8 +2,7 @@
 //!
 //! Löschen verschiebt den Eintrag (Notiz oder Ordner mit Inhalt) per `rename`
 //! auf demselben Datenträger und schreibt eine kleine `meta.toml` dazu
-//! (ursprünglicher relativer Pfad, Löschzeit, Art, Titel, Icon). Keine
-//! Betriebssystem-APIs, deshalb gleich auf Linux, macOS und Windows. Der
+//! (ursprünglicher relativer Pfad, Löschzeit, Art, Titel, Icon). Der
 //! Ordner beginnt mit einem Punkt: der Baum, der Scan und der Watcher
 //! ignorieren ihn, und `REPO_IGNORE` gehört in die Ignorierliste der
 //! Git-Sicherung.
@@ -13,7 +12,9 @@ use crate::notes::storage::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
@@ -79,13 +80,18 @@ pub fn relative_to(root: &str, path: &str) -> Option<String> {
 /// Laufwerke und `..` sind verboten: der Papierkorb darf nie aus dem
 /// Notizordner hinausschreiben.
 pub fn join_relative(root: &Path, rel: &str) -> Result<PathBuf> {
+    if rel.starts_with(['/', '\\']) {
+        bail!("ungültiger Pfad im Papierkorb: {rel}");
+    }
     let mut out = root.to_path_buf();
     let mut any = false;
     for part in rel.split(['/', '\\']) {
         match part {
             "" | "." => continue,
             ".." => bail!("ungültiger Pfad im Papierkorb: {rel}"),
-            p if has_drive(p) && p.len() == 2 => bail!("ungültiger Pfad im Papierkorb: {rel}"),
+            p if (has_drive(p) && p.len() == 2) || (cfg!(windows) && p.contains(':')) => {
+                bail!("ungültiger Pfad im Papierkorb: {rel}")
+            }
             p => {
                 out.push(p);
                 any = true;
@@ -130,7 +136,7 @@ fn deleted_at_of(dir_name: &str) -> i64 {
 }
 
 fn safe_dir_name(name: &str) -> Result<&str> {
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+    if !single_name(name.as_ref()) || name.contains(['/', '\\']) {
         bail!("ungültiger Papierkorb-Eintrag: {name}");
     }
     Ok(name)
@@ -171,6 +177,185 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+// Each lookup consumes exactly one name relative to an already open directory.
+fn single_name(name: &OsStr) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(parts.next(), Some(Component::Normal(part)) if part == name)
+        && parts.next().is_none()
+        && !(cfg!(windows) && name.to_string_lossy().contains(':'))
+}
+
+fn open_root(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    options.open(path)
+}
+
+#[cfg(unix)]
+fn open_child_dir(parent: &File, name: &OsStr) -> io::Result<File> {
+    use rustix::fs::{openat, Mode, OFlags};
+    Ok(openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?
+    .into())
+}
+
+#[cfg(windows)]
+fn open_child_dir(parent: &File, name: &OsStr) -> io::Result<File> {
+    use fs_at::os::windows::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TRAVERSE,
+    };
+    let dir = fs_at::OpenOptions::default()
+        .desired_access(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
+        .open_path_at(parent, name)?;
+    let meta = dir.metadata()?;
+    if !meta.is_dir() || is_reparse_point(&meta) {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok(dir)
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+fn open_trash(root: &File) -> io::Result<File> {
+    let staged = open_child_dir(root, OsStr::new(".staged"))?;
+    open_child_dir(&staged, OsStr::new("trash"))
+}
+
+fn payload_name(entry: &mut File) -> io::Result<OsString> {
+    fs_at::ReadDir::new(entry)?
+        .filter_map(io::Result::ok)
+        .find(|e| e.name() != META_FILE && single_name(e.name()))
+        .map(|e| e.name().to_os_string())
+        .ok_or_else(|| io::ErrorKind::NotFound.into())
+}
+
+fn read_trash_meta(entry: &File) -> Result<TrashMeta> {
+    #[cfg(unix)]
+    let mut file: File = {
+        use rustix::fs::{openat, Mode, OFlags};
+        // A malformed entry may contain a FIFO in place of metadata.
+        openat(
+            entry,
+            META_FILE,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?
+        .into()
+    };
+    #[cfg(windows)]
+    let mut file = {
+        use fs_at::os::windows::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+        fs_at::OpenOptions::default()
+            .desired_access(FILE_GENERIC_READ)
+            .open_path_at(entry, META_FILE)?
+    };
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("ungültige Metadaten im Papierkorb");
+    }
+    #[cfg(windows)]
+    if is_reparse_point(&meta) {
+        bail!("ungültige Metadaten im Papierkorb");
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(toml::from_str(&contents)?)
+}
+
+#[cfg(unix)]
+fn move_payload(source: &File, from: &OsStr, target: &File, to: &OsStr) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    rustix::fs::renameat_with(source, from, target, to, rustix::fs::RenameFlags::NOREPLACE)?;
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    rustix::fs::renameat(source, from, target, to)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn move_payload(source: &File, from: &OsStr, target: &File, to: &OsStr) -> io::Result<()> {
+    use fs_at::os::windows::OpenOptionsExt;
+    use std::mem::{offset_of, size_of};
+    use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRenameInfo, SetFileInformationByHandle, DELETE, FILE_RENAME_INFO,
+    };
+
+    let file = fs_at::OpenOptions::default()
+        .desired_access(DELETE)
+        .open_path_at(source, from)?;
+    let name: Vec<u16> = to.encode_wide().collect();
+    let name_bytes = name.len() * size_of::<u16>();
+    let name_offset = offset_of!(FILE_RENAME_INFO, FileName);
+    let len = (name_offset + name_bytes + size_of::<u16>()).max(size_of::<FILE_RENAME_INFO>());
+    // FILE_RENAME_INFO ends in a variable-length UTF-16 name. Allocate aligned,
+    // zeroed storage for the header, name, and terminator.
+    let mut buffer = vec![0usize; len.div_ceil(size_of::<usize>())];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: the allocation is aligned and large enough for the header and
+    // name. Both handles stay open for the call. Zero flags prevent replacement.
+    unsafe {
+        (*info).RootDirectory = target.as_raw_handle();
+        (*info).FileNameLength = name_bytes as u32;
+        buffer
+            .as_mut_ptr()
+            .cast::<u8>()
+            .add(name_offset)
+            .cast::<u16>()
+            .copy_from_nonoverlapping(name.as_ptr(), name.len());
+        if SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            info.cast(),
+            len as u32,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn restore_parent(mut dir: File, parent: &Path) -> io::Result<File> {
+    for part in parent.components() {
+        let Component::Normal(name) = part else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        if !single_name(name) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        dir = match open_child_dir(&dir, name) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                match fs_at::OpenOptions::default().mkdir_at(&dir, name) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
+                open_child_dir(&dir, name)?
+            }
+            result => result?,
+        };
+    }
+    Ok(dir)
+}
+
 // ----------------------------------------------------------------- Papierkorb
 
 pub struct InternalTrash {
@@ -193,18 +378,26 @@ impl InternalTrash {
     /// Alle Einträge, neueste zuerst. Ein Eintrag ohne lesbare `meta.toml`
     /// bleibt sichtbar und lässt sich in den Notizordner zurückholen.
     pub fn list(&self) -> Vec<TrashListing> {
-        let Ok(read) = std::fs::read_dir(self.dir()) else {
+        let Ok(mut trash) = open_root(&self.root).and_then(|root| open_trash(&root)) else {
             return Vec::new();
         };
-        let mut items: Vec<TrashListing> = read
-            .flatten()
-            .filter(|e| e.path().is_dir())
-            .filter_map(|e| {
-                let dir_name = e.file_name().to_string_lossy().into_owned();
-                let meta = std::fs::read_to_string(e.path().join(META_FILE))
-                    .ok()
-                    .and_then(|t| toml::from_str::<TrashMeta>(&t).ok())
-                    .or_else(|| fallback_meta(&e.path(), &dir_name))?;
+        let Ok(names) = fs_at::ReadDir::new(&mut trash).map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.name().to_os_string())
+                .collect::<Vec<_>>()
+        }) else {
+            return Vec::new();
+        };
+        let mut items: Vec<TrashListing> = names
+            .into_iter()
+            .filter_map(|name| {
+                let dir_name = safe_dir_name(name.to_str()?).ok()?.to_owned();
+                let mut entry = open_child_dir(&trash, &name).ok()?;
+                let meta = read_trash_meta(&entry).ok().or_else(|| {
+                    let payload = payload_name(&mut entry).ok()?;
+                    Some(fallback_meta(&entry, &dir_name, &payload))
+                })?;
                 Some(TrashListing { dir_name, meta })
             })
             .collect();
@@ -217,38 +410,37 @@ impl InternalTrash {
         items
     }
 
-    /// Der Inhalt eines Eintrags (Datei oder Ordner) im Papierkorb.
-    fn payload(&self, dir_name: &str) -> Result<PathBuf> {
-        let dir = self.entry_dir(dir_name)?;
-        std::fs::read_dir(&dir)
-            .with_context(|| format!("Papierkorb-Eintrag {dir_name}"))?
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| p.file_name().is_some_and(|n| n != META_FILE))
-            .ok_or_else(|| anyhow!("nicht mehr im Papierkorb"))
-    }
-
     /// Stellt `dir_name` wieder her: am alten Ort, fehlende Ordner werden
     /// angelegt, ein belegter Name bekommt eine Nummer; nichts wird überschrieben.
     pub fn restore_item(&self, dir_name: &str) -> Result<PathBuf> {
-        let listing = self
-            .list()
-            .into_iter()
-            .find(|l| l.dir_name == dir_name)
-            .ok_or_else(|| anyhow!("nicht mehr im Papierkorb"))?;
-        let from = self.payload(dir_name)?;
-        let mut target = join_relative(&self.root, &listing.meta.original)?;
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Ordner {} anlegen", parent.display()))?;
-        }
+        let name = OsStr::new(safe_dir_name(dir_name)?);
+        let root = open_root(&self.root)?;
+        let trash = open_trash(&root)?;
+        let mut entry = open_child_dir(&trash, name)
+            .with_context(|| format!("Papierkorb-Eintrag {dir_name}"))?;
+        let from = payload_name(&mut entry).context("nicht mehr im Papierkorb")?;
+        let meta =
+            read_trash_meta(&entry).unwrap_or_else(|_| fallback_meta(&entry, dir_name, &from));
+        let mut target = join_relative(&self.root, &meta.original)?;
+        let parent = target.parent().ok_or_else(|| anyhow!("kein Zielordner"))?;
+        let destination = restore_parent(root, parent.strip_prefix(&self.root)?)
+            .with_context(|| format!("Ordner {} anlegen", parent.display()))?;
         if std::fs::symlink_metadata(&target).is_ok() {
             target = numbered_free_name(&target);
         }
-        std::fs::rename(&from, &target)
+        let to = target
+            .file_name()
+            .filter(|n| single_name(n))
+            .ok_or_else(|| anyhow!("kein Name"))?;
+        move_payload(&entry, &from, &destination, to)
             .with_context(|| format!("Wiederherstellen nach {}", target.display()))?;
-        // Übrig sind nur noch die Metadaten.
-        std::fs::remove_dir_all(self.entry_dir(dir_name)?).ok();
+
+        // Clean up only the metadata and an empty entry, without rewalking the
+        // trash path or recursively deleting a replacement directory.
+        let options = fs_at::OpenOptions::default();
+        let _ = options.unlink_at(&entry, META_FILE);
+        drop(entry);
+        let _ = options.rmdir_at(&trash, name);
         Ok(target)
     }
 
@@ -291,16 +483,12 @@ impl InternalTrash {
     }
 }
 
-fn fallback_meta(dir: &Path, dir_name: &str) -> Option<TrashMeta> {
-    let payload = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .find(|e| e.file_name() != META_FILE)?;
-    let name = payload.file_name().to_string_lossy().into_owned();
-    Some(TrashMeta {
+fn fallback_meta(dir: &File, dir_name: &str, payload: &OsStr) -> TrashMeta {
+    let name = payload.to_string_lossy().into_owned();
+    TrashMeta {
         original: name.clone(),
         deleted_at: deleted_at_of(dir_name),
-        kind: if payload.path().is_dir() {
+        kind: if open_child_dir(dir, payload).is_ok() {
             "tree"
         } else {
             "node"
@@ -308,7 +496,7 @@ fn fallback_meta(dir: &Path, dir_name: &str) -> Option<TrashMeta> {
         .into(),
         title: name,
         icon: None,
-    })
+    }
 }
 
 impl Trash for InternalTrash {
@@ -427,6 +615,14 @@ mod tests {
         assert!(join_relative(root, "../x").is_err());
         assert!(join_relative(root, r"a\..\..\x").is_err());
         assert!(join_relative(root, "C:").is_err());
+        #[cfg(windows)]
+        assert!(join_relative(root, "C:note.md").is_err());
+        #[cfg(unix)]
+        assert_eq!(
+            join_relative(root, "a:note.md").unwrap(),
+            root.join("a:note.md")
+        );
+        assert!(join_relative(root, "/note.md").is_err());
         assert!(join_relative(root, "").is_err());
         assert_eq!(
             relative_original(
@@ -582,6 +778,85 @@ mod tests {
         assert!(t.purge("../../keep.md").is_err());
         assert!(t.restore_item("..").is_err());
         assert!(root.join("keep.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listing_and_restore_reject_links_at_every_trash_level() {
+        use std::os::unix::fs::symlink;
+
+        for (link, remaining) in [
+            (".staged", "trash/entry"),
+            (TRASH_REL, "entry"),
+            (".staged/trash/entry", ""),
+        ] {
+            let (temp, root, trash) = setup();
+            let outside = temp.path().join("outside");
+            let payload = outside.join(remaining).join("note.md");
+            fs::create_dir_all(payload.parent().unwrap()).unwrap();
+            fs::write(&payload, "fixture").unwrap();
+            let link = root.join(link);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(&outside, link).unwrap();
+
+            assert!(trash.list().is_empty());
+            assert!(trash.restore_item("entry").is_err());
+            assert_eq!(fs::read_to_string(payload).unwrap(), "fixture");
+            assert!(!root.join("note.md").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_an_open_entry_does_not_redirect_the_move() {
+        use std::os::unix::fs::symlink;
+
+        let (temp, root, trash) = setup();
+        let path = trash.dir().join("entry");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("note.md"), "trash payload").unwrap();
+        let root_handle = open_root(&root).unwrap();
+        let dir = open_trash(&root_handle).unwrap();
+        let mut entry = open_child_dir(&dir, OsStr::new("entry")).unwrap();
+        let payload = payload_name(&mut entry).unwrap();
+
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("note.md"), "outside fixture").unwrap();
+        fs::rename(&path, trash.dir().join("renamed")).unwrap();
+        symlink(&outside, &path).unwrap();
+
+        move_payload(&entry, &payload, &root_handle, &payload).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join(&payload)).unwrap(),
+            "trash payload"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join(payload)).unwrap(),
+            "outside fixture"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_metadata_is_ignored_and_falls_back_to_the_payload_name() {
+        use std::os::unix::fs::symlink;
+
+        let (temp, root, trash) = setup();
+        let entry = trash.dir().join("entry");
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join("note.md"), "note").unwrap();
+        let other_meta = temp.path().join(META_FILE);
+        fs::write(
+            &other_meta,
+            "original = 'wrong.md'\ndeleted_at = 0\nkind = 'node'\ntitle = 'Wrong'",
+        )
+        .unwrap();
+        symlink(&other_meta, entry.join(META_FILE)).unwrap();
+
+        assert_eq!(trash.list()[0].meta.original, "note.md");
+        assert_eq!(trash.restore_item("entry").unwrap(), root.join("note.md"));
+        assert!(other_meta.exists());
     }
 
     #[cfg(unix)]
