@@ -61,5 +61,3 @@ zusammengeführt werden.
 
 Staged steht unter der [Apache License 2.0](LICENSE). Mit einem Beitrag stellst du ihn unter
 dieselbe Lizenz (Abschnitt 5 der Lizenz); eine gesonderte Vereinbarung ist nicht nötig.
-
-Für den Umgang miteinander gilt der [Verhaltenskodex](.github/CODE_OF_CONDUCT.md).
