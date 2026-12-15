@@ -79,7 +79,7 @@ jobs:
         run: |
           command -v iscc >/dev/null || choco install innosetup -y --no-progress
           ISCC="$(command -v iscc || echo '/c/Program Files (x86)/Inno Setup 6/ISCC.exe')"
-          "$ISCC" "/DAppVersion=${V}" "/DAppNumVersion=${VN}" packaging/windows/staged.iss
+          MSYS2_ARG_CONV_EXCL="*" "$ISCC" "/DAppVersion=${V}" "/DAppNumVersion=${VN}" packaging/windows/staged.iss
       - name: Installer signieren (optional)
         if: ${{ env.WIN_CERT_B64 != '' }}
         env:
