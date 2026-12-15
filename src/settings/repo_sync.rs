@@ -29,6 +29,8 @@ const HEADER: &str = "# Von Staged verwaltet. Geräte-spezifisches steht hier ni
 
 /// Entprellzeit des Watchers.
 const DEBOUNCE: Duration = Duration::from_millis(150);
+/// Abstand der zwei Lesevorgänge, die einen Stand als fertig geschrieben bestätigen.
+const SETTLE: Duration = Duration::from_millis(30);
 
 /// Was beim Einschalten passieren würde. Planen schreibt nichts.
 #[derive(Clone, Debug, PartialEq)]
@@ -149,6 +151,23 @@ fn hash_file(path: &Path) -> Option<u64> {
     std::fs::read(path).ok().map(|b| hash_bytes(&b))
 }
 
+/// Hash eines Stands, der sich nicht mehr bewegt: zwei Lesevorgänge kurz
+/// hintereinander müssen übereinstimmen. Sonst könnte ein Lesevorgang mitten in
+/// `fs::write` (Datei schon geleert, noch nicht neu geschrieben) eine Änderung
+/// vortäuschen, die gleich darauf wieder verschwindet (beobachtet unter macOS).
+fn settled_hash(path: &Path) -> Option<u64> {
+    let mut last = hash_file(path);
+    for _ in 0..10 {
+        thread::sleep(SETTLE);
+        let now = hash_file(path);
+        if now == last {
+            return now;
+        }
+        last = now;
+    }
+    last
+}
+
 /// Beobachtet Dateien. Meldet eine Änderung erst nach 150 ms Ruhe und nur,
 /// wenn sich der Inhalt (Hash) wirklich geändert hat. Wird er
 /// verworfen, endet der Beobachter.
@@ -230,7 +249,7 @@ pub fn watch(paths: Vec<PathBuf>, on_change: impl Fn() + Send + 'static) -> Watc
             let mut changed = false;
             if let Ok(mut known) = shared.lock() {
                 for (path, old) in known.iter_mut() {
-                    let now = hash_file(path);
+                    let now = settled_hash(path);
                     if now != *old {
                         *old = now;
                         changed = true;
