@@ -2,4 +2,7 @@ blank_issues_enabled: false
 contact_links:
   - name: Roadmap
     url: https://github.com/Vinc0739/staged/blob/main/docs/roadmap.md
-    about: Check whether the idea is already planned.
+    about: Was schon geplant ist.
+  - name: Sicherheitslücke melden
+    url: https://github.com/Vinc0739/staged/security/advisories/new
+    about: Privat melden, nicht als Issue.

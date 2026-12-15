@@ -258,6 +258,8 @@ struct Snapshot {
     update_links_on_rename: bool,
     show_start_view: bool,
     alt_opens_menu: bool,
+    /// Täglich nach einer neuen Release sehen (`updates.check`).
+    update_check: bool,
     /// Fenstergröße und -zustand beim nächsten Start.
     window: (i64, i64, bool),
     trash_days: i64,
@@ -287,6 +289,7 @@ impl Snapshot {
             update_links_on_rename: store.get_bool("notes.update_links_on_rename"),
             show_start_view: store.get_bool("general.show_start_view"),
             alt_opens_menu: store.get_bool("general.alt_opens_menu"),
+            update_check: store.get_bool("updates.check"),
             window: (
                 store.get_i64("window.width"),
                 store.get_i64("window.height"),
@@ -624,6 +627,7 @@ pub struct Workspace {
     window_save: Option<Task<()>>,
     settings_watcher: Option<Watcher>,
     _settings_poll: Option<Task<()>>,
+    _update_check: Option<Task<()>>,
     git: git::GitState,
     /// Änderungsansicht (Modus „Manuell“), rechts neben der Seite.
     changes: Option<Entity<ChangesPanel>>,
@@ -915,6 +919,7 @@ impl Workspace {
             window_save: None,
             settings_watcher: None,
             _settings_poll: None,
+            _update_check: None,
             git: git::GitState::default(),
             changes: None,
             changes_visible: false,
@@ -1512,6 +1517,44 @@ impl Workspace {
         }
     }
 
+    /// Prüft kurz nach dem Start und danach täglich, ob es eine neuere
+    /// Release gibt (`updates.check`). Jede Version wird einmal gemeldet.
+    pub fn start_update_check(&mut self, cx: &mut Context<Self>) {
+        self._update_check = Some(cx.spawn(async move |this, cx| {
+            let mut announced: Option<String> = None;
+            cx.background_executor()
+                .timer(crate::update::FIRST_DELAY)
+                .await;
+            loop {
+                let enabled = cx.update(|cx| {
+                    cx.try_global::<AppSettings>()
+                        .is_some_and(|s| Snapshot::of(&s.0).update_check)
+                });
+                if enabled {
+                    let latest = cx
+                        .background_spawn(async { crate::update::fetch_latest() })
+                        .await;
+                    if let Some(r) = crate::update::to_announce(latest, announced.as_deref()) {
+                        let notice = Notice::info(
+                            format!("Staged {} ist verfügbar.", r.version),
+                            vec![NoticeAction::new(
+                                "Zur Release",
+                                NoticeActionKind::OpenUrl(r.url.clone()),
+                            )],
+                        );
+                        if this.update(cx, |this, cx| this.say(notice, cx)).is_err() {
+                            break;
+                        }
+                        announced = Some(r.version);
+                    }
+                }
+                cx.background_executor()
+                    .timer(crate::update::INTERVAL)
+                    .await;
+            }
+        }));
+    }
+
     pub(crate) fn run_notice_action(
         &mut self,
         kind: &NoticeActionKind,
@@ -1610,6 +1653,8 @@ impl Workspace {
                 cx,
             ),
             NoticeActionKind::DeleteBranch(name) => self.delete_flow(name.clone(), window, cx),
+            NoticeActionKind::OpenUrl(url) if url.starts_with("https://") => cx.open_url(url),
+            NoticeActionKind::OpenUrl(_) => {}
         }
     }
 
@@ -4709,6 +4754,7 @@ pub fn open_main_window(cx: &mut App) {
             cx.new(|cx| {
                 let mut ws = Workspace::start(window, cx);
                 ws.start_settings_watch(window, cx);
+                ws.start_update_check(cx);
                 ws
             })
         },

@@ -144,6 +144,8 @@ pub enum NoticeActionKind {
     UndoLinkUpdate,
     /// Das Löschen dieses Branches noch einmal von vorn (mit Rückfrage).
     DeleteBranch(String),
+    /// Eine Webseite im Browser öffnen (nur `https://`).
+    OpenUrl(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

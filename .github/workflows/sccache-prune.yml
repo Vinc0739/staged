@@ -1,14 +1,15 @@
 name: sccache-prune
 
-# sccache never deletes from S3-style storage and R2 lifecycle rules only expire by age,
-# so this job keeps the bucket under the size limit by deleting the oldest objects.
+# sccache löscht nie aus S3-artigem Speicher, und R2 lässt Objekte nur nach Alter ablaufen.
+# Dieser Job hält den Bucket unter der Größengrenze, indem er die ältesten Objekte löscht.
+# Er läuft nur, solange die CI-Tests an sind (PR_TESTS), weil nur sie den Cache füllen.
 on:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
       dry-run:
-        description: "Only report what would be deleted"
+        description: "Nur anzeigen, was gelöscht würde"
         type: boolean
         default: true
 
@@ -17,6 +18,7 @@ permissions:
 
 jobs:
   prune:
+    if: vars.PR_TESTS == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     if: vars.R2_BUCKET != ''
@@ -28,13 +30,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: tools/test-prune.sh
-      # 4.5 GB target leaves a buffer below the 5 GB limit; exit 1 if still above 5 GB.
-      - name: Prune
+      # Ziel 4,5 GB lässt Puffer unter der Grenze von 5 GB; Exit 1, wenn danach noch über 5 GB.
+      - name: Aufräumen
         run: |
           set -o pipefail
           tools/prune-r2.sh "${{ vars.R2_BUCKET }}" 4831838208 | tee out.txt
           { echo '### sccache bucket'; echo '```'; cat out.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - name: Hard limit
+      - name: Harte Grenze
         run: |
           after=$(sed -n 's/^after: \([0-9]*\) bytes/\1/p' out.txt)
           [ "$DRY_RUN" = 1 ] || [ "$after" -le 5368709120 ]

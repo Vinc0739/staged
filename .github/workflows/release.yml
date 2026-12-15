@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version for a dry run without a tag (for example 0.0.0-test)"
+        description: "Version für einen Probelauf ohne Tag (zum Beispiel 0.0.0-test)"
         required: true
 
 permissions:
@@ -31,9 +31,9 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
-      - name: Install pinned toolchain
+      - name: Festgelegte Toolchain installieren
         run: rustup show active-toolchain || rustup toolchain install
-      - name: Faster linker (lld-link)
+      - name: Schnellerer Linker (lld-link)
         run: echo "RUSTFLAGS=-C linker=rust-lld -C linker-flavor=lld-link" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
@@ -41,8 +41,14 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Version without leading v
+      - name: Version ohne führendes v
         run: echo "V=${VERSION#v}" >> "$GITHUB_ENV"
+      # Ein Tag muss zur Version in Cargo.toml passen, sonst meldet die App die falsche Version.
+      - name: Tag passt zu Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          cargo_v="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          [ "$cargo_v" = "$V" ] || { echo "Tag $V passt nicht zu Cargo.toml ($cargo_v)"; exit 1; }
       - run: cargo build --release --locked
       - name: Icons
         run: |
@@ -58,8 +64,8 @@ jobs:
           command -v iscc >/dev/null || choco install innosetup -y --no-progress
           ISCC="$(command -v iscc || echo '/c/Program Files (x86)/Inno Setup 6/ISCC.exe')"
           "$ISCC" "/DAppVersion=${V}" packaging/windows/staged.iss
-      # Authenticode signing runs only if the certificate secret exists.
-      - name: Sign (optional)
+      # Authenticode-Signatur nur, wenn das Zertifikat als Secret hinterlegt ist.
+      - name: Signieren (optional)
         if: ${{ env.WIN_CERT_B64 != '' }}
         env:
           WIN_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
@@ -76,14 +82,17 @@ jobs:
             dist/*.zip
             dist/*-setup.exe
 
+  # macOS und Linux erst, wenn die App dort von Hand getestet wurde:
+  # Repo-Variable RELEASE_ALL_OS=true schaltet beide Jobs ein.
   macos:
+    if: vars.RELEASE_ALL_OS == 'true'
     runs-on: macos-latest
     timeout-minutes: 120
     env:
       MAC_CERT_B64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
     steps:
       - uses: actions/checkout@v7
-      - name: Install pinned toolchain and targets
+      - name: Festgelegte Toolchain und Targets installieren
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
@@ -93,7 +102,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Version without leading v
+      - name: Version ohne führendes v
         run: echo "V=${VERSION#v}" >> "$GITHUB_ENV"
       - run: |
           cargo build --release --locked --target aarch64-apple-darwin
@@ -102,8 +111,8 @@ jobs:
         run: |
           npm i --no-save @resvg/resvg-js png-to-ico
           node packaging/make-icons.mjs dist/icons
-      # Signing and notarisation only run when the secrets exist.
-      - name: Import signing certificate (optional)
+      # Signieren und Notarisieren nur, wenn die Secrets hinterlegt sind.
+      - name: Signaturzertifikat importieren (optional)
         if: ${{ env.MAC_CERT_B64 != '' }}
         env:
           MAC_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
@@ -128,11 +137,12 @@ jobs:
             dist/*.app.zip
 
   linux:
+    if: vars.RELEASE_ALL_OS == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
-      - name: Install Linux system packages
+      - name: Linux-Systempakete installieren
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -140,10 +150,10 @@ jobs:
             libwayland-dev libxkbcommon-x11-dev libxkbcommon-dev libssl-dev \
             libzstd-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
             libdrm-dev libgbm-dev libglib2.0-dev libgit2-dev libfuse2 mold
-      - name: Install pinned toolchain
+      - name: Festgelegte Toolchain installieren
         run: rustup show active-toolchain || rustup toolchain install
-      # clang + mold (the gcc of 22.04 cannot select mold itself).
-      - name: Faster linker (mold)
+      # clang + mold (der gcc von 22.04 kann mold nicht selbst wählen).
+      - name: Schnellerer Linker (mold)
         run: echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
@@ -151,7 +161,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Version without leading v
+      - name: Version ohne führendes v
         run: echo "V=${VERSION#v}" >> "$GITHUB_ENV"
       - run: cargo build --release --locked
       - name: Icons
@@ -169,11 +179,18 @@ jobs:
   publish:
     needs: [windows, macos, linux]
     runs-on: ubuntu-latest
-    # Dry runs (workflow_dispatch) only build the artifacts.
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Probeläufe (workflow_dispatch) bauen nur. Übersprungene macOS- und Linux-Jobs
+    # zählen nicht als Fehler; ein fehlgeschlagener schon.
+    if: >-
+      !cancelled() && startsWith(github.ref, 'refs/tags/v')
+      && needs.windows.result == 'success'
+      && !contains(needs.*.result, 'failure')
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: docs/releases
       - uses: actions/download-artifact@v8
         with:
           path: assets
@@ -183,11 +200,14 @@ jobs:
           cd assets
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
-      - name: Draft GitHub Release
+      - name: Release-Entwurf anlegen
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
           prerelease=""
           case "$VERSION" in *-*) prerelease="--prerelease" ;; esac
-          gh release create "$VERSION" assets/* --draft --generate-notes --title "Staged $VERSION" $prerelease
+          # Handgeschriebene Notizen aus docs/releases/<version>.md, sonst die von GitHub erzeugten.
+          notes="docs/releases/${VERSION#v}.md"
+          if [ -f "$notes" ]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
+          gh release create "$VERSION" assets/* --draft "$@" --title "Staged ${VERSION#v}" $prerelease

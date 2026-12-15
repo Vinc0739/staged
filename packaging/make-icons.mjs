@@ -1,6 +1,6 @@
-// Renders assets/logo-light.svg into PNG sizes and a Windows .ico.
-// Usage: node packaging/make-icons.mjs <outdir>
-// Needs: npm i --no-save @resvg/resvg-js png-to-ico
+// Rendert assets/logo-light.svg in PNG-Größen und ein Windows-.ico.
+// Aufruf: node packaging/make-icons.mjs <ausgabeordner>
+// Benötigt: npm i --no-save @resvg/resvg-js png-to-ico
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { Resvg } from "@resvg/resvg-js";
 import pngToIco from "png-to-ico";

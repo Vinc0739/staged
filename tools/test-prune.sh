@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Self-check for prune-r2.sh with a stub `aws`: 6 objects of 1000 bytes, keep <= 3500.
+# Selbsttest für prune-r2.sh mit einem Platzhalter-`aws`: 6 Objekte zu 1000 Bytes, behalten <= 3500.
 set -euo pipefail
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
 cat >"$d/aws" <<'STUB'

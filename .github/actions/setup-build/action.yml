@@ -1,35 +1,35 @@
 name: setup-build
-description: Pinned toolchain, optional sccache on Cloudflare R2. Without bucket or key the build runs uncached.
+description: Festgelegte Toolchain, optional sccache auf Cloudflare R2. Ohne Bucket oder Schlüssel läuft der Build ohne Cache.
 inputs:
   os-key:
-    description: Cache key prefix per OS and CPU (linux-x64, windows-x64, ...)
+    description: Präfix des Cache-Schlüssels pro System und CPU (linux-x64, windows-x64, …)
     required: true
   bucket:
-    description: R2 bucket (empty = no sccache)
+    description: R2-Bucket (leer = kein sccache)
     default: ""
   account-id:
     default: ""
   key-id:
-    description: R2 access key id (empty = no sccache)
+    description: ID des R2-Zugriffsschlüssels (leer = kein sccache)
     default: ""
   secret:
     default: ""
   write:
-    description: "true: sccache may store new objects (main only); false: read-only"
+    description: "true: sccache darf neue Objekte ablegen (nur main); false: nur lesen"
     default: "false"
   recache:
-    description: "true: ignore existing entries and overwrite them (cache poisoning recovery)"
+    description: "true: vorhandene Einträge ignorieren und überschreiben (bei beschädigtem Cache)"
     default: "false"
 runs:
   using: composite
   steps:
-    - name: Install pinned toolchain
+    - name: Festgelegte Toolchain installieren
       shell: bash
       run: rustup show active-toolchain || rustup toolchain install
-    - name: Install sccache
+    - name: sccache installieren
       if: inputs.bucket != '' && inputs.key-id != ''
       uses: mozilla-actions/sccache-action@v0.0.9
-    - name: Configure sccache (R2)
+    - name: sccache einrichten (R2)
       if: inputs.bucket != '' && inputs.key-id != ''
       shell: bash
       env:

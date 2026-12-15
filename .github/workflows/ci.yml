@@ -8,11 +8,11 @@ on:
   workflow_dispatch:
     inputs:
       recache:
-        description: "Ignore the sccache R2 cache and overwrite it (recovery from a poisoned cache)"
+        description: "sccache-Cache auf R2 ignorieren und neu schreiben (bei beschädigtem Cache)"
         type: boolean
         default: false
 
-# Newer runs of the same ref cancel the older ones.
+# Ein neuer Lauf desselben Refs bricht den älteren ab.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -30,7 +30,7 @@ env:
   RUST_BACKTRACE: short
 
 jobs:
-  # Docs-only changes skip the heavy jobs. The gate job below always reports.
+  # Reine Doku-Änderungen überspringen die schweren Jobs. Der Sammeljob unten meldet immer.
   changes:
     name: changes
     runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
@@ -52,7 +52,7 @@ jobs:
               - "!docs/**"
               - "!**/*.md"
               - "!LICENSE"
-            # Compiled into the app or its tests, so these need the full run.
+            # In App oder Tests eingebettet, brauchen daher den vollen Lauf.
             embedded:
               - "docs/{roadmap.md,design/tokens.json}"
 
@@ -62,37 +62,37 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      # rust-toolchain.toml pins the version; rustup installs it on first use.
-      - name: Install pinned toolchain
+      # rust-toolchain.toml legt die Version fest; rustup installiert sie beim ersten Aufruf.
+      - name: Festgelegte Toolchain installieren
         run: |
-          # The Pi runner keeps rustup in /opt/rust; its job PATH may not include it.
+          # Der Pi-Runner hat rustup unter /opt/rust; der PATH des Jobs enthält es nicht immer.
           if [ -d /opt/rust/cargo/bin ]; then echo /opt/rust/cargo/bin >> "$GITHUB_PATH"; export PATH=/opt/rust/cargo/bin:$PATH; fi
           if ! command -v rustup >/dev/null; then
-            # Runner image without rustup: install it once into the runner user's home.
+            # Runner ohne rustup: einmalig ins Home des Runner-Benutzers installieren.
             curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"
           fi
           rustup show active-toolchain || rustup toolchain install
       - run: cargo fmt --all --check
 
-  # One job per OS: one build, one cache (shared-key per OS, saved by this job only).
-  # Linux additionally runs clippy first; the test run then reuses the dependency
-  # builds from the same target directory.
+  # Ein Job pro Betriebssystem: ein Build, ein Cache (shared-key pro OS, nur dieser Job speichert).
+  # Unter Linux läuft zuerst Clippy; die Tests nutzen danach dieselben Abhängigkeits-Builds.
   test:
     name: test (${{ matrix.os }})
     needs: changes
-    # Pull requests skip the build while Actions minutes are short; set repo variable PR_TESTS=true to run Linux again.
-    if: needs.changes.outputs.code == 'true' && (github.event_name != 'pull_request' || vars.PR_TESTS == 'true')
+    # Läuft nur, wenn die Repo-Variable PR_TESTS auf true steht (PR, Push auf main und manuell).
+    # Solange sie fehlt, laufen die Tests nur lokal (siehe CONTRIBUTING.md).
+    if: needs.changes.outputs.code == 'true' && vars.PR_TESTS == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        # PRs only run Linux (Windows costs 2x, macOS 10x Actions minutes); push to main and manual runs cover all three.
+        # PRs nur unter Linux (Windows kostet 2x, macOS 10x Minuten); Push auf main und manuelle Läufe decken alle drei ab.
         include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","key":"linux-x64"}]' || '[{"os":"ubuntu-latest","key":"linux-x64"},{"os":"windows-latest","key":"windows-x64"},{"os":"macos-latest","key":"macos-arm64"}]') }}
     steps:
       - uses: actions/checkout@v7
-      - name: Install Linux system packages
+      - name: Linux-Systempakete installieren
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
@@ -101,17 +101,17 @@ jobs:
             libwayland-dev libxkbcommon-x11-dev libxkbcommon-dev libssl-dev \
             libzstd-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
             libdrm-dev libgbm-dev libglib2.0-dev libgit2-dev
-      # Faster linkers, CI only (local builds are unaffected): mold on Linux,
-      # rust-lld (lld-link) on Windows, the default ld64 on macOS.
-      - name: Linker flags (Linux)
+      # Schnellere Linker, nur in der CI (lokale Builds bleiben unberührt): mold unter Linux,
+      # rust-lld (lld-link) unter Windows, das Standard-ld64 unter macOS.
+      - name: Linker-Optionen (Linux)
         if: runner.os == 'Linux'
         run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-      - name: Linker flags (Windows)
+      - name: Linker-Optionen (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: echo "RUSTFLAGS=-C linker=rust-lld -C linker-flavor=lld-link" >> "$GITHUB_ENV"
-      # Toolchain + sccache on R2. Only main writes; PRs read. Without the R2 secrets
-      # (fork PRs, Dependabot) the build runs uncached.
+      # Toolchain und sccache auf R2. Nur main schreibt, PRs lesen. Ohne die R2-Secrets
+      # (PRs aus Forks, Dependabot) läuft der Build ohne Cache.
       - uses: ./.github/actions/setup-build
         with:
           os-key: ${{ matrix.key }}
@@ -124,7 +124,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      # sccache holds the compiled crates; this only restores the cargo registry downloads.
+      # sccache hält die übersetzten Crates; hier kommen nur die Downloads der Registry zurück.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-${{ runner.os }}
@@ -134,18 +134,18 @@ jobs:
       - name: Clippy
         if: runner.os == 'Linux'
         run: cargo clippy --locked --all-targets --profile ci -- -D warnings
-      # Tests run without a window or GPU (gpui test-support).
-      # The crate has no library target, so there are no doc tests to run.
+      # Die Tests laufen ohne Fenster und GPU (gpui test-support).
+      # Das Crate hat kein Library-Target, daher gibt es keine Doc-Tests.
       - name: Tests
         run: cargo nextest run --locked --all-targets --cargo-profile ci --no-fail-fast
-      - name: sccache statistics
+      - name: sccache-Statistik
         if: always()
         shell: bash
         run: |
           command -v sccache >/dev/null || exit 0
           { echo "### sccache (${{ matrix.key }})"; echo '```'; sccache --show-stats; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-  # Licenses, bans, sources and known vulnerabilities (config: deny.toml).
+  # Lizenzen, Verbote, Quellen und bekannte Schwachstellen (Konfiguration: deny.toml).
   deny:
     name: cargo-deny
     needs: changes
@@ -154,7 +154,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - name: Install pinned toolchain
+      - name: Festgelegte Toolchain installieren
         run: |
           # The Pi runner keeps rustup in /opt/rust; its job PATH may not include it.
           if [ -d /opt/rust/cargo/bin ]; then echo /opt/rust/cargo/bin >> "$GITHUB_PATH"; export PATH=/opt/rust/cargo/bin:$PATH; fi
@@ -167,7 +167,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
-      # Restore only the cargo registry/git checkouts (Zed git dependency).
+      # Nur Registry- und Git-Checkouts wiederherstellen (Git-Abhängigkeit von Zed).
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-deny
@@ -182,18 +182,18 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 15
-    # Advisory database changes daily; do not block unrelated PRs on a new advisory.
+    # Die Advisory-Datenbank ändert sich täglich; ein neuer Eintrag blockiert keine fremden PRs.
     continue-on-error: true
     steps:
       - uses: actions/checkout@v7
-      - name: Use the runner's rustup if present
+      - name: rustup des Runners nutzen, falls vorhanden
         run: if [ -d /opt/rust/cargo/bin ]; then echo /opt/rust/cargo/bin >> "$GITHUB_PATH"; fi
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
       - run: cargo audit
 
-  # Single always-running result for the whole workflow.
+  # Ein einziges, immer laufendes Ergebnis für den ganzen Workflow (Pflicht-Check).
   ci-ok:
     name: ci-ok
     if: always()
@@ -201,7 +201,7 @@ jobs:
     runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
     timeout-minutes: 5
     steps:
-      - name: Check results
+      - name: Ergebnisse prüfen
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
