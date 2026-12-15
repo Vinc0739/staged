@@ -6879,6 +6879,7 @@ dependencies = [
  "gpui-pre-platform",
  "hayro",
  "keyring",
+ "libc",
  "notify",
  "pulldown-cmark",
  "quick-xml 0.42.0",
@@ -6894,6 +6895,7 @@ dependencies = [
  "ttf-parser",
  "unicode-segmentation",
  "ureq",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

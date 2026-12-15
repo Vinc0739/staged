@@ -3,6 +3,7 @@
 //! bei Zweifel bleibt der lokale Text unangetastet; Offline ist ein Zustand.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use super::cli::{Git, GitError, Output};
@@ -105,6 +106,38 @@ pub(crate) fn nul_list_parse(bytes: &[u8]) -> Vec<PathBuf> {
 
 // ----------------------------------------------------------------- .gitignore
 
+fn open_ignore(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(windows)]
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // O_NONBLOCK keeps a FIFO from blocking before the metadata check.
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    let regular = metadata.is_file();
+    #[cfg(windows)]
+    let regular = regular && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0;
+    if !regular {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            ".gitignore ist keine reguläre Datei.",
+        ));
+    }
+    Ok(file)
+}
+
 fn covers(existing: &[String], line: &str) -> bool {
     let want = line.trim_end_matches('/');
     existing.iter().any(|l| {
@@ -119,11 +152,14 @@ fn covers(existing: &[String], line: &str) -> bool {
 /// Gibt zurück, ob die Datei geändert wurde.
 pub fn ensure_ignore(dir: &Path) -> Result<bool> {
     let path = dir.join(".gitignore");
-    let raw = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+    let mut raw = Vec::new();
+    match open_ignore(&path) {
+        Ok(mut file) => {
+            file.read_to_end(&mut raw).map_err(io)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(io(e)),
-    };
+    }
     let Ok(text) = String::from_utf8(raw) else {
         // Keine UTF-8-Datei: nicht anfassen.
         return Ok(false);
@@ -1632,6 +1668,29 @@ mod tests {
             !t.replace("\r\n", "").contains('\n'),
             "keine gemischten Zeilenenden"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_ignore_refuses_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let notes = root.path().join("notes");
+        std::fs::create_dir(&notes).unwrap();
+        let target = root.path().join("fixture.txt");
+        let ignore = notes.join(".gitignore");
+        std::fs::write(&target, "fixture contents\n").unwrap();
+        std::os::unix::fs::symlink(&target, &ignore).unwrap();
+
+        assert!(ensure_ignore(&notes).is_err());
+        assert_eq!(std::fs::read_link(&ignore).unwrap(), target);
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "fixture contents\n"
+        );
+
+        std::fs::remove_file(&target).unwrap();
+        assert!(ensure_ignore(&notes).is_err());
+        assert_eq!(std::fs::read_link(&ignore).unwrap(), target);
     }
 
     #[test]
