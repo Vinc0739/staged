@@ -35,6 +35,14 @@ step "Dependabot-Warnungen und -Sicherheitsupdates"
 { gh api -X PUT "repos/$repo/vulnerability-alerts" --silent \
   && gh api -X PUT "repos/$repo/automated-security-fixes" --silent; } && ok || warn "dependabot"
 
+step "Actions: Freigabe für Forks, Token nur lesen"
+# Workflows aus Forks laufen erst nach Freigabe; das Standard-Token darf nur lesen.
+{ gh api -X PUT "repos/$repo/actions/permissions/fork-pr-contributor-approval" --silent \
+    -f approval_policy=all_external_contributors \
+  && gh api -X PUT "repos/$repo/actions/permissions/workflow" --silent \
+    -f default_workflow_permissions=read -F can_approve_pull_request_reviews=false; } \
+  && ok || warn "actions permissions"
+
 step "Private Meldung von Sicherheitslücken"
 gh api -X PUT "repos/$repo/private-vulnerability-reporting" --silent && ok || warn "private reporting"
 

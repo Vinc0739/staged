@@ -33,7 +33,7 @@ jobs:
   # Reine Doku-Änderungen überspringen die schweren Jobs. Der Sammeljob unten meldet immer.
   changes:
     name: changes
-    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
@@ -58,11 +58,13 @@ jobs:
 
   fmt:
     name: fmt
-    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/rust-toolchain
+      # rust-toolchain.toml legt die Version fest; rustup installiert sie beim ersten Aufruf.
+      - name: Festgelegte Toolchain installieren
+        run: rustup show active-toolchain || rustup toolchain install
       - run: cargo fmt --all --check
 
   # Ein Job pro Betriebssystem: ein Build, ein Cache (shared-key pro OS, nur dieser Job speichert).
@@ -139,11 +141,13 @@ jobs:
     name: cargo-deny
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/rust-toolchain
+      # rust-toolchain.toml legt die Version fest; rustup installiert sie beim ersten Aufruf.
+      - name: Festgelegte Toolchain installieren
+        run: rustup show active-toolchain || rustup toolchain install
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
@@ -160,13 +164,15 @@ jobs:
     name: cargo-audit
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     # Die Advisory-Datenbank ändert sich täglich; ein neuer Eintrag blockiert keine fremden PRs.
     continue-on-error: true
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/rust-toolchain
+      # rust-toolchain.toml legt die Version fest; rustup installiert sie beim ersten Aufruf.
+      - name: Festgelegte Toolchain installieren
+        run: rustup show active-toolchain || rustup toolchain install
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
@@ -177,7 +183,7 @@ jobs:
     name: ci-ok
     if: always()
     needs: [changes, fmt, test, deny, audit]
-    runs-on: ${{ fromJSON(vars.LIGHT_RUNNER || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Ergebnisse prüfen
