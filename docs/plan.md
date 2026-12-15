@@ -99,7 +99,7 @@ Kommt nach den anderen Themen, damit neue Texte nur einmal übersetzt werden.
 
 ## Wie eine Version entsteht
 
-1. Version in `Cargo.toml` erhöhen und `cargo update -p staged --offline` ausführen, damit
+1. Version in `Cargo.toml` erhöhen und `cargo update -p staged` ausführen, damit
    `Cargo.lock` dieselbe Version trägt (beide zusammen committen). `docs/releases/<version>.md`
    schreiben, Roadmap anpassen.
 2. Lokal: `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`,
