@@ -31,10 +31,14 @@ trash = "5"
 regex = "1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # keyring braucht pro Plattform ihren nativen Speicher (ohne Feature nur ein
 # Mock im Arbeitsspeicher). Windows: Anmeldeinformationsverwaltung.
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
 [target.'cfg(target_os = "linux")'.dependencies]
