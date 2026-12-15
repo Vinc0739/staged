@@ -6,6 +6,11 @@ on:
     tags-ignore: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      no-cache:
+        description: "Ohne Build-Cache bauen (unabhängige Prüfung, etwa bei Verdacht auf einen beschädigten Cache)"
+        type: boolean
+        default: false
 
 # Ein neuer Lauf desselben Refs bricht den älteren ab.
 concurrency:
@@ -103,6 +108,7 @@ jobs:
           tool: cargo-nextest
       # Actions-Cache von GitHub (kostenlos, pro Repo auf 10 GB begrenzt). Nur main schreibt.
       - uses: Swatinem/rust-cache@v2
+        if: ${{ !inputs.no-cache }}
         with:
           shared-key: ci-${{ runner.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}

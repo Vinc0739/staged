@@ -139,7 +139,15 @@ pub fn disable(store: &mut SettingsStore, keep_copy: bool) {
     }
 }
 
-type Hashes = HashMap<PathBuf, Option<u64>>;
+/// Pro Datei der zuletzt bekannte Hash und eine Generation, die jede Bestätigung
+/// eines eigenen Schreibvorgangs erhöht.
+type Hashes = HashMap<PathBuf, Known>;
+
+#[derive(Clone, Copy)]
+struct Known {
+    hash: Option<u64>,
+    generation: u64,
+}
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
@@ -184,7 +192,8 @@ impl Watcher {
     pub fn acknowledge_content(&self, path: &Path, bytes: &[u8]) {
         if let Ok(mut known) = self.known.lock() {
             if let Some(slot) = known.get_mut(path) {
-                *slot = Some(hash_bytes(bytes));
+                slot.hash = Some(hash_bytes(bytes));
+                slot.generation += 1;
             }
         }
     }
@@ -193,7 +202,16 @@ impl Watcher {
 /// Beobachtet `paths`. `on_change` läuft auf einem Hintergrund-Thread.
 pub fn watch(paths: Vec<PathBuf>, on_change: impl Fn() + Send + 'static) -> Watcher {
     let known: Arc<Mutex<Hashes>> = Arc::new(Mutex::new(
-        paths.iter().map(|p| (p.clone(), hash_file(p))).collect(),
+        paths
+            .iter()
+            .map(|p| {
+                let known = Known {
+                    hash: hash_file(p),
+                    generation: 0,
+                };
+                (p.clone(), known)
+            })
+            .collect(),
     ));
     let (tx, rx) = mpsc::channel::<notify::Result<notify::Event>>();
     let inner = notify::recommended_watcher(move |ev| {
@@ -246,12 +264,27 @@ pub fn watch(paths: Vec<PathBuf>, on_change: impl Fn() + Send + 'static) -> Watc
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
+            // Die Sperre nur kurz halten: Lesen und Warten auf einen festen Stand
+            // laufen ohne sie, damit das Speichern aus der Oberfläche nie wartet.
+            let Ok(before) = shared.lock().map(|k| k.clone()) else {
+                return;
+            };
+            let read: Vec<(PathBuf, Option<u64>)> = before
+                .keys()
+                .map(|p| (p.clone(), settled_hash(p)))
+                .collect();
             let mut changed = false;
             if let Ok(mut known) = shared.lock() {
-                for (path, old) in known.iter_mut() {
-                    let now = settled_hash(path);
-                    if now != *old {
-                        *old = now;
+                for (path, now) in read {
+                    let (Some(slot), Some(seen)) = (known.get_mut(&path), before.get(&path)) else {
+                        continue;
+                    };
+                    // Inzwischen bestätigter eigener Schreibvorgang: dessen Stand gilt.
+                    if slot.generation != seen.generation {
+                        continue;
+                    }
+                    if now != slot.hash {
+                        slot.hash = now;
                         changed = true;
                     }
                 }

@@ -28,9 +28,10 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Alle drei müssen lokal grün sein. Die CI prüft immer die Formatierung; `cargo deny` und
-`cargo audit` laufen bei Änderungen am Code, nicht bei reinen Doku-Änderungen (`ci-ok` ist dann
-trotzdem grün). Die Tests laufen unter Windows, macOS und Linux, Clippy nur unter Linux.
+Alle drei müssen lokal grün sein. Die CI prüft immer die Formatierung. Clippy, Tests,
+`cargo deny` und `cargo audit` laufen nur bei Änderungen am Code; bei reinen Doku-Änderungen
+überspringt die CI sie, und `ci-ok` ist trotzdem grün. Die Tests laufen unter Windows, macOS
+und Linux, Clippy nur unter Linux.
 
 Änderungen an der Oberfläche in einem echten Fenster ausprobieren und im Pull Request
 mit einem Screenshot zeigen.
