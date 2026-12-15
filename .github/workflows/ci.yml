@@ -6,11 +6,6 @@ on:
     tags-ignore: ["v*"]
   pull_request:
   workflow_dispatch:
-    inputs:
-      recache:
-        description: "sccache-Cache auf R2 ignorieren und neu schreiben (bei beschädigtem Cache)"
-        type: boolean
-        default: false
 
 # Ein neuer Lauf desselben Refs bricht den älteren ab.
 concurrency:
@@ -79,10 +74,7 @@ jobs:
       fail-fast: false
       matrix:
         # Immer alle drei Systeme; für öffentliche Repos sind die Standard-Runner kostenlos.
-        include:
-          - { os: ubuntu-latest, key: linux-x64 }
-          - { os: windows-latest, key: windows-x64 }
-          - { os: macos-latest, key: macos-arm64 }
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
       - name: Linux-Systempakete installieren
@@ -103,25 +95,16 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: echo "RUSTFLAGS=-C linker=rust-lld -C linker-flavor=lld-link" >> "$GITHUB_ENV"
-      # Toolchain und sccache auf R2. Nur main schreibt, PRs lesen. Ohne die R2-Secrets
-      # (PRs aus Forks, Dependabot) läuft der Build ohne Cache.
-      - uses: ./.github/actions/setup-build
-        with:
-          os-key: ${{ matrix.key }}
-          bucket: ${{ vars.R2_BUCKET }}
-          account-id: ${{ vars.R2_ACCOUNT_ID }}
-          key-id: ${{ github.ref == 'refs/heads/main' && secrets.R2_WRITE_KEY_ID || secrets.R2_READ_KEY_ID }}
-          secret: ${{ github.ref == 'refs/heads/main' && secrets.R2_WRITE_SECRET || secrets.R2_READ_SECRET }}
-          write: ${{ github.ref == 'refs/heads/main' }}
-          recache: ${{ inputs.recache }}
+      - name: Festgelegte Toolchain installieren
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      # sccache hält die übersetzten Crates; hier kommen nur die Downloads der Registry zurück.
+      # Actions-Cache von GitHub (kostenlos, pro Repo auf 10 GB begrenzt). Nur main schreibt.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-${{ runner.os }}
-          cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: "true"
       - name: Clippy
@@ -131,12 +114,6 @@ jobs:
       # Das Crate hat kein Library-Target, daher gibt es keine Doc-Tests.
       - name: Tests
         run: cargo nextest run --locked --all-targets --cargo-profile ci --no-fail-fast
-      - name: sccache-Statistik
-        if: always()
-        shell: bash
-        run: |
-          command -v sccache >/dev/null || exit 0
-          { echo "### sccache (${{ matrix.key }})"; echo '```'; sccache --show-stats; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   # Lizenzen, Verbote, Quellen und bekannte Schwachstellen (Konfiguration: deny.toml).
   deny:
