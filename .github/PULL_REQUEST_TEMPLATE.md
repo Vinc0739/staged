@@ -1,14 +1,14 @@
-## What changes and why
+## Was und warum
 
-<!-- Short description. Link the issue: Closes #123 -->
+<!-- Kurz beschreiben. Issue verlinken: Closes #123 -->
 
-## How was it tested
+## Geprüft
 
 - [ ] `cargo fmt --all --check`
-- [ ] `cargo clippy --all-targets -- -D warnings`
-- [ ] `cargo test`
-- [ ] Tried in the app (platform: )
+- [ ] `cargo clippy --locked --all-targets -- -D warnings`
+- [ ] `cargo test --locked`
+- [ ] In der App ausprobiert (System: )
 
-## Notes for the reviewer
+## Hinweise
 
-<!-- Screenshots for UI changes, follow-ups, open questions. -->
+<!-- Screenshots bei Änderungen an der Oberfläche, offene Fragen, Folgearbeiten. -->

@@ -1,4 +1,4 @@
-# cargo-deny configuration. Run locally: cargo deny check
+# Konfiguration für cargo-deny. Lokal: cargo deny check
 [graph]
 targets = [
   "x86_64-unknown-linux-gnu",
@@ -9,18 +9,18 @@ targets = [
 
 [advisories]
 version = 2
-# Only direct dependencies are checked for "unmaintained" advisories.
+# „Unmaintained“-Hinweise nur für direkte Abhängigkeiten.
 unmaintained = "workspace"
 ignore = [
-  # chrono is unmaintained upstream but has no known vulnerability; replace later (jiff/time).
+  # chrono wird kaum gepflegt, hat aber keine bekannte Schwachstelle; später ersetzen (jiff/time).
   "RUSTSEC-2026-0543",
-  # ttf-parser is only a dev-dependency (font checks in tests).
+  # ttf-parser ist nur eine Dev-Abhängigkeit (Schriftprüfungen in Tests).
   "RUSTSEC-2026-0192",
 ]
 
 [licenses]
 version = 2
-# Permissive licenses only. Extend the list deliberately when a new dependency needs it.
+# Nur freizügige Lizenzen. Die Liste nur bewusst erweitern, wenn eine neue Abhängigkeit es verlangt.
 allow = [
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
@@ -43,8 +43,8 @@ allow = [
   "bzip2-1.0.6",
 ]
 confidence-threshold = 0.8
-# The Zed workspace crates carry GPL/AGPL/Apache licenses; first-party crates
-# pulled from the git source are handled via `unused-allowed-license`.
+# Die Crates des Zed-Workspace tragen GPL-, AGPL- oder Apache-Lizenzen; eigene Crates
+# aus der Git-Quelle regelt `unused-allowed-license`.
 unused-allowed-license = "allow"
 
 [bans]

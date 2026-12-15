@@ -1,95 +1,114 @@
-# Plan for Staged 0.1.0
+# Plan
 
-0.1.0 is the first public release. It ships when every milestone below is done and the
-[release criteria](#release-criteria) hold. Short overview: [roadmap.md](roadmap.md).
+Was nach 0.1.0 kommt, nach Themen. Welche Punkte in welche Version gehen, wird erst
+entschieden, wenn sie fertig sind. Kurzfassung: [roadmap.md](roadmap.md).
 
-Already in place: note tree, block editor (tables, formulas, code), links and backlinks,
-split view with two panes, tabs, search, command palette, themes, PDF view, Git sync with
-history, diff and branches, trash, debug mode.
+Für jede Änderung gilt: Tests gehören dazu, `cargo fmt`, `cargo clippy` und `cargo test`
+sind grün, und Änderungen an der Oberfläche wurden in einem echten Fenster ausprobiert.
 
-Rules for every milestone: tests come with the change, `cargo fmt`, `cargo clippy` and
-`cargo test` are green, and UI changes are tried in a real window.
+## Editor
 
-## 1. Editor and blocks
+- Formeln im Fließtext (`$…$`).
+- Gleichungsnummern für `equation` und `align` mit `\label` und `\ref`.
+- `\newtheorem`, Theorem- und Beweisumgebungen als Blöcke.
+- Sichtbarer Fehler in der Formelvorschau.
+- Echte Tabulatoren im Code folgen der eingestellten Tabbreite.
+- Klammerpaare ignorieren Zeichenketten und Kommentare.
+- Ausrichtung pro Zeile und Zelle. Zuerst das Speicherformat klären: Markdown kennt nur Spalten.
+- `Strg A` in einer Tabellenzelle wählt nur die Zelle.
+- Block-Menü: Typ ändern, per Ziehen verschieben, duplizieren.
+- Werkzeugleiste mit wählbaren Knöpfen und Reihenfolge.
 
-- Inline formulas `$…$` in running text.
-- Equation numbers for `equation` and `align` with `\label` and `\ref`.
-- `\newtheorem`, theorem and proof environments as blocks.
-- Visible error in the formula preview.
-- Real tab characters in code follow the chosen tab width.
-- Bracket matching ignores strings and comments.
-- Table alignment per row and cell. Decide the storage format first; Markdown only knows columns.
-- `Ctrl A` in a table cell selects the cell only.
-- Block menu: change type, drag to move, duplicate.
-- Configurable block toolbar (which buttons, which order).
+### Python- und Terminal-Blöcke
 
-## 2. Runnable Python and terminal blocks
+Gemeinsame Grundlage, ohne Abhängigkeit zur Oberfläche:
 
-Shared foundation, without any UI dependency:
+- `src/exec/`: Prozess starten, stdout und stderr getrennt lesen, stoppen, Zeitlimit,
+  Ausgabe begrenzen. `std::process` genügt.
+- **Zustimmung.** Notizen kommen über Git und können von anderen stammen. Nichts läuft beim
+  Öffnen, nur nach ausdrücklichem Klick oder `Strg Enter` und einer Bestätigung. Das Vertrauen
+  wird nur auf dem Gerät gespeichert, pro Notiz **und Inhalts-Hash**: geänderter Code fragt erneut.
+- Die Ausgabe erscheint unter dem Block und wird nur auf Wunsch in die Datei geschrieben.
 
-- `src/exec/`: start a process, stream stdout and stderr separately, stop it, time limit,
-  cap the output. `std::process` is enough.
-- **Consent.** Notes arrive through Git and may come from someone else. Nothing runs on open,
-  only on an explicit click or `Ctrl Enter`, after a confirmation. "Trust" is stored on the
-  device only, per note **and content hash**, so changed code asks again.
-- Output is shown under the block and is not written to the file unless the user turns that on.
+Python-Block:
 
-Python block:
+- Interpreter finden (`.venv`, `PATH`, `py -0p`, Conda), den Alias aus dem Windows Store
+  überspringen, pro Notiz oder als Standard wählen. Geteilte Notizen enthalten nie Interpreter-Pfade.
+- Ausführen, stoppen, Zeitlimit, Laufzeit und Exit-Code.
+- Diagnosen von `ruff server`, Typfehler, Hover und Vervollständigung von `basedpyright`
+  (Pylance ist nur für Microsoft-Produkte lizenziert). Beide optional, von der Nutzerin installiert.
+  Eine virtuelle Datei pro Notiz, Nicht-Python-Zeilen geleert, damit die Zeilennummern stimmen.
 
-- Find interpreters (`.venv`, `PATH`, `py -0p`, Conda), skip the Windows Store alias, choose per
-  note or as a default. Shared notes never contain interpreter paths.
-- Run, stop, time limit, runtime and exit code.
-- Diagnostics from `ruff server`, type errors, hover and completion from `basedpyright`
-  (Pylance is licensed for Microsoft products only). Both are optional, installed by the user.
-  One virtual file per note with non-Python lines blanked keeps line numbers identical.
+Terminal-Block (```` ```terminal powershell ````):
 
-Terminal block (```` ```terminal powershell ````):
+- Mit einem Spike beginnen: ConPTY über `portable-pty`, Emulation über `vt100`.
+- Shells als Daten: zuerst PowerShell und cmd, später Git Bash, WSL, bash und zsh.
+- Die Tastatur gehört dem Terminal, solange es den Fokus hat; `Esc` gibt sie dem Editor zurück.
+- ANSI-Farben kommen aus dem Theme.
 
-- Start with a spike: ConPTY through `portable-pty`, emulation through `vt100`.
-- Shell list as data: PowerShell and cmd first, later Git Bash, WSL, bash and zsh.
-- Keyboard goes to the terminal while it has focus; `Esc` returns it to the editor.
-- ANSI colours come from the theme.
+## Arbeitsfläche
 
-## 3. Layout and navigation
+- Mehr als zwei Seiten, eine Tab-Leiste pro Seite, Tabs zwischen Seiten verschieben.
+- Aufteilung speichern und wiederherstellen; vor dem Schließen einer Seite mit ungesichertem
+  Text nachfragen.
 
-- More than two panes, a tab bar per pane, tabs movable between panes.
-- Save and restore the split layout; ask before closing a pane with unsaved text.
-- Icons in all menus and context menus.
+## Dokumente und Eigenschaften
 
-## 4. Documents and properties
+- PDF: Seiten beim Scrollen rendern, Text markieren und kopieren, Suche.
+- PowerPoint-Dateien (`.pptx`) anzeigen; heute lassen sie sich nur importieren.
+- Eigenschaftstypen (Text, Zahl, Datum, Auswahl) mit Filtern und Sortieren.
+- Rechtschreibprüfung (die Einstellung `editor.spellcheck` gibt es schon, die Funktion nicht).
+- Themes aus einem Ordner `themes/` im Notiz-Repository laden.
 
-- PDF: render pages while scrolling, select and copy text, search.
-- Show PowerPoint (`.pptx`) files; today they can only be imported.
-- Property types (text, number, date, choice) with filtering and sorting.
-- Spell checking.
-- Load themes from a `themes/` folder in the notes repository.
+## Plattformen und Verteilung
 
-## 5. Sign-in and platforms
+- macOS und Linux: `release.yml` baut beide bereits. Freigegeben werden sie erst, wenn die App
+  auf dem jeweiligen System von Hand benutzt wurde; dann die Repo-Variable `RELEASE_ALL_OS`
+  auf `true` setzen.
+- Signierte Builds. Windows: Authenticode (SignPath Foundation, Certum oder Azure Artifact
+  Signing). macOS: Developer ID und Notarisierung. Die Schritte in `release.yml` laufen,
+  sobald die Secrets hinterlegt sind.
+- Paketmanager: winget (PR an `microsoft/winget-pkgs`), Scoop (eigener Bucket),
+  Homebrew-Cask (eigener Tap, braucht Notarisierung).
+- In-App-Update, das den Installer selbst herunterlädt, prüft und startet. Setzt Signierung voraus.
 
-- GitHub sign-in with redirect back into the app (PKCE without a client secret, spike first).
-- Register the GitHub app so that sign-in works without your own client ID.
-- Windows, macOS and Linux builds tried by hand, CI running tests on pull requests.
+## Git und Anmeldung
 
-## 6. English localization (last)
+- GitHub-Anmeldung mit Rückkehr in die App (PKCE ohne Client-Secret, zuerst ein Spike).
+  Heute: Device Flow über die GitHub App „Staged“ oder ein eingefügter Token.
+- GitLab-Anmeldung und mehrere Repositories.
+- Branches zusammenführen.
 
-Done last, so that new texts from the milestones above are translated once.
+## Oberfläche
 
-- All UI strings come from one table per language; German and English. No new dependency
-  unless the table proves too weak (plurals are the likely reason).
-- Setting `appearance.language`: system (default), English, German.
-- Command palette finds actions by search words in both languages.
-- A test fails when a key is missing in one language.
-- The roadmap shown inside the app follows the language.
+### Englische Oberfläche
 
-## Release criteria
+Kommt nach den anderen Themen, damit neue Texte nur einmal übersetzt werden.
 
-- All milestones done, no known data-loss or security bug.
-- CI green on Windows, macOS and Linux; the app was used on each.
-- README and screenshots match the release.
-- Tag `v0.1.0`; `release.yml` builds the packages and `SHA256SUMS`. Builds are unsigned at first,
-  and the release notes say so.
+- Alle Texte der Oberfläche aus einer Tabelle pro Sprache, Deutsch und Englisch. Keine neue
+  Abhängigkeit, solange die Tabelle reicht (Plural ist der wahrscheinliche Grund dagegen).
+- Einstellung `appearance.language`: System (Standard), Englisch, Deutsch.
+- Die Befehlspalette findet Aktionen mit Suchwörtern in beiden Sprachen.
+- Ein Test schlägt fehl, wenn ein Schlüssel in einer Sprache fehlt.
+- Die Roadmap in der App folgt der Sprache.
 
-## After 0.1.0
+### Weitere
 
-GitLab sign-in, several repositories, merging branches, canvas, Vim motions, a persistent
-Python session between blocks, package managers (winget, Scoop, Homebrew), signed builds.
+- Canvas zum freien Anordnen von Notizen.
+- Vim-Bewegungen (die Einstellung `keys.vim_motions` gibt es, die Funktion nicht).
+
+## Wie eine Version entsteht
+
+1. Version in `Cargo.toml` erhöhen und `cargo update -p staged` ausführen, damit
+   `Cargo.lock` dieselbe Version trägt (beide zusammen committen). `docs/releases/<version>.md`
+   schreiben, Roadmap anpassen.
+2. Lokal: `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`,
+   `cargo test --locked`.
+3. Tag `v<version>` auf `main`. `release.yml` prüft, ob Tag und `Cargo.toml` übereinstimmen,
+   baut die Pakete und `SHA256SUMS` und legt einen Entwurf der Release an.
+4. Den Installer auf einem echten Windows über die vorige Version installieren: Notizen,
+   Einstellungen und Git-Anmeldung bleiben erhalten, keine neue Einrichtung.
+5. Entwurf veröffentlichen. Ab dann meldet der Update-Check die Version.
+
+Versionierung nach SemVer. Solange `0.x`: Änderungen an Einstellungen oder Dateiformat, die
+nicht rückwärtskompatibel sind, erhöhen die mittlere Stelle und stehen in den Release-Notizen.

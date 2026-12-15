@@ -1,39 +1,59 @@
 # Roadmap
 
-## In progress
+Was als Nächstes kommt, nach Themen. Eine Reihenfolge oder Version ist bewusst nicht
+festgelegt. Details stehen im [Plan](plan.md).
 
-- Runnable Python block with interpreter choice, Ruff and basedpyright
-- Terminal block with selectable shell (PowerShell and cmd first)
+## Editor
 
-## Planned for 0.1.0
+- Formeln im Fließtext (`$…$`), Gleichungsnummern mit `\label` und `\ref`, Theoreme
+- Fehleranzeige in der Formelvorschau
+- Ausrichtung pro Tabellenzelle, `Strg A` wählt nur die Zelle
+- Block-Menü: Typ ändern, verschieben, duplizieren
+- Werkzeugleiste mit frei wählbaren Knöpfen
+- Python- und Terminal-Blöcke
 
-- Inline LaTeX (`$…$`), equation numbers, theorem blocks
-- Block menu, configurable toolbar, table alignment per cell
-- More than two panes with their own tab bars, saved layout
-- PDF text selection and search, PowerPoint view
-- Property types with filtering and sorting
-- Spell checking
-- GitHub sign-in with redirect back into the app
-- Tested Windows, macOS and Linux releases
-- English user interface
+## Arbeitsfläche
 
-## Later
+- Mehr als zwei Seiten mit eigener Tab-Leiste, Tabs zwischen Seiten verschieben
+- Aufteilung speichern und wiederherstellen
 
-- GitLab sign-in and several repositories
-- Merging branches
-- Canvas for free arrangement of notes
-- Vim motions
+## Dokumente und Eigenschaften
 
-## Done
+- PDF: Text markieren, kopieren und durchsuchen
+- PowerPoint-Dateien anzeigen
+- Eigenschaftstypen (Text, Zahl, Datum, Auswahl) mit Filtern und Sortieren
+- Rechtschreibprüfung
+- Themes aus dem Notiz-Repository
 
-- Note tree with folders, icons and colours; custom properties for notes and folders
-- Blocks: tables with formulas, LaTeX formulas, code with syntax colours
-- Toolbar per block and "+" to add a block
-- Split view with two notes, drag a tab to an edge
-- Themes as files with Night Owl, Catppuccin, Dracula and Nord
-- Note links `[[…]]` with backlinks, `:` autocomplete for icons and emoji
-- PDF documents with zoom
-- Git backup with history, diff and branches
-- Tabs, command palette and search in all notes
-- View modes per note: preview, Markdown and render
-- Trash with restore, debug mode
+## Plattformen und Verteilung
+
+- Releases für macOS und Linux
+- Signierte Builds
+- winget und Scoop
+
+## Git und Anmeldung
+
+- GitHub-Anmeldung mit Rückkehr in die App
+- GitLab-Anmeldung und mehrere Repositories
+- Branches zusammenführen
+
+## Oberfläche
+
+- Englische Oberfläche (Sprache wählbar)
+- Canvas zum freien Anordnen von Notizen
+- Vim-Bewegungen
+
+## Fertig
+
+- Notizbaum mit Ordnern, Icons, Farben und eigenen Eigenschaften
+- Blöcke: Tabellen mit Formeln, LaTeX-Formeln, Code mit Syntaxfarben
+- Werkzeugleiste und Slash-Menü für Blöcke
+- Zwei Seiten nebeneinander, Tab an eine Kante ziehen
+- Themes als Dateien, darunter Night Owl, Catppuccin, Dracula und Nord
+- Notizlinks `[[…]]` mit Rückverweisen, Icons und Emoji per `:`
+- PDF-Dokumente mit Zoom
+- Git-Sicherung mit Verlauf, Diff und Branches
+- Tabs, Befehlspalette und Suche in allen Notizen
+- Ansichten pro Notiz: Vorschau, Markdown und Darstellung
+- Papierkorb mit Wiederherstellung, Debug-Modus
+- Hinweis auf neue Versionen

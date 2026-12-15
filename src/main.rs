@@ -28,6 +28,7 @@ mod test_keys;
 mod theme;
 mod themes;
 mod ui;
+mod update;
 mod views;
 
 fn main() {

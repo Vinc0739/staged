@@ -1,0 +1,51 @@
+# Staged
+
+Notiz-App für den Desktop: Notizen sind Markdown-Dateien in einem Git-Repository. Dieses Glossar
+legt die Begriffe fest, die in Oberfläche, Code-Kommentaren und Dokumentation gelten.
+
+## Notizen
+
+**Notiz**:
+Eine Markdown-Datei im Notizordner.
+_Vermeiden_: Dokument, Seite, Datei
+
+**Notizordner**:
+Der Ordner auf dem Gerät, in dem alle Notizen liegen; meist zugleich ein Git-Repository.
+_Vermeiden_: Vault, Workspace, Root
+
+**Dokument**:
+Eine Datei im Notizordner, die keine Notiz ist und nur angezeigt wird (PDF, PowerPoint).
+_Vermeiden_: Anhang
+
+**Block**:
+Ein abgegrenzter Abschnitt einer Notiz mit eigenem Werkzeug: Tabelle, Formel oder Code.
+_Vermeiden_: Widget, Zelle
+
+**Seite**:
+Ein Bereich des Fensters, der eine Notiz zeigt; das Fenster lässt sich in Seiten teilen.
+_Vermeiden_: Pane, Split, Panel
+
+## Git
+
+**Sicherung**:
+Das Festhalten von Änderungen als Commit und, wenn ein Remote verbunden ist, deren Abgleich.
+_Vermeiden_: Backup, Speichern
+
+**Abgleich**:
+Pull und Push mit dem verbundenen Remote.
+_Vermeiden_: Sync, Synchronisation
+
+## Verteilung
+
+**Release**:
+Eine veröffentlichte Version mit Installer, Zip und Prüfsummen auf GitHub.
+_Vermeiden_: Build, Ausgabe
+
+**Update-Check**:
+Die tägliche Abfrage der neuesten Release mit einem Hinweis in der App; lädt nichts herunter.
+_Vermeiden_: Auto-Update, Updater
+
+**Nutzerdaten**:
+Notizordner, Einstellungen und Git-Anmeldung. Installieren, Aktualisieren und Deinstallieren
+lassen sie unverändert.
+_Vermeiden_: App-Daten, Profil

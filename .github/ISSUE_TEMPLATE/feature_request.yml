@@ -1,18 +1,22 @@
-name: Feature request
-description: Suggest an idea
+name: Idee vorschlagen
+description: Eine neue Funktion oder Verbesserung.
 labels: [enhancement]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Bitte zuerst in der [Roadmap](https://github.com/Vinc0739/staged/blob/main/docs/roadmap.md) nachsehen, ob die Idee schon geplant ist.
   - type: textarea
     id: problem
     attributes:
-      label: What problem do you want to solve
+      label: Welches Problem soll gelöst werden?
     validations:
       required: true
   - type: textarea
     id: idea
     attributes:
-      label: Idea
+      label: Vorschlag
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives you considered
+      label: Bedachte Alternativen

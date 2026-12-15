@@ -1,4 +1,4 @@
-//! Embeds the application icon into the Windows executable.
+//! Bettet das App-Icon in die Windows-Programmdatei ein.
 fn main() {
     println!("cargo:rerun-if-changed=assets/icon/staged.rc");
     println!("cargo:rerun-if-changed=assets/icon/staged.ico");

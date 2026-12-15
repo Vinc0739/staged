@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Builds a universal Staged.app (arm64 + x86_64) and a .dmg + .app zip.
-# Usage: packaging/macos/build-dmg.sh <version>
-# Expects target/aarch64-apple-darwin/release/staged, target/x86_64-apple-darwin/release/staged
-# and dist/icons/*.png (make-icons.mjs).
-# Signing/notarisation only when APPLE_SIGNING_IDENTITY (and for notarisation APPLE_ID,
-# APPLE_TEAM_ID, APPLE_APP_PASSWORD) are set. Otherwise the app is ad-hoc signed (unsigned
-# for Gatekeeper: users must right-click > Open once).
+# Baut eine universelle Staged.app (arm64 + x86_64), ein .dmg und ein Zip der App.
+# Aufruf: packaging/macos/build-dmg.sh <version>
+# Erwartet target/aarch64-apple-darwin/release/staged, target/x86_64-apple-darwin/release/staged
+# und dist/icons/*.png (make-icons.mjs).
+# Signieren und Notarisieren nur mit APPLE_SIGNING_IDENTITY (zum Notarisieren zusätzlich
+# APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD). Sonst ist die App nur ad hoc signiert:
+# Gatekeeper verlangt dann einmal Rechtsklick > Öffnen.
 set -euo pipefail
 VERSION="${1:?version}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"

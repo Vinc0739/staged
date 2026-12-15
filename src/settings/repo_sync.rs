@@ -29,6 +29,11 @@ const HEADER: &str = "# Von Staged verwaltet. Geräte-spezifisches steht hier ni
 
 /// Entprellzeit des Watchers.
 const DEBOUNCE: Duration = Duration::from_millis(150);
+/// Wie oft eine Datei erneut gelesen wird, wenn währenddessen ein eigener
+/// Schreibvorgang bestätigt wurde.
+const RECHECKS: usize = 5;
+/// Abstand der zwei Lesevorgänge, die einen Stand als fertig geschrieben bestätigen.
+const SETTLE: Duration = Duration::from_millis(30);
 
 /// Was beim Einschalten passieren würde. Planen schreibt nichts.
 #[derive(Clone, Debug, PartialEq)]
@@ -137,7 +142,15 @@ pub fn disable(store: &mut SettingsStore, keep_copy: bool) {
     }
 }
 
-type Hashes = HashMap<PathBuf, Option<u64>>;
+/// Pro Datei der zuletzt bekannte Hash und eine Generation, die jede Bestätigung
+/// eines eigenen Schreibvorgangs erhöht.
+type Hashes = HashMap<PathBuf, Known>;
+
+#[derive(Clone, Copy)]
+struct Known {
+    hash: Option<u64>,
+    generation: u64,
+}
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
@@ -147,6 +160,23 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 
 fn hash_file(path: &Path) -> Option<u64> {
     std::fs::read(path).ok().map(|b| hash_bytes(&b))
+}
+
+/// Hash eines Stands, der sich nicht mehr bewegt: zwei Lesevorgänge kurz
+/// hintereinander müssen übereinstimmen. Sonst könnte ein Lesevorgang mitten in
+/// `fs::write` (Datei schon geleert, noch nicht neu geschrieben) eine Änderung
+/// vortäuschen, die gleich darauf wieder verschwindet (beobachtet unter macOS).
+fn settled_hash(path: &Path) -> Option<u64> {
+    let mut last = hash_file(path);
+    for _ in 0..10 {
+        thread::sleep(SETTLE);
+        let now = hash_file(path);
+        if now == last {
+            return now;
+        }
+        last = now;
+    }
+    last
 }
 
 /// Beobachtet Dateien. Meldet eine Änderung erst nach 150 ms Ruhe und nur,
@@ -165,16 +195,73 @@ impl Watcher {
     pub fn acknowledge_content(&self, path: &Path, bytes: &[u8]) {
         if let Ok(mut known) = self.known.lock() {
             if let Some(slot) = known.get_mut(path) {
-                *slot = Some(hash_bytes(bytes));
+                slot.hash = Some(hash_bytes(bytes));
+                slot.generation += 1;
             }
         }
     }
 }
 
+/// Vergleicht den festen Stand jeder Datei mit dem bekannten Hash und übernimmt
+/// Abweichungen. Gibt zurück, ob sich etwas geändert hat; `None`, wenn die
+/// Sperre unbrauchbar ist.
+///
+/// Die Sperre wird nur kurz gehalten: Lesen und Warten auf einen festen Stand
+/// laufen ohne sie, damit das Speichern aus der Oberfläche nie wartet. Bestätigt
+/// die Oberfläche während des Lesens einen eigenen Schreibvorgang, ist das
+/// Leseergebnis für diese Datei veraltet; sie wird sofort erneut gelesen, damit
+/// eine Änderung von außen kurz danach nicht verloren geht.
+fn check(shared: &Mutex<Hashes>) -> Option<bool> {
+    let mut paths: Vec<PathBuf> = shared.lock().ok()?.keys().cloned().collect();
+    let mut changed = false;
+    for _ in 0..RECHECKS {
+        if paths.is_empty() {
+            break;
+        }
+        let before: Vec<(PathBuf, u64)> = {
+            let known = shared.lock().ok()?;
+            paths
+                .iter()
+                .filter_map(|p| Some((p.clone(), known.get(p)?.generation)))
+                .collect()
+        };
+        let read: Vec<(PathBuf, u64, Option<u64>)> = before
+            .into_iter()
+            .map(|(p, generation)| {
+                let now = settled_hash(&p);
+                (p, generation, now)
+            })
+            .collect();
+        let mut known = shared.lock().ok()?;
+        paths.clear();
+        for (path, generation, now) in read {
+            let Some(slot) = known.get_mut(&path) else {
+                continue;
+            };
+            if slot.generation != generation {
+                paths.push(path);
+            } else if now != slot.hash {
+                slot.hash = now;
+                changed = true;
+            }
+        }
+    }
+    Some(changed)
+}
+
 /// Beobachtet `paths`. `on_change` läuft auf einem Hintergrund-Thread.
 pub fn watch(paths: Vec<PathBuf>, on_change: impl Fn() + Send + 'static) -> Watcher {
     let known: Arc<Mutex<Hashes>> = Arc::new(Mutex::new(
-        paths.iter().map(|p| (p.clone(), hash_file(p))).collect(),
+        paths
+            .iter()
+            .map(|p| {
+                let known = Known {
+                    hash: hash_file(p),
+                    generation: 0,
+                };
+                (p.clone(), known)
+            })
+            .collect(),
     ));
     let (tx, rx) = mpsc::channel::<notify::Result<notify::Event>>();
     let inner = notify::recommended_watcher(move |ev| {
@@ -227,16 +314,9 @@ pub fn watch(paths: Vec<PathBuf>, on_change: impl Fn() + Send + 'static) -> Watc
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-            let mut changed = false;
-            if let Ok(mut known) = shared.lock() {
-                for (path, old) in known.iter_mut() {
-                    let now = hash_file(path);
-                    if now != *old {
-                        *old = now;
-                        changed = true;
-                    }
-                }
-            }
+            let Some(changed) = check(&shared) else {
+                return;
+            };
             if changed {
                 on_change();
             }

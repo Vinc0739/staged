@@ -48,8 +48,8 @@ ttf-parser = "0.25"
 gpui = { package = "gpui-pre", version = "=0.3.16", features = ["test-support"] }
 tempfile = "3"
 
-# CI only (`--profile ci`): same as dev, but with minimal debug info so compiling and
-# linking are faster and the cache is smaller. Local builds keep the normal dev profile.
+# Nur CI (`--profile ci`): wie dev, aber mit minimalen Debug-Infos, damit Übersetzen und
+# Linken schneller gehen und der Cache kleiner bleibt. Lokal gilt das normale dev-Profil.
 [profile.ci]
 inherits = "dev"
 debug = "line-tables-only"
