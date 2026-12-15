@@ -14,7 +14,7 @@ visibility="$(gh api "repos/$repo" -q .visibility)"
 fail=0
 echo "Repository: $repo ($visibility)"
 
-step() { printf '%-44s' "$1"; }
+step() { printf '%-50s' "$1"; }
 ok() { echo "ok"; }
 warn() { echo "nicht gesetzt: $1"; fail=1; }
 
