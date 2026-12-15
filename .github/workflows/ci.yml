@@ -78,9 +78,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Wenn die Tests laufen: PRs nur unter Linux (Windows kostet 2x, macOS 10x Minuten),
-        # Push auf main und manuelle Läufe unter allen drei Systemen.
-        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","key":"linux-x64"}]' || '[{"os":"ubuntu-latest","key":"linux-x64"},{"os":"windows-latest","key":"windows-x64"},{"os":"macos-latest","key":"macos-arm64"}]') }}
+        # Immer alle drei Systeme; für öffentliche Repos sind die Standard-Runner kostenlos.
+        include:
+          - { os: ubuntu-latest, key: linux-x64 }
+          - { os: windows-latest, key: windows-x64 }
+          - { os: macos-latest, key: macos-arm64 }
     steps:
       - uses: actions/checkout@v7
       - name: Linux-Systempakete installieren
