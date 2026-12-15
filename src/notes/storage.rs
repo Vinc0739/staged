@@ -2,6 +2,7 @@
 //! Front-Matter, Papierkorb, Verzeichnis-Scan und Watcher. Kein GPUI.
 
 use anyhow::{anyhow, bail, Context, Result};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -338,16 +339,39 @@ pub fn write_meta(dir: &Path, meta: &TreeMeta) -> Result<()> {
 /// Schreibt über eine Temp-Datei im selben Ordner und benennt um, damit nie
 /// eine halbe Datei liegen bleibt.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_note_bytes(path, bytes, true)
+}
+
+/// Schreibt eine neue Datei, ohne einen vorhandenen Eintrag zu ersetzen.
+pub fn write_atomic_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_note_bytes(path, bytes, false)
+}
+
+fn publish_note_bytes(path: &Path, bytes: &[u8], overwrite: bool) -> Result<()> {
     let dir = path.parent().ok_or_else(|| anyhow!("kein Ordner"))?;
-    let name = path
-        .file_name()
+    path.file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow!("kein Dateiname"))?;
-    let tmp = dir.join(format!(".{name}.staged-tmp"));
-    std::fs::write(&tmp, bytes).with_context(|| format!("{}", tmp.display()))?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".").suffix(".staged-tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Preserve the file mode used by std::fs::write, subject to umask.
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut tmp = builder
+        .tempfile_in(dir)
+        .with_context(|| format!("{}", path.display()))?;
+    tmp.write_all(bytes)
+        .with_context(|| format!("{}", tmp.path().display()))?;
+    if overwrite {
+        tmp.persist(path)
+    } else {
+        tmp.persist_noclobber(path)
+    }
+    .map_err(|e| e.error)
+    .with_context(|| format!("{}", path.display()))?;
     Ok(())
 }
 

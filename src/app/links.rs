@@ -523,7 +523,7 @@ impl Workspace {
         if path.exists() {
             return;
         }
-        match crate::notes::storage::write_atomic(&path, format!("# {clean}\n").as_bytes()) {
+        match crate::notes::storage::write_atomic_new(&path, format!("# {clean}\n").as_bytes()) {
             Ok(()) => {
                 if let Some(sb) = self.sidebar.clone() {
                     sb.update(cx, |sb, cx| sb.refresh(cx));

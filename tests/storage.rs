@@ -22,11 +22,57 @@ mod ui {
     pub use super::colour;
 }
 
-use notes::storage::{watch_root, FolderTrash, FsChange};
+use notes::storage::{watch_root, write_atomic, write_atomic_new, FolderTrash, FsChange};
 use notes::tree::{NodeKind, NoteTree};
 use std::fs;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
+
+#[test]
+fn note_writes_leave_existing_temporary_entries_untouched() {
+    let d = tempfile::tempdir().unwrap();
+    let note = d.path().join("Note.md");
+    let stale = d.path().join(".Note.md.staged-tmp");
+    fs::write(&stale, "untouched").unwrap();
+
+    write_atomic_new(&note, b"new note").unwrap();
+    assert_eq!(fs::read(&note).unwrap(), b"new note");
+    write_atomic(&note, b"updated note").unwrap();
+    assert_eq!(fs::read(&note).unwrap(), b"updated note");
+    fs::remove_file(&note).unwrap();
+    write_atomic(&note, b"recreated note").unwrap();
+    assert_eq!(fs::read(&note).unwrap(), b"recreated note");
+    assert_eq!(fs::read(&stale).unwrap(), b"untouched");
+    assert_eq!(fs::read_dir(d.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn creating_a_note_does_not_replace_an_existing_destination() {
+    let d = tempfile::tempdir().unwrap();
+    let note = d.path().join("Note.md");
+    fs::write(&note, "existing note").unwrap();
+
+    let err = write_atomic_new(&note, b"new note").unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&note).unwrap(), b"existing note");
+    assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn creating_a_note_preserves_a_dangling_destination() {
+    let d = tempfile::tempdir().unwrap();
+    let note = d.path().join("Note.md");
+    let missing = d.path().join("missing");
+    std::os::unix::fs::symlink(&missing, &note).unwrap();
+
+    assert!(write_atomic_new(&note, b"new note").is_err());
+    assert_eq!(fs::read_link(&note).unwrap(), missing);
+    assert!(!missing.exists());
+}
 
 /// Sammelt gemeldete Änderungen, bis eine für `name` dabei ist.
 fn wait_for(rx: &Receiver<Vec<FsChange>>, name: &str) -> Option<Vec<FsChange>> {
