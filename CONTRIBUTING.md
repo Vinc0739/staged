@@ -28,8 +28,11 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Alle drei müssen lokal grün sein. Die CI prüft zusätzlich Formatierung, `cargo deny` und
-`cargo audit` sowie Clippy und Tests unter Windows, macOS und Linux.
+Alle drei müssen lokal grün sein. Die CI prüft immer Formatierung, `cargo deny` und
+`cargo audit`. Clippy und Tests laufen dort nur, wenn die Repo-Variable `PR_TESTS` auf `true`
+steht: bei Pull Requests unter Linux, auf `main` und bei manuellen Läufen unter Windows,
+macOS und Linux. Clippy läuft nur unter Linux. Eine grüne CI im Pull Request ersetzt also
+nicht den lokalen Lauf.
 
 Änderungen an der Oberfläche in einem echten Fenster ausprobieren und im Pull Request
 mit einem Screenshot zeigen.

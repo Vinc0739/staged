@@ -1116,6 +1116,13 @@ impl Workspace {
             .update(cx, |bar, cx| bar.push_notice(notice, cx));
     }
 
+    /// Zeigt einen Hinweis und meldet, ob er tatsächlich angezeigt wird
+    /// (bei vielen offenen Fehlern verwirft die Statusleiste Hinweise).
+    fn announce(&mut self, notice: Notice, cx: &mut Context<Self>) -> bool {
+        self.say(notice.clone(), cx);
+        self.statusbar.read(cx).notices().contains(&notice)
+    }
+
     /// Zeigt Kürzel-Konflikte nur, wenn sie neu sind: eine weggeklickte
     /// Meldung kommt bei jedem Neuladen nicht wieder, bis sich der Konflikt
     /// ändert.
@@ -1526,6 +1533,7 @@ impl Workspace {
                 .timer(crate::update::FIRST_DELAY)
                 .await;
             loop {
+                let mut wait = crate::update::INTERVAL;
                 let enabled = cx.update(|cx| {
                     cx.try_global::<AppSettings>()
                         .is_some_and(|s| Snapshot::of(&s.0).update_check)
@@ -1542,15 +1550,20 @@ impl Workspace {
                                 NoticeActionKind::OpenUrl(r.url.clone()),
                             )],
                         );
-                        if this.update(cx, |this, cx| this.say(notice, cx)).is_err() {
+                        // Bei vielen offenen Fehlern verwirft die Statusleiste den
+                        // Hinweis; dann gilt die Version nicht als gemeldet.
+                        let Ok(shown) = this.update(cx, |this, cx| this.announce(notice, cx))
+                        else {
                             break;
+                        };
+                        if shown {
+                            announced = Some(r.version);
+                        } else {
+                            wait = crate::update::RETRY;
                         }
-                        announced = Some(r.version);
                     }
                 }
-                cx.background_executor()
-                    .timer(crate::update::INTERVAL)
-                    .await;
+                cx.background_executor().timer(wait).await;
             }
         }));
     }
@@ -4985,6 +4998,29 @@ mod tests {
     fn install_settings(cx: &mut TestAppContext, dir: &Path) {
         let (store, _) = SettingsStore::load(dir.join("settings.toml"), None);
         cx.update(|cx| cx.set_global(AppSettings(store)));
+    }
+
+    #[gpui::test]
+    fn update_notice_counts_as_announced_only_when_shown(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        let w = open_window(cx, d.path());
+        let info = |v: &str| Notice::info(format!("Staged {v} ist verfügbar."), vec![]);
+        let shown = w
+            .update(cx, |ws, _, cx| ws.announce(info("9.0.0"), cx))
+            .unwrap();
+        assert!(shown);
+        // Drei offene Fehler belegen alle Plätze; ein Hinweis fällt sofort heraus.
+        w.update(cx, |ws, _, cx| {
+            for i in 0..3 {
+                ws.say(Notice::new(format!("Fehler {i}"), vec![]), cx);
+            }
+        })
+        .unwrap();
+        let shown = w
+            .update(cx, |ws, _, cx| ws.announce(info("9.0.1"), cx))
+            .unwrap();
+        assert!(!shown);
     }
 
     #[gpui::test]

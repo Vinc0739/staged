@@ -45,7 +45,8 @@ gh api -X PATCH "repos/$repo" --silent --input - <<'JSON' && ok || warn "secret 
 JSON
 
 # Der Name eines Rulesets ist der Dateiname; die Datei muss denselben Namen tragen.
-if ! existing="$(gh api "repos/$repo/rulesets" -q '.[] | "\(.id) \(.name)"')"; then
+# Alle Seiten, und nur Rulesets des Repositorys selbst (keine geerbten der Organisation).
+if ! existing="$(gh api --paginate "repos/$repo/rulesets?includes_parents=false" -q '.[] | "\(.id) \(.name)"')"; then
   echo "Rulesets lassen sich nicht auflisten; übersprungen."; fail=1; existing=""
   skip_rulesets=1
 fi

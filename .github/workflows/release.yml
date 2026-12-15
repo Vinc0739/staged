@@ -42,10 +42,14 @@ jobs:
         with:
           node-version: 22
       - name: Version ohne führendes v
-        run: echo "V=${VERSION#v}" >> "$GITHUB_ENV"
+        run: |
+          echo "V=${VERSION#v}" >> "$GITHUB_ENV"
+          # Nur Zahlen (ohne -rc.1 oder -test), für die Dateiversion des Installers.
+          v="${VERSION#v}"; echo "VN=${v%%[-+]*}" >> "$GITHUB_ENV"
       # Ein Tag muss zur Version in Cargo.toml passen, sonst meldet die App die falsche Version.
+      # Gilt nur für den Push eines Tags; Probeläufe (workflow_dispatch) haben eine eigene Version.
       - name: Tag passt zu Cargo.toml
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: |
           cargo_v="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
           [ "$cargo_v" = "$V" ] || { echo "Tag $V passt nicht zu Cargo.toml ($cargo_v)"; exit 1; }
@@ -75,7 +79,7 @@ jobs:
         run: |
           command -v iscc >/dev/null || choco install innosetup -y --no-progress
           ISCC="$(command -v iscc || echo '/c/Program Files (x86)/Inno Setup 6/ISCC.exe')"
-          "$ISCC" "/DAppVersion=${V}" packaging/windows/staged.iss
+          "$ISCC" "/DAppVersion=${V}" "/DAppNumVersion=${VN}" packaging/windows/staged.iss
       - name: Installer signieren (optional)
         if: ${{ env.WIN_CERT_B64 != '' }}
         env:
@@ -190,10 +194,11 @@ jobs:
   publish:
     needs: [windows, macos, linux]
     runs-on: ubuntu-latest
-    # Probeläufe (workflow_dispatch) bauen nur. Übersprungene macOS- und Linux-Jobs
+    # Nur der Push eines Tags veröffentlicht; Probeläufe (workflow_dispatch) bauen nur,
+    # auch wenn sie auf einem Tag gestartet werden. Übersprungene macOS- und Linux-Jobs
     # zählen nicht als Fehler; ein fehlgeschlagener schon.
     if: >-
-      !cancelled() && startsWith(github.ref, 'refs/tags/v')
+      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
       && needs.windows.result == 'success'
       && !contains(needs.*.result, 'failure')
     permissions:

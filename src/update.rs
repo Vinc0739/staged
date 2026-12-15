@@ -11,6 +11,8 @@ use serde_json::Value;
 const LATEST_URL: &str = "https://api.github.com/repos/Vinc0739/staged/releases/latest";
 /// Abstand zwischen zwei Prüfungen, solange die App läuft.
 pub const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Neuer Versuch, wenn ein Hinweis keinen Platz hatte (zu viele offene Fehler).
+pub const RETRY: Duration = Duration::from_secs(60 * 60);
 /// Erste Prüfung kurz nach dem Start, damit sie den Start nicht verlangsamt.
 pub const FIRST_DELAY: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(10);

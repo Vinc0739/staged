@@ -99,7 +99,9 @@ Kommt nach den anderen Themen, damit neue Texte nur einmal übersetzt werden.
 
 ## Wie eine Version entsteht
 
-1. Version in `Cargo.toml` erhöhen, `docs/releases/<version>.md` schreiben, Roadmap anpassen.
+1. Version in `Cargo.toml` erhöhen und `cargo update -p staged --offline` ausführen, damit
+   `Cargo.lock` dieselbe Version trägt (beide zusammen committen). `docs/releases/<version>.md`
+   schreiben, Roadmap anpassen.
 2. Lokal: `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`,
    `cargo test --locked`.
 3. Tag `v<version>` auf `main`. `release.yml` prüft, ob Tag und `Cargo.toml` übereinstimmen,
