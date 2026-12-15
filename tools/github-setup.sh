@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# Setzt Einstellungen, Rulesets und Variablen des GitHub-Repositorys nach dem Stand im Repo.
+# Setzt Einstellungen und Rulesets des GitHub-Repositorys nach dem Stand im Repo.
 # Mehrfach ausführbar. Aufruf: tools/github-setup.sh [owner/repo]   Benötigt: gh (angemeldet, Admin).
 #
 # Rulesets: .github/rulesets/*.json (main: nur per PR, ci-ok Pflicht, Squash, kein Force-Push;
-# release-tags: v*-Tags nur durch Admins). Bei privaten Repos im kostenlosen Plan lehnt GitHub
-# Rulesets ab; dann nach dem Umschalten auf öffentlich erneut ausführen.
-# PR_TESTS wird nur bei öffentlichem Repo auf true gesetzt (Actions-Minuten sind dann frei).
+# release-tags: v*-Tags nur durch Admins). Private Sicherheitsmeldungen und Secret Scanning
+# gehen im kostenlosen Plan nur bei öffentlichen Repos; nach dem Umschalten erneut ausführen.
 set -euo pipefail
 
 repo="${1:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}"
@@ -64,15 +63,5 @@ for file in "$dir"/.github/rulesets/*.json; do
     *) warn "mehrere Rulesets heißen \"$name\" ($(tr '\n' ' ' <<<"$ids")); bitte von Hand bereinigen" ;;
   esac
 done
-
-step "Variable PR_TESTS"
-if [ "$visibility" = "public" ]; then
-  gh variable set PR_TESTS --repo "$repo" --body true && ok || warn "PR_TESTS"
-elif [ "$(gh variable get PR_TESTS --repo "$repo" 2>/dev/null)" = "true" ]; then
-  # Bei privaten Repos kosten die Tests Actions-Minuten; abschalten ist eine bewusste Entscheidung.
-  warn "PR_TESTS=true bei privatem Repo; Tests kosten Minuten (abschalten: gh variable set PR_TESTS --body false)"
-else
-  echo "übersprungen (Repo ist nicht öffentlich)"
-fi
 
 [ "$fail" = 0 ] && echo "Fertig." || { echo "Fertig, mit Lücken (siehe oben)."; exit 1; }

@@ -70,9 +70,7 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     needs: changes
-    # Läuft nur, wenn die Repo-Variable PR_TESTS auf true steht (PR, Push auf main und manuell).
-    # Solange sie fehlt, laufen die Tests nur lokal (siehe CONTRIBUTING.md).
-    if: needs.changes.outputs.code == 'true' && vars.PR_TESTS == 'true'
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
