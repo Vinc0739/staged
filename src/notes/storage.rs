@@ -741,6 +741,17 @@ pub fn pick_item(items: &[TrashItemInfo], entry: &DeletedEntry) -> Option<usize>
 
 /// Der erste freie Name neben `original`: `Name 2.md`, `Name 3.md`, ...
 pub fn numbered_free_name(original: &Path) -> PathBuf {
+    numbered_free_name_with(original, |path| {
+        Ok::<_, std::convert::Infallible>(std::fs::symlink_metadata(path).is_ok())
+    })
+    .unwrap()
+}
+
+/// Wählt einen freien Namen relativ zum Aufrufer (auch für offene Ordner).
+pub(super) fn numbered_free_name_with<E>(
+    original: &Path,
+    mut occupied: impl FnMut(&Path) -> std::result::Result<bool, E>,
+) -> std::result::Result<PathBuf, E> {
     let parent = original.parent().unwrap_or(Path::new(""));
     let stem = original.file_stem().and_then(|s| s.to_str()).unwrap_or("x");
     let ext = original
@@ -751,8 +762,8 @@ pub fn numbered_free_name(original: &Path) -> PathBuf {
     let mut n = 2;
     loop {
         let target = parent.join(format!("{stem} {n}{ext}"));
-        if std::fs::symlink_metadata(&target).is_err() {
-            return target;
+        if !occupied(&target)? {
+            return Ok(target);
         }
         n += 1;
     }

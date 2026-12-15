@@ -2,18 +2,23 @@
 //!
 //! Löschen verschiebt den Eintrag (Notiz oder Ordner mit Inhalt) per `rename`
 //! auf demselben Datenträger und schreibt eine kleine `meta.toml` dazu
-//! (ursprünglicher relativer Pfad, Löschzeit, Art, Titel, Icon). Keine
-//! Betriebssystem-APIs, deshalb gleich auf Linux, macOS und Windows. Der
+//! (ursprünglicher relativer Pfad, Löschzeit, Art, Titel, Icon). Der
 //! Ordner beginnt mit einem Punkt: der Baum, der Scan und der Watcher
 //! ignorieren ihn, und `REPO_IGNORE` gehört in die Ignorierliste der
 //! Git-Sicherung.
 
 use crate::notes::storage::{
-    numbered_free_name, parse_front_matter, read_meta, sanitize_file_name, DeletedEntry, Trash,
+    numbered_free_name_with, parse_front_matter, read_meta, sanitize_file_name, DeletedEntry, Trash,
 };
 use anyhow::{anyhow, bail, Context, Result};
+#[cfg(not(windows))]
+use cap_fs_ext::DirExt;
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, OpenOptions};
 use serde::{Deserialize, Serialize};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
@@ -26,6 +31,8 @@ pub const TRASH_REL: &str = ".staged/trash";
     reason = "die Git-Sicherung (Task 13) trägt es in ihre Ignorierliste ein"
 )]
 pub const REPO_IGNORE: &[&str] = &[".staged/trash/"];
+const STATE_DIR: &str = ".staged";
+const TRASH_DIR: &str = "trash";
 const META_FILE: &str = "meta.toml";
 const SECS_PER_DAY: i64 = 86_400;
 
@@ -79,13 +86,18 @@ pub fn relative_to(root: &str, path: &str) -> Option<String> {
 /// Laufwerke und `..` sind verboten: der Papierkorb darf nie aus dem
 /// Notizordner hinausschreiben.
 pub fn join_relative(root: &Path, rel: &str) -> Result<PathBuf> {
+    if rel.starts_with(['/', '\\']) {
+        bail!("ungültiger Pfad im Papierkorb: {rel}");
+    }
     let mut out = root.to_path_buf();
     let mut any = false;
     for part in rel.split(['/', '\\']) {
         match part {
             "" | "." => continue,
             ".." => bail!("ungültiger Pfad im Papierkorb: {rel}"),
-            p if has_drive(p) && p.len() == 2 => bail!("ungültiger Pfad im Papierkorb: {rel}"),
+            p if has_drive(p) || (cfg!(windows) && p.contains(':')) => {
+                bail!("ungültiger Pfad im Papierkorb: {rel}")
+            }
             p => {
                 out.push(p);
                 any = true;
@@ -130,7 +142,13 @@ fn deleted_at_of(dir_name: &str) -> i64 {
 }
 
 fn safe_dir_name(name: &str) -> Result<&str> {
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\'])
+        || has_drive(name)
+        || (cfg!(windows) && name.contains(':'))
+    {
         bail!("ungültiger Papierkorb-Eintrag: {name}");
     }
     Ok(name)
@@ -177,92 +195,215 @@ pub struct InternalTrash {
     root: PathBuf,
 }
 
+// Keep the parent handles alive too: on Windows cap-std holds directory
+// handles without FILE_SHARE_DELETE while it resolves operations by path.
+struct TrashDirs {
+    trash: Dir,
+    _state: Dir,
+    workspace: Dir,
+}
+
+// cap-std 3.4 strips the verbatim Windows prefix when converting an open
+// handle to a path, including for UNC shares. Preserve the OS path here.
+// The verified directories stay open without FILE_SHARE_DELETE throughout
+// these calls, so their names cannot be replaced by a junction or symlink.
+#[cfg(windows)]
+fn windows_dir_path(dir: &Dir) -> io::Result<PathBuf> {
+    let path = winx::file::get_file_path(&dir.try_clone()?.into_std_file())?;
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ungültiger Ordnerpfad",
+        ));
+    }
+    Ok(path)
+}
+
+#[cfg(windows)]
+type DirEntries = std::fs::ReadDir;
+#[cfg(not(windows))]
+type DirEntries = cap_std::fs::ReadDir;
+
+fn entries(dir: &Dir) -> io::Result<DirEntries> {
+    #[cfg(windows)]
+    {
+        std::fs::read_dir(windows_dir_path(dir)?)
+    }
+    #[cfg(not(windows))]
+    dir.entries()
+}
+
+fn create_child(dir: &Dir, name: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::fs::create_dir(windows_dir_path(dir)?.join(name))
+    }
+    #[cfg(not(windows))]
+    dir.create_dir(name)
+}
+
+fn move_child(from: &Dir, name: &OsStr, to: &Dir, dest: &OsStr) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::fs::rename(
+            windows_dir_path(from)?.join(name),
+            windows_dir_path(to)?.join(dest),
+        )
+    }
+    #[cfg(not(windows))]
+    from.rename(name, to, dest)
+}
+
+fn remove_entry(dir: &Dir, name: &str) -> io::Result<()> {
+    // Neither implementation follows symlinks during recursive removal.
+    #[cfg(windows)]
+    {
+        std::fs::remove_dir_all(windows_dir_path(dir)?.join(name))
+    }
+    #[cfg(not(windows))]
+    dir.remove_dir_all(name)
+}
+
+fn open_child_nofollow(parent: &Dir, name: &Path) -> io::Result<Dir> {
+    #[cfg(windows)]
+    {
+        use cap_fs_ext::OpenOptionsMaybeDirExt;
+        use cap_std::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        const FILE_SHARE_READ: u32 = 1;
+        // Deny write and delete access while this handle is used for path
+        // operations. Check the opened object, including non-symlink reparse points.
+        let file = parent.open_with(
+            name,
+            OpenOptions::new()
+                .read(true)
+                .maybe_dir(true)
+                .follow(FollowSymlinks::No)
+                .share_mode(FILE_SHARE_READ),
+        )?;
+        let meta = file.metadata()?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "ungültiger Papierkorb-Ordner",
+            ));
+        }
+        Ok(Dir::from_std_file(file.into_std()))
+    }
+    #[cfg(not(windows))]
+    parent.open_dir_nofollow(name)
+}
+
+fn open_child(parent: &Dir, name: impl AsRef<Path>, create: bool) -> io::Result<Dir> {
+    let name = name.as_ref();
+    match open_child_nofollow(parent, name) {
+        Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+            match create_child(parent, name) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+            open_child_nofollow(parent, name)
+        }
+        result => result,
+    }
+}
+
+fn open_parents(root: &Dir, parent: &Path, create: bool) -> Result<Vec<Dir>> {
+    let mut parents = vec![root.try_clone()?];
+    for component in parent.components() {
+        let Component::Normal(name) = component else {
+            bail!("ungültiger Pfad im Papierkorb");
+        };
+        parents.push(open_child(parents.last().unwrap(), name, create)?);
+    }
+    Ok(parents)
+}
+
 impl InternalTrash {
     pub fn new(root: PathBuf) -> Self {
         InternalTrash { root }
     }
 
+    #[cfg(test)]
     pub fn dir(&self) -> PathBuf {
         self.root.join(TRASH_REL)
     }
 
-    fn entry_dir(&self, dir_name: &str) -> Result<PathBuf> {
-        Ok(self.dir().join(safe_dir_name(dir_name)?))
+    fn open(&self, create: bool) -> io::Result<TrashDirs> {
+        let workspace = Dir::open_ambient_dir(&self.root, ambient_authority())?;
+        let state = open_child(&workspace, STATE_DIR, create)?;
+        let trash = open_child(&state, TRASH_DIR, create)?;
+        Ok(TrashDirs {
+            trash,
+            _state: state,
+            workspace,
+        })
+    }
+
+    fn open_existing(&self) -> Result<Option<TrashDirs>> {
+        match self.open(false) {
+            Ok(dirs) => Ok(Some(dirs)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).context("Papierkorb öffnen"),
+        }
     }
 
     /// Alle Einträge, neueste zuerst. Ein Eintrag ohne lesbare `meta.toml`
     /// bleibt sichtbar und lässt sich in den Notizordner zurückholen.
     pub fn list(&self) -> Vec<TrashListing> {
-        let Ok(read) = std::fs::read_dir(self.dir()) else {
-            return Vec::new();
-        };
-        let mut items: Vec<TrashListing> = read
-            .flatten()
-            .filter(|e| e.path().is_dir())
-            .filter_map(|e| {
-                let dir_name = e.file_name().to_string_lossy().into_owned();
-                let meta = std::fs::read_to_string(e.path().join(META_FILE))
-                    .ok()
-                    .and_then(|t| toml::from_str::<TrashMeta>(&t).ok())
-                    .or_else(|| fallback_meta(&e.path(), &dir_name))?;
-                Some(TrashListing { dir_name, meta })
-            })
-            .collect();
-        items.sort_by(|a, b| {
-            b.meta
-                .deleted_at
-                .cmp(&a.meta.deleted_at)
-                .then(b.dir_name.cmp(&a.dir_name))
-        });
-        items
-    }
-
-    /// Der Inhalt eines Eintrags (Datei oder Ordner) im Papierkorb.
-    fn payload(&self, dir_name: &str) -> Result<PathBuf> {
-        let dir = self.entry_dir(dir_name)?;
-        std::fs::read_dir(&dir)
-            .with_context(|| format!("Papierkorb-Eintrag {dir_name}"))?
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| p.file_name().is_some_and(|n| n != META_FILE))
-            .ok_or_else(|| anyhow!("nicht mehr im Papierkorb"))
+        self.open(false)
+            .and_then(|dirs| list_entries(&dirs.trash))
+            .unwrap_or_default()
     }
 
     /// Stellt `dir_name` wieder her: am alten Ort, fehlende Ordner werden
     /// angelegt, ein belegter Name bekommt eine Nummer; nichts wird überschrieben.
     pub fn restore_item(&self, dir_name: &str) -> Result<PathBuf> {
-        let listing = self
-            .list()
-            .into_iter()
-            .find(|l| l.dir_name == dir_name)
-            .ok_or_else(|| anyhow!("nicht mehr im Papierkorb"))?;
-        let from = self.payload(dir_name)?;
-        let mut target = join_relative(&self.root, &listing.meta.original)?;
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Ordner {} anlegen", parent.display()))?;
-        }
-        if std::fs::symlink_metadata(&target).is_ok() {
-            target = numbered_free_name(&target);
-        }
-        std::fs::rename(&from, &target)
-            .with_context(|| format!("Wiederherstellen nach {}", target.display()))?;
-        // Übrig sind nur noch die Metadaten.
-        std::fs::remove_dir_all(self.entry_dir(dir_name)?).ok();
-        Ok(target)
+        let dir_name = safe_dir_name(dir_name)?;
+        let dirs = self.open(false).context("Papierkorb öffnen")?;
+        let entry = open_child(&dirs.trash, dir_name, false)?;
+        let meta =
+            entry_meta(&entry, dir_name).ok_or_else(|| anyhow!("nicht mehr im Papierkorb"))?;
+        let (payload, _) = payload(&entry).ok_or_else(|| anyhow!("nicht mehr im Papierkorb"))?;
+        let target = join_relative(Path::new(""), &meta.original)?;
+        let name = target.file_name().ok_or_else(|| anyhow!("kein Name"))?;
+        let parent = target.parent().unwrap_or(Path::new(""));
+        let parents = open_parents(&dirs.workspace, parent, true)?;
+        let dest = parents.last().unwrap();
+        let occupied = |candidate: &Path| match dest.symlink_metadata(candidate) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        };
+        let name = if occupied(Path::new(name))? {
+            numbered_free_name_with(Path::new(name), occupied)?
+        } else {
+            PathBuf::from(name)
+        };
+        let restored = self.root.join(parent).join(&name);
+        move_child(&entry, &payload, dest, name.as_os_str())
+            .with_context(|| format!("Wiederherstellen nach {}", restored.display()))?;
+        drop(entry);
+        remove_entry(&dirs.trash, dir_name).ok();
+        Ok(restored)
     }
 
     /// Löscht einen Eintrag endgültig. Der einzige nicht umkehrbare Schritt.
     pub fn purge(&self, dir_name: &str) -> Result<()> {
-        let dir = self.entry_dir(dir_name)?;
-        std::fs::remove_dir_all(&dir).with_context(|| format!("Endgültig löschen: {dir_name}"))
+        let dir_name = safe_dir_name(dir_name)?;
+        let dirs = self.open(false).context("Papierkorb öffnen")?;
+        purge_entry(&dirs.trash, dir_name)
     }
 
     /// Leert den Papierkorb; liefert die Zahl der gelöschten Einträge.
     pub fn empty(&self) -> Result<usize> {
-        let items = self.list();
-        for i in &items {
-            self.purge(&i.dir_name)?;
+        let Some(dirs) = self.open_existing()? else {
+            return Ok(0);
+        };
+        let items = list_entries(&dirs.trash)?;
+        for item in &items {
+            purge_entry(&dirs.trash, &item.dir_name)?;
         }
         Ok(items.len())
     }
@@ -274,38 +415,84 @@ impl InternalTrash {
         if days == 0 {
             return Ok(0);
         }
+        let Some(dirs) = self.open_existing()? else {
+            return Ok(0);
+        };
         let limit = i64::from(days) * SECS_PER_DAY;
         let mut n = 0;
-        for item in self.list() {
-            if now - item.meta.deleted_at < limit {
+        for item in list_entries(&dirs.trash)? {
+            if now.saturating_sub(item.meta.deleted_at) < limit {
                 continue;
             }
-            let dir = self.entry_dir(&item.dir_name)?;
+            let dir = self.root.join(TRASH_REL).join(&item.dir_name);
             if protect.iter().any(|p| p.starts_with(&dir)) {
                 continue;
             }
-            self.purge(&item.dir_name)?;
+            purge_entry(&dirs.trash, &item.dir_name)?;
             n += 1;
         }
         Ok(n)
     }
 }
 
-fn fallback_meta(dir: &Path, dir_name: &str) -> Option<TrashMeta> {
-    let payload = std::fs::read_dir(dir)
-        .ok()?
+fn purge_entry(trash: &Dir, dir_name: &str) -> Result<()> {
+    // Recursive removal is relative to the verified trash and does not
+    // descend through symlinks. Reject linked entry directories as well.
+    open_child(trash, dir_name, false)?;
+    remove_entry(trash, dir_name).with_context(|| format!("Endgültig löschen: {dir_name}"))
+}
+
+fn list_entries(trash: &Dir) -> io::Result<Vec<TrashListing>> {
+    let mut items: Vec<TrashListing> = entries(trash)?
         .flatten()
-        .find(|e| e.file_name() != META_FILE)?;
-    let name = payload.file_name().to_string_lossy().into_owned();
+        .filter_map(|e| {
+            let dir_name = e.file_name().into_string().ok()?;
+            safe_dir_name(&dir_name).ok()?;
+            let entry = open_child(trash, &dir_name, false).ok()?;
+            let meta = entry_meta(&entry, &dir_name)?;
+            Some(TrashListing { dir_name, meta })
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        b.meta
+            .deleted_at
+            .cmp(&a.meta.deleted_at)
+            .then(b.dir_name.cmp(&a.dir_name))
+    });
+    Ok(items)
+}
+
+fn payload(entry: &Dir) -> Option<(OsString, bool)> {
+    entries(entry).ok()?.flatten().find_map(|e| {
+        let name = e.file_name();
+        let ty = e.file_type().ok()?;
+        (name != META_FILE && (ty.is_dir() || ty.is_file())).then_some((name, ty.is_dir()))
+    })
+}
+
+fn entry_meta(dir: &Dir, dir_name: &str) -> Option<TrashMeta> {
+    if dir.symlink_metadata(META_FILE).is_ok_and(|m| m.is_file()) {
+        let meta = (|| {
+            let mut text = String::new();
+            dir.open_with(
+                META_FILE,
+                OpenOptions::new().read(true).follow(FollowSymlinks::No),
+            )
+            .ok()?
+            .read_to_string(&mut text)
+            .ok()?;
+            toml::from_str(&text).ok()
+        })();
+        if meta.is_some() {
+            return meta;
+        }
+    }
+    let (payload, is_dir) = payload(dir)?;
+    let name = payload.to_string_lossy().into_owned();
     Some(TrashMeta {
         original: name.clone(),
         deleted_at: deleted_at_of(dir_name),
-        kind: if payload.path().is_dir() {
-            "tree"
-        } else {
-            "node"
-        }
-        .into(),
+        kind: if is_dir { "tree" } else { "node" }.into(),
         title: name,
         icon: None,
     })
@@ -315,6 +502,7 @@ impl Trash for InternalTrash {
     fn put(&self, path: &Path) -> Result<DeletedEntry> {
         let original = relative_original(&self.root, path)
             .ok_or_else(|| anyhow!("{} liegt nicht im Notizordner", path.display()))?;
+        let source = path.strip_prefix(&self.root)?;
         let file_name = path
             .file_name()
             .ok_or_else(|| anyhow!("kein Name"))?
@@ -341,21 +529,36 @@ impl Trash for InternalTrash {
             icon,
         };
         let base = entry_dir_name(meta.deleted_at, &file_name.to_string_lossy());
+        let dirs = self.open(true).context("Papierkorb öffnen")?;
+        let source_parents = open_parents(
+            &dirs.workspace,
+            source.parent().ok_or_else(|| anyhow!("kein Ordner"))?,
+            false,
+        )?;
+        let source_dir = source_parents.last().unwrap();
         let mut dir_name = base.clone();
         let mut n = 2;
-        while self.dir().join(&dir_name).exists() {
-            dir_name = format!("{base}-{n}");
-            n += 1;
+        loop {
+            match create_child(&dirs.trash, Path::new(&dir_name)) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    dir_name = format!("{base}-{n}");
+                    n += 1;
+                }
+                Err(e) => return Err(e).context("Papierkorb-Eintrag anlegen"),
+            }
         }
-        let entry_dir = self.dir().join(&dir_name);
-        std::fs::create_dir_all(&entry_dir)?;
+        let entry = open_child(&dirs.trash, &dir_name, false)?;
         let result = (|| -> Result<()> {
-            std::fs::write(entry_dir.join(META_FILE), toml::to_string(&meta)?)?;
-            std::fs::rename(path, entry_dir.join(&file_name))?;
+            entry
+                .open_with(META_FILE, OpenOptions::new().write(true).create_new(true))?
+                .write_all(toml::to_string(&meta)?.as_bytes())?;
+            move_child(source_dir, &file_name, &entry, &file_name)?;
             Ok(())
         })();
         if let Err(e) = result {
-            std::fs::remove_dir_all(&entry_dir).ok();
+            drop(entry);
+            remove_entry(&dirs.trash, &dir_name).ok();
             return Err(e.context("In den Papierkorb legen"));
         }
         Ok(DeletedEntry {
@@ -586,7 +789,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[cfg(unix)]
     fn works_when_the_notes_root_is_a_symlink() {
         use crate::notes::tree::NoteTree;
         let d = tempfile::tempdir().unwrap();
@@ -602,6 +804,105 @@ mod tests {
         assert!(real.join(TRASH_REL).is_dir(), "Papierkorb im echten Ordner");
         tree.undo_delete(&deleted).unwrap();
         assert!(real.join("n.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_links_at_either_trash_ancestor() {
+        use std::os::unix::fs::symlink;
+
+        for link_to_state in [true, false] {
+            let (tmp, root, trash) = setup();
+            let other = tmp.path().join("other");
+            let foreign_trash = if link_to_state {
+                other.join("trash")
+            } else {
+                other.clone()
+            };
+            let foreign_entry = foreign_trash.join("00000000001-entry");
+            fs::create_dir_all(&foreign_entry).unwrap();
+            fs::write(foreign_entry.join("keep.md"), "keep").unwrap();
+            if link_to_state {
+                symlink(&other, root.join(STATE_DIR)).unwrap();
+            } else {
+                fs::create_dir(root.join(STATE_DIR)).unwrap();
+                symlink(&other, trash.dir()).unwrap();
+            }
+            let note = root.join("note.md");
+            fs::write(&note, "note").unwrap();
+
+            assert!(trash.list().is_empty());
+            assert!(trash.purge("00000000001-entry").is_err());
+            assert!(trash.restore_item("00000000001-entry").is_err());
+            assert!(trash.empty().is_err());
+            assert!(trash.purge_expired(30, now_secs(), &[]).is_err());
+            assert!(trash.put(&note).is_err());
+            assert_eq!(fs::read_to_string(note).unwrap(), "note");
+            assert_eq!(
+                fs::read_to_string(foreign_entry.join("keep.md")).unwrap(),
+                "keep"
+            );
+            assert_eq!(fs::read_dir(&foreign_trash).unwrap().count(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opened_trash_stays_bound_after_its_path_is_replaced() {
+        use std::os::unix::fs::symlink;
+
+        let (tmp, root, trash) = setup();
+        let note = root.join("note.md");
+        fs::write(&note, "note").unwrap();
+        trash.put(&note).unwrap();
+        let opened = trash.open(false).unwrap();
+        let original = tmp.path().join("original");
+        fs::rename(trash.dir(), &original).unwrap();
+        let replacement = tmp.path().join("replacement");
+        fs::create_dir(&replacement).unwrap();
+        symlink(&replacement, trash.dir()).unwrap();
+
+        let items = list_entries(&opened.trash).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(trash.list().is_empty());
+        purge_entry(&opened.trash, &items[0].dir_name).unwrap();
+        assert_eq!(fs::read_dir(original).unwrap().count(), 0);
+        assert!(replacement.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_refuses_a_linked_destination_parent() {
+        use std::os::unix::fs::symlink;
+
+        let (tmp, root, trash) = setup();
+        let folder = root.join("folder");
+        fs::create_dir(&folder).unwrap();
+        let note = folder.join("note.md");
+        fs::write(&note, "note").unwrap();
+        let entry = trash.put(&note).unwrap();
+        fs::remove_dir(&folder).unwrap();
+        let other = tmp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        symlink(&other, folder).unwrap();
+
+        assert!(trash.restore(&entry).is_err());
+        assert_eq!(fs::read_dir(other).unwrap().count(), 0);
+        assert_eq!(trash.list().len(), 1);
+    }
+
+    #[test]
+    fn metadata_free_entry_still_lists_and_restores() {
+        let (_tmp, root, trash) = setup();
+        let entry = trash.dir().join("00000000001-entry");
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join("note.md"), "note").unwrap();
+
+        let item = trash.list().pop().unwrap();
+        assert_eq!(item.meta.deleted_at, 1);
+        let restored = trash.restore_item(&item.dir_name).unwrap();
+        assert_eq!(restored, root.join("note.md"));
+        assert_eq!(fs::read_to_string(restored).unwrap(), "note");
     }
 
     #[test]
