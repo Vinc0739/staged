@@ -44,20 +44,32 @@ gh api -X PATCH "repos/$repo" --silent --input - <<'JSON' && ok || warn "secret 
 {"security_and_analysis":{"secret_scanning":{"status":"enabled"},"secret_scanning_push_protection":{"status":"enabled"}}}
 JSON
 
+# Der Name eines Rulesets ist der Dateiname; die Datei muss denselben Namen tragen.
+if ! existing="$(gh api "repos/$repo/rulesets" -q '.[] | "\(.id) \(.name)"')"; then
+  echo "Rulesets lassen sich nicht auflisten; übersprungen."; fail=1; existing=""
+  skip_rulesets=1
+fi
 for file in "$dir"/.github/rulesets/*.json; do
-  name="$(sed -n 's/^  "name": "\(.*\)",$/\1/p' "$file")"
+  name="$(basename "$file" .json)"
   step "Ruleset $name"
-  id="$(gh api "repos/$repo/rulesets" -q ".[] | select(.name == \"$name\") | .id" 2>/dev/null || true)"
-  if [ -n "$id" ]; then
-    gh api -X PUT "repos/$repo/rulesets/$id" --silent --input "$file" && ok || warn "ruleset $name"
-  else
-    gh api -X POST "repos/$repo/rulesets" --silent --input "$file" && ok || warn "ruleset $name"
+  [ -z "${skip_rulesets:-}" ] || { echo "übersprungen"; continue; }
+  if ! grep -Eq "^[[:space:]]*\"name\":[[:space:]]*\"$name\"" "$file"; then
+    warn "$file trägt nicht den Namen \"$name\""; continue
   fi
+  ids="$(awk -v n="$name" '{id=$1; $1=""; sub(/^ /, "")} $0 == n {print id}' <<<"$existing")"
+  case "$(grep -c . <<<"$ids")" in
+    0) gh api -X POST "repos/$repo/rulesets" --silent --input "$file" && ok || warn "ruleset $name" ;;
+    1) gh api -X PUT "repos/$repo/rulesets/$ids" --silent --input "$file" && ok || warn "ruleset $name" ;;
+    *) warn "mehrere Rulesets heißen \"$name\" ($(tr '\n' ' ' <<<"$ids")); bitte von Hand bereinigen" ;;
+  esac
 done
 
 step "Variable PR_TESTS"
 if [ "$visibility" = "public" ]; then
   gh variable set PR_TESTS --repo "$repo" --body true && ok || warn "PR_TESTS"
+elif [ "$(gh variable get PR_TESTS --repo "$repo" 2>/dev/null)" = "true" ]; then
+  # Bei privaten Repos kosten die Tests Actions-Minuten; abschalten ist eine bewusste Entscheidung.
+  warn "PR_TESTS=true bei privatem Repo; Tests kosten Minuten (abschalten: gh variable set PR_TESTS --body false)"
 else
   echo "übersprungen (Repo ist nicht öffentlich)"
 fi

@@ -46,18 +46,24 @@ pub fn parse_latest(body: &str) -> Option<Release> {
     })
 }
 
-/// Zerlegt `1.2.3` (Zusätze wie `-rc.1` oder `+build` zählen nicht).
-fn numbers(version: &str) -> Option<(u64, u64, u64)> {
-    let core = version.split(['-', '+']).next()?;
+/// Zerlegt `1.2.3` und meldet, ob ein Vorabzusatz (`-rc.1`) folgt; `+build` zählt nicht.
+fn parse(version: &str) -> Option<((u64, u64, u64), bool)> {
+    let version = version.split('+').next()?;
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, !pre.is_empty()),
+        None => (version, false),
+    };
     let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
     let v = (it.next()??, it.next()??, it.next()??);
-    it.next().is_none().then_some(v)
+    it.next().is_none().then_some((v, pre))
 }
 
-/// Ob `candidate` neuer ist als `current`. Unlesbare Versionen sind nie neuer.
+/// Ob `candidate` neuer ist als `current`. Bei gleichen Zahlen ist die finale
+/// Version neuer als eine Vorabversion; Vorabversionen untereinander gelten
+/// als gleich. Unlesbare Versionen sind nie neuer.
 pub fn is_newer(candidate: &str, current: &str) -> bool {
-    match (numbers(candidate), numbers(current)) {
-        (Some(c), Some(r)) => c > r,
+    match (parse(candidate), parse(current)) {
+        (Some((c, c_pre)), Some((r, r_pre))) => c > r || (c == r && r_pre && !c_pre),
         _ => false,
     }
 }
@@ -128,6 +134,14 @@ mod tests {
         assert!(!is_newer("0.2.0-rc.1", "0.2.0"));
         assert!(!is_newer("kaputt", "0.1.0"));
         assert!(!is_newer("1.2", "0.1.0"));
+    }
+
+    #[test]
+    fn final_release_is_newer_than_its_prerelease() {
+        assert!(is_newer("0.2.0", "0.2.0-rc.1"));
+        assert!(!is_newer("0.2.0-rc.2", "0.2.0-rc.1"));
+        assert!(!is_newer("0.2.0+build.5", "0.2.0"));
+        assert!(is_newer("0.2.1-rc.1", "0.2.0"));
     }
 
     #[test]

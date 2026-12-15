@@ -18,10 +18,9 @@ permissions:
 
 jobs:
   prune:
-    if: vars.PR_TESTS == 'true'
+    if: vars.PR_TESTS == 'true' && vars.R2_BUCKET != ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    if: vars.R2_BUCKET != ''
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.R2_WRITE_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_WRITE_SECRET }}

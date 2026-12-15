@@ -62,17 +62,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      # rust-toolchain.toml legt die Version fest; rustup installiert sie beim ersten Aufruf.
-      - name: Festgelegte Toolchain installieren
-        run: |
-          # Der Pi-Runner hat rustup unter /opt/rust; der PATH des Jobs enthält es nicht immer.
-          if [ -d /opt/rust/cargo/bin ]; then echo /opt/rust/cargo/bin >> "$GITHUB_PATH"; export PATH=/opt/rust/cargo/bin:$PATH; fi
-          if ! command -v rustup >/dev/null; then
-            # Runner ohne rustup: einmalig ins Home des Runner-Benutzers installieren.
-            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"
-          fi
-          rustup show active-toolchain || rustup toolchain install
+      - uses: ./.github/actions/rust-toolchain
       - run: cargo fmt --all --check
 
   # Ein Job pro Betriebssystem: ein Build, ein Cache (shared-key pro OS, nur dieser Job speichert).
@@ -88,7 +78,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # PRs nur unter Linux (Windows kostet 2x, macOS 10x Minuten); Push auf main und manuelle Läufe decken alle drei ab.
+        # Wenn die Tests laufen: PRs nur unter Linux (Windows kostet 2x, macOS 10x Minuten),
+        # Push auf main und manuelle Läufe unter allen drei Systemen.
         include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","key":"linux-x64"}]' || '[{"os":"ubuntu-latest","key":"linux-x64"},{"os":"windows-latest","key":"windows-x64"},{"os":"macos-latest","key":"macos-arm64"}]') }}
     steps:
       - uses: actions/checkout@v7
@@ -154,16 +145,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - name: Festgelegte Toolchain installieren
-        run: |
-          # The Pi runner keeps rustup in /opt/rust; its job PATH may not include it.
-          if [ -d /opt/rust/cargo/bin ]; then echo /opt/rust/cargo/bin >> "$GITHUB_PATH"; export PATH=/opt/rust/cargo/bin:$PATH; fi
-          if ! command -v rustup >/dev/null; then
-            # Runner image without rustup: install it once into the runner user's home.
-            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"
-          fi
-          rustup show active-toolchain || rustup toolchain install
+      - uses: ./.github/actions/rust-toolchain
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny

@@ -22,7 +22,12 @@ if [ "$total" -gt "$max" ]; then
     split -l 1000 "$list.del" "$list.chunk."
     for c in "$list".chunk.*; do
       jq -Rn '{Objects: [inputs | {Key: .}], Quiet: true}' <"$c" >"$c.json"
-      "${aws[@]}" s3api delete-objects --bucket "$bucket" --delete "file://$c.json" >/dev/null
+      # Mit Quiet meldet delete-objects nur Fehler; der Exit-Code bleibt trotzdem 0.
+      out=$("${aws[@]}" s3api delete-objects --bucket "$bucket" --delete "file://$c.json" --output json)
+      if [ -n "$out" ] && jq -e '(.Errors // []) | length > 0' <<<"$out" >/dev/null; then
+        echo "delete-objects meldet Fehler:"; jq -r '.Errors[] | "\(.Key): \(.Code) \(.Message)"' <<<"$out"
+        exit 1
+      fi
     done
     total=$(awk -v t="$total" 'NR==FNR{d[$1]=1;next} {if(!($3 in d)) s+=$2} END{print s+0}' "$list.del" "$list")
   fi

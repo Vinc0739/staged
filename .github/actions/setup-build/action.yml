@@ -1,5 +1,5 @@
 name: setup-build
-description: Festgelegte Toolchain, optional sccache auf Cloudflare R2. Ohne Bucket oder Schlüssel läuft der Build ohne Cache.
+description: Festgelegte Toolchain, optional sccache auf Cloudflare R2. Fehlt Bucket, Konto-ID, Schlüssel oder Secret, läuft der Build ohne Cache.
 inputs:
   os-key:
     description: Präfix des Cache-Schlüssels pro System und CPU (linux-x64, windows-x64, …)
@@ -27,10 +27,10 @@ runs:
       shell: bash
       run: rustup show active-toolchain || rustup toolchain install
     - name: sccache installieren
-      if: inputs.bucket != '' && inputs.key-id != ''
+      if: inputs.bucket != '' && inputs.account-id != '' && inputs.key-id != '' && inputs.secret != ''
       uses: mozilla-actions/sccache-action@v0.0.9
     - name: sccache einrichten (R2)
-      if: inputs.bucket != '' && inputs.key-id != ''
+      if: inputs.bucket != '' && inputs.account-id != '' && inputs.key-id != '' && inputs.secret != ''
       shell: bash
       env:
         IN_BUCKET: ${{ inputs.bucket }}
