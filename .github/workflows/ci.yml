@@ -6,6 +6,9 @@ on:
     tags-ignore: ["v*"]
   pull_request:
   workflow_dispatch:
+    # Verdächtiger Build-Cache: erst mit no-cache prüfen, dann den Bestand löschen
+    # (`gh cache delete --all`) und CI auf main neu starten; dieser Lauf baut ohne
+    # Cache und legt ihn neu an.
     inputs:
       no-cache:
         description: "Ohne Build-Cache bauen (unabhängige Prüfung, etwa bei Verdacht auf einen beschädigten Cache)"

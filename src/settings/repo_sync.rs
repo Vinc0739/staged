@@ -29,6 +29,9 @@ const HEADER: &str = "# Von Staged verwaltet. Geräte-spezifisches steht hier ni
 
 /// Entprellzeit des Watchers.
 const DEBOUNCE: Duration = Duration::from_millis(150);
+/// Wie oft eine Datei erneut gelesen wird, wenn währenddessen ein eigener
+/// Schreibvorgang bestätigt wurde.
+const RECHECKS: usize = 5;
 /// Abstand der zwei Lesevorgänge, die einen Stand als fertig geschrieben bestätigen.
 const SETTLE: Duration = Duration::from_millis(30);
 
@@ -199,6 +202,53 @@ impl Watcher {
     }
 }
 
+/// Vergleicht den festen Stand jeder Datei mit dem bekannten Hash und übernimmt
+/// Abweichungen. Gibt zurück, ob sich etwas geändert hat; `None`, wenn die
+/// Sperre unbrauchbar ist.
+///
+/// Die Sperre wird nur kurz gehalten: Lesen und Warten auf einen festen Stand
+/// laufen ohne sie, damit das Speichern aus der Oberfläche nie wartet. Bestätigt
+/// die Oberfläche während des Lesens einen eigenen Schreibvorgang, ist das
+/// Leseergebnis für diese Datei veraltet; sie wird sofort erneut gelesen, damit
+/// eine Änderung von außen kurz danach nicht verloren geht.
+fn check(shared: &Mutex<Hashes>) -> Option<bool> {
+    let mut paths: Vec<PathBuf> = shared.lock().ok()?.keys().cloned().collect();
+    let mut changed = false;
+    for _ in 0..RECHECKS {
+        if paths.is_empty() {
+            break;
+        }
+        let before: Vec<(PathBuf, u64)> = {
+            let known = shared.lock().ok()?;
+            paths
+                .iter()
+                .filter_map(|p| Some((p.clone(), known.get(p)?.generation)))
+                .collect()
+        };
+        let read: Vec<(PathBuf, u64, Option<u64>)> = before
+            .into_iter()
+            .map(|(p, generation)| {
+                let now = settled_hash(&p);
+                (p, generation, now)
+            })
+            .collect();
+        let mut known = shared.lock().ok()?;
+        paths.clear();
+        for (path, generation, now) in read {
+            let Some(slot) = known.get_mut(&path) else {
+                continue;
+            };
+            if slot.generation != generation {
+                paths.push(path);
+            } else if now != slot.hash {
+                slot.hash = now;
+                changed = true;
+            }
+        }
+    }
+    Some(changed)
+}
+
 /// Beobachtet `paths`. `on_change` läuft auf einem Hintergrund-Thread.
 pub fn watch(paths: Vec<PathBuf>, on_change: impl Fn() + Send + 'static) -> Watcher {
     let known: Arc<Mutex<Hashes>> = Arc::new(Mutex::new(
@@ -264,31 +314,9 @@ pub fn watch(paths: Vec<PathBuf>, on_change: impl Fn() + Send + 'static) -> Watc
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-            // Die Sperre nur kurz halten: Lesen und Warten auf einen festen Stand
-            // laufen ohne sie, damit das Speichern aus der Oberfläche nie wartet.
-            let Ok(before) = shared.lock().map(|k| k.clone()) else {
+            let Some(changed) = check(&shared) else {
                 return;
             };
-            let read: Vec<(PathBuf, Option<u64>)> = before
-                .keys()
-                .map(|p| (p.clone(), settled_hash(p)))
-                .collect();
-            let mut changed = false;
-            if let Ok(mut known) = shared.lock() {
-                for (path, now) in read {
-                    let (Some(slot), Some(seen)) = (known.get_mut(&path), before.get(&path)) else {
-                        continue;
-                    };
-                    // Inzwischen bestätigter eigener Schreibvorgang: dessen Stand gilt.
-                    if slot.generation != seen.generation {
-                        continue;
-                    }
-                    if now != slot.hash {
-                        slot.hash = now;
-                        changed = true;
-                    }
-                }
-            }
             if changed {
                 on_change();
             }
