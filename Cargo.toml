@@ -32,8 +32,8 @@ zip = "9"
 quick-xml = "0.42"
 trash = "5"
 regex = "1"
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 tempfile = "3"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
