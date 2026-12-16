@@ -4427,17 +4427,18 @@ impl Render for Workspace {
                             let has_split = self.split.is_some();
                             let page_width = self.editor_options.text_width();
                             let close_hint = theme.fg_muted;
+                            let dock = self.editor_options.toolbar_dock;
                             // Eine Seite: Kopf (Titel) über dem Editor, bei Teilung mit Schließen-Knopf.
+                            // Die Werkzeugleiste liegt an der Kante der ganzen Seite, samt Titel.
                             let pane =
                                 |header: gpui::AnyElement,
                                  editor: Option<gpui::AnyElement>,
+                                 slot: Option<gpui::AnyElement>,
                                  active_side: bool,
                                  cx: &mut Context<Self>| {
-                                    div()
-                                        .relative()
+                                    let content = div()
                                         .flex_1()
                                         .min_h_0()
-                                        .min_w_0()
                                         .flex()
                                         .flex_col()
                                         .child(
@@ -4463,7 +4464,8 @@ impl Render for Workspace {
                                                 .justify_center()
                                                 .text_color(close_hint)
                                                 .children(editor),
-                                        )
+                                        );
+                                    crate::editor::view::toolbar::attach(dock, slot, content)
                                         .children(crate::debug::frame(
                                             "Seite",
                                             active_side && region == Some(Region::Editor),
@@ -4507,9 +4509,13 @@ impl Render for Workspace {
                                         )
                                         })
                                 };
+                            let main_slot = e.update(cx, |ed, cx| {
+                                ed.toolbar_slot(has_split, &theme, window, cx)
+                            });
                             let main = pane(
                                 header,
                                 Some(div().size_full().child(e).into_any_element()),
+                                main_slot,
                                 true,
                                 cx,
                             );
@@ -4523,7 +4529,12 @@ impl Render for Workspace {
                                         .into_any_element(),
                                 };
                                 let head = other_header.unwrap_or_else(|| div().into_any_element());
-                                pane(head, Some(body), false, cx)
+                                let slot = s.editor.clone().and_then(|ed| {
+                                    ed.update(cx, |ed, cx| {
+                                        ed.toolbar_slot(true, &theme, window, cx)
+                                    })
+                                });
+                                pane(head, Some(body), slot, false, cx)
                             });
                             let (first, second) = if main_first {
                                 (Some(main), other)
