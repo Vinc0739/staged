@@ -3,8 +3,8 @@
 //! bei Zweifel bleibt der lokale Text unangetastet; Offline ist ein Zustand.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 
 use super::cli::{Git, GitError, Output};
 use super::message::{auto_commit_message, manual_commit_message, ChangeKind, FileChange};
@@ -197,16 +197,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| GitError::Msg("kein Ordner".into()))?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| GitError::Msg("kein Dateiname".into()))?;
-    let tmp = dir.join(format!(".{name}.staged-tmp"));
-    std::fs::write(&tmp, bytes).map_err(io)?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        io(e)
-    })
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".").suffix(".staged-tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut tmp = builder.tempfile_in(dir).map_err(io)?;
+    tmp.write_all(bytes).map_err(io)?;
+    tmp.persist(path).map_err(|e| io(e.error))?;
+    Ok(())
 }
 
 // -------------------------------------------------------------------- Status
@@ -954,11 +955,37 @@ pub fn pending_paths(git: &Git, include_settings: bool) -> Result<Vec<PathBuf>> 
 
 /// Schreibt `rel` im Repo atomar (Zwischendatei, dann umbenennen).
 pub fn write_atomic_in(git: &Git, rel: &Path, bytes: &[u8]) -> Result<()> {
-    let full = git.dir().join(rel);
-    if let Some(dir) = full.parent() {
-        std::fs::create_dir_all(dir).map_err(io)?;
+    let outside = || GitError::Msg("Der Pfad liegt außerhalb des Repositorys.".into());
+    if rel.file_name().is_none() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return Err(outside());
     }
-    write_atomic(&full, bytes)
+
+    let root = git.dir().canonicalize().map_err(io)?;
+    // Jeden Elternordner prüfen, bevor darin ein weiterer angelegt wird.
+    let parents: Vec<_> = rel
+        .parent()
+        .expect("relativer Dateipfad")
+        .ancestors()
+        .collect();
+    for parent in parents
+        .into_iter()
+        .rev()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        let candidate = root.join(parent);
+        let dir = match candidate.canonicalize() {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&candidate).map_err(io)?;
+                candidate.canonicalize().map_err(io)?
+            }
+            Err(e) => return Err(io(e)),
+        };
+        if !dir.starts_with(&root) {
+            return Err(outside());
+        }
+    }
+    write_atomic(&root.join(rel), bytes)
 }
 
 /// Sicherung von Hand (Änderungsansicht): nur die gewählten Dateien, die
@@ -1650,6 +1677,38 @@ mod tests {
             std::fs::read_to_string(d.path().join(".gitignore")).unwrap(),
             t
         );
+    }
+
+    #[test]
+    fn ensure_ignore_does_not_reuse_an_existing_temporary_entry() {
+        let d = tempfile::tempdir().unwrap();
+        let existing = d.path().join("..gitignore.staged-tmp");
+        std::fs::write(&existing, "keep me").unwrap();
+
+        assert!(ensure_ignore(d.path()).unwrap());
+        assert_eq!(std::fs::read_to_string(existing).unwrap(), "keep me");
+        assert!(!ensure_ignore(d.path()).unwrap());
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn write_atomic_in_creates_nested_directories() {
+        let d = tempfile::tempdir().unwrap();
+        let git = Git::new(d.path(), None).unwrap();
+        let rel = Path::new("new/nested/note.md");
+
+        write_atomic_in(&git, rel, b"restored").unwrap();
+
+        assert_eq!(std::fs::read(d.path().join(rel)).unwrap(), b"restored");
+    }
+
+    #[test]
+    fn write_atomic_in_rejects_parent_components_before_creating_directories() {
+        let d = tempfile::tempdir().unwrap();
+        let git = Git::new(d.path(), None).unwrap();
+
+        assert!(write_atomic_in(&git, Path::new("new/../note.md"), b"restored").is_err());
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
     }
 
     #[test]
