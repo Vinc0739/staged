@@ -892,6 +892,12 @@ impl PropsPanel {
                 .child(SharedString::from(name.clone()))
                 .into_any_element(),
         };
+        // Geerbtes nennt seinen Ordner; ein hier gesetzter Wert steht normal da.
+        let origin = self
+            .tree(cx)
+            .zip(self.id)
+            .and_then(|(t, id)| t.origin(id, e));
+        let dimmed = !own && !e.own;
         let value: gpui::AnyElement = match editing {
             Some(ed) => ed.field.clone().into_any_element(),
             None if e.prop.t == PropType::Date => match self.dates.get(&name) {
@@ -1014,7 +1020,29 @@ impl PropsPanel {
                                 )
                             })
                             .child(label),
-                    ),
+                    )
+                    .when_some(origin.filter(|_| !renaming), |d, folder| {
+                        let tip = if e.own {
+                            format!("Geerbt aus „{folder}“, Wert hier überschrieben")
+                        } else {
+                            format!("Geerbt aus „{folder}“")
+                        };
+                        d.child(
+                            div()
+                                .id(("prop-origin", ix))
+                                .debug_selector(move || format!("prop-origin-{ix}"))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1()
+                                .max_w(px(NAME_W * 0.45))
+                                .text_xs()
+                                .text_color(theme.fg_muted)
+                                .tooltip(crate::ui::controls::text_tooltip(tip))
+                                .child(icon("arrow-bend-down-right").size(px(10.)))
+                                .child(div().truncate().child(SharedString::from(folder))),
+                        )
+                    }),
             )
             .child(
                 cell(1)
@@ -1023,6 +1051,7 @@ impl PropsPanel {
                     .flex_1()
                     .min_w_0()
                     .cursor_pointer()
+                    .when(dimmed, |d| d.text_color(theme.fg_muted))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if this.edit.as_ref().is_none_or(|ed| ed.name != n_click) {
                             this.commit(cx);

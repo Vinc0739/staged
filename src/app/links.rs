@@ -454,6 +454,12 @@ impl Workspace {
         };
         match index.resolve_link(&link, &from) {
             LinkTarget::Note(path) => {
+                // Die Seite eines Ordners entsteht beim ersten Öffnen.
+                if crate::notes::links::is_folder_page(&path) && !path.exists() {
+                    if let Err(e) = crate::notes::storage::write_atomic_new(&path, b"") {
+                        return self.say(Notice::info(format!("{e:#}"), vec![]), cx);
+                    }
+                }
                 if crate::debug::enabled(cx) {
                     let found = self
                         .sidebar
@@ -496,6 +502,11 @@ impl Workspace {
                     .collect();
                 self.pick_notes(entries, window, cx);
             }
+            LinkTarget::Missing(target) if crate::notes::links::is_folder_form(&target) => self
+                .say(
+                    Notice::info(format!("Den Ordner „{target}“ gibt es nicht."), vec![]),
+                    cx,
+                ),
             LinkTarget::Missing(target) => {
                 let dir = from.parent().unwrap_or(&root).to_path_buf();
                 if !crate::notes::links::is_note_target(&target) {

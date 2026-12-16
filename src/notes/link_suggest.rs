@@ -3,7 +3,9 @@
 //! Logik ohne GPUI.
 
 use crate::notes::headings::OutlineItem;
-use crate::notes::links::{rel_slash, relative_path, NoteIndex};
+use crate::notes::links::{
+    folder_name_for, is_folder_page, lexical, rel_slash, relative_path, NoteIndex,
+};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use std::path::{Path, PathBuf};
@@ -54,6 +56,13 @@ pub enum Suggestion {
         title: String,
         level: u8,
     },
+    /// Eintrag beim Pfad-Tippen (`../`): `typed` steht danach hinter `[[`;
+    /// `open` führt in den Ordner, sonst ist der Link fertig.
+    Path {
+        label: String,
+        typed: String,
+        open: bool,
+    },
     /// „Neue Notiz „xyz“ anlegen“.
     Create {
         name: String,
@@ -66,6 +75,7 @@ impl Suggestion {
         match self {
             Suggestion::Note { label, .. } => label.clone(),
             Suggestion::Heading { title, .. } => title.clone(),
+            Suggestion::Path { label, .. } => label.clone(),
             Suggestion::Create { name } => format!("Neue Notiz „{name}“ anlegen"),
         }
     }
@@ -158,6 +168,106 @@ pub fn rank_notes(
         }
     }
     out
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Zeichen, die in `[[…]]` nicht gehen.
+fn linkable(name: &str) -> bool {
+    !name.contains(['[', ']', '|', '#'])
+}
+
+/// Die Vorschläge zu `query`. Mit `/` (oder `.`, `..`) wird wie im Explorer
+/// durch die Ordner gegangen, sonst gesucht.
+pub fn suggest(
+    query: &str,
+    entries: &[NoteEntry],
+    index: &NoteIndex,
+    recent: &[PathBuf],
+    from: &Path,
+    limit: usize,
+) -> Vec<Suggestion> {
+    let mut typed = query.trim().replace('\\', "/");
+    if typed == "." || typed == ".." {
+        typed.push('/');
+    }
+    let root = index.root();
+    let from_dir = from.parent().unwrap_or(root);
+    let Some((dir, part)) = typed.rsplit_once('/') else {
+        let pages: Vec<NoteEntry> = entries
+            .iter()
+            .filter(|e| !is_folder_page(&e.path))
+            .cloned()
+            .collect();
+        let mut rows = rank_notes(query, &pages, recent, Some(from), limit);
+        let wanted = typed.to_lowercase();
+        if !wanted.is_empty() {
+            let at = rows
+                .iter()
+                .position(|r| matches!(r, Suggestion::Create { .. }))
+                .unwrap_or(rows.len());
+            let folders = index.folders().iter().filter_map(|f| {
+                let name = file_name(f);
+                (linkable(&name) && name.to_lowercase().contains(&wanted)).then(|| {
+                    Suggestion::Path {
+                        label: format!("{name}/"),
+                        typed: folder_name_for(f, from_dir),
+                        open: true,
+                    }
+                })
+            });
+            rows.splice(at..at, folders.take(limit));
+        }
+        return rows;
+    };
+    let dir = format!("{dir}/");
+    let part = part.to_lowercase();
+    // Wie beim Auflösen: zuerst von der Notiz aus, dann vom Notizordner.
+    let Some(base) = [from_dir, root]
+        .iter()
+        .map(|b| lexical(&b.join(&dir)))
+        .find(|b| b == root || index.folders().contains(b))
+    else {
+        return Vec::new();
+    };
+    let row = |label: String, typed: String, open: bool| Suggestion::Path { label, typed, open };
+    let mut rows = Vec::new();
+    if part.is_empty() && base != root {
+        let name = file_name(&base);
+        if linkable(&name) {
+            rows.push(row(
+                format!("Ordner „{name}“ verlinken"),
+                dir.clone(),
+                false,
+            ));
+        }
+        rows.push(row("../".into(), format!("{dir}../"), true));
+    }
+    let fits = |name: &str| linkable(name) && name.to_lowercase().contains(&part);
+    for f in index.folders().iter().filter(|f| f.parent() == Some(&base)) {
+        let name = file_name(f);
+        if fits(&name) {
+            rows.push(row(format!("{name}/"), format!("{dir}{name}/"), true));
+        }
+    }
+    for n in index.notes() {
+        if n.parent() != Some(&base) || n == from || is_folder_page(n) {
+            continue;
+        }
+        let name = n
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if fits(&name) {
+            rows.push(row(name.clone(), format!("{dir}{name}"), false));
+        }
+    }
+    rows.truncate(limit);
+    rows
 }
 
 /// Die Überschriften, die zu `query` passen: ohne Eingabe alle in
@@ -323,6 +433,7 @@ pub fn insertion(pick: &Suggestion, note: Option<&Path>, notes: &NoteIndex, from
     match pick {
         Suggestion::Note { path, .. } => note_link_text(notes, path, from),
         Suggestion::Create { name } => format!("[[{name}]]"),
+        Suggestion::Path { typed, .. } => format!("[[{typed}]]"),
         Suggestion::Heading { title, .. } => {
             let name = note
                 .filter(|n| *n != from)
@@ -400,6 +511,25 @@ mod tests {
             Suggestion::Note { detail, .. } => assert_eq!(detail, "Küche"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_path_walks_the_folders_and_links_notes_and_folders() {
+        let ix = index(&["/n/a/b/Hier.md", "/n/a/Oben.md", "/n/a/.ordner.md"]);
+        let e = entries(&ix);
+        let from = Path::new("/n/a/b/Hier.md");
+        let rows = |q: &str| suggest(q, &e, &ix, &[], from, 50);
+        assert_eq!(
+            labels(&rows("..")),
+            ["Ordner „a“ verlinken", "../", "b/", "Oben"]
+        );
+        assert_eq!(insertion(&rows("..\\")[0], None, &ix, from), "[[../]]");
+        assert_eq!(insertion(&rows("../ob")[0], None, &ix, from), "[[../Oben]]");
+        assert_eq!(labels(&rows("../../")), ["a/"]);
+        assert!(rows("../../../").is_empty());
+        // Ohne Pfad: keine `.ordner`-Zeilen, dafür der Ordner selbst.
+        assert!(!labels(&rows("")).contains(&".ordner".to_string()));
+        assert!(labels(&rows("a")).contains(&"a/".to_string()));
     }
 
     #[test]

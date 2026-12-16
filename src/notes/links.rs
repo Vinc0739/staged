@@ -4,7 +4,7 @@
 //! `link_index`, die Vorschläge beim Tippen in `link_suggest`.
 
 use crate::editor::markdown::FenceTracker;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
@@ -342,7 +342,7 @@ fn decode_percent(s: &str) -> String {
 }
 
 /// Entfernt `.` und `..` rein sprachlich.
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
@@ -484,6 +484,29 @@ pub struct NoteIndex {
     by_stem: HashMap<String, Vec<usize>>,
     /// Kleingeschriebener Pfad ab Wurzel mit `/` und `.md`.
     by_rel: HashMap<String, Vec<usize>>,
+    /// Ordner unter der Wurzel, in denen (auch tiefer) Notizen liegen.
+    // shortcut: ganz leere Ordner fehlen, bis der Index auch Ordner sammelt.
+    folders: BTreeSet<PathBuf>,
+}
+
+/// Die Seite eines Ordners (Beschreibung und Eigenschaften).
+pub fn is_folder_page(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n == super::storage::DESCRIPTION)
+}
+
+/// `Projekte/`, `..` und `../`: der Link meint einen Ordner.
+pub fn is_folder_form(name: &str) -> bool {
+    let name = name.trim().replace('\\', "/");
+    name.ends_with('/') || matches!(name.rsplit('/').next(), Some("." | ".."))
+}
+
+/// So verweist `[[…]]` von `from_dir` aus auf den Ordner `dir`.
+pub fn folder_name_for(dir: &Path, from_dir: &Path) -> String {
+    match relative_path(from_dir, dir).as_str() {
+        "" | "." => "./".to_string(),
+        rel => format!("{}/", rel.trim_end_matches('/')),
+    }
 }
 
 impl NoteIndex {
@@ -497,6 +520,12 @@ impl NoteIndex {
             ..NoteIndex::default()
         };
         for (i, n) in notes.iter().enumerate() {
+            idx.folders.extend(
+                n.ancestors()
+                    .skip(1)
+                    .take_while(|a| a.starts_with(root) && *a != root)
+                    .map(Path::to_path_buf),
+            );
             let stem = n
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_lowercase())
@@ -512,6 +541,10 @@ impl NoteIndex {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn folders(&self) -> &BTreeSet<PathBuf> {
+        &self.folders
     }
 
     pub fn notes(&self) -> &[PathBuf] {
@@ -538,6 +571,15 @@ impl NoteIndex {
         let mut name = name.trim().replace('\\', "/");
         while name.starts_with('/') {
             name.remove(0);
+        }
+        if is_folder_form(&name) {
+            return [from_dir, self.root.as_path()]
+                .iter()
+                .map(|base| lexical(&base.join(&name)))
+                .find(|dir| self.folders.contains(dir))
+                .map_or(LinkTarget::Missing(name), |dir| {
+                    LinkTarget::Note(dir.join(super::storage::DESCRIPTION))
+                });
         }
         if name.to_ascii_lowercase().ends_with(".md") {
             name.truncate(name.len() - 3);
@@ -926,6 +968,33 @@ mod tests {
     #[cfg(unix)]
     fn wiki(ix: &NoteIndex, name: &str, from: &str) -> LinkTarget {
         ix.resolve_wiki(name, Path::new(from))
+    }
+
+    #[test]
+    fn a_trailing_slash_links_the_folder_page() {
+        let ix = NoteIndex::new(
+            Path::new("/n"),
+            ["/n/a/b/X.md", "/n/a/Y.md", "/n/c/Z.md"].map(PathBuf::from),
+        );
+        let from = Path::new("/n/a/b");
+        let page = |p: &str| LinkTarget::Note(PathBuf::from(p));
+        assert_eq!(ix.resolve_wiki("../", from), page("/n/a/.ordner.md"));
+        assert_eq!(ix.resolve_wiki("..\\", from), page("/n/a/.ordner.md"));
+        assert_eq!(ix.resolve_wiki("../../c/", from), page("/n/c/.ordner.md"));
+        assert_eq!(ix.resolve_wiki("c/", from), page("/n/c/.ordner.md"));
+        assert_eq!(ix.resolve_wiki("./", from), page("/n/a/b/.ordner.md"));
+        // Die Wurzel hat keine Seite, und hinaus geht es nicht.
+        assert!(matches!(
+            ix.resolve_wiki("../../", from),
+            LinkTarget::Missing(_)
+        ));
+        assert!(matches!(
+            ix.resolve_wiki("../../../", from),
+            LinkTarget::Missing(_)
+        ));
+        assert_eq!(folder_name_for(Path::new("/n/a"), from), "../");
+        assert_eq!(folder_name_for(from, from), "./");
+        assert_eq!(folder_name_for(Path::new("/n/c"), from), "../../c/");
     }
 
     #[test]

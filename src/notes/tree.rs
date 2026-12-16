@@ -578,17 +578,25 @@ impl NoteTree {
         Ok(())
     }
 
+    /// Von der Wurzel bis `id`.
+    fn chain(&self, id: EntryId) -> Vec<EntryId> {
+        let mut chain: Vec<EntryId> =
+            std::iter::successors(Some(id), |i| self.parent(*i)).collect();
+        chain.reverse();
+        chain
+    }
+
+    /// Titel des Ordners, der eine geerbte Eigenschaft von `id` definiert.
+    pub fn origin(&self, id: EntryId, e: &Effective) -> Option<String> {
+        let from = *self.chain(id).get(e.level).filter(|_| e.inherited)?;
+        Some(self.get(from)?.title.clone())
+    }
+
     /// Alle Eigenschaften, die an `id` gelten, die geerbten eingeschlossen.
     pub fn effective_props(&self, id: EntryId) -> Vec<Effective> {
-        let mut chain = vec![id];
-        let mut cur = id;
-        while let Some(p) = self.parent(cur) {
-            chain.push(p);
-            cur = p;
-        }
-        let levels: Vec<(&[storage::Prop], &Layout)> = chain
+        let levels: Vec<(&[storage::Prop], &Layout)> = self
+            .chain(id)
             .iter()
-            .rev()
             .filter_map(|i| self.get(*i))
             .map(|e| (e.props.as_slice(), &e.layout))
             .collect();
@@ -1688,6 +1696,50 @@ mod tests {
         assert!(t.rename(f, "Neu").is_err());
         assert!(t.move_to(n, f, 0).is_err());
         assert_eq!(fs::read_to_string(&meta).unwrap(), "<<<<<<< HEAD\n");
+    }
+
+    #[test]
+    fn three_folders_stack_their_properties_and_name_the_origin() {
+        let (_d, mut t) = setup();
+        let prop = |k: &str, v: &str| storage::Prop {
+            k: k.into(),
+            v: v.into(),
+            ..Default::default()
+        };
+        let a = t.create(t.root_id(), NodeKind::Tree, "Schule").unwrap();
+        let b = t.create(a, NodeKind::Tree, "Mathe").unwrap();
+        let c = t.create(b, NodeKind::Tree, "Analysis").unwrap();
+        let n = t.create(c, NodeKind::Node, "Blatt").unwrap();
+        t.add_prop(a, prop("Jahr", "2026")).unwrap();
+        t.add_prop(b, prop("Lehrer", "Huber")).unwrap();
+        t.add_prop(c, prop("Raum", "204")).unwrap();
+        // Ein Ordner dazwischen überschreibt den Wert von ganz oben.
+        t.set_value(b, "Jahr", "2027").unwrap();
+        let seen = |t: &NoteTree| -> Vec<(String, String, Option<String>)> {
+            t.effective_props(n)
+                .iter()
+                .map(|e| (e.prop.k.clone(), e.prop.v.clone(), t.origin(n, e)))
+                .collect()
+        };
+        let row = |k: &str, v: &str, o: &str| (k.into(), v.into(), Some(o.into()));
+        assert_eq!(
+            seen(&t),
+            [
+                row("Jahr", "2027", "Schule"),
+                row("Lehrer", "Huber", "Mathe"),
+                row("Raum", "204", "Analysis"),
+            ]
+        );
+        // Ohne Vererbung in der Mitte beginnt die Kette dort neu.
+        t.set_inherit(b, false).unwrap();
+        assert_eq!(
+            seen(&t),
+            [
+                row("Lehrer", "Huber", "Mathe"),
+                row("Jahr", "2027", "Mathe"),
+                row("Raum", "204", "Analysis"),
+            ]
+        );
     }
 
     #[test]

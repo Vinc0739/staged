@@ -170,6 +170,8 @@ pub struct Effective {
     pub inherited: bool,
     /// Der Eintrag selbst hat eine Zeile dafür.
     pub own: bool,
+    /// Ebene der Definition (Index in `levels`).
+    pub level: usize,
 }
 
 /// `levels` läuft vom obersten Ordner bis zum Eintrag selbst.
@@ -194,6 +196,7 @@ pub fn effective(levels: &[(&[Prop], &Layout)]) -> Vec<Effective> {
                     prop: p.clone(),
                     inherited: false,
                     own: last,
+                    level: depth,
                 }),
             }
         }
