@@ -8,7 +8,6 @@ updates:
     groups:
       cargo-minor-patch:
         update-types: [minor, patch]
-    # gpui ist bewusst auf einen Zed-Commit gepinnt; von Hand aktualisieren.
     ignore:
       - dependency-name: gpui
       - dependency-name: gpui_platform
