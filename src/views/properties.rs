@@ -567,6 +567,10 @@ impl PropsPanel {
         }
         let Some(edit) = self.edit.take() else { return };
         let text = edit.field.read(cx).text().to_string();
+        // Nichts getippt: ein inzwischen abgeglichener Wert darf nicht zurückfallen.
+        if text == edit.first {
+            return cx.notify();
+        }
         let Some(e) = self.prop(&edit.name, cx) else {
             return;
         };

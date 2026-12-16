@@ -839,10 +839,15 @@ impl NoteTree {
         let new_name = file_name_of(&final_path);
         names.insert(index.min(names.len()), new_name);
         let mut meta = read_meta(&target_dir);
-        // Von Hand umsortiert: die Sortierung nach Eigenschaft würde das verdecken.
-        let now = self.children(new_parent).iter().position(|c| *c == id);
-        if old_parent == new_parent && now != names.iter().position(|n| *n == own_name) {
-            meta.sort_by = None;
+        // Die Sortierung würde die neue Reihenfolge verdecken.
+        if old_parent == new_parent {
+            let now = self.children(new_parent).iter().position(|c| *c == id);
+            if let Some(by) = &meta.sort_by {
+                if now != names.iter().position(|n| *n == own_name) {
+                    let by = by.trim_start_matches('-');
+                    bail!("Der Ordner ist nach „{by}“ sortiert. Zum Umsortieren „Sortieren: Standard“ wählen.");
+                }
+            }
         }
         meta.order = names;
         write_meta(&target_dir, &meta)?;
@@ -1713,9 +1718,8 @@ mod tests {
         assert_eq!(titles(&t, f), ["B", "A", "C"]);
         t.set_sort_by(f, Some("-Note".into())).unwrap();
         assert_eq!(titles(&t, f), ["A", "B", "C"]);
-        t.move_to(a, f, 2).unwrap();
-        assert_eq!(titles(&t, f), ["B", "C", "A"], "von Hand gilt wieder");
-        assert_eq!(t.get(f).unwrap().layout.sort_by, None);
+        assert!(t.move_to(a, f, 2).is_err(), "sortiert: nicht von Hand");
+        assert_eq!(t.get(f).unwrap().layout.sort_by.as_deref(), Some("-Note"));
         t.set_inherit(a, false).unwrap();
         assert_eq!(t.effective_props(a).len(), 1, "der eigene Wert bleibt");
         t.set_inherit(a, true).unwrap();

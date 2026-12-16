@@ -770,6 +770,9 @@ impl Workspace {
             },
         ));
         subs.push(cx.on_app_quit(|this, cx| {
+            for panel in [this.note_props.clone(), this.split_props.clone()] {
+                panel.update(cx, |p, cx| p.commit(cx));
+            }
             this.save_session(cx);
             // Auslöser „Beim Schließen“: der lokale Commit läuft hier sofort (GPUI
             // wartet nur ~200 ms); im Fenster-Hook ist er schon erledigt, wenn nichts mehr offen ist.
@@ -3955,6 +3958,15 @@ impl Render for Workspace {
             let f = self.page_header(&sb, id, &self.split_header, cx);
             Some((f(&*cx), f))
         });
+        // Eine Tabelle ohne Seite (letzter Tab, Teilung zu) sichert ihre Eingabe.
+        for (shown, panel) in [
+            (main_lead.is_some(), &self.note_props),
+            (other_header.is_some(), &self.split_props),
+        ] {
+            if !shown {
+                panel.update(cx, |p, cx| p.commit(cx));
+            }
+        }
         let page_pattern = self.page_pattern();
         let resize_color = if self.resizing {
             theme.accent
@@ -8913,6 +8925,60 @@ mod tests {
         let text = std::fs::read_to_string(d.path().join("A.md")).unwrap();
         assert!(text.contains(r#"k = "Alt", v = "7""#), "{text}");
         assert!(text.contains(r#"k = "Ort", v = "Aula""#), "{text}");
+    }
+
+    #[gpui::test]
+    fn an_open_property_cell_is_saved_on_close_and_never_writes_back_an_old_value(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::notes::storage::Prop;
+        use gpui::{Modifiers, VisualTestContext};
+        init(cx);
+        let d = notes_fixture(&["A"]);
+        let w = open_window(cx, d.path());
+        let sb = sidebar_of(cx, w);
+        let a = entry_of(cx, w, "A");
+        sb.update(cx, |s, cx| {
+            let prop = Prop {
+                k: "Ort".into(),
+                v: "alt".into(),
+                ..Prop::default()
+            };
+            s.change_tree(cx, |tree| tree.add_prop(a, prop));
+            s.open_page(a, cx);
+        });
+        cx.run_until_parked();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        let click = |vcx: &mut VisualTestContext, id: &'static str| {
+            vcx.run_until_parked();
+            let at = vcx.debug_bounds(id).expect(id);
+            vcx.simulate_click(at.center(), Modifiers::none());
+            vcx.run_until_parked();
+        };
+        let read = || std::fs::read_to_string(d.path().join("A.md")).unwrap();
+        click(&mut vcx, "props-toggle");
+        // Offen, nichts getippt, der Wert ändert sich von außen.
+        click(&mut vcx, "prop-value-0");
+        sb.update(&mut vcx, |s, cx| {
+            s.change_tree(cx, |t| t.set_value(a, "Ort", "neu"))
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert!(read().contains(r#"v = "neu""#), "{}", read());
+        // Fenster schließen sichert.
+        click(&mut vcx, "prop-value-0");
+        vcx.simulate_input("zu");
+        vcx.run_until_parked();
+        w.update(&mut vcx, |s, _, cx| s.secure_for_close(cx))
+            .unwrap();
+        assert!(read().contains(r#"v = "zu""#), "{}", read());
+        // Letzten Tab schließen sichert auch.
+        click(&mut vcx, "prop-value-0");
+        vcx.simulate_input("weg");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-w"));
+        vcx.run_until_parked();
+        assert!(read().contains(r#"v = "weg""#), "{}", read());
     }
 
     #[gpui::test]
