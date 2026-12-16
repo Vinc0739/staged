@@ -58,6 +58,18 @@ impl Dock {
         }
     }
 
+    /// Liegt `p` im Streifen an dieser Kante von `area`?
+    pub(super) fn in_zone(self, p: Point<Pixels>, area: Bounds<Pixels>) -> bool {
+        let z = px(ZONE);
+        area.contains(&p)
+            && match self {
+                Dock::Left => p.x <= area.left() + z,
+                Dock::Right => p.x >= area.right() - z,
+                Dock::Top => p.y <= area.top() + z,
+                Dock::Bottom => p.y >= area.bottom() - z,
+            }
+    }
+
     /// Die Kante, der `p` am nächsten liegt.
     fn nearest(p: Point<Pixels>, area: Bounds<Pixels>) -> Self {
         let rel = p - area.origin;
@@ -79,6 +91,8 @@ impl Dock {
 const BTN: f32 = crate::ui::controls::CONTROL_H;
 /// Breite der senkrechten Leiste samt Rahmen und Innenabstand.
 const BAR_W: f32 = BTN + 6.;
+/// Breite des Streifens an der Kante, in dem „In der Nähe“ die Leiste zeigt.
+const ZONE: f32 = BAR_W + 12.;
 
 struct Item {
     icon: &'static str,
@@ -396,6 +410,47 @@ impl EditorView {
         })
     }
 
+    /// „In der Nähe“: die Leiste liegt über dem Editor an der Kante und
+    /// verschiebt nichts. Sie bleibt beim Ziehen am Griff.
+    pub(super) fn toolbar_overlay(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if self.options.toolbar_mode != Mode::Near
+            || !(self.toolbar_near || self.toolbar_drag.is_some())
+        {
+            return None;
+        }
+        let dock = self.options.toolbar_dock;
+        let area = self.scroll.bounds();
+        let w = px(BAR_W);
+        let bar = self.toolbar_bar(dock, theme, cx)?;
+        let (origin, bar) = if dock.vertical() {
+            let x = if dock == Dock::Left {
+                area.left()
+            } else {
+                area.right() - w
+            };
+            (point(x, area.top()), bar.h(area.size.height).w(w))
+        } else {
+            let y = if dock == Dock::Top {
+                area.top()
+            } else {
+                area.bottom() - w
+            };
+            (point(area.left(), y), bar.w(area.size.width))
+        };
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(origin)
+                    .child(bar.shadow_md().flex_none()),
+            )
+            .into_any_element(),
+        )
+    }
+
     /// Während des Ziehens: fängt die Maus und zeigt die Kante, an der die Leiste landet.
     pub(super) fn toolbar_drag_element(
         &self,
@@ -468,6 +523,25 @@ mod tests {
         for s in ["near", "blocks", "", "xyz"] {
             assert_eq!(Mode::parse(s), Mode::Near, "{s}");
         }
+    }
+
+    #[test]
+    fn in_zone_covers_only_the_strip_at_the_chosen_edge() {
+        let area = Bounds::new(point(px(100.), px(50.)), gpui::size(px(800.), px(600.)));
+        let z = px(ZONE);
+        let p = |x: f32, y: f32| point(px(x), px(y));
+        assert!(Dock::Left.in_zone(p(110., 300.), area));
+        assert!(Dock::Left.in_zone(point(area.left() + z, px(300.)), area));
+        assert!(!Dock::Left.in_zone(point(area.left() + z + px(1.), px(300.)), area));
+        assert!(Dock::Right.in_zone(point(area.right() - z, px(300.)), area));
+        assert!(!Dock::Right.in_zone(point(area.right() - z - px(1.), px(300.)), area));
+        assert!(Dock::Top.in_zone(point(px(500.), area.top() + z), area));
+        assert!(!Dock::Top.in_zone(point(px(500.), area.top() + z + px(1.)), area));
+        assert!(Dock::Bottom.in_zone(point(px(500.), area.bottom() - z), area));
+        assert!(!Dock::Bottom.in_zone(point(px(500.), area.bottom() - z - px(1.)), area));
+        // Außerhalb des Bereichs zählt nie.
+        assert!(!Dock::Left.in_zone(p(50., 300.), area));
+        assert!(!Dock::Left.in_zone(p(110., 700.), area));
     }
 
     #[test]
