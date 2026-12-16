@@ -297,6 +297,8 @@ impl EditorView {
             glyph = glyph.group_hover_color(group.clone(), theme.danger);
         }
         let square = label.is_none() || stacked;
+        // Die Aktion gehört diesem Editor, nicht dem, der gerade den Fokus hat.
+        let focus = self.focus.clone();
         let button = Button::new(("toolbar-item", ix))
             .h(px(BTN))
             .child(
@@ -313,7 +315,10 @@ impl EditorView {
                             .child(l)
                     })),
             )
-            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx));
+            .on_click(move |_, window, cx| {
+                focus.focus(window, cx);
+                window.dispatch_action(action.boxed_clone(), cx);
+            });
         let button = if on { button.primary() } else { button.ghost() };
         div()
             .id(("toolbar-tip", ix))
@@ -560,6 +565,8 @@ impl EditorView {
     ) -> Option<gpui::AnyElement> {
         let mode = self.options.toolbar_mode;
         if mode == Mode::Never {
+            self.toolbar_more = false;
+            self.toolbar_near = false;
             return None;
         }
         let dock = self.options.toolbar_dock;
@@ -573,12 +580,17 @@ impl EditorView {
         } else {
             (None, None)
         };
+        // Kein Überlauf mehr: das Menü gilt als zu und springt später nicht von selbst auf.
+        if popup.is_none() {
+            self.toolbar_more = false;
+        }
         // Die Länge der Kante messen, damit die Reihe weiß, wie viel passt.
         let measure = self.toolbar_len.clone();
         let this = cx.entity();
         Some(
             div()
-                .id("toolbar-slot")
+                // Je Editor eine eigene Id: sonst teilen sich zwei Seiten den Hover-Zustand.
+                .id(("toolbar-slot", cx.entity_id()))
                 .debug_selector(|| "toolbar-slot".into())
                 .relative()
                 .flex_none()
@@ -604,9 +616,8 @@ impl EditorView {
                     .size_full(),
                 )
                 .on_hover(cx.listener(|t, hovered: &bool, _, cx| {
-                    let near = *hovered || t.toolbar_more;
-                    if near != t.toolbar_near {
-                        t.toolbar_near = near;
+                    if *hovered != t.toolbar_near {
+                        t.toolbar_near = *hovered;
                         cx.notify();
                     }
                 }))

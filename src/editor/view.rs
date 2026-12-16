@@ -2116,6 +2116,21 @@ impl Flow {
         line.start + local
     }
 
+    /// Liegt `p` auf dem gezeichneten Kästchen der Zeile um `offset`? `None`:
+    /// die Zeile zeigt keines.
+    fn checkbox_at(&self, p: Point<Pixels>, offset: usize) -> Option<bool> {
+        let line = &self.lines[self.line_at_offset(offset)];
+        let slot = line
+            .slots
+            .icons()
+            .find(|s| matches!(s.name.as_str(), "square" | "check-square"))?;
+        let w = line.wrapped.as_ref()?;
+        let from = w.position_for_index(slot.shaped, line.line_height)?;
+        let to = w.position_for_index(slot.shaped + slot.shaped_len(), line.line_height)?;
+        let top = line.y + from.y;
+        Some(p.x >= from.x && p.x <= to.x && p.y >= top && p.y < top + line.line_height)
+    }
+
     /// Bereich der sichtbaren Zeile um `offset`.
     fn row_range(&self, offset: usize) -> Range<usize> {
         let line = &self.lines[self.line_at_offset(offset)];
@@ -3253,6 +3268,11 @@ impl EditorView {
         Some(Bounds::new(self.text_bounds.origin + r.origin, r.size))
     }
 
+    #[cfg(test)]
+    pub fn scroll_y(&self) -> Pixels {
+        self.scroll.offset().y
+    }
+
     /// Zeigt die Formatleiste: eingeschaltet, Text markiert, Fokus im Editor,
     /// nicht mit Esc weggeschickt (für diese Auswahl).
     fn toolbar_shown(&self, cx: &App) -> bool {
@@ -4208,11 +4228,16 @@ impl EditorView {
         let plain = !ev.modifiers.shift && !ev.modifiers.alt;
         // Klick auf das Kästchen einer Aufgabe schaltet sie um.
         if ev.click_count <= 1 && plain && !self.mode.is_raw() {
-            let hit = {
+            // Gezeichnetes Kästchen: nur das Icon zählt, nicht der Rand daneben.
+            let icon = self
+                .flow
+                .as_ref()
+                .and_then(|f| f.checkbox_at(ev.position - self.text_bounds.origin, offset));
+            let hit = icon.unwrap_or_else(|| {
                 let b = self.note.read(cx).buffer();
                 let line = b.line_of(offset);
                 ops::checkbox_hit(&b.line_text(line), offset - b.line_start(line))
-            };
+            });
             if hit {
                 self.set_selection(Selection::caret(offset), window, cx);
                 if let Some(o) = self.with_buffer(cx, |b, _| ops::toggle_checkbox(b, offset)) {
@@ -4490,6 +4515,8 @@ impl EditorView {
         if self.selecting.is_some() {
             self.selecting = None;
             self.autoscroll = None;
+            // Die Formatleiste wartet auf das Ende des Ziehens.
+            cx.notify();
         }
     }
 
@@ -8259,6 +8286,9 @@ mod tests {
                 v.text_bounds.origin + point(x.x + px(6.), l.y + x.y + l.line_height / 2.)
             })
             .unwrap();
+        // Links neben dem Kästchen passiert nichts.
+        vcx.simulate_click(at - point(px(12.), px(0.)), gpui::Modifiers::none());
+        assert_eq!(text(&w, &mut vcx), "Text\n\n- [ ] eins\n- [x] zwei\n");
         vcx.simulate_click(at, gpui::Modifiers::none());
         assert_eq!(text(&w, &mut vcx), "Text\n\n- [x] eins\n- [x] zwei\n");
     }

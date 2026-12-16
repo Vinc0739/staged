@@ -42,7 +42,7 @@
 - [ ] **Step 2:** `cargo test mode_parses` – erwartet: Kompilierfehler (Typ fehlt).
 - [ ] **Step 3:** `Mode` samt `parse` implementieren; in `EditorOptions`: die Felder `block_toolbar` und `toolbar_always` durch `toolbar_mode` ersetzen (Doc-Kommentar anpassen, Default `Mode::Near`, `from_store` mit `Mode::parse(store.get_str("editor.toolbar_mode"))`). In `toolbar.rs` `toolbar_elements` gibt bei `Never` `(None, None)` zurück; übrige Verwendungen von `toolbar_always` vorläufig auf `toolbar_mode == Mode::Always` umstellen, damit es kompiliert. In `app.rs` `ToggleToolbar` wie in den Constraints umsetzen, `editor.block_toolbar` aus Liste (~3535) und Test (~5751) streichen, im Test stattdessen `editor.toolbar_mode` prüfen.
 - [ ] **Step 4:** `src/settings/schema.rs`: `TOOLBAR_MODE` = `[("near", "In der Nähe"), ("always", "Immer"), ("never", "Nie")]`, Standard `s("near")`; der Eintrag `editor.block_toolbar` wird gelöscht. Text von `editor.toolbar_mode` (Titel „Werkzeugleiste“) → „Leiste mit Format, Einfügen und den Werkzeugen des Blocks unter dem Cursor (Tabelle, Code, Formel). „Immer“ hält sie am Rand und nimmt dem Editor Platz. „In der Nähe“ blendet sie ein, wenn die Maus an die Kante kommt. „Nie“ blendet sie aus.“; Text von `editor.toolbar_dock` → „Kante, an der die Leiste sitzt: links, rechts, oben oder unten. Am Griff ziehen rastet sie an einer Kante ein.“ Es gibt weiterhin einen Schema-/Settings-Test über alle Einträge; `cargo test settings` muss grün bleiben.
-- [ ] **Step 5:** `cargo test mode_parses settings` → PASS. Commit `Werkzeugleiste: Modus „In der Nähe“ im Modell`.
+- [ ] **Step 5:** `cargo test -- mode_parses settings` → PASS. Commit `Werkzeugleiste: Modus „In der Nähe“ im Modell`.
 
 ### Task 2: Schwebende Block-Leiste entfernen, Block-Werkzeuge in die Randleiste
 
@@ -55,9 +55,9 @@
 - Produces: `Dock::nearest(p: Point<Pixels>, area: Bounds<Pixels>) -> Dock` (ohne `sides_only`); `toolbar_groups` ohne Bedingung für Format/Absatz/Neu.
 
 - [ ] **Step 1: Tests anpassen/neu.** In `toolbar.rs` `dragging_snaps_to_the_nearest_edge`: die beiden `sides`-Zeilen entfernen, `at` ohne dritten Parameter. In `view.rs` `the_toolbar_shows_in_blocks_only_unless_set_to_always` ersetzen durch `the_toolbar_sits_at_the_edge_in_always_mode_with_block_tools_inside_a_block`: Modus `Always`, Notiz „Text\n\n```rust\nfn a() {}\n```\n“; im Fließtext (Offset 0) existiert `block-bar` und `block-group-Format`, aber nicht `block-group-Code`; im Code-Block (Offset 14) existieren `block-group-Code` und `block-group-Format`. Zusätzlich: die Leiste liegt bei Dock `Left` am linken Rand (`bounds.left() == editor-left`), bei `Bottom` am unteren.
-- [ ] **Step 2:** `cargo test the_toolbar_sits dragging_snaps` – erwartet FAIL/Kompilierfehler.
+- [ ] **Step 2:** `cargo test -- the_toolbar_sits dragging_snaps` – erwartet FAIL/Kompilierfehler.
 - [ ] **Step 3:** `beside_block` und den `!self.focused`-Zweig samt `(Some, None)`-Rückgabe entfernen; `toolbar_elements` liefert nur noch `Option<AnyElement>` für die angedockte Leiste (Aufrufstelle `view.rs` ~6258 anpassen, `block_bar`-Variable dort entfällt). `toolbar_groups`: Format/Absatz/Neu immer anhängen. `Dock::nearest` und `toolbar_drag_element` ohne `sides_only`. Tote Konstanten/Imports entfernen (Clippy).
-- [ ] **Step 4:** `cargo test editor::view toolbar` → PASS. Commit `Werkzeugleiste: Block-Werkzeuge in der Randleiste, schwebende Leiste entfernt`.
+- [ ] **Step 4:** `cargo test -- editor::view toolbar` → PASS. Commit `Werkzeugleiste: Block-Werkzeuge in der Randleiste, schwebende Leiste entfernt`.
 
 ### Task 3: „In der Nähe“ – Einblenden an der Kante
 
@@ -70,9 +70,9 @@
 - Verhalten: `Always` → angedockt über `beside` (wie bisher). `Near` → bei `toolbar_near || toolbar_drag.is_some()` als `deferred(anchored())` an die Kante gelegt, Größe wie `toolbar_drag_element` (Höhe des Editors bei senkrecht, Breite bei waagerecht), mit `.occlude()` und `shadow_md()`, sonst `None`. Der Editor wird nicht verschoben.
 
 - [ ] **Step 1: Tests.** `in_zone_covers_only_the_strip_at_the_chosen_edge` (Bereich `Bounds` 100,50 / 800×600): Dock Left: Punkt (110, 300) → true, (100 + ZONE, 300) → true, (100 + ZONE + 1, 300) → false; Right/Top/Bottom analog; Punkt außerhalb des Bereichs → false. In `view.rs`: `near_mode_shows_the_bar_only_while_the_mouse_is_at_the_edge`: Modus `Near`, Dock `Right`; gezeichnet ohne Mausbewegung → kein `block-bar`; `simulate_mouse_move` in den Streifen → `block-bar` da und Editor-Textbreite unverändert (`text_bounds` gleich vorher); Maus in die Mitte → wieder weg; Maus in den Streifen, dann `MouseExited`/Verlassen des Fensters → weg; während `toolbar_drag = Some(..)` bleibt die Leiste sichtbar auch mit Maus in der Mitte.
-- [ ] **Step 2:** `cargo test in_zone near_mode` – erwartet FAIL.
+- [ ] **Step 2:** `cargo test -- in_zone near_mode` – erwartet FAIL.
 - [ ] **Step 3:** `Dock::in_zone` implementieren. In `EditorView` auf dem Wurzelelement `on_mouse_move` (setzt `toolbar_near = mode == Near && dock.in_zone(pos, self.scroll.bounds())`, `cx.notify()` nur bei Änderung) und `on_hover(false)` (setzt `toolbar_near = false`). Die Leiste selbst liegt im Streifen, bleibt also offen, solange die Maus darüber ist. `toolbar_elements` um den `Near`-Zweig ergänzen; `toolbar_drag_element` bleibt, die Leiste bleibt via `toolbar_drag.is_some()` sichtbar.
-- [ ] **Step 4:** `cargo test editor::view toolbar` → PASS. Commit `Werkzeugleiste: Einblenden in der Nähe der Kante`.
+- [ ] **Step 4:** `cargo test -- editor::view toolbar` → PASS. Commit `Werkzeugleiste: Einblenden in der Nähe der Kante`.
 
 ### Task 4: Einstellungen, Doku, Roadmap, Abschluss
 

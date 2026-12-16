@@ -141,35 +141,10 @@ pub fn line_for_clipboard(b: &Buffer, offset: usize) -> (Range<usize>, String) {
     (r, text)
 }
 
-const LIST_MARKERS: [&str; 3] = ["- ", "* ", "+ "];
-
-/// Länge von Einrückung und Listenmarke vor `[ ]`, falls die Zeile ein
-/// Aufgabenpunkt ist: (Position des Zeichens in der Klammer, ist erledigt).
+/// Position des Zeichens in der Klammer und ob erledigt, falls die Zeile ein
+/// Aufgabenpunkt ist. Erkennung wie bei den Listen.
 fn checkbox_in(line: &str) -> Option<(usize, bool)> {
-    let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
-    let rest = &line[indent..];
-    let marker = if let Some(m) = LIST_MARKERS.iter().find(|m| rest.starts_with(**m)) {
-        m.len()
-    } else {
-        let digits = rest.chars().take_while(char::is_ascii_digit).count();
-        if digits > 0 && rest[digits..].starts_with(". ") {
-            digits + 2
-        } else {
-            return None;
-        }
-    };
-    let at = indent + marker;
-    let inner = line[at..].strip_prefix('[')?;
-    let mut chars = inner.chars();
-    let c = chars.next()?;
-    if chars.next()? != ']' {
-        return None;
-    }
-    match c {
-        ' ' => Some((at + 1, false)),
-        'x' | 'X' => Some((at + 1, true)),
-        _ => None,
-    }
+    crate::editor::markdown::task_box(line).map(|(at, done)| (at + 1, done))
 }
 
 /// Ein Aufgabenpunkt der Zeile: Bereich der Listenmarke samt Leerzeichen
@@ -696,6 +671,8 @@ mod tests {
         assert!(toggle_checkbox(&b, b.len()).is_none());
         assert!(checkbox_hit("- [ ] a", 3));
         assert!(!checkbox_hit("- [ ] a", 6));
+        assert!(checkbox_in("1) [ ] a").is_some());
+        assert!(checkbox_in("- [x]wort").is_none());
     }
 
     #[test]

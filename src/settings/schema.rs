@@ -68,6 +68,10 @@ pub fn validate(def: &SettingDef, value: &Value) -> Result<(Value, bool), SetErr
             _ => Err(wrong_type("Wahrheitswert")),
         },
         Kind::Choice(options) => match value {
+            // Alter Wert aus 0.1.x: gilt in seiner Schicht weiter als „In der Nähe“.
+            Value::String(s) if def.key == "editor.toolbar_mode" && s == "blocks" => {
+                Ok((Value::String("near".into()), false))
+            }
             Value::String(s) if options.iter().any(|(v, _)| v == s) => Ok((value.clone(), false)),
             Value::String(s) => Err(SetError::InvalidChoice {
                 key: def.key.to_string(),
@@ -249,7 +253,7 @@ fn build_registry() -> Vec<SettingDef> {
         def("editor.wrap", EDI, "Zeilenumbruch", "Lange Zeilen am Rand umbrechen.", Bool, Value::Boolean(true), Syncable, &["umbruch", "wrap"]),
         def("editor.cursor_blink", EDI, "Blinkender Cursor", "Der Textcursor blinkt, solange nichts markiert ist.", Bool, Value::Boolean(true), Syncable, &["cursor", "blinken", "caret"]),
         def("editor.adapt_text_colors", EDI, "Textfarben dem Theme anpassen", "Farben aus „Textfarbe“ und „Texthintergrund“ werden im dunklen Theme heller und im hellen dunkler dargestellt, damit sie lesbar bleiben. Aus: genau so, wie sie in der Notiz stehen. Die Notiz selbst ändert sich nie.", Bool, Value::Boolean(false), Syncable, &["farbe", "textfarbe", "hintergrund", "theme", "dunkel", "hell", "lesbar", "anpassen"]),
-        def("editor.selection_toolbar", EDI, "Formatleiste bei Auswahl", "Markierter Text zeigt eine schwebende Leiste für Fett, Kursiv, Überschrift, Liste und mehr.", Bool, Value::Boolean(true), Syncable, &["leiste", "toolbar", "auswahl", "format", "markieren"]),
+        def("editor.selection_toolbar", EDI, "Formatleiste bei Auswahl", "Markierter Text zeigt eine schwebende Leiste für Fett, Kursiv, Code und Link.", Bool, Value::Boolean(true), Syncable, &["leiste", "toolbar", "auswahl", "format", "markieren"]),
         def("editor.toolbar_mode", EDI, "Werkzeugleiste", "Leiste mit Format, Einfügen und den Werkzeugen des Blocks unter dem Cursor (Tabelle, Code, Formel). „Immer“ hält sie am Rand und nimmt dem Editor Platz. „In der Nähe“ blendet sie ein, wenn die Maus an die Kante kommt. „Nie“ blendet sie aus.", Choice(TOOLBAR_MODE), s("near"), Syncable, &["leiste", "toolbar", "immer", "nähe", "nie", "block", "tabelle", "code", "formel"]),
         def("editor.sticky_title", EDI, "Seitentitel fixieren", "Der Titel der Seite bleibt beim Scrollen oben stehen. Aus: er steht am Anfang der Seite und scrollt mit.", Bool, Value::Boolean(false), Syncable, &["titel", "kopf", "fixieren", "sticky", "scrollen", "header"]),
         def("editor.toolbar_dock", EDI, "Platz der Werkzeugleiste", "Kante, an der die Leiste sitzt: links, rechts, oben oder unten.", Choice(TOOLBAR_DOCK), s("left"), Syncable, &["leiste", "toolbar", "links", "rechts", "oben", "unten", "andocken"]),

@@ -1898,12 +1898,13 @@ impl Workspace {
         crate::ui::motion::Motion::install_from_setting(&snap.reduce_motion, cx);
         self.ui_zoom = snap.ui_zoom;
         self.editor_zoom = snap.editor_zoom;
+        // Vor `apply_zoom`: das verteilt die Optionen an alle offenen Ansichten.
+        self.editor_options = snap.editor.clone();
         self.apply_zoom(cx);
         if snap.show_outline != self.outline_visible {
             self.outline_visible = snap.show_outline;
             self.refresh_outline(cx);
         }
-        self.editor_options = snap.editor.clone();
         if let Some(editor) = &self.editor {
             editor.update(cx, |e, cx| e.set_options(snap.editor.clone(), cx));
         }
@@ -5821,6 +5822,11 @@ mod tests {
             .debug_bounds("note-header-title")
             .map(|b| b.top())
             .unwrap_or(px(-9999.));
+        // Der Text muss wirklich gescrollt sein, sonst sagt der Titel nichts.
+        let scrolled = w
+            .read_with(&vcx, |s, cx| s.editor.as_ref().unwrap().read(cx).scroll_y())
+            .unwrap();
+        assert!(scrolled < px(-100.), "{scrolled:?}");
         (before, after)
     }
 
