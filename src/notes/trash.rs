@@ -271,15 +271,17 @@ fn open_child_nofollow(parent: &Dir, name: &Path) -> io::Result<Dir> {
         use cap_std::fs::{MetadataExt, OpenOptionsExt};
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
         const FILE_SHARE_READ: u32 = 1;
-        // Deny write and delete access while this handle is used for path
-        // operations. Check the opened object, including non-symlink reparse points.
+        const FILE_SHARE_WRITE: u32 = 2;
+        // Deny delete/rename access while this handle is used for path
+        // operations. FILE_SHARE_WRITE stays allowed: Windows refuses to
+        // rename entries into or out of a directory otherwise (os error 32). Check the opened object, including non-symlink reparse points.
         let file = parent.open_with(
             name,
             OpenOptions::new()
                 .read(true)
                 .maybe_dir(true)
                 .follow(FollowSymlinks::No)
-                .share_mode(FILE_SHARE_READ),
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE),
         )?;
         let meta = file.metadata()?;
         if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
