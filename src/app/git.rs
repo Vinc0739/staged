@@ -552,6 +552,15 @@ impl Workspace {
             .map_or("dem Anbieter", Provider::name);
         if !rep.pulled.is_empty() || !rep.conflict_copies.is_empty() {
             self.refresh_tree(cx);
+            if let Some(root) = self.root.clone() {
+                let abs: Vec<PathBuf> = rep
+                    .pulled
+                    .iter()
+                    .chain(&rep.conflict_copies)
+                    .map(|p| root.join(p))
+                    .collect();
+                self.links_files_changed(&abs, cx);
+            }
         }
         if !rep.pulled.is_empty() {
             let paths = rep.pulled.clone();
@@ -2638,6 +2647,61 @@ mod tests {
             assert!(s.links.dirty.is_empty(), "{:?}", s.links.dirty);
         })
         .unwrap();
+    }
+
+    /// Was Git meldet, folgt denselben Regeln wie der Watcher: Verstecktes bleibt draußen.
+    #[gpui::test]
+    fn git_reports_of_hidden_paths_stay_out_of_the_link_index(cx: &mut TestAppContext) {
+        let r = rig(cx, "", None);
+        std::fs::create_dir_all(r.notes.join(".versteckt")).unwrap();
+        std::fs::write(r.notes.join(".versteckt/Geheim.md"), "[[Eins]]\n").unwrap();
+        r.w.update(cx, |ws, _, cx| {
+            ws.git_files_changed(&[PathBuf::from(".versteckt/Geheim.md")], cx);
+            assert!(ws.links.dirty.is_empty(), "{:?}", ws.links.dirty);
+        })
+        .unwrap();
+    }
+
+    /// Fehler #34: Auch ein Abgleich (Pull/Sync) führt die Links nach.
+    #[gpui::test]
+    fn a_pull_report_reaches_the_link_index(cx: &mut TestAppContext) {
+        let r = rig(cx, "", None);
+        let neu = r.notes.join("Neu.md");
+        let kopie = r.notes.join("Eins (Konflikt).md");
+        std::fs::write(&neu, "siehe [[Eins]]\n").unwrap();
+        std::fs::write(&kopie, "Kopie\n").unwrap();
+        let rep = SyncReport {
+            pulled: vec![PathBuf::from("Neu.md")],
+            conflict_copies: vec![PathBuf::from("Eins (Konflikt).md")],
+            ..SyncReport::default()
+        };
+        r.w.update(cx, |ws, _, cx| {
+            ws.git_report(&Op::Pull, &rep, cx);
+            assert!(ws.links.dirty.contains(&neu), "{:?}", ws.links.dirty);
+            assert!(ws.links.dirty.contains(&kopie), "{:?}", ws.links.dirty);
+        })
+        .unwrap();
+    }
+
+    /// Ein verdrängter Flush hat den Index geschrieben, aber nicht veröffentlicht:
+    /// der nächste veröffentlicht auch ohne neue inhaltliche Änderung.
+    #[gpui::test]
+    fn a_superseded_flush_is_published_by_the_next_one(cx: &mut TestAppContext) {
+        let r = rig(cx, "", None);
+        let eins = r.notes.join("Eins.md");
+        let before = r.w.read_with(cx, |s, _| s.links.rev).unwrap();
+        r.w.update(cx, |ws, _, cx| {
+            ws.links
+                .unpublished
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            ws.links_files_changed(std::slice::from_ref(&eins), cx);
+        })
+        .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+        r.w.read_with(cx, |s, _| assert!(s.links.rev > before))
+            .unwrap();
     }
 
     #[gpui::test]

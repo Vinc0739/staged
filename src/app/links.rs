@@ -8,8 +8,10 @@ use crate::notes::link_index::{
 };
 use crate::notes::link_suggest::{entries, NoteEntry};
 use crate::notes::links::{find_heading, split_anchor, LinkTarget, NoteIndex};
+use crate::notes::storage::{is_hidden_path, is_hidden_readme};
 use crate::views::outline::{BacklinkRow, PanelTab};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Ruhe nach Dateiänderungen, bevor der Index nachzieht.
@@ -23,6 +25,9 @@ pub(super) struct LinkState {
     pub rev: u64,
     pub indexing: bool,
     pub dirty: HashSet<PathBuf>,
+    /// Der Index ist weiter als das, was veröffentlicht wurde (ein Flush wurde
+    /// durch einen neuen verdrängt, bevor er veröffentlichen konnte).
+    pub unpublished: Arc<AtomicBool>,
     pub build: Option<Task<()>>,
     pub flush: Option<Task<()>>,
     pub back: Option<Task<()>>,
@@ -49,6 +54,7 @@ impl Default for LinkState {
             rev: 0,
             indexing: false,
             dirty: HashSet::new(),
+            unpublished: Arc::new(AtomicBool::new(false)),
             build: None,
             flush: None,
             back: None,
@@ -65,6 +71,20 @@ fn read_note(path: &Path) -> Option<String> {
         .ok()
         .filter(|m| m.len() <= MAX_FILE_BYTES)?;
     std::fs::read_to_string(path).ok()
+}
+
+/// Text einer Notiz, die wirklich im Notizordner liegt: Symlinks und Pfade, die
+/// über einen Symlink aus dem Ordner führen, werden nicht gelesen.
+fn read_note_in(root: &Path, path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let real = path.canonicalize().ok()?;
+    if !real.starts_with(root.canonicalize().ok()?) {
+        return None;
+    }
+    read_note(path)
 }
 
 fn is_md(path: &Path) -> bool {
@@ -165,13 +185,20 @@ impl Workspace {
         self.links.dirty.extend(
             paths
                 .iter()
-                .filter(|p| p.starts_with(&root) && (is_md(p) || p.extension().is_none()))
+                .filter(|p| {
+                    p.starts_with(&root)
+                        && !is_hidden_path(&root, p)
+                        && !is_hidden_readme(&root, p)
+                        && (is_md(p) || p.extension().is_none())
+                })
                 .cloned(),
         );
         if self.links.dirty.is_empty() || self.links.indexing {
             return;
         }
         let idx = self.links.index.clone();
+        let unpublished = self.links.unpublished.clone();
+        let publish_flag = unpublished.clone();
         self.links.flush = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(REINDEX_DEBOUNCE).await;
             let Ok(batch) = this.update(cx, |this, _| {
@@ -181,8 +208,7 @@ impl Workspace {
             };
             let scan_root = root.clone();
             let target = idx.clone();
-            let changed = cx
-                .background_executor()
+            cx.background_executor()
                 .spawn(async move {
                     enum Seen {
                         Text(String),
@@ -201,7 +227,7 @@ impl Workspace {
                         } else if !is_md(&p) {
                             continue;
                         } else {
-                            match read_note(&p) {
+                            match read_note_in(&scan_root, &p) {
                                 Some(t) => (p, Seen::Text(t)),
                                 None => (p, Seen::Unreadable),
                             }
@@ -212,10 +238,11 @@ impl Workspace {
                         if let Ok(mut g) = target.lock() {
                             *g = built;
                         }
-                        return true;
+                        unpublished.store(true, Ordering::SeqCst);
+                        return;
                     }
                     let Ok(mut g) = target.lock() else {
-                        return false;
+                        return;
                     };
                     let mut changed = false;
                     for (p, s) in seen {
@@ -225,10 +252,14 @@ impl Workspace {
                             Seen::Gone => g.remove(&p) | g.remove_under(&p),
                         };
                     }
-                    changed
+                    if changed {
+                        unpublished.store(true, Ordering::SeqCst);
+                    }
                 })
                 .await;
-            if changed {
+            // Ein verdrängter Flush hat den Index schon geschrieben, aber nicht
+            // veröffentlicht: der nächste holt das nach.
+            if publish_flag.swap(false, Ordering::SeqCst) {
                 this.update(cx, |this, cx| {
                     if Arc::ptr_eq(&this.links.index, &idx) {
                         this.links_publish(cx);
@@ -714,5 +745,29 @@ mod tree_label_tests {
     fn a_missing_sidebar_is_not_reported_as_missing_note() {
         assert_eq!(super::tree_label(None), "nicht geprüft");
         assert_eq!(super::tree_label(Some(false)), "nein");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_behind_symlinks_out_of_the_folder_are_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("notes");
+        let outside = tmp.path().join("secret");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("Geheim.md"), "geheim\n").unwrap();
+        std::fs::write(root.join("Echt.md"), "echt\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("Geheim.md"), root.join("Link.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("Ordner")).unwrap();
+        assert_eq!(
+            read_note_in(&root, &root.join("Echt.md")).as_deref(),
+            Some("echt\n")
+        );
+        assert_eq!(read_note_in(&root, &root.join("Link.md")), None);
+        assert_eq!(read_note_in(&root, &root.join("Ordner/Geheim.md")), None);
     }
 }
