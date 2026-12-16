@@ -132,11 +132,15 @@ fn tokens(text: &str) -> Vec<(bool, bool, String)> {
                 word.push('-');
             }
         }
-        let literal = word.is_empty() && chars.peek() == Some(&'"');
+        let mut literal = word.is_empty() && chars.peek() == Some(&'"');
         let mut quoted = false;
         while let Some(c) = chars.next_if(|c| quoted || !c.is_whitespace()) {
             if c == '"' {
                 quoted = !quoted;
+                // `"Fällig am":morgen` ist ein Filter, kein wörtlicher Text.
+                if !quoted && chars.peek().is_some_and(|c| ":<>".contains(*c)) {
+                    literal = false;
+                }
             } else {
                 word.push(c);
             }
@@ -642,6 +646,11 @@ mod tests {
                         ..Prop::default()
                     },
                     Prop {
+                        k: "Fällig am".into(),
+                        v: "morgen".into(),
+                        ..Prop::default()
+                    },
+                    Prop {
                         k: "Tags".into(),
                         v: "a, b".into(),
                         t: PropType::Multi,
@@ -673,6 +682,7 @@ mod tests {
             "note:2,5",
             "note<3 katze",
             "tags:b",
+            "\"fällig am\":morgen",
             "tags:",
             "-note>3",
             "http://x",
@@ -686,6 +696,7 @@ mod tests {
             "path:deutsch",
             "note>3",
             "-tags:a",
+            "\"fällig am\":heute",
             "\"note:2.5\"",
         ] {
             assert!(!found(no), "{no}");

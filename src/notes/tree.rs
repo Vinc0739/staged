@@ -839,6 +839,11 @@ impl NoteTree {
         let new_name = file_name_of(&final_path);
         names.insert(index.min(names.len()), new_name);
         let mut meta = read_meta(&target_dir);
+        // Von Hand umsortiert: die Sortierung nach Eigenschaft würde das verdecken.
+        let now = self.children(new_parent).iter().position(|c| *c == id);
+        if old_parent == new_parent && now != names.iter().position(|n| *n == own_name) {
+            meta.sort_by = None;
+        }
         meta.order = names;
         write_meta(&target_dir, &meta)?;
         self.rescan(&[(&e.path, &final_path)])?;
@@ -1675,6 +1680,9 @@ mod tests {
         }
         t.set_value(n, "Eigenschaft 0", "neu").unwrap();
         assert_eq!(t.get(n).unwrap().props.len(), 200);
+        let path = t.get(n).unwrap().path.clone();
+        storage::set_page_background(&path, Some(crate::appearance::Pattern::Dots)).unwrap();
+        assert!(storage::read_page_background(&path).is_some());
         // Ein Merge-Konflikt in `.tree.toml` darf nicht überschrieben werden.
         let meta = t.get(f).unwrap().path.join(storage::TREE_META);
         fs::write(&meta, "<<<<<<< HEAD\n").unwrap();
@@ -1705,6 +1713,9 @@ mod tests {
         assert_eq!(titles(&t, f), ["B", "A", "C"]);
         t.set_sort_by(f, Some("-Note".into())).unwrap();
         assert_eq!(titles(&t, f), ["A", "B", "C"]);
+        t.move_to(a, f, 2).unwrap();
+        assert_eq!(titles(&t, f), ["B", "C", "A"], "von Hand gilt wieder");
+        assert_eq!(t.get(f).unwrap().layout.sort_by, None);
         t.set_inherit(a, false).unwrap();
         assert_eq!(t.effective_props(a).len(), 1, "der eigene Wert bleibt");
         t.set_inherit(a, true).unwrap();

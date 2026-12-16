@@ -2006,6 +2006,9 @@ impl Workspace {
     /// Sichert vor jedem Schließen alle offenen Notizen (Konflikt: Kopie daneben).
     /// Geht das nicht, bleibt das Fenster offen; `flush_ok` nennt den Grund.
     pub(crate) fn secure_for_close(&mut self, cx: &mut Context<Self>) -> bool {
+        for panel in [self.note_props.clone(), self.split_props.clone()] {
+            panel.update(cx, |p, cx| p.commit(cx));
+        }
         let paths: Vec<PathBuf> = self.tab_views.keys().cloned().collect();
         let mut ok = true;
         for path in &paths {
@@ -8863,6 +8866,53 @@ mod tests {
         ] {
             assert!(text.contains(line), "{line}\n{text}");
         }
+    }
+
+    #[gpui::test]
+    fn a_typed_property_survives_a_page_switch_and_old_text_in_a_number_cell_can_be_fixed(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::notes::props::PropType;
+        use crate::notes::storage::Prop;
+        use gpui::{Modifiers, VisualTestContext};
+        init(cx);
+        let d = notes_fixture(&["A", "B"]);
+        let w = open_window(cx, d.path());
+        let sb = sidebar_of(cx, w);
+        let a = entry_of(cx, w, "A");
+        let b = entry_of(cx, w, "B");
+        sb.update(cx, |s, cx| {
+            for (k, t, v) in [("Ort", PropType::Text, ""), ("Alt", PropType::Number, "ab")] {
+                let prop = Prop {
+                    k: k.into(),
+                    t,
+                    v: v.into(),
+                    ..Prop::default()
+                };
+                s.change_tree(cx, |tree| tree.add_prop(a, prop));
+            }
+            s.open_page(a, cx);
+        });
+        cx.run_until_parked();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        for id in ["props-toggle", "prop-value-1"] {
+            vcx.run_until_parked();
+            let at = vcx.debug_bounds(id).expect(id);
+            vcx.simulate_click(at.center(), Modifiers::none());
+        }
+        vcx.run_until_parked();
+        // Unverändert verlässt man die Zelle, geändert lässt sie sich leeren.
+        vcx.simulate_keystrokes(&crate::test_keys::keys("up down end backspace backspace"));
+        vcx.simulate_input("7");
+        vcx.simulate_keystrokes("up");
+        vcx.run_until_parked();
+        vcx.simulate_input("Aula");
+        vcx.run_until_parked();
+        sb.update(&mut vcx, |s, cx| s.open_page(b, cx));
+        vcx.run_until_parked();
+        let text = std::fs::read_to_string(d.path().join("A.md")).unwrap();
+        assert!(text.contains(r#"k = "Alt", v = "7""#), "{text}");
+        assert!(text.contains(r#"k = "Ort", v = "Aula""#), "{text}");
     }
 
     #[gpui::test]

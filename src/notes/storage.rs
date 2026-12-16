@@ -275,14 +275,7 @@ pub fn set_page_background(path: &Path, pattern: Option<crate::appearance::Patte
 
 /// Das Muster einer Seite aus dem Kopf der Datei (liest nur den Anfang).
 pub fn read_page_background(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let mut head = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(4096)
-        .read_to_end(&mut head)
-        .ok()?;
-    let text = String::from_utf8_lossy(&head);
+    let text = String::from_utf8_lossy(&read_head(path)?).into_owned();
     parse_front_matter(&text).0.background
 }
 
@@ -681,17 +674,25 @@ pub fn rename_no_clobber(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// Genug für das Front-Matter auch mit vielen Eigenschaften.
-const HEAD: u64 = 256 * 1024;
+const HEAD: usize = 256 * 1024;
 
+/// Liest den Anfang: 4 KB, bei längerem Front-Matter bis zu dessen Ende.
 fn read_head(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
     let mut buf = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(HEAD)
-        .read_to_end(&mut buf)
-        .ok()?;
-    Some(buf)
+    loop {
+        let n = (&mut file).take(4096).read_to_end(&mut buf).ok()?;
+        let open = buf.starts_with(b"---\n") || buf.starts_with(b"---\r\n");
+        let closed = || {
+            buf[3..]
+                .windows(5)
+                .any(|w| w.starts_with(b"\n---") && matches!(w[4], b'\n' | b'\r'))
+        };
+        if n < 4096 || !open || closed() || buf.len() >= HEAD {
+            return Some(buf);
+        }
+    }
 }
 
 /// Titel und Icon einer Notiz aus ihren ersten Bytes. `None`, wenn die Datei

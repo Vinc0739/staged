@@ -96,6 +96,8 @@ struct Edit {
     field: Entity<TextField>,
     /// Letzter angenommene Stand; eine Zahl fällt darauf zurück.
     last: String,
+    /// Stand beim Betreten: unverändert Ungültiges hält niemanden fest.
+    first: String,
     _subscriptions: [Subscription; 2],
 }
 
@@ -143,6 +145,10 @@ impl PropsPanel {
     }
 
     pub fn set_page(&mut self, sidebar: &Entity<SidebarView>, id: EntryId, cx: &mut Context<Self>) {
+        if self.id != Some(id) || self.sidebar.as_ref() != Some(sidebar) {
+            // Erst sichern: danach gilt die Eingabe der neuen Seite.
+            self.commit(cx);
+        }
         if self.sidebar.as_ref() != Some(sidebar) {
             self._observe = Some(cx.observe(sidebar, |_, _, cx| cx.notify()));
             self.sidebar = Some(sidebar.clone());
@@ -458,7 +464,9 @@ impl PropsPanel {
     fn invalid(&self, cx: &App) -> bool {
         let Some(ed) = &self.edit else { return false };
         let text = ed.field.read(cx).text().trim();
-        if ed.rename {
+        if text == ed.first.trim() {
+            false
+        } else if ed.rename {
             text.is_empty() || (text != ed.name && self.props(cx).iter().any(|e| e.prop.k == text))
         } else {
             self.prop(&ed.name, cx)
@@ -521,7 +529,8 @@ impl PropsPanel {
         let changed = cx.subscribe(&field, move |this, field, _: &TextFieldEvent, cx| {
             let Some(ed) = &mut this.edit else { return };
             let now = field.read(cx).text().to_string();
-            if number && !props::number_prefix(&now) {
+            // Alter Text, der keine Zahl ist, muss sich löschen lassen.
+            if number && !props::number_prefix(&now) && props::number_prefix(&ed.last) {
                 let last = ed.last.clone();
                 field.update(cx, |f, cx| {
                     let at = f
@@ -544,12 +553,13 @@ impl PropsPanel {
             rename,
             field,
             last: text.to_string(),
+            first: text.to_string(),
             _subscriptions: [blur, changed],
         });
         cx.notify();
     }
 
-    fn commit(&mut self, cx: &mut Context<Self>) {
+    pub fn commit(&mut self, cx: &mut Context<Self>) {
         // Ungültiges wird verworfen; die Zelle hat es beim Tippen schon angezeigt.
         if self.invalid(cx) {
             self.edit = None;
