@@ -611,6 +611,27 @@ impl IconSlots {
         self
     }
 
+    /// Ersetzt `src` durch das Icon `name` (ein Kästchen). Ein Bereich, der ein
+    /// anderes Icon berührt, bleibt unverändert.
+    pub fn with_icon(mut self, src: Range<usize>, name: &str) -> IconSlots {
+        if src.is_empty()
+            || self
+                .slots
+                .iter()
+                .any(|s| s.src.start < src.end && src.start < s.src.end)
+        {
+            return self;
+        }
+        self.slots.push(IconSlot {
+            src,
+            shaped: 0,
+            name: name.to_string(),
+        });
+        self.slots.sort_by_key(|s| s.src.start);
+        self.renumber();
+        self
+    }
+
     fn renumber(&mut self) {
         let mut delta = 0;
         for s in &mut self.slots {

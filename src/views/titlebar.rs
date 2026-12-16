@@ -237,6 +237,7 @@ const PAGE_BG: &[Entry] = &[
 
 const TOOLBAR: &[Entry] = &[
     A("ToggleToolbar"),
+    A("ToggleSelectionToolbar"),
     Sep,
     A("DockToolbarLeft"),
     A("DockToolbarRight"),

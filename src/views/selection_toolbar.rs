@@ -20,60 +20,17 @@ const MARGIN: f32 = 8.;
 pub enum ToolbarAction {
     Bold,
     Italic,
-    Strike,
     Code,
     Link,
-    /// Auswahl oder Cursor wird zum Link auf eine andere Notiz (`[[Notiz]]`).
-    PageLink,
-    TextColor,
-    TextBackground,
-    Heading(usize),
-    Bullet,
-    Numbered,
-    Quote,
 }
 
 /// Knöpfe in Anzeigereihenfolge: Aktion, Icon, Tooltip, Gruppe (Trenner dazwischen).
+/// Nur das Nötigste: alles Weitere steht in der Werkzeugleiste.
 pub const ITEMS: &[(ToolbarAction, &str, &str, u8)] = &[
     (ToolbarAction::Bold, "text-b", "Fett", 0),
     (ToolbarAction::Italic, "text-italic", "Kursiv", 0),
-    (
-        ToolbarAction::Strike,
-        "text-strikethrough",
-        "Durchgestrichen",
-        0,
-    ),
     (ToolbarAction::Code, "code", "Code", 0),
     (ToolbarAction::Link, "link", "Link", 0),
-    (ToolbarAction::PageLink, "notebook", "Notiz verlinken", 0),
-    (
-        ToolbarAction::TextColor,
-        "text-a-underline",
-        "Textfarbe…",
-        0,
-    ),
-    (
-        ToolbarAction::TextBackground,
-        "highlighter",
-        "Texthintergrund…",
-        0,
-    ),
-    (ToolbarAction::Heading(1), "text-h-one", "Überschrift 1", 1),
-    (ToolbarAction::Heading(2), "text-h-two", "Überschrift 2", 1),
-    (
-        ToolbarAction::Heading(3),
-        "text-h-three",
-        "Überschrift 3",
-        1,
-    ),
-    (ToolbarAction::Bullet, "list-bullets", "Aufzählung", 2),
-    (
-        ToolbarAction::Numbered,
-        "list-numbers",
-        "Nummerierte Liste",
-        2,
-    ),
-    (ToolbarAction::Quote, "quotes", "Zitat", 2),
 ];
 
 /// Ob der Knopf die Formatierung schon trägt.
@@ -81,16 +38,8 @@ pub fn is_active(action: ToolbarAction, f: &ActiveFormats) -> bool {
     match action {
         ToolbarAction::Bold => f.bold,
         ToolbarAction::Italic => f.italic,
-        ToolbarAction::Strike => f.strike,
         ToolbarAction::Code => f.code,
         ToolbarAction::Link => f.link,
-        ToolbarAction::PageLink => false,
-        ToolbarAction::TextColor => f.tint.fg.is_some(),
-        ToolbarAction::TextBackground => f.tint.bg.is_some(),
-        ToolbarAction::Heading(l) => usize::from(f.heading) == l,
-        ToolbarAction::Bullet => f.bullet,
-        ToolbarAction::Numbered => f.numbered,
-        ToolbarAction::Quote => f.quote,
     }
 }
 
@@ -122,6 +71,7 @@ pub fn selection_toolbar(
     placement: Placement,
     theme: &Theme,
     on_action: OnAction,
+    motion: &crate::ui::motion::Motion,
 ) -> impl IntoElement {
     let theme = theme.clone();
     let mut row = div().flex().items_center().gap_px().p(px(4.));
@@ -163,16 +113,21 @@ pub fn selection_toolbar(
                 })),
         );
     }
+    let panel = crate::ui::overlay::panel_surface(&theme, false)
+        .id("selection-toolbar")
+        .debug_selector(|| "selection-toolbar".to_string())
+        .w(placement.size.width)
+        .h(placement.size.height)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(row);
     deferred(
-        anchored().position(placement.origin).child(
-            crate::ui::overlay::panel_surface(&theme, false)
-                .id("selection-toolbar")
-                .debug_selector(|| "selection-toolbar".to_string())
-                .w(placement.size.width)
-                .h(placement.size.height)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(row),
-        ),
+        anchored()
+            .position(placement.origin)
+            .child(crate::ui::motion::fade_in(
+                panel,
+                "selection-toolbar-in",
+                motion,
+            )),
     )
 }
 
@@ -198,12 +153,10 @@ mod tests {
     fn active_state_follows_the_formats() {
         let f = ActiveFormats {
             bold: true,
-            heading: 2,
             ..Default::default()
         };
         assert!(is_active(ToolbarAction::Bold, &f));
         assert!(!is_active(ToolbarAction::Italic, &f));
-        assert!(is_active(ToolbarAction::Heading(2), &f));
-        assert!(!is_active(ToolbarAction::Heading(1), &f));
+        assert!(!is_active(ToolbarAction::Code, &f));
     }
 }

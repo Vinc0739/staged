@@ -262,7 +262,16 @@ impl EditorView {
         groups
     }
 
-    fn toolbar_button(&self, ix: usize, item: Item, theme: &Theme, cx: &App) -> gpui::AnyElement {
+    /// `stacked`: die Beschriftung steht unter dem Icon, der Knopf bleibt quadratisch
+    /// (senkrechte Leiste und Menü „Mehr“).
+    fn toolbar_button(
+        &self,
+        ix: usize,
+        item: Item,
+        stacked: bool,
+        theme: &Theme,
+        cx: &App,
+    ) -> gpui::AnyElement {
         use gpui_kit::component::button::{Button, ButtonVariants as _};
         let Item {
             icon,
@@ -287,16 +296,22 @@ impl EditorView {
         if delete {
             glyph = glyph.group_hover_color(group.clone(), theme.danger);
         }
-        let square = label.is_none();
+        let square = label.is_none() || stacked;
         let button = Button::new(("toolbar-item", ix))
             .h(px(BTN))
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .justify_center()
                     .gap_0p5()
+                    .when(stacked, |d| d.flex_col().gap_0())
                     .child(glyph)
-                    .children(label),
+                    .children(label.map(|l| {
+                        div()
+                            .when(stacked, |d| d.text_size(px(10.)).line_height(px(10.)))
+                            .child(l)
+                    })),
             )
             .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx));
         let button = if on { button.primary() } else { button.ghost() };
@@ -333,7 +348,7 @@ impl EditorView {
                 items
                     .iter()
                     .map(|i| {
-                        if i.icon == "text-indent" {
+                        if i.icon == "text-indent" && !vertical {
                             WIDE_STEP
                         } else {
                             STEP
@@ -357,7 +372,7 @@ impl EditorView {
             let mut buttons: Vec<gpui::AnyElement> = Vec::new();
             for item in items {
                 if ix < visible {
-                    buttons.push(self.toolbar_button(ix, item, theme, cx));
+                    buttons.push(self.toolbar_button(ix, item, vertical, theme, cx));
                 } else {
                     hidden.push(item);
                 }
@@ -443,6 +458,7 @@ impl EditorView {
             .items_center()
             .gap_0p5()
             .p_0p5()
+            .justify_center()
             .overflow_hidden()
             .bg(theme.bg_overlay)
             .border_1()
@@ -493,36 +509,42 @@ impl EditorView {
         let buttons: Vec<gpui::AnyElement> = hidden
             .into_iter()
             .enumerate()
-            .map(|(i, item)| self.toolbar_button(first_ix + i, item, theme, cx))
+            .map(|(i, item)| self.toolbar_button(first_ix + i, item, true, theme, cx))
             .collect();
-        gpui::deferred(
-            gpui::anchored().position(placement.origin).child(
-                crate::ui::overlay::panel_surface(theme, false)
-                    .id("toolbar-more-popup")
-                    .debug_selector(|| "toolbar-more-popup".into())
-                    .w(placement.size.width)
-                    .p_1()
-                    .flex()
-                    .flex_wrap()
-                    .gap_0p5()
-                    .occlude()
-                    // Ein Klick auf einen Knopf führt ihn aus und schließt das Menü.
-                    .on_click(cx.listener(|t, _, _, cx| {
-                        t.toolbar_more = false;
-                        cx.notify();
-                    }))
-                    .on_mouse_down_out(cx.listener(move |t, ev: &MouseDownEvent, _, cx| {
-                        // Der Knopf „Mehr“ schaltet selbst.
-                        if !more_at.get().contains(&ev.position) {
-                            t.toolbar_more = false;
-                            cx.notify();
-                        }
-                    }))
-                    .children(buttons),
-            ),
-        )
+        let motion = crate::ui::motion::Motion::of(cx);
+        let panel = crate::ui::overlay::panel_surface(theme, false)
+            .id("toolbar-more-popup")
+            .debug_selector(|| "toolbar-more-popup".into())
+            .w(placement.size.width)
+            .p_1()
+            .flex()
+            .flex_wrap()
+            .gap_0p5()
+            .occlude()
+            // Ein Klick auf einen Knopf führt ihn aus und schließt das Menü.
+            .on_click(cx.listener(|t, _, _, cx| {
+                t.toolbar_more = false;
+                cx.notify();
+            }))
+            .on_mouse_down_out(cx.listener(move |t, ev: &MouseDownEvent, _, cx| {
+                // Der Knopf „Mehr“ schaltet selbst.
+                if !more_at.get().contains(&ev.position) {
+                    t.toolbar_more = false;
+                    cx.notify();
+                }
+            }))
+            .children(buttons);
+        gpui::deferred(gpui::anchored().position(placement.origin).child(
+            crate::ui::motion::fade_in(panel, "toolbar-more-in", &motion),
+        ))
         .with_priority(2)
         .into_any_element()
+    }
+
+    /// Setzt den Seitenkopf, der mit dem Text scrollt; `None`: der Kopf steht
+    /// außerhalb des Editors.
+    pub fn set_leading(&mut self, lead: Option<super::Leading>) {
+        self.leading = lead;
     }
 
     /// Der Platz der Leiste an der Kante der Seite, samt Leiste. `None` bei
@@ -588,7 +610,13 @@ impl EditorView {
                         cx.notify();
                     }
                 }))
-                .children(bar)
+                .children(bar.map(|b| {
+                    crate::ui::motion::fade_in(
+                        b,
+                        "toolbar-bar-in",
+                        &crate::ui::motion::Motion::of(cx),
+                    )
+                }))
                 .children(popup)
                 .into_any_element(),
         )

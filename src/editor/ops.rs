@@ -172,6 +172,17 @@ fn checkbox_in(line: &str) -> Option<(usize, bool)> {
     }
 }
 
+/// Ein Aufgabenpunkt der Zeile: Bereich der Listenmarke samt Leerzeichen
+/// (`- `), Bereich des Kästchens (`[ ]`) und ob er erledigt ist.
+pub fn checkbox_parts(
+    line: &str,
+) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>, bool)> {
+    let (inner, done) = checkbox_in(line)?;
+    let box_start = inner - 1;
+    let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+    Some((indent..box_start, box_start..inner + 2, done))
+}
+
 /// Schaltet den Aufgabenpunkt in der Zeile von `offset` um.
 pub fn toggle_checkbox(b: &Buffer, offset: usize) -> Option<Outcome> {
     let line = b.line_of(offset);

@@ -74,6 +74,12 @@ pub const UNDO_PAUSE: Duration = Duration::from_millis(1000);
 
 pub mod toolbar;
 
+/// Baut den Seitenkopf, der im Scrollbereich über dem Text steht.
+pub type Leading = Rc<dyn Fn(&App) -> gpui::AnyElement>;
+
+/// So lange muss die Auswahl ruhig sein, bevor die Formatleiste erscheint.
+const TOOLBAR_SETTLE: Duration = Duration::from_millis(350);
+
 // ------------------------------------------------------------------ Optionen
 
 /// Einstellungen, die der Editor liest (`appearance.*`, `editor.*`).
@@ -96,6 +102,8 @@ pub struct EditorOptions {
     pub toolbar_mode: toolbar::Mode,
     /// Kante, an der die Werkzeugleiste liegt (`editor.toolbar_dock`).
     pub toolbar_dock: toolbar::Dock,
+    /// Seitentitel bleibt oben stehen statt mitzuscrollen (`editor.sticky_title`).
+    pub sticky_title: bool,
     /// Geschriebene Textfarben dem Theme anpassen (`editor.adapt_text_colors`).
     pub adapt_text_colors: bool,
     pub cursor_style: CursorShape,
@@ -130,6 +138,7 @@ impl Default for EditorOptions {
             selection_toolbar: true,
             toolbar_mode: toolbar::Mode::Near,
             toolbar_dock: toolbar::Dock::Left,
+            sticky_title: false,
             adapt_text_colors: false,
             cursor_style: CursorShape::Bar,
             link_click_plain: true,
@@ -163,6 +172,7 @@ impl EditorOptions {
             selection_toolbar: store.get_bool("editor.selection_toolbar"),
             toolbar_mode: toolbar::Mode::parse(store.get_str("editor.toolbar_mode")),
             toolbar_dock: toolbar::Dock::parse(store.get_str("editor.toolbar_dock")),
+            sticky_title: store.get_bool("editor.sticky_title"),
             adapt_text_colors: store.get_bool("editor.adapt_text_colors"),
             link_click_plain: store.get_str("editor.link_click") != "ctrl_click",
             cursor_style: match store.get_str("editor.cursor_style") {
@@ -1661,15 +1671,28 @@ fn build_flow(
         } else {
             IconSlots::from_line(content, &crate::assets::icon_exists)
         };
-        if st.hide_syntax && !in_fence && !st.raw && st.reveal != Some(start) {
+        // Render: Aufgabenpunkte zeigen ein echtes Kästchen statt `- [ ]`.
+        if st.hide_syntax && !in_fence && !st.raw {
+            if let Some((marker, boxed, done)) = ops::checkbox_parts(content) {
+                slots = slots.with_hidden(&[marker]);
+                slots = slots.with_icon(boxed, if done { "check-square" } else { "square" });
+            }
+        }
+        // Farb-Tags (`<span style=…>`) sind nur in der Markdown-Ansicht zu sehen, sonst nie.
+        // Die übrige Syntax blendet nur die Render-Ansicht aus, außer in der Cursorzeile.
+        if !in_fence && !st.raw {
+            let hide_all = st.hide_syntax && st.reveal != Some(start);
             let hidden: Vec<Range<usize>> = covering
                 .iter()
                 .filter(|s| s.kind == SpanKind::Marker)
                 .map(|s| {
                     s.range.start.clamp(start, end) - start..s.range.end.clamp(start, end) - start
                 })
+                .filter(|r| hide_all || is_tint_tag(content.get(r.clone()).unwrap_or("")))
                 .collect();
-            slots = slots.with_hidden(&hidden);
+            if !hidden.is_empty() {
+                slots = slots.with_hidden(&hidden);
+            }
         }
         let mut icon_colors: Vec<Hsla> = Vec::new();
         let wrapped = if content.is_empty() {
@@ -2798,6 +2821,8 @@ pub struct EditorView {
     /// Die Werkzeugleiste wird gezogen: Kante, an der sie einrasten würde.
     /// Maus am Rand der Werkzeugleiste („In der Nähe“).
     toolbar_near: bool,
+    /// Kopf der Seite (Breadcrumb, Titel), der im Scrollbereich über dem Text steht.
+    leading: Option<Leading>,
     /// Länge der Kante der Leiste vom letzten Bild.
     toolbar_len: Rc<Cell<Pixels>>,
     /// Das Menü „Mehr“ der Leiste ist offen.
@@ -2843,6 +2868,11 @@ pub struct EditorView {
     debug_block: std::cell::Cell<Option<(u64, usize, bool, &'static str)>>,
     /// Auswahl, für die die Formatleiste mit Esc weggeschickt wurde.
     toolbar_dismissed: Option<Selection>,
+    /// Auswahl, die zuletzt gezeichnet wurde: ändert sie sich, beginnt die Wartezeit neu.
+    toolbar_seen: Option<Selection>,
+    /// Auswahl, die ruhig genug war: erst für sie zeigt sich die Formatleiste.
+    toolbar_ready: Option<Selection>,
+    toolbar_settle: Option<Task<()>>,
     /// Maus: Stelle des letzten Ereignisses, Ziehen von Text, Auto-Scrollen.
     last_mouse: Point<Pixels>,
     drag_text: Option<DragText>,
@@ -3059,6 +3089,9 @@ impl EditorView {
             focused: false,
             debug_block: Default::default(),
             toolbar_dismissed: None,
+            toolbar_seen: None,
+            toolbar_ready: None,
+            toolbar_settle: None,
             last_mouse: Point::default(),
             drag_text: None,
             table_drag: None,
@@ -3070,6 +3103,7 @@ impl EditorView {
             find: None,
             find_closing: None,
             toolbar_near: false,
+            leading: None,
             toolbar_len: Rc::default(),
             toolbar_more: false,
             toolbar_more_at: Rc::default(),
@@ -3226,7 +3260,47 @@ impl EditorView {
             return false;
         }
         let sel = self.note.read(cx).buffer().selection();
-        sel.anchor != sel.head && self.toolbar_dismissed != Some(sel)
+        sel.anchor != sel.head
+            && self.toolbar_dismissed != Some(sel)
+            // Erst, wenn die Auswahl fertig ist: nicht beim Ziehen, nicht beim Tippen von Umschalt+Pfeil.
+            && self.selecting.is_none()
+            && self.toolbar_ready == Some(sel)
+    }
+
+    /// Wartet, bis die Auswahl ruhig ist, bevor die Formatleiste erscheint.
+    /// Ist sie schon sichtbar, folgt sie der Auswahl ohne Pause.
+    fn settle_toolbar(&mut self, cx: &mut Context<Self>) {
+        let sel = self.note.read(cx).buffer().selection();
+        if sel.anchor == sel.head {
+            self.toolbar_seen = None;
+            self.toolbar_ready = None;
+            self.toolbar_settle = None;
+            return;
+        }
+        if self.toolbar_seen == Some(sel) {
+            return;
+        }
+        self.toolbar_seen = Some(sel);
+        self.toolbar_settle = None;
+        let wait = if crate::ui::motion::Motion::of(cx).reduced {
+            Duration::ZERO
+        } else {
+            TOOLBAR_SETTLE
+        };
+        if wait.is_zero() || self.toolbar_ready.is_some() {
+            self.toolbar_ready = Some(sel);
+            return;
+        }
+        self.toolbar_settle = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, cx| {
+                if this.toolbar_seen == Some(sel) {
+                    this.toolbar_ready = Some(sel);
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
     }
 
     fn toolbar_element(
@@ -3237,6 +3311,7 @@ impl EditorView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
+        self.settle_toolbar(cx);
         if !self.toolbar_shown(cx) {
             return None;
         }
@@ -3259,8 +3334,14 @@ impl EditorView {
                     .ok();
             });
         Some(
-            crate::views::selection_toolbar::selection_toolbar(active, placement, theme, on_action)
-                .into_any_element(),
+            crate::views::selection_toolbar::selection_toolbar(
+                active,
+                placement,
+                theme,
+                on_action,
+                &crate::ui::motion::Motion::of(cx),
+            )
+            .into_any_element(),
         )
     }
 
@@ -3274,24 +3355,8 @@ impl EditorView {
         match action {
             A::Bold => self.command(|b, s| Some(ops::toggle_inline(b, s, "**")), window, cx),
             A::Italic => self.command(|b, s| Some(ops::toggle_inline(b, s, "*")), window, cx),
-            A::Strike => self.command(|b, s| Some(ops::toggle_inline(b, s, "~~")), window, cx),
             A::Code => self.command(|b, s| Some(ops::toggle_inline(b, s, "`")), window, cx),
             A::Link => self.command(|b, s| Some(ops::insert_link(b, s)), window, cx),
-            A::PageLink => {
-                let r = self.selection(cx).range();
-                let picked = self.note.read(cx).buffer().slice(r.clone());
-                self.open_link_popup_for(r, &picked, window, cx)
-            }
-            A::TextColor => self.open_tint_picker(TintKind::Text, None, window, cx),
-            A::TextBackground => self.open_tint_picker(TintKind::Background, None, window, cx),
-            A::Heading(l) => self.set_heading(l, window, cx),
-            A::Bullet => self.command(|b, s| Some(ops::toggle_line_prefix(b, s, "- ")), window, cx),
-            A::Numbered => self.command(
-                |b, s| Some(ops::toggle_line_prefix(b, s, "1. ")),
-                window,
-                cx,
-            ),
-            A::Quote => self.command(|b, s| Some(ops::toggle_line_prefix(b, s, "> ")), window, cx),
         }
     }
 
@@ -6207,6 +6272,7 @@ impl Render for EditorView {
             b.next_grapheme(selection.head)
         };
         let wrap = self.options.wrap;
+        let lead = self.leading.clone().map(|f| f(&*cx));
         let flow = FlowElement {
             view: cx.entity(),
             table_guide: self.table_drag.as_ref().map(|d| (d.x, d.y0, d.y1)),
@@ -6263,10 +6329,15 @@ impl Render for EditorView {
             )),
             (None, None) => None,
         };
+        let in_lead = self.leading.is_some()
+            && self.focus.contains_focused(window, cx)
+            && !self.focus.is_focused(window);
         let weak = cx.weak_entity();
         let editor = div()
             .id("editor")
-            .key_context("Editor Editing")
+            // Der Seitenkopf liegt im Editor: steht der Fokus darin, gilt der Editor-Kontext
+            // nicht, sonst fügen Enter und Tab dort Text ein statt den Titel zu bedienen.
+            .key_context(if in_lead { "Lead" } else { "Editor Editing" })
             .track_focus(&self.focus)
             .flex_1()
             .min_h_0()
@@ -6699,24 +6770,49 @@ impl Render for EditorView {
                         .child(
                             div()
                                 .flex()
-                                .justify_center()
-                                .px_6()
-                                .py_6()
+                                .flex_col()
                                 .when(wrap, |d| d.w_full())
-                                // Ohne Umbruch ist die Zeile so breit wie der Text, damit
-                                // die Scrollfläche mitwächst.
                                 .when(!wrap, |d| d.flex_none().min_w_full())
+                                // Der Seitenkopf steht am Anfang des Scrollbereichs.
+                                .children(lead.map(|l| {
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .justify_center()
+                                        .px_6()
+                                        .pt_6()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .child(div().w_full().max_w(page).child(l))
+                                }))
                                 .child(
                                     div()
-                                        .id("editor-column")
-                                        .min_h(px(240.))
-                                        .when(wrap, |d| d.w_full().max_w(page))
-                                        // Ohne Umbruch bestimmt der längste Text die Breite;
-                                        // der Rand `auto` zentriert, solange er hineinpasst.
-                                        .when(!wrap, |d| d.flex_none().min_w(page).mx_auto())
-                                        .relative()
-                                        .child(flow)
-                                        .children(code_headers),
+                                        .flex()
+                                        .justify_center()
+                                        .px_6()
+                                        .py_6()
+                                        .when(wrap, |d| d.w_full())
+                                        // Ohne Umbruch ist die Zeile so breit wie der Text, damit
+                                        // die Scrollfläche mitwächst.
+                                        .when(!wrap, |d| d.flex_none().min_w_full())
+                                        .child(
+                                            div()
+                                                .id("editor-column")
+                                                .min_h(px(240.))
+                                                .when(wrap, |d| d.w_full().max_w(page))
+                                                // Ohne Umbruch bestimmt der längste Text die Breite;
+                                                // der Rand `auto` zentriert, solange er hineinpasst.
+                                                .when(!wrap, |d| {
+                                                    d.flex_none().min_w(page).mx_auto()
+                                                })
+                                                .relative()
+                                                .child(flow)
+                                                .children(code_headers),
+                                        ),
                                 ),
                         ),
                 )
@@ -6743,6 +6839,11 @@ impl Render for EditorView {
             .children(toolbar)
             .children(gutter_popover)
     }
+}
+
+/// Ob `text` ein Farb-Tag ist (`<span style="…">` oder `</span>`).
+fn is_tint_tag(text: &str) -> bool {
+    text == "</span>" || text.starts_with("<span ")
 }
 
 #[cfg(test)]
@@ -8020,32 +8121,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_toolbar_turns_a_selection_into_a_note_link_with_the_popup_open(cx: &mut TestAppContext) {
-        setup(cx);
-        let (_d, p) = note_file("Siehe Plan hier");
-        let w = open_view(cx, &p, EditorOptions::default());
-        draw(&w, cx);
-        w.update(cx, |v, window, cx| {
-            v.set_selection(
-                Selection {
-                    anchor: 6,
-                    head: 10,
-                },
-                window,
-                cx,
-            );
-            v.toolbar_action(
-                crate::views::selection_toolbar::ToolbarAction::PageLink,
-                window,
-                cx,
-            );
-        })
-        .unwrap();
-        assert_eq!(text(&w, cx), "Siehe [[Plan]] hier");
-        assert!(w.read_with(cx, |v, _| v.link_popup.is_some()).unwrap());
-    }
-
-    #[gpui::test]
     fn math_blocks_render_as_a_formula_until_the_caret_enters_them(cx: &mut TestAppContext) {
         setup(cx);
         let (_d, p) = note_file("a\n$$\n\\frac{1}{2} + x^2\n$$\nb\n");
@@ -8136,6 +8211,100 @@ mod tests {
             cx.notify();
         })
         .unwrap();
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("selection-toolbar").is_none());
+    }
+
+    #[gpui::test]
+    fn render_mode_draws_real_checkboxes_that_toggle_on_click(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        assert!(cx.update(|_| crate::assets::icon_exists("square")));
+        assert!(cx.update(|_| crate::assets::icon_exists("check-square")));
+        let (_d, p) = note_file("Text\n\n- [ ] eins\n- [x] zwei\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let names = |w: &WindowHandle<EditorView>, cx: &mut TestAppContext| -> Vec<Vec<String>> {
+            w.read_with(cx, |v, _| {
+                v.flow
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .map(|l| l.slots.icons().map(|s| s.name.clone()).collect())
+                    .collect()
+            })
+            .unwrap()
+        };
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        // Vorschau: der Quelltext `[ ]` bleibt.
+        assert!(names(&w, &mut vcx).iter().all(|n| n.is_empty()));
+        w.update(&mut vcx, |v, _, cx| v.set_view_mode(ViewMode::Render, cx))
+            .unwrap();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let n = names(&w, &mut vcx);
+        assert_eq!(n[2], ["square"]);
+        assert_eq!(n[3], ["check-square"]);
+        // Ein Klick auf das Kästchen hakt die Aufgabe ab.
+        let at = w
+            .read_with(&vcx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                let l = &f.lines[2];
+                let x = l
+                    .wrapped
+                    .as_ref()
+                    .unwrap()
+                    .position_for_index(l.slots.icons().next().unwrap().shaped, l.line_height)
+                    .unwrap();
+                v.text_bounds.origin + point(x.x + px(6.), l.y + x.y + l.line_height / 2.)
+            })
+            .unwrap();
+        vcx.simulate_click(at, gpui::Modifiers::none());
+        assert_eq!(text(&w, &mut vcx), "Text\n\n- [x] eins\n- [x] zwei\n");
+    }
+
+    #[gpui::test]
+    fn the_selection_toolbar_waits_until_the_selection_is_done_and_has_only_the_basics(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        cx.update(|cx| crate::ui::motion::Motion::animated().install(cx));
+        let (_d, p) = note_file("Hallo Welt\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.simulate_keystrokes("shift-right shift-right shift-right");
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("selection-toolbar").is_none(),
+            "nicht gleich beim Auswählen"
+        );
+        // Weiter auswählen schiebt die Wartezeit hinaus.
+        vcx.executor().advance_clock(Duration::from_millis(200));
+        vcx.simulate_keystrokes("shift-right");
+        vcx.executor().advance_clock(Duration::from_millis(200));
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("selection-toolbar").is_none());
+        vcx.executor().advance_clock(Duration::from_millis(400));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            vcx.debug_bounds("selection-toolbar").is_some(),
+            "erscheint, wenn die Auswahl ruht"
+        );
+        // Nur das Nötigste: Fett, Kursiv, Code, Link.
+        assert!(vcx.debug_bounds("sel-tool-3").is_some());
+        assert!(vcx.debug_bounds("sel-tool-4").is_none());
+        // Einmal sichtbar, folgt sie der Auswahl ohne neue Pause.
+        vcx.simulate_keystrokes("shift-right");
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("selection-toolbar").is_some());
+        // Ohne Auswahl ist sie weg, die nächste Auswahl wartet wieder.
+        vcx.simulate_keystrokes("left");
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("selection-toolbar").is_none());
+        vcx.simulate_keystrokes("shift-right");
         vcx.run_until_parked();
         assert!(vcx.debug_bounds("selection-toolbar").is_none());
     }
@@ -10615,20 +10784,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_toolbar_offers_colour_buttons_and_shows_the_active_colour(cx: &mut TestAppContext) {
-        use crate::views::selection_toolbar::{is_active, ToolbarAction, ITEMS};
-        assert!(ITEMS.iter().any(|i| i.0 == ToolbarAction::TextColor));
-        assert!(ITEMS.iter().any(|i| i.0 == ToolbarAction::TextBackground));
-        let src = "<span style=\"color:#FF0000\">ab</span>";
-        let at = src.find("ab").unwrap();
-        let spans = style_spans(src);
-        let f = ops::active_formats(src, &spans, at..at + 2);
-        assert!(is_active(ToolbarAction::TextColor, &f));
-        assert!(!is_active(ToolbarAction::TextBackground, &f));
-        let _ = cx;
-    }
-
-    #[gpui::test]
     fn coloured_text_lays_out_in_all_three_modes_with_the_tags_as_syntax(cx: &mut TestAppContext) {
         setup(cx);
         let (_d, p) = note_file("a <span style=\"color:#FF0000\">**b**</span> c\n");
@@ -10650,15 +10805,21 @@ mod tests {
                 .unwrap()
                 .unwrap_or_default();
             match mode {
-                // Quelltext bleibt vollständig lesbar.
-                ViewMode::Markdown | ViewMode::Preview => {
+                // Nur der Quelltext zeigt die Tags.
+                ViewMode::Markdown => {
                     assert!(
                         shaped.contains("<span style=\"color:#FF0000\">"),
                         "{mode:?}"
                     )
                 }
-                // Render blendet die Tags aus (Cursor steht in Zeile 0, dort ist sie offen).
-                ViewMode::Render => {}
+                // Vorschau und Render zeigen sie nie, auch nicht in der Cursorzeile (Zeile 0).
+                ViewMode::Preview | ViewMode::Render => {
+                    assert!(
+                        !shaped.contains("<span") && !shaped.contains("</span>"),
+                        "{mode:?}: {shaped}"
+                    );
+                    assert!(shaped.contains('b'), "{mode:?}");
+                }
             }
         }
     }

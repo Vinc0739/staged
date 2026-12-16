@@ -372,7 +372,7 @@ impl Default for FontFamilies {
         FontFamilies {
             ui: GEIST_MONO.into(),
             editor: GEIST_MONO.into(),
-            display: GEIST_PIXEL.into(),
+            display: GEIST_SANS.into(),
             mono: GEIST_MONO.into(),
         }
     }
@@ -771,10 +771,18 @@ mod tests {
 
     #[test]
     fn fonts_global_clamps_display_weight() {
-        let f = Fonts::new(&FontFamilies::default(), 15., &|_| true);
+        let pixel = FontFamilies {
+            display: GEIST_PIXEL.into(),
+            ..FontFamilies::default()
+        };
+        let f = Fonts::new(&pixel, 15., &|_| true);
         assert_eq!(f.display_weight(FontWeight::BOLD), FontWeight::NORMAL);
-        let f = Fonts::new(&FontFamilies::default(), 15., &|n| n != GEIST_PIXEL);
-        assert_eq!(f.families.display, GEIST_MONO);
+        let f = Fonts::new(&pixel, 15., &|n| n != GEIST_PIXEL);
+        assert_eq!(f.families.display, GEIST_SANS);
+        assert_eq!(f.display_weight(FontWeight::BOLD), FontWeight::BOLD);
+        // Standard: Geist Sans, mit allen Gewichten.
+        let f = Fonts::new(&FontFamilies::default(), 15., &|_| true);
+        assert_eq!(f.families.display, GEIST_SANS);
         assert_eq!(f.display_weight(FontWeight::BOLD), FontWeight::BOLD);
     }
 
@@ -925,11 +933,12 @@ mod tests {
                 d.display.as_ref(),
                 d.mono.as_ref()
             ),
-            (GEIST_MONO, GEIST_MONO, GEIST_PIXEL, GEIST_MONO)
+            (GEIST_MONO, GEIST_MONO, GEIST_SANS, GEIST_MONO)
         );
         let all = |n: &str| BUNDLED_FAMILIES.contains(&n);
         let sans = FontFamilies {
             ui: GEIST_SANS.into(),
+            display: GEIST_MONO.into(),
             ..FontFamilies::default()
         };
         let (resolved, missing) = sans.resolve(&all);
