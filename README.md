@@ -13,12 +13,12 @@ Eine schnelle Notiz-App für den Desktop, per Tastatur bedienbar, mit eingebaute
 Geschrieben in Rust mit [GPUI](https://www.gpui.rs).
 
 <p align="center">
-  <a href="https://www.rust-lang.org"><img height="30" alt="Rust" src="https://ziadoua.github.io/m3-Markdown-Badges/badges/Rust/rust1.svg"></a>
+  <a href="https://www.rust-lang.org"><img height="30" alt="Rust" src="https://ziadoua.github.io/m3-Markdown-Badges/badges/Rust/rust3.svg"></a>
   <a href="https://git-scm.com"><img height="30" alt="Git" src="https://ziadoua.github.io/m3-Markdown-Badges/badges/Git/git1.svg"></a>
   <a href="https://github.com/Vinc0739/staged/releases/latest"><img height="30" alt="Windows 11" src="https://ziadoua.github.io/m3-Markdown-Badges/badges/Windows11/windows111.svg"></a>
-  <a href="LICENSE"><img height="30" alt="Apache 2.0" src="https://ziadoua.github.io/m3-Markdown-Badges/badges/Apache/apache1.svg"></a>
-  <a href="https://github.com/Vinc0739/staged/stargazers"><img height="30" alt="Sterne" src="https://m3-markdown-badges.vercel.app/stars/1/1/Vinc0739/staged"></a>
-  <a href="https://github.com/Vinc0739/staged/issues"><img height="30" alt="Issues" src="https://m3-markdown-badges.vercel.app/issues/1/1/Vinc0739/staged"></a>
+  <a href="LICENSE"><img height="30" alt="Apache 2.0" src="https://ziadoua.github.io/m3-Markdown-Badges/badges/Apache/apache2.svg"></a>
+  <a href="https://github.com/Vinc0739/staged/stargazers"><img height="30" alt="Sterne" src="https://m3-markdown-badges.vercel.app/stars/7/1/Vinc0739/staged"></a>
+  <a href="https://github.com/Vinc0739/staged/issues"><img height="30" alt="Issues" src="https://m3-markdown-badges.vercel.app/issues/4/3/Vinc0739/staged"></a>
 </p>
 
 [Funktionen](#hauptfunktionen) · [Installation](#installation) · [Erste Schritte](#erste-schritte) · [Source bauen](#source-bauen) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md)
