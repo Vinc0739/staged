@@ -12,12 +12,16 @@
 Eine schnelle Notiz-App für den Desktop, per Tastatur bedienbar, mit eingebauter Git-Sicherung.<br>
 Geschrieben in Rust mit [GPUI](https://www.gpui.rs).
 
-[![CI](https://github.com/Vinc0739/staged/actions/workflows/ci.yml/badge.svg)](https://github.com/Vinc0739/staged/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Vinc0739/staged)](https://github.com/Vinc0739/staged/releases/latest)
-[![Lizenz: Apache 2.0](https://img.shields.io/badge/Lizenz-Apache%202.0-blue.svg)](LICENSE)
-![Plattform: Windows](https://img.shields.io/badge/Plattform-Windows-lightgrey.svg)
+<p align="center">
+  <a href="https://www.rust-lang.org"><img height="30" alt="Rust" src="https://ziadoua.github.io/m3-Markdown-Badges/badges/Rust/rust3.svg"></a>
+  <a href="https://git-scm.com"><img height="30" alt="Git" src="https://ziadoua.github.io/m3-Markdown-Badges/badges/Git/git1.svg"></a>
+  <a href="https://github.com/Vinc0739/staged/releases/latest"><img height="30" alt="Windows 11" src="https://ziadoua.github.io/m3-Markdown-Badges/badges/Windows11/windows111.svg"></a>
+  <a href="LICENSE"><img height="30" alt="Apache 2.0" src="https://ziadoua.github.io/m3-Markdown-Badges/badges/Apache/apache2.svg"></a>
+  <a href="https://github.com/Vinc0739/staged/stargazers"><img height="30" alt="Sterne" src="https://m3-markdown-badges.vercel.app/stars/7/1/Vinc0739/staged"></a>
+  <a href="https://github.com/Vinc0739/staged/issues"><img height="30" alt="Issues" src="https://m3-markdown-badges.vercel.app/issues/4/3/Vinc0739/staged"></a>
+</p>
 
-[Funktionen](#funktionen) · [Installation](#installation) · [Erste Schritte](#erste-schritte) · [Source bauen](#source-bauen) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md)
+[Funktionen](#hauptfunktionen) · [Installation](#installation) · [Erste Schritte](#erste-schritte) · [Source bauen](#source-bauen) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -28,7 +32,7 @@ Geschrieben in Rust mit [GPUI](https://www.gpui.rs).
 
 ## Worum geht es
 
-Notizen sind Text, und Text gehört in eine Versionsverwaltung. Staged speichert jede Notiz als Markdown-Datei in einem gewöhnlichen Git-Repository und zeigt pro Notiz, was sich geändert hat, was gesichert ist und was noch aussteht. Du hast, auch ohne die App, die volle Kontrolle über deine Nozizen und bist nicht gewzungen nur die App zu nutzen.
+Notizen sind Text, und Text gehört in eine Versionsverwaltung. Staged speichert jede Notiz als Markdown-Datei in einem gewöhnlichen Git-Repository und zeigt pro Notiz, was sich geändert hat, was gesichert ist und was noch aussteht. Auch ohne die App hast du die volle Kontrolle über deine Notizen und bist nicht gezwungen, nur Staged zu nutzen.
 
 ## Hauptfunktionen
 
@@ -36,9 +40,9 @@ Notizen sind Text, und Text gehört in eine Versionsverwaltung. Staged speichert
 - **Git-Sicherung.** Bei GitHub anmelden (oder einen Token einfügen), Namen für das Repository wählen, fertig. Ohne Konto wird alles nur lokal gespeichert.
 - **Automatische Commits.** Im Modus „Automatisch“ committet, pullt und pusht Staged im Hintergrund; im Modus „Manuell“ sammeln sich Änderungen in einer Übersicht.
 - **Branches, Verlauf und Diff.** Zustand pro Notiz, Verlauf, Vergleich von Versionen, Konfliktbehandlung ohne Textverlust.
-- **Editor mit Blöcken.** Ein durchgehender Text mit::
-  - **Tabellen** als Raster mit Formeln (`=SUMME(A2:B9)`), Ausrichtung pro Spalte, etc.
-  - **Formeln** in LaTeX (`$$ … $$`, `\begin{equation}`, `align`, `\[ … \]`): Brüche, Wurzeln, Matrizen, `cases`, Akzente, Pfeile, etc.
+- **Editor mit Blöcken.** Ein durchgehender Text mit:
+  - **Tabellen** als Raster mit Formeln (`=SUMME(A2:B9)`), Ausrichtung pro Spalte usw.
+  - **Formeln** in LaTeX (`$$ … $$`, `\begin{equation}`, `align`, `\[ … \]`): Brüche, Wurzeln, Matrizen, `cases`, Akzente, Pfeile usw.
   - **Code** mit Syntaxfarben, Sprach-Icons, Zeilennummern, Tabbreite, Einrückungslinien und passenden Klammern.
 - **Links und Icons.** `[[Notiz]]`-Links mit Rückverweisen; `:` vervollständigt Phosphor-Icons und Emoji.
 - **Eigenschaften.** Eigene Eigenschaften (Raum, Lehrkraft …) mit Icons für Notizen und Ordner, von Ordnern geerbt.
@@ -66,15 +70,15 @@ Ohne Installation: das Zip derselben Release entpacken und `staged.exe` starten.
 ## Erste Schritte
 
 1. Staged starten und den Notizordner wählen (Einstellung `files.root`, überschreibbar mit `STAGED_NOTES_DIR`). Vorhandene Markdown-Ordner funktionieren unverändert.
-3. Notiz anlegen und schreiben.
-4. Optional Git verbinden (nächster Abschnitt). Die App bleibt auch offline voll nutzbar.
+2. Notiz anlegen und schreiben.
+3. Optional Git verbinden (nächster Abschnitt). Die App bleibt auch offline voll nutzbar.
 
 ## Git verbinden
 
 Menü **Git > Mit GitHub oder GitLab verbinden…** (auch in der Palette). Zwei Wege:
 
 1. **Im Browser.** Anmeldung über die GitHub App „Staged“. Sie bekommt nur Zugriff auf die Repositories, die du bei der Installation auswählst.
-2. **Token einfügen.** GitHub: ein Token mit Zugriff auf das Notiz-Repository.
+2. **Token einfügen.** Ein Token mit Zugriff auf das Notiz-Repository.
 
 Tokens liegen nur im Schlüsselbund des Betriebssystems, nie in Einstellungsdateien, Remote-URLs oder Prozessargumenten. Staged führt nie `reset --hard`, `clean` oder einen Force-Push aus.
 
