@@ -1,6 +1,6 @@
 [package]
 name = "staged"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Staged: Stage your thoughts. Commit your work."
 license = "Apache-2.0"
