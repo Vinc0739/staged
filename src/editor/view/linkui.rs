@@ -402,7 +402,7 @@ impl EditorView {
                 icon: match s {
                     Suggestion::Note { .. } => "file-text",
                     Suggestion::Heading { .. } => "hash",
-                    Suggestion::Path { label, .. } if label.ends_with('/') => "folder",
+                    Suggestion::Path { typed, .. } if typed.ends_with('/') => "folder",
                     Suggestion::Path { .. } => "file-text",
                     Suggestion::Create { .. } => "plus",
                 },

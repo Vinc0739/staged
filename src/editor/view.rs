@@ -9939,6 +9939,25 @@ mod tests {
     }
 
     #[gpui::test]
+    fn picking_a_folder_walks_into_it_and_keeps_the_popup_open(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p) = note_file("");
+        link_env(cx, d.path(), &["n", "sub/Tief"]);
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "[[./");
+        cx.simulate_keystrokes(w.into(), "enter");
+        assert_eq!(text(&w, cx), "[[sub/]]");
+        assert_eq!(selection(&w, cx).head, "[[sub/".len());
+        assert_eq!(
+            link_labels(&w, cx),
+            ["Ordner „sub“ verlinken", "../", "Tief"]
+        );
+        cx.simulate_keystrokes(w.into(), "enter");
+        assert_eq!(text(&w, cx), "[[sub/]]");
+        assert!(w.read_with(cx, |v, _| v.link_popup.is_none()).unwrap());
+    }
+
+    #[gpui::test]
     fn link_popup_switches_to_headings_stops_at_pipe_and_escape_closes(cx: &mut TestAppContext) {
         setup(cx);
         let (d, p) = note_file("");

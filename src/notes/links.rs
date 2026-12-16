@@ -547,6 +547,16 @@ impl NoteIndex {
         &self.folders
     }
 
+    /// Der Ordner zu `dir`, wie er wirklich heißt: Groß- und Kleinschreibung egal.
+    pub fn folder(&self, dir: &Path) -> Option<&PathBuf> {
+        self.folders.get(dir).or_else(|| {
+            let key = self.rel_key(dir)?;
+            self.folders
+                .iter()
+                .find(|f| self.rel_key(f).as_ref() == Some(&key))
+        })
+    }
+
     pub fn notes(&self) -> &[PathBuf] {
         &self.notes
     }
@@ -575,8 +585,7 @@ impl NoteIndex {
         if is_folder_form(&name) {
             return [from_dir, self.root.as_path()]
                 .iter()
-                .map(|base| lexical(&base.join(&name)))
-                .find(|dir| self.folders.contains(dir))
+                .find_map(|base| self.folder(&lexical(&base.join(&name))))
                 .map_or(LinkTarget::Missing(name), |dir| {
                     LinkTarget::Note(dir.join(super::storage::DESCRIPTION))
                 });
@@ -983,6 +992,7 @@ mod tests {
         assert_eq!(ix.resolve_wiki("../../c/", from), page("/n/c/.ordner.md"));
         assert_eq!(ix.resolve_wiki("c/", from), page("/n/c/.ordner.md"));
         assert_eq!(ix.resolve_wiki("./", from), page("/n/a/b/.ordner.md"));
+        assert_eq!(ix.resolve_wiki("C/", from), page("/n/c/.ordner.md"));
         // Die Wurzel hat keine Seite, und hinaus geht es nicht.
         assert!(matches!(
             ix.resolve_wiki("../../", from),

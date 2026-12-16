@@ -192,7 +192,7 @@ pub fn suggest(
     limit: usize,
 ) -> Vec<Suggestion> {
     let mut typed = query.trim().replace('\\', "/");
-    if typed == "." || typed == ".." {
+    if matches!(typed.rsplit('/').next(), Some("." | "..")) {
         typed.push('/');
     }
     let root = index.root();
@@ -213,9 +213,10 @@ pub fn suggest(
             let folders = index.folders().iter().filter_map(|f| {
                 let name = file_name(f);
                 (linkable(&name) && name.to_lowercase().contains(&wanted)).then(|| {
+                    let typed = folder_name_for(f, from_dir);
                     Suggestion::Path {
-                        label: format!("{name}/"),
-                        typed: folder_name_for(f, from_dir),
+                        label: typed.clone(),
+                        typed,
                         open: true,
                     }
                 })
@@ -224,15 +225,30 @@ pub fn suggest(
         }
         return rows;
     };
-    let dir = format!("{dir}/");
     let part = part.to_lowercase();
-    // Wie beim Auflösen: zuerst von der Notiz aus, dann vom Notizordner.
-    let Some(base) = [from_dir, root]
-        .iter()
-        .map(|b| lexical(&b.join(&dir)))
-        .find(|b| b == root || index.folders().contains(b))
-    else {
+    // Wie beim Auflösen: zuerst von der Notiz aus, dann vom Notizordner; mit
+    // führendem `/` nur vom Notizordner.
+    let bases: &[&Path] = if typed.starts_with('/') {
+        &[root]
+    } else {
+        &[from_dir, root]
+    };
+    let dir = dir.trim_start_matches('/');
+    let Some(base) = bases.iter().find_map(|b| {
+        let b = lexical(&b.join(dir));
+        if b == root {
+            Some(b)
+        } else {
+            index.folder(&b).cloned()
+        }
+    }) else {
         return Vec::new();
+    };
+    // Eingesetzt wird immer der kürzeste Weg von der Notiz aus.
+    let prefix = if base == from_dir {
+        String::new()
+    } else {
+        folder_name_for(&base, from_dir)
     };
     let row = |label: String, typed: String, open: bool| Suggestion::Path { label, typed, open };
     let mut rows = Vec::new();
@@ -241,17 +257,18 @@ pub fn suggest(
         if linkable(&name) {
             rows.push(row(
                 format!("Ordner „{name}“ verlinken"),
-                dir.clone(),
+                folder_name_for(&base, from_dir),
                 false,
             ));
         }
-        rows.push(row("../".into(), format!("{dir}../"), true));
+        let up = base.parent().unwrap_or(root);
+        rows.push(row("../".into(), folder_name_for(up, from_dir), true));
     }
     let fits = |name: &str| linkable(name) && name.to_lowercase().contains(&part);
     for f in index.folders().iter().filter(|f| f.parent() == Some(&base)) {
         let name = file_name(f);
         if fits(&name) {
-            rows.push(row(format!("{name}/"), format!("{dir}{name}/"), true));
+            rows.push(row(format!("{name}/"), folder_name_for(f, from_dir), true));
         }
     }
     for n in index.notes() {
@@ -263,7 +280,7 @@ pub fn suggest(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         if fits(&name) {
-            rows.push(row(name.clone(), format!("{dir}{name}"), false));
+            rows.push(row(name.clone(), format!("{prefix}{name}"), false));
         }
     }
     rows.truncate(limit);
@@ -527,9 +544,14 @@ mod tests {
         assert_eq!(insertion(&rows("../ob")[0], None, &ix, from), "[[../Oben]]");
         assert_eq!(labels(&rows("../../")), ["a/"]);
         assert!(rows("../../../").is_empty());
+        // Umwege verschwinden, die Schreibweise kommt vom Ordner.
+        let link = |q: &str| insertion(&rows(q)[0], None, &ix, from);
+        assert_eq!(link("./../b/../ob"), "[[../Oben]]");
+        assert_eq!(link("../B/.."), "[[../]]");
+        assert_eq!(link("/A/ob"), "[[../Oben]]");
         // Ohne Pfad: keine `.ordner`-Zeilen, dafür der Ordner selbst.
         assert!(!labels(&rows("")).contains(&".ordner".to_string()));
-        assert!(labels(&rows("a")).contains(&"a/".to_string()));
+        assert!(labels(&rows("a")).contains(&"../".to_string()));
     }
 
     #[test]

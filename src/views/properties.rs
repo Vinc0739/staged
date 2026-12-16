@@ -1023,9 +1023,9 @@ impl PropsPanel {
                     )
                     .when_some(origin.filter(|_| !renaming), |d, folder| {
                         let tip = if e.own {
-                            format!("Geerbt aus „{folder}“, Wert hier überschrieben")
+                            format!("Eigenschaft aus „{folder}“, Wert hier überschrieben")
                         } else {
-                            format!("Geerbt aus „{folder}“")
+                            format!("Eigenschaft aus „{folder}“")
                         };
                         d.child(
                             div()
