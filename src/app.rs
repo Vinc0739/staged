@@ -25,8 +25,8 @@ use crate::actions::{
     ReopenClosedTab, RestoreFileVersion, RestoreFromTrash, RevealInTree, RevertCommit, SaveAll,
     ShowAllTabs, ShowBacklinks, ShowHistory, ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash,
     SplitDown, SplitRight, SwitchBranch, SyncNow, TabLeft, TabRight, ToggleChanges, ToggleDebug,
-    ToggleFullscreen, ToggleInlineDiff, ToggleOutline, TogglePageWidth, ToggleSidebar,
-    ToggleToolbar, ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
+    ToggleFullscreen, ToggleInlineDiff, ToggleOutline, TogglePageWidth, ToggleSelectionToolbar,
+    ToggleSidebar, ToggleToolbar, ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
 };
 use crate::actions::{
     SetSyncInterval, SyncModeAuto, SyncModeManual, SyncTriggerInterval, SyncTriggerOnClose,
@@ -1683,7 +1683,7 @@ impl Workspace {
         header: &Entity<NoteHeader>,
         theme: &crate::theme::Theme,
         cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+    ) -> Rc<dyn Fn(&App) -> gpui::AnyElement> {
         let (title, icon, color) = sb
             .read(cx)
             .tree()
@@ -1692,14 +1692,17 @@ impl Workspace {
             .unwrap_or_default();
         header.update(cx, |h, _| h.set_page(Some(id), &title, icon, color));
         let props = inherited_props(sb.read(cx).tree(), id);
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(breadcrumb(sb, id, cx))
-            .child(header.clone())
-            .children(crate::views::note_header::prop_chips(&props, theme))
-            .into_any_element()
+        let (sb, header, theme) = (sb.clone(), header.clone(), theme.clone());
+        Rc::new(move |cx: &App| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(breadcrumb(&sb, id, cx))
+                .child(header.clone())
+                .children(crate::views::note_header::prop_chips(&props, &theme))
+                .into_any_element()
+        })
     }
 
     /// Schließt eine Seite der Teilung: danach ist nur noch die andere Notiz zu sehen.
@@ -1895,12 +1898,13 @@ impl Workspace {
         crate::ui::motion::Motion::install_from_setting(&snap.reduce_motion, cx);
         self.ui_zoom = snap.ui_zoom;
         self.editor_zoom = snap.editor_zoom;
+        // Vor `apply_zoom`: das verteilt die Optionen an alle offenen Ansichten.
+        self.editor_options = snap.editor.clone();
         self.apply_zoom(cx);
         if snap.show_outline != self.outline_visible {
             self.outline_visible = snap.show_outline;
             self.refresh_outline(cx);
         }
-        self.editor_options = snap.editor.clone();
         if let Some(editor) = &self.editor {
             editor.update(cx, |e, cx| e.set_options(snap.editor.clone(), cx));
         }
@@ -3924,19 +3928,26 @@ impl Render for Workspace {
             let focus = self.start.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
         }
-        let header = match page {
-            Some((sb, id, _)) => self.page_header(&sb, id, &self.note_header, &theme, cx),
-            None => div()
-                .font_family(display_font)
-                .font_weight(display_weight)
-                .text_size(h2)
-                .child("Staged")
-                .into_any_element(),
+        let (header, main_lead) = match page {
+            Some((sb, id, _)) => {
+                let f = self.page_header(&sb, id, &self.note_header, &theme, cx);
+                (f(&*cx), Some(f))
+            }
+            None => (
+                div()
+                    .font_family(display_font)
+                    .font_weight(display_weight)
+                    .text_size(h2)
+                    .child("Staged")
+                    .into_any_element(),
+                None,
+            ),
         };
         let other_header = self.split.as_ref().and_then(|sp| {
             let sb = self.sidebar.clone()?;
             let id = sb.read(cx).tree().find(sp.path.as_ref()?)?;
-            Some(self.page_header(&sb, id, &self.split_header, &theme, cx))
+            let f = self.page_header(&sb, id, &self.split_header, &theme, cx);
+            Some((f(&*cx), f))
         });
         let page_pattern = self.page_pattern();
         let resize_color = if self.resizing {
@@ -4164,9 +4175,23 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &TogglePageWidth, window, cx| {
                 this.toggle_page_width(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &ToggleSelectionToolbar, window, cx| {
+                let next = !this.editor_options.selection_toolbar;
+                this.set_toolbar("editor.selection_toolbar", Value::Boolean(next), window, cx)
+            }))
             .on_action(cx.listener(|this, _: &ToggleToolbar, window, cx| {
-                let on = !this.editor_options.block_toolbar;
-                this.set_toolbar("editor.block_toolbar", Value::Boolean(on), window, cx)
+                use crate::editor::view::toolbar::Mode;
+                let next = if this.editor_options.toolbar_mode == Mode::Never {
+                    "always"
+                } else {
+                    "never"
+                };
+                this.set_toolbar(
+                    "editor.toolbar_mode",
+                    Value::String(next.into()),
+                    window,
+                    cx,
+                )
             }))
             .on_action(
                 cx.listener(|this, _: &DockToolbarLeft, w, cx| this.dock_toolbar("left", w, cx)),
@@ -4417,20 +4442,21 @@ impl Render for Workspace {
                             let has_split = self.split.is_some();
                             let page_width = self.editor_options.text_width();
                             let close_hint = theme.fg_muted;
+                            let dock = self.editor_options.toolbar_dock;
                             // Eine Seite: Kopf (Titel) über dem Editor, bei Teilung mit Schließen-Knopf.
+                            // Die Werkzeugleiste liegt an der Kante der ganzen Seite, samt Titel.
                             let pane =
-                                |header: gpui::AnyElement,
+                                |header: Option<gpui::AnyElement>,
                                  editor: Option<gpui::AnyElement>,
+                                 slot: Option<gpui::AnyElement>,
                                  active_side: bool,
                                  cx: &mut Context<Self>| {
-                                    div()
-                                        .relative()
+                                    let content = div()
                                         .flex_1()
                                         .min_h_0()
-                                        .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .child(
+                                        .children(header.map(|header| {
                                             div()
                                                 .w_full()
                                                 .flex()
@@ -4442,8 +4468,8 @@ impl Render for Workspace {
                                                         .w_full()
                                                         .max_w(px(page_width))
                                                         .child(header),
-                                                ),
-                                        )
+                                                )
+                                        }))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -4453,7 +4479,8 @@ impl Render for Workspace {
                                                 .justify_center()
                                                 .text_color(close_hint)
                                                 .children(editor),
-                                        )
+                                        );
+                                    crate::editor::view::toolbar::attach(dock, slot, content)
                                         .children(crate::debug::frame(
                                             "Seite",
                                             active_side && region == Some(Region::Editor),
@@ -4497,9 +4524,18 @@ impl Render for Workspace {
                                         )
                                         })
                                 };
+                            // Nicht fixiert: der Kopf scrollt im Editor mit.
+                            let sticky = self.editor_options.sticky_title;
+                            let lead = if sticky { None } else { main_lead };
+                            let header = if lead.is_some() { None } else { Some(header) };
+                            let main_slot = e.update(cx, |ed, cx| {
+                                ed.set_leading(lead);
+                                ed.toolbar_slot(has_split, &theme, window, cx)
+                            });
                             let main = pane(
                                 header,
                                 Some(div().size_full().child(e).into_any_element()),
+                                main_slot,
                                 true,
                                 cx,
                             );
@@ -4512,8 +4548,24 @@ impl Render for Workspace {
                                         .child("Notiz für diese Seite wählen")
                                         .into_any_element(),
                                 };
-                                let head = other_header.unwrap_or_else(|| div().into_any_element());
-                                pane(head, Some(body), false, cx)
+                                let (head, lead) = match other_header {
+                                    Some((h, f)) => (h, Some(f)),
+                                    None => (div().into_any_element(), None),
+                                };
+                                // Ohne Editor (Auswahl) bleibt der Kopf stehen.
+                                let lead = if sticky || s.editor.is_none() {
+                                    None
+                                } else {
+                                    lead
+                                };
+                                let head = if lead.is_some() { None } else { Some(head) };
+                                let slot = s.editor.clone().and_then(|ed| {
+                                    ed.update(cx, |ed, cx| {
+                                        ed.set_leading(lead);
+                                        ed.toolbar_slot(true, &theme, window, cx)
+                                    })
+                                });
+                                pane(head, Some(body), slot, false, cx)
                             });
                             let (first, second) = if main_first {
                                 (Some(main), other)
@@ -5353,6 +5405,7 @@ mod tests {
     /// Aktionen ohne Tastaturweg im Arbeitsbereich, mit Grund. Alles andere
     /// ohne Tastenkontext muss unten per Standardkürzel etwas bewirken.
     const NOT_IN_WORKSPACE: &[(&str, &str)] = &[
+        ("ToggleSelectionToolbar", "per Menü Ansicht > Werkzeugleiste und Befehlspalette; Test: app::tests::toolbar_actions_are_saved"),
         ("ToggleToolbar", "per Menü Ansicht > Werkzeugleiste und Befehlspalette; Test: app::tests::toolbar_actions_are_saved"),
         ("DockToolbarLeft", "per Menü Ansicht > Werkzeugleiste und Befehlspalette; Test: app::tests::toolbar_actions_are_saved"),
         ("DockToolbarRight", "per Menü Ansicht > Werkzeugleiste und Befehlspalette; Test: app::tests::toolbar_actions_are_saved"),
@@ -5735,6 +5788,60 @@ mod tests {
         }
     }
 
+    /// Beim Scrollen des Textes: wandert der Seitentitel mit (Standard) oder bleibt er stehen?
+    fn title_top_after_scrolling(
+        cx: &mut TestAppContext,
+        sticky: bool,
+    ) -> (gpui::Pixels, gpui::Pixels) {
+        use gpui::{
+            Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, VisualTestContext,
+        };
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        let long: String = (0..80).map(|i| format!("Zeile {i}\n\n")).collect();
+        std::fs::write(d.path().join("Lang.md"), long).unwrap();
+        let w = open_window(cx, d.path());
+        w.update(cx, |s, _, _| s.editor_options.sticky_title = sticky)
+            .unwrap();
+        click_note(cx, w, "Lang", 2);
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        let before = vcx.debug_bounds("note-header-title").expect("Titel").top();
+        let at = vcx
+            .debug_bounds("editor-column")
+            .map_or(point(px(600.), px(400.)), |b| b.center());
+        vcx.simulate_event(ScrollEvent {
+            position: at,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-300.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        vcx.run_until_parked();
+        let after = vcx
+            .debug_bounds("note-header-title")
+            .map(|b| b.top())
+            .unwrap_or(px(-9999.));
+        // Der Text muss wirklich gescrollt sein, sonst sagt der Titel nichts.
+        let scrolled = w
+            .read_with(&vcx, |s, cx| s.editor.as_ref().unwrap().read(cx).scroll_y())
+            .unwrap();
+        assert!(scrolled < px(-100.), "{scrolled:?}");
+        (before, after)
+    }
+
+    #[gpui::test]
+    fn the_page_title_scrolls_with_the_text_by_default(cx: &mut TestAppContext) {
+        let (before, after) = title_top_after_scrolling(cx, false);
+        assert!(after < before - px(100.), "{before:?} -> {after:?}");
+    }
+
+    #[gpui::test]
+    fn a_sticky_page_title_stays_put_while_scrolling(cx: &mut TestAppContext) {
+        let (before, after) = title_top_after_scrolling(cx, true);
+        assert_eq!(before, after);
+    }
+
     #[gpui::test]
     fn toolbar_actions_are_saved(cx: &mut TestAppContext) {
         init(cx);
@@ -5744,11 +5851,13 @@ mod tests {
         let w = open_window(cx, d.path());
         cx.dispatch_action(w.into(), DockToolbarBottom);
         cx.dispatch_action(w.into(), ToggleToolbar);
+        cx.dispatch_action(w.into(), ToggleSelectionToolbar);
         cx.run_until_parked();
         cx.update(|cx| {
             let store = &cx.global::<AppSettings>().0;
+            assert!(!store.get_bool("editor.selection_toolbar"));
             assert_eq!(store.get_str("editor.toolbar_dock"), "bottom");
-            assert!(!store.get_bool("editor.block_toolbar"));
+            assert_eq!(store.get_str("editor.toolbar_mode"), "never");
         });
     }
 

@@ -9,8 +9,6 @@ festgelegt. Details stehen im [Plan](plan.md).
 - [ ] Fehleranzeige in der Formelvorschau
 - [ ] Ausrichtung pro Tabellenzelle, `Strg A` wählt nur die Zelle
 - [ ] Block-Menü: Typ ändern, verschieben, duplizieren
-- [ ] Werkzeugleiste: Sichtbarkeit einstellbar (immer, nur in der Nähe, nie)
-- [ ] Werkzeugleiste: Position einstellbar (oben, unten, links, rechts), fest am Rand statt schwebend
 - [ ] Werkzeugleiste mit frei wählbaren Knöpfen
 - [ ] Python- und Terminal-Blöcke
 
@@ -50,6 +48,7 @@ festgelegt. Details stehen im [Plan](plan.md).
 - [x] Notizbaum mit Ordnern, Icons, Farben und eigenen Eigenschaften
 - [x] Blöcke: Tabellen mit Formeln, LaTeX-Formeln, Code mit Syntaxfarben
 - [x] Werkzeugleiste und Slash-Menü für Blöcke
+- [x] Werkzeugleiste fest am Rand (oben, unten, links, rechts), immer, in der Nähe oder nie sichtbar
 - [x] Zwei Seiten nebeneinander, Tab an eine Kante ziehen
 - [x] Themes als Dateien, darunter Night Owl, Catppuccin, Dracula und Nord
 - [x] Notizlinks `[[…]]` mit Rückverweisen, Icons und Emoji per `:`

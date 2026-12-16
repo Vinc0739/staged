@@ -1,10 +1,31 @@
-//! Werkzeugleiste des Editors. „Nur in Blöcken“: senkrecht neben Tabelle, Code
-//! oder Formel unter dem Cursor. „Immer“: an einer Kante des Editors, mit
-//! Format und Einfügen, und in einem Block zusätzlich dessen Werkzeugen.
-//! Jeder Knopf löst nur eine Aktion aus: alles steht auch in Menü und Palette.
+//! Werkzeugleiste einer Seite, wie in Word: fest an einer Kante der ganzen
+//! Seite (samt Titel), über deren volle Höhe oder Breite, immer nur eine Reihe.
+//! Was nicht passt, steht im Menü „Mehr“. Format, Einfügen und, in einem
+//! Block, dessen Werkzeuge. Jeder Knopf löst nur eine Aktion aus: alles steht
+//! auch in Menü und Palette.
 
 use super::*;
-use crate::actions::{DockToolbarBottom, DockToolbarLeft, DockToolbarRight, DockToolbarTop};
+
+/// Wann die Leiste zu sehen ist (`editor.toolbar_mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Fest am Rand, nimmt dem Editor Platz.
+    Always,
+    /// Erscheint, wenn die Maus an die Kante kommt.
+    Near,
+    /// Gar nicht.
+    Never,
+}
+
+impl Mode {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "always" => Mode::Always,
+            "never" => Mode::Never,
+            _ => Mode::Near,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dock {
@@ -24,43 +45,52 @@ impl Dock {
         }
     }
 
-    fn vertical(self) -> bool {
+    pub(super) fn vertical(self) -> bool {
         matches!(self, Dock::Left | Dock::Right)
-    }
-
-    fn action(self) -> Box<dyn gpui::Action> {
-        match self {
-            Dock::Left => Box::new(DockToolbarLeft),
-            Dock::Right => Box::new(DockToolbarRight),
-            Dock::Top => Box::new(DockToolbarTop),
-            Dock::Bottom => Box::new(DockToolbarBottom),
-        }
-    }
-
-    /// Die Kante, der `p` am nächsten liegt. Neben Blöcken nur links oder rechts.
-    fn nearest(p: Point<Pixels>, area: Bounds<Pixels>, sides_only: bool) -> Self {
-        let rel = p - area.origin;
-        let x = f32::from(rel.x) / f32::from(area.size.width).max(1.);
-        let y = f32::from(rel.y) / f32::from(area.size.height).max(1.);
-        if sides_only {
-            return if x < 0.5 { Dock::Left } else { Dock::Right };
-        }
-        [
-            (x, Dock::Left),
-            (1. - x, Dock::Right),
-            (y, Dock::Top),
-            (1. - y, Dock::Bottom),
-        ]
-        .into_iter()
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map_or(Dock::Left, |(_, d)| d)
     }
 }
 
 /// Wie alle Symbolknöpfe der App.
 const BTN: f32 = crate::ui::controls::CONTROL_H;
 /// Breite der senkrechten Leiste samt Rahmen und Innenabstand.
-const BAR_W: f32 = BTN + 6.;
+pub(super) const BAR_W: f32 = BTN + 6.;
+/// Platz eines Knopfs in der Reihe samt Lücke.
+const STEP: f32 = BTN + 2.;
+/// Der Knopf der Tabbreite trägt eine Zahl und ist breiter.
+const WIDE_STEP: f32 = STEP + 16.;
+/// Trenner zwischen zwei Gruppen.
+const SEP: f32 = 9.;
+/// Rahmen und Innenabstand der Leiste, beide Seiten zusammen.
+const FRAME: f32 = 6.;
+/// Platz, den der Schließen-Knopf einer geteilten Seite in der Ecke braucht.
+const CORNER: f32 = 28.;
+
+/// Wie viele Knöpfe (in Reihenfolge, über alle Gruppen) in `avail` Pixel
+/// passen. Passt nicht alles, bleibt Platz für den Knopf „Mehr“.
+/// `groups` enthält pro Gruppe den Platzbedarf jedes Knopfs.
+pub(super) fn visible_count(groups: &[Vec<f32>], avail: f32) -> usize {
+    let place = |budget: f32| {
+        let (mut used, mut n) = (0., 0);
+        for g in groups {
+            for (i, cost) in g.iter().enumerate() {
+                let sep = if i == 0 && n > 0 { SEP } else { 0. };
+                if used + sep + cost > budget {
+                    return n;
+                }
+                used += sep + cost;
+                n += 1;
+            }
+        }
+        n
+    };
+    let total: usize = groups.iter().map(Vec::len).sum();
+    let all = place(avail);
+    if all == total {
+        total
+    } else {
+        place(avail - STEP)
+    }
+}
 
 struct Item {
     icon: &'static str,
@@ -85,29 +115,38 @@ impl Item {
     }
 }
 
-/// Legt die angedockte Leiste neben den Editor, nimmt ihm also Platz und verdeckt nichts.
-pub(super) fn beside(
-    editor: impl IntoElement,
-    bar: Option<gpui::AnyElement>,
-    dock: Dock,
-) -> gpui::Div {
-    let row = div()
-        .flex_1()
-        .min_h_0()
-        .min_w_0()
-        .flex()
-        .when(!dock.vertical(), |d| d.flex_col());
-    // Eigener Kasten: sonst wächst der Editor mit langen Zeilen, statt seitlich zu scrollen.
-    let editor = div()
+/// Eigener Kasten für den Editor: sonst wächst er mit langen Zeilen, statt
+/// seitlich zu scrollen.
+pub(super) fn editor_box(editor: impl IntoElement) -> gpui::Div {
+    div()
         .flex_1()
         .min_w_0()
         .min_h_0()
         .flex()
         .flex_col()
-        .child(editor);
+        .child(editor)
+}
+
+/// Legt die Leiste an die Kante einer ganzen Seite; `content` (Titel und
+/// Editor) füllt den Rest. Die Leiste nimmt Platz und verdeckt nichts.
+pub fn attach(dock: Dock, slot: Option<gpui::AnyElement>, content: impl IntoElement) -> gpui::Div {
+    let outer = div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .flex()
+        .when(!dock.vertical(), |d| d.flex_col());
+    let inner = div()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(content);
     match dock {
-        Dock::Left | Dock::Top => row.children(bar).child(editor),
-        Dock::Right | Dock::Bottom => row.child(editor).children(bar),
+        Dock::Left | Dock::Top => outer.children(slot).child(inner),
+        Dock::Right | Dock::Bottom => outer.child(inner).children(slot),
     }
 }
 
@@ -186,7 +225,7 @@ impl EditorView {
             }
             None => {}
         }
-        if self.options.toolbar_always {
+        {
             groups.push((
                 "Format",
                 vec![
@@ -223,7 +262,16 @@ impl EditorView {
         groups
     }
 
-    fn toolbar_button(&self, ix: usize, item: Item, theme: &Theme, cx: &App) -> gpui::AnyElement {
+    /// `stacked`: die Beschriftung steht unter dem Icon, der Knopf bleibt quadratisch
+    /// (senkrechte Leiste und Menü „Mehr“).
+    fn toolbar_button(
+        &self,
+        ix: usize,
+        item: Item,
+        stacked: bool,
+        theme: &Theme,
+        cx: &App,
+    ) -> gpui::AnyElement {
         use gpui_kit::component::button::{Button, ButtonVariants as _};
         let Item {
             icon,
@@ -248,18 +296,29 @@ impl EditorView {
         if delete {
             glyph = glyph.group_hover_color(group.clone(), theme.danger);
         }
-        let square = label.is_none();
+        let square = label.is_none() || stacked;
+        // Die Aktion gehört diesem Editor, nicht dem, der gerade den Fokus hat.
+        let focus = self.focus.clone();
         let button = Button::new(("toolbar-item", ix))
             .h(px(BTN))
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .justify_center()
                     .gap_0p5()
+                    .when(stacked, |d| d.flex_col().gap_0())
                     .child(glyph)
-                    .children(label),
+                    .children(label.map(|l| {
+                        div()
+                            .when(stacked, |d| d.text_size(px(10.)).line_height(px(10.)))
+                            .child(l)
+                    })),
             )
-            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx));
+            .on_click(move |_, window, cx| {
+                focus.focus(window, cx);
+                window.dispatch_action(action.boxed_clone(), cx);
+            });
         let button = if on { button.primary() } else { button.ghost() };
         div()
             .id(("toolbar-tip", ix))
@@ -271,48 +330,63 @@ impl EditorView {
             .into_any_element()
     }
 
-    /// Die Leiste mit Griff. `None`, wenn es nichts zu zeigen gibt.
+    /// Die Leiste in einer Reihe und, falls etwas nicht passt, das Menü „Mehr“.
+    /// `None`, wenn es nichts zu zeigen gibt.
     fn toolbar_bar(
         &self,
         dock: Dock,
+        corner: bool,
         theme: &Theme,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
+    ) -> Option<(gpui::Stateful<gpui::Div>, Option<gpui::AnyElement>)> {
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
         let groups = self.toolbar_groups(cx);
         if groups.is_empty() {
             return None;
         }
         let vertical = dock.vertical();
-        let grip = div()
-            .id("toolbar-grip")
-            .debug_selector(|| "toolbar-grip".into())
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(vertical, |d| d.w(px(BTN)).h(px(16.)))
-            .when(!vertical, |d| d.w(px(16.)).h(px(BTN)))
-            .cursor_grab()
-            .tooltip(crate::ui::controls::text_tooltip(
-                "Ziehen: an einer Kante einrasten",
-            ))
-            .child(
-                div()
-                    .bg(theme.fg_muted)
-                    .when(vertical, |d| d.w(px(16.)).h(px(3.)))
-                    .when(!vertical, |d| d.w(px(3.)).h(px(16.))),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |t, _, _, cx| {
-                    t.toolbar_drag = Some(dock);
-                    cx.notify();
-                }),
-            );
-        let mut children: Vec<gpui::AnyElement> = vec![grip.into_any_element()];
+        let len = f32::from(self.toolbar_len.get());
+        let costs: Vec<Vec<f32>> = groups
+            .iter()
+            .map(|(_, items)| {
+                items
+                    .iter()
+                    .map(|i| {
+                        if i.icon == "text-indent" && !vertical {
+                            WIDE_STEP
+                        } else {
+                            STEP
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        // Vor der ersten Messung ist die Länge unbekannt: alles zeigen.
+        let corner_len = if corner { CORNER } else { 0. };
+        let visible = if len <= 0. {
+            usize::MAX
+        } else {
+            visible_count(&costs, len - FRAME - corner_len)
+        };
+        let mut children: Vec<gpui::AnyElement> = Vec::new();
+        let mut hidden: Vec<Item> = Vec::new();
         let mut ix = 0;
-        for (gi, (name, items)) in groups.into_iter().enumerate() {
-            if gi > 0 {
+        let mut shown_groups = 0;
+        for (name, items) in groups {
+            let mut buttons: Vec<gpui::AnyElement> = Vec::new();
+            for item in items {
+                if ix < visible {
+                    buttons.push(self.toolbar_button(ix, item, vertical, theme, cx));
+                } else {
+                    hidden.push(item);
+                }
+                ix += 1;
+            }
+            if buttons.is_empty() {
+                continue;
+            }
+            if shown_groups > 0 {
                 children.push(
                     div()
                         .flex_none()
@@ -322,13 +396,7 @@ impl EditorView {
                         .into_any_element(),
                 );
             }
-            let buttons: Vec<gpui::AnyElement> = items
-                .into_iter()
-                .map(|item| {
-                    ix += 1;
-                    self.toolbar_button(ix, item, theme, cx)
-                })
-                .collect();
+            shown_groups += 1;
             children.push(
                 div()
                     .flex()
@@ -341,163 +409,228 @@ impl EditorView {
                     .into_any_element(),
             );
         }
-        Some(
-            div()
-                .id("block-bar")
-                .debug_selector(|| "block-bar".into())
-                .flex()
-                .items_center()
-                .gap_0p5()
-                .p_0p5()
-                .bg(theme.bg_overlay)
-                .border_1()
-                .border_color(theme.border_default)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .when(vertical, |d| d.flex_col().overflow_y_scroll())
-                .when(!vertical, |d| d.flex_wrap().justify_center())
-                .children(children)
-                .children(crate::debug::frame("Werkzeugleiste", false, cx)),
-        )
-    }
-
-    /// `(schwebend neben dem Block, angedockt am Editorrand)`: höchstens eines.
-    pub(super) fn toolbar_elements(
-        &self,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> (Option<gpui::AnyElement>, Option<gpui::AnyElement>) {
-        if !self.options.block_toolbar {
-            return (None, None);
-        }
-        let dock = self.options.toolbar_dock;
-        if self.options.toolbar_always {
-            let bar = self.toolbar_bar(dock, theme, cx).map(|bar| {
-                bar.flex_none()
-                    .when(dock.vertical(), |d| d.h_full().w(px(BAR_W)))
-                    .when(!dock.vertical(), |d| d.w_full())
-                    .into_any_element()
-            });
-            return (None, bar);
-        }
-        if !self.focused {
-            return (None, None);
-        }
-        (self.beside_block(theme, cx), None)
-    }
-
-    fn beside_block(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let right = self.options.toolbar_dock == Dock::Right;
-        let side = if right { Dock::Right } else { Dock::Left };
-        let bar = self.toolbar_bar(side, theme, cx)?;
-        let head = self.selection(cx).head;
-        let flow = self.flow.as_ref()?;
-        let top = flow.block_top(head)?;
-        let caret = &flow.lines[flow.line_at_offset(head)];
-        let (caret_top, caret_bottom) = (caret.y, caret.y + caret.height);
-        let text = self.text_bounds;
-        // Kein Platz auf der gewählten Seite: die andere nehmen.
-        // shortcut: ohne Platz auf beiden Seiten liegt sie über dem Textrand.
-        let view = self.scroll.bounds();
-        let space = |right: bool| {
-            if right {
-                view.right() - text.right()
-            } else {
-                text.left() - view.left()
+        let mut popup = None;
+        if !hidden.is_empty() {
+            let more_at = self.toolbar_more_at.clone();
+            let open = self.toolbar_more;
+            children.push(
+                div()
+                    .id("toolbar-more-slot")
+                    .relative()
+                    .flex_none()
+                    .size(px(BTN))
+                    .child(
+                        gpui::canvas(move |b, _, _| more_at.set(b), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
+                    .tooltip(crate::ui::controls::text_tooltip("Mehr"))
+                    .child({
+                        let b = Button::new("toolbar-more")
+                            .w(px(BTN))
+                            .h(px(BTN))
+                            .child(
+                                crate::icons::icon("dots-three")
+                                    .size(crate::icons::ICON_SM)
+                                    .color(if open {
+                                        theme.on_accent
+                                    } else {
+                                        theme.fg_default
+                                    }),
+                            )
+                            .on_click(cx.listener(|t, _, _, cx| {
+                                t.toolbar_more = !t.toolbar_more;
+                                cx.notify();
+                            }));
+                        if open {
+                            b.primary()
+                        } else {
+                            b.ghost()
+                        }
+                    })
+                    .debug_selector(|| "toolbar-more".into())
+                    .into_any_element(),
+            );
+            if open {
+                popup = Some(self.toolbar_more_popup(hidden, dock, ix, theme, window, cx));
             }
-        };
-        // Code- und Formelkästen ragen etwas über den Text hinaus.
-        let gap = px(18.);
-        let right = if space(right) >= px(BAR_W) + gap || space(right) >= space(!right) {
-            right
-        } else {
-            !right
-        };
-        let x = if right {
-            text.right() + gap
-        } else {
-            text.left() - gap - px(BAR_W)
-        };
-        // Weggescrollt: keine Leiste, die ins Leere zeigt.
-        if text.origin.y + caret_bottom < view.top() || text.origin.y + caret_top > view.bottom() {
-            return None;
         }
-        // Neben dem Blockanfang, aber ganz innerhalb des Editors.
-        let count: usize = self.toolbar_groups(cx).iter().map(|g| g.1.len()).sum();
-        let height = px(16. + 14. + count as f32 * (BTN + 2.) + 24.);
-        let y = (text.origin.y + top)
-            .min(view.bottom() - height)
-            .max(view.top() + px(4.));
-        let max_h = (view.bottom() - view.top() - px(8.)).max(px(120.));
-        Some(
-            gpui::deferred(
-                gpui::anchored()
-                    .position(point(x, y))
-                    .snap_to_window_with_margin(px(8.))
-                    .child(bar.shadow_md().max_h(max_h)),
-            )
-            .into_any_element(),
-        )
+        let bar = div()
+            .id("block-bar")
+            .debug_selector(|| "block-bar".into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_0p5()
+            .p_0p5()
+            .justify_center()
+            .overflow_hidden()
+            .bg(theme.bg_overlay)
+            .border_1()
+            .border_color(theme.border_default)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(vertical, |d| d.flex_col().w(px(BAR_W)).h_full())
+            .when(!vertical, |d| d.w_full().h(px(BAR_W)))
+            // Die Ecke gehört dem Schließen-Knopf einer geteilten Seite.
+            .when(corner && dock == Dock::Top, |d| d.pr(px(CORNER)))
+            .when(corner && dock == Dock::Right, |d| d.pt(px(CORNER)))
+            .children(children)
+            .children(crate::debug::frame("Werkzeugleiste", false, cx));
+        Some((bar, popup))
     }
 
-    /// Während des Ziehens: fängt die Maus und zeigt die Kante, an der die Leiste landet.
-    pub(super) fn toolbar_drag_element(
+    /// Das Menü „Mehr“: die Knöpfe, die nicht in die Reihe passen.
+    fn toolbar_more_popup(
         &self,
+        hidden: Vec<Item>,
+        dock: Dock,
+        first_ix: usize,
         theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let n = hidden.len();
+        let cols = n.min(6);
+        let rows = n.div_ceil(cols.max(1));
+        let desired = size(
+            px(cols as f32 * STEP + 2. * 4. + 2.),
+            px(rows as f32 * STEP + 2. * 4. + 2.),
+        );
+        let side = match dock {
+            Dock::Top => crate::ui::overlay::Side::Below,
+            Dock::Bottom => crate::ui::overlay::Side::Above,
+            Dock::Left => crate::ui::overlay::Side::Right,
+            Dock::Right => crate::ui::overlay::Side::Left,
+        };
+        let placement = crate::ui::overlay::place(
+            self.toolbar_more_at.get(),
+            desired,
+            Bounds::new(point(px(0.), px(0.)), window.viewport_size()),
+            side,
+            px(4.),
+        );
+        let more_at = self.toolbar_more_at.clone();
+        // Die Menüknöpfe zählen hinter den sichtbaren weiter, damit ihre Ids eindeutig sind.
+        let buttons: Vec<gpui::AnyElement> = hidden
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| self.toolbar_button(first_ix + i, item, true, theme, cx))
+            .collect();
+        let motion = crate::ui::motion::Motion::of(cx);
+        let panel = crate::ui::overlay::panel_surface(theme, false)
+            .id("toolbar-more-popup")
+            .debug_selector(|| "toolbar-more-popup".into())
+            .w(placement.size.width)
+            .p_1()
+            .flex()
+            .flex_wrap()
+            .gap_0p5()
+            .occlude()
+            // Ein Klick auf einen Knopf führt ihn aus und schließt das Menü.
+            .on_click(cx.listener(|t, _, _, cx| {
+                t.toolbar_more = false;
+                cx.notify();
+            }))
+            .on_mouse_down_out(cx.listener(move |t, ev: &MouseDownEvent, _, cx| {
+                // Der Knopf „Mehr“ schaltet selbst.
+                if !more_at.get().contains(&ev.position) {
+                    t.toolbar_more = false;
+                    cx.notify();
+                }
+            }))
+            .children(buttons);
+        gpui::deferred(gpui::anchored().position(placement.origin).child(
+            crate::ui::motion::fade_in(panel, "toolbar-more-in", &motion),
+        ))
+        .with_priority(2)
+        .into_any_element()
+    }
+
+    /// Setzt den Seitenkopf, der mit dem Text scrollt; `None`: der Kopf steht
+    /// außerhalb des Editors.
+    pub fn set_leading(&mut self, lead: Option<super::Leading>) {
+        self.leading = lead;
+    }
+
+    /// Der Platz der Leiste an der Kante der Seite, samt Leiste. `None` bei
+    /// „Nie“. Bei „In der Nähe“ bleibt der Platz reserviert und die Leiste
+    /// erscheint nur darin, solange die Maus dort ist, damit nichts springt.
+    /// `corner`: die Seite hat in der Ecke einen Schließen-Knopf.
+    pub fn toolbar_slot(
+        &mut self,
+        corner: bool,
+        theme: &Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let target = self.toolbar_drag?;
-        let area = self.scroll.bounds();
-        let sides_only = !self.options.toolbar_always;
-        let w = px(BAR_W);
-        let size = if target.vertical() {
-            gpui::size(w, area.size.height)
+        let mode = self.options.toolbar_mode;
+        if mode == Mode::Never {
+            self.toolbar_more = false;
+            self.toolbar_near = false;
+            return None;
+        }
+        let dock = self.options.toolbar_dock;
+        let vertical = dock.vertical();
+        let show = mode == Mode::Always || self.toolbar_near || self.toolbar_more;
+        let (bar, popup) = if show {
+            match self.toolbar_bar(dock, corner, theme, window, cx) {
+                Some((b, p)) => (Some(b), p),
+                None => (None, None),
+            }
         } else {
-            gpui::size(area.size.width, w)
+            (None, None)
         };
-        let origin = match target {
-            Dock::Left | Dock::Top => area.origin,
-            Dock::Right => point(area.right() - w, area.top()),
-            Dock::Bottom => point(area.left(), area.bottom() - w),
-        };
-        let preview = gpui::deferred(
-            gpui::anchored().position(origin).child(
-                div()
-                    .debug_selector(|| "toolbar-snap".into())
-                    .w(size.width)
-                    .h(size.height)
-                    .bg(theme.accent.opacity(0.25))
-                    .border_2()
-                    .border_color(theme.accent),
-            ),
-        );
-        let capture = gpui::deferred(
-            gpui::anchored().position(point(px(0.), px(0.))).child(
-                div()
-                    .id("toolbar-drag")
-                    .occlude()
-                    .size_full()
-                    .w(px(10_000.))
-                    .h(px(10_000.))
-                    .cursor_grabbing()
-                    .on_mouse_move(cx.listener(move |t, ev: &MouseMoveEvent, _, cx| {
-                        // Außerhalb losgelassen: abbrechen, nichts ändern.
-                        t.toolbar_drag = (ev.pressed_button == Some(MouseButton::Left))
-                            .then(|| Dock::nearest(ev.position, area, sides_only));
+        // Kein Überlauf mehr: das Menü gilt als zu und springt später nicht von selbst auf.
+        if popup.is_none() {
+            self.toolbar_more = false;
+        }
+        // Die Länge der Kante messen, damit die Reihe weiß, wie viel passt.
+        let measure = self.toolbar_len.clone();
+        let this = cx.entity();
+        Some(
+            div()
+                // Je Editor eine eigene Id: sonst teilen sich zwei Seiten den Hover-Zustand.
+                .id(("toolbar-slot", cx.entity_id()))
+                .debug_selector(|| "toolbar-slot".into())
+                .relative()
+                .flex_none()
+                .when(vertical, |d| d.h_full().w(px(BAR_W)))
+                .when(!vertical, |d| d.w_full().h(px(BAR_W)))
+                .child(
+                    gpui::canvas(
+                        move |b, window, cx| {
+                            let l = if vertical {
+                                b.size.height
+                            } else {
+                                b.size.width
+                            };
+                            let old = measure.replace(l);
+                            if (f32::from(old) - f32::from(l)).abs() > 0.5 {
+                                let this = this.clone();
+                                window.defer(cx, move |_, cx| this.update(cx, |_, cx| cx.notify()));
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .on_hover(cx.listener(|t, hovered: &bool, _, cx| {
+                    if *hovered != t.toolbar_near {
+                        t.toolbar_near = *hovered;
                         cx.notify();
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(move |t, ev: &MouseUpEvent, window, cx| {
-                            t.toolbar_drag = None;
-                            let dock = Dock::nearest(ev.position, area, sides_only);
-                            window.dispatch_action(dock.action(), cx);
-                            cx.notify();
-                        }),
-                    ),
-            ),
+                    }
+                }))
+                .children(bar.map(|b| {
+                    crate::ui::motion::fade_in(
+                        b,
+                        "toolbar-bar-in",
+                        &crate::ui::motion::Motion::of(cx),
+                    )
+                }))
+                .children(popup)
+                .into_any_element(),
         )
-        .with_priority(1);
-        Some(div().child(preview).child(capture).into_any_element())
     }
 }
 
@@ -506,14 +639,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dragging_snaps_to_the_nearest_edge() {
-        let area = Bounds::new(point(px(100.), px(50.)), gpui::size(px(800.), px(600.)));
-        let at = |x: f32, y: f32, sides| Dock::nearest(point(px(x), px(y)), area, sides);
-        assert_eq!(at(120., 350., false), Dock::Left);
-        assert_eq!(at(880., 350., false), Dock::Right);
-        assert_eq!(at(500., 60., false), Dock::Top);
-        assert_eq!(at(500., 640., false), Dock::Bottom);
-        assert_eq!(at(480., 60., true), Dock::Left);
-        assert_eq!(at(520., 640., true), Dock::Right);
+    fn mode_parses_always_and_never_and_treats_everything_else_as_near() {
+        assert_eq!(Mode::parse("always"), Mode::Always);
+        assert_eq!(Mode::parse("never"), Mode::Never);
+        for s in ["near", "blocks", "", "xyz"] {
+            assert_eq!(Mode::parse(s), Mode::Near, "{s}");
+        }
+    }
+
+    #[test]
+    fn visible_count_fits_buttons_in_order_and_keeps_room_for_more() {
+        let g = |n: usize| vec![STEP; n];
+        // Alles passt: ohne Platz für „Mehr“.
+        assert_eq!(visible_count(&[g(3), g(2)], 5. * STEP + SEP), 5);
+        // Eins zu wenig: „Mehr“ braucht einen Schritt, also fällt ein weiterer Knopf heraus.
+        assert_eq!(visible_count(&[g(3), g(2)], 5. * STEP + SEP - 1.), 3);
+        // Nichts passt: nur „Mehr“ bleibt.
+        assert_eq!(visible_count(&[g(3)], 0.), 0);
+        assert_eq!(visible_count(&[g(3)], STEP - 1.), 0);
+        // Der Trenner kostet nur, wenn danach noch ein Knopf folgt.
+        assert_eq!(visible_count(&[g(1), g(1)], 2. * STEP + SEP - 0.5), 1);
+        // Breite Knöpfe (Tabbreite) zählen mehr.
+        assert_eq!(visible_count(&[vec![WIDE_STEP, STEP]], WIDE_STEP + STEP), 2);
+        assert_eq!(
+            visible_count(&[vec![WIDE_STEP, STEP]], WIDE_STEP + STEP - 1.),
+            0
+        );
+        assert_eq!(visible_count(&[], 100.), 0);
     }
 }

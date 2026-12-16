@@ -244,7 +244,15 @@ struct ListItem {
     content_start: usize,
     /// Anfang des Inhalts nach einem Aufgaben-Kästchen.
     text_start: usize,
+    /// Aufgabe: erledigt oder offen.
+    task: Option<bool>,
     next_prefix: String,
+}
+
+/// Beginn von `[ ]` und ob erledigt, falls die Zeile ein Aufgabenpunkt ist.
+pub(crate) fn task_box(line: &str) -> Option<(usize, bool)> {
+    let item = parse_list(line)?;
+    Some((item.content_start, item.task?))
 }
 
 fn parse_list(line: &str) -> Option<ListItem> {
@@ -295,6 +303,7 @@ fn parse_list(line: &str) -> Option<ListItem> {
         marker: indent..marker_end,
         content_start,
         text_start,
+        task: has_task.then(|| task[1] != b' '),
         next_prefix,
     })
 }
@@ -557,7 +566,7 @@ impl IconSlot {
     }
 
     /// Länge im gesetzten Text.
-    fn shaped_len(&self) -> usize {
+    pub(crate) fn shaped_len(&self) -> usize {
         if self.is_hidden() {
             0
         } else {
@@ -606,6 +615,27 @@ impl IconSlots {
                 name: String::new(),
             });
         }
+        self.slots.sort_by_key(|s| s.src.start);
+        self.renumber();
+        self
+    }
+
+    /// Ersetzt `src` durch das Icon `name` (ein Kästchen). Ein Bereich, der ein
+    /// anderes Icon berührt, bleibt unverändert.
+    pub fn with_icon(mut self, src: Range<usize>, name: &str) -> IconSlots {
+        if src.is_empty()
+            || self
+                .slots
+                .iter()
+                .any(|s| s.src.start < src.end && src.start < s.src.end)
+        {
+            return self;
+        }
+        self.slots.push(IconSlot {
+            src,
+            shaped: 0,
+            name: name.to_string(),
+        });
         self.slots.sort_by_key(|s| s.src.start);
         self.renumber();
         self

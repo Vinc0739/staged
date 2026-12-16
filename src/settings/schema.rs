@@ -68,6 +68,10 @@ pub fn validate(def: &SettingDef, value: &Value) -> Result<(Value, bool), SetErr
             _ => Err(wrong_type("Wahrheitswert")),
         },
         Kind::Choice(options) => match value {
+            // Alter Wert aus 0.1.x: gilt in seiner Schicht weiter als „In der Nähe“.
+            Value::String(s) if def.key == "editor.toolbar_mode" && s == "blocks" => {
+                Ok((Value::String("near".into()), false))
+            }
             Value::String(s) if options.iter().any(|(v, _)| v == s) => Ok((value.clone(), false)),
             Value::String(s) => Err(SetError::InvalidChoice {
                 key: def.key.to_string(),
@@ -136,7 +140,11 @@ const CURSOR_STYLE: &[(&str, &str)] = &[
     ("underline", "Unterstrich"),
 ];
 const LINK_CLICK: &[(&str, &str)] = &[("click", "Klick"), ("ctrl_click", "Strg+Klick")];
-const TOOLBAR_MODE: &[(&str, &str)] = &[("blocks", "Nur in Blöcken"), ("always", "Immer")];
+const TOOLBAR_MODE: &[(&str, &str)] = &[
+    ("near", "In der Nähe"),
+    ("always", "Immer"),
+    ("never", "Nie"),
+];
 const TOOLBAR_DOCK: &[(&str, &str)] = &[
     ("left", "Links"),
     ("right", "Rechts"),
@@ -222,7 +230,7 @@ fn build_registry() -> Vec<SettingDef> {
         def("appearance.theme", DAR, "Farbschema", "Hell, dunkel oder dem System folgen.", Choice(THEME), s("system"), Syncable, &["theme", "hell", "dunkel", "dark", "light", "farben"]),
         font("appearance.font_ui", "Schrift der Oberfläche", "Schrift für Menüs, Leisten und Dialoge.", "Geist Mono"),
         font("appearance.font_editor", "Schrift im Editor", "Schrift für den Notiztext.", "Geist Mono"),
-        font("appearance.font_display", "Schrift für Überschriften", "Schrift für große Titel.", "Geist Pixel"),
+        font("appearance.font_display", "Schrift für Überschriften", "Schrift für große Titel.", "Geist"),
         font("appearance.font_mono", "Festbreitenschrift", "Schrift für Code und Tabellen.", "Geist Mono"),
         def("appearance.font_size", DAR, "Schriftgröße", "Grundgröße des Textes in Punkt.", Int { min: 12, max: 18 }, Value::Integer(15), Syncable, &["größe", "size", "zoom"]),
         def("appearance.line_spacing", DAR, "Zeilenabstand", "Abstand zwischen den Zeilen als Vielfaches der Schriftgröße.", Float { min: 1.0, max: 2.4 }, Value::Float(1.6), Syncable, &["zeilenhöhe", "line height", "abstand"]),
@@ -245,10 +253,10 @@ fn build_registry() -> Vec<SettingDef> {
         def("editor.wrap", EDI, "Zeilenumbruch", "Lange Zeilen am Rand umbrechen.", Bool, Value::Boolean(true), Syncable, &["umbruch", "wrap"]),
         def("editor.cursor_blink", EDI, "Blinkender Cursor", "Der Textcursor blinkt, solange nichts markiert ist.", Bool, Value::Boolean(true), Syncable, &["cursor", "blinken", "caret"]),
         def("editor.adapt_text_colors", EDI, "Textfarben dem Theme anpassen", "Farben aus „Textfarbe“ und „Texthintergrund“ werden im dunklen Theme heller und im hellen dunkler dargestellt, damit sie lesbar bleiben. Aus: genau so, wie sie in der Notiz stehen. Die Notiz selbst ändert sich nie.", Bool, Value::Boolean(false), Syncable, &["farbe", "textfarbe", "hintergrund", "theme", "dunkel", "hell", "lesbar", "anpassen"]),
-        def("editor.selection_toolbar", EDI, "Formatleiste bei Auswahl", "Markierter Text zeigt eine schwebende Leiste für Fett, Kursiv, Überschrift, Liste und mehr.", Bool, Value::Boolean(true), Syncable, &["leiste", "toolbar", "auswahl", "format", "markieren"]),
-        def("editor.block_toolbar", EDI, "Werkzeugleiste", "Leiste mit Werkzeugen, passend zum Block unter dem Cursor: Tabelle, Code oder Formel. Am Griff ziehen rastet sie an einer Kante ein.", Bool, Value::Boolean(true), Syncable, &["leiste", "toolbar", "block", "tabelle", "code", "formel"]),
-        def("editor.toolbar_mode", EDI, "Werkzeugleiste zeigen", "„Nur in Blöcken“ stellt sie senkrecht neben Tabelle, Code oder Formel. „Immer“ hält sie am Rand des Editors, mit Format und Einfügen.", Choice(TOOLBAR_MODE), s("blocks"), Syncable, &["leiste", "toolbar", "immer", "block"]),
-        def("editor.toolbar_dock", EDI, "Platz der Werkzeugleiste", "Kante, an der die Leiste einrastet. Neben Blöcken gibt es nur links und rechts.", Choice(TOOLBAR_DOCK), s("left"), Syncable, &["leiste", "toolbar", "links", "rechts", "oben", "unten", "andocken"]),
+        def("editor.selection_toolbar", EDI, "Formatleiste bei Auswahl", "Markierter Text zeigt eine schwebende Leiste für Fett, Kursiv, Code und Link.", Bool, Value::Boolean(true), Syncable, &["leiste", "toolbar", "auswahl", "format", "markieren"]),
+        def("editor.toolbar_mode", EDI, "Werkzeugleiste", "Leiste mit Format, Einfügen und den Werkzeugen des Blocks unter dem Cursor (Tabelle, Code, Formel). „Immer“ hält sie am Rand und nimmt dem Editor Platz. „In der Nähe“ blendet sie ein, wenn die Maus an die Kante kommt. „Nie“ blendet sie aus.", Choice(TOOLBAR_MODE), s("near"), Syncable, &["leiste", "toolbar", "immer", "nähe", "nie", "block", "tabelle", "code", "formel"]),
+        def("editor.sticky_title", EDI, "Seitentitel fixieren", "Der Titel der Seite bleibt beim Scrollen oben stehen. Aus: er steht am Anfang der Seite und scrollt mit.", Bool, Value::Boolean(false), Syncable, &["titel", "kopf", "fixieren", "sticky", "scrollen", "header"]),
+        def("editor.toolbar_dock", EDI, "Platz der Werkzeugleiste", "Kante, an der die Leiste sitzt: links, rechts, oben oder unten.", Choice(TOOLBAR_DOCK), s("left"), Syncable, &["leiste", "toolbar", "links", "rechts", "oben", "unten", "andocken"]),
         def("editor.cursor_style", EDI, "Cursor-Form", "Strich, Block oder Unterstrich.", Choice(CURSOR_STYLE), s("bar"), Syncable, &["cursor", "block", "strich", "unterstrich", "caret"]),
         def("editor.link_click", EDI, "Links öffnen mit", "Strg+Klick (auf dem Mac Cmd+Klick) folgt einem Link immer. Mit „Klick“ öffnet in der Render-Ansicht schon ein einfacher Klick den Link.", Choice(LINK_CLICK), s("click"), Syncable, &["link", "klick", "verweis", "öffnen", "wiki"]),
         def("editor.tab_width", EDI, "Tabulatorbreite", "Anzahl der Leerzeichen pro Einrückung.", Int { min: 2, max: 8 }, Value::Integer(4), Syncable, &["tab", "einrückung", "indent"]),

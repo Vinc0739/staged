@@ -4666,7 +4666,11 @@ mod tests {
     fn missing_font_shows_warning_and_text_stays_visible(cx: &mut TestAppContext) {
         let fx = fixture(cx, "");
         let view = open(&fx, cx, Some("appearance.font_ui"));
-        install_fonts(&view, cx, &["Geist Mono", "Geist Pixel", "Fira Code"]);
+        install_fonts(
+            &view,
+            cx,
+            &["Geist Mono", "Geist", "Geist Pixel", "Fira Code"],
+        );
         let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
         assert!(
             vcx.debug_bounds("warn-appearance.font_ui").is_none(),
@@ -4752,11 +4756,7 @@ mod tests {
                 s.get_str("appearance.font_editor").to_string(),
                 s.get_str("appearance.font_display").to_string(),
             )),
-            (
-                "Geist Mono".into(),
-                "Geist Mono".into(),
-                "Geist Pixel".into()
-            )
+            ("Geist Mono".into(), "Geist Mono".into(), "Geist".into())
         );
     }
 
