@@ -21,6 +21,7 @@ use gpui::{
 use gpui_kit::base::actions::{Cancel, Confirm};
 use gpui_kit::component::calendar::Date;
 use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
+use gpui_kit::component::{Sizable as _, Size};
 use std::collections::HashMap;
 
 /// Linke Spalte: Dropdown (Icon) und Name.
@@ -882,8 +883,8 @@ impl PropsPanel {
             None if e.prop.t == PropType::Date => match self.dates.get(&name) {
                 Some((state, _)) => DatePicker::new(state)
                     .appearance(false)
-                    .h(px(ROW_H - 2.))
-                    .text_base()
+                    // Das Kit setzt 87,5 % der Größe: so steht der Text wie in den anderen Zellen.
+                    .with_size(Size::Size(window.rem_size() / 0.875))
                     .cleanable(true)
                     .placeholder("Leer")
                     .into_any_element(),
@@ -910,7 +911,9 @@ impl PropsPanel {
         let drag_label = SharedString::from(name.clone());
         let (focus_bg, focus_border) = crate::ui::controls::focus_colors(&theme);
         // Gitterlinien rechts und unten; links und oben zieht die Tabelle.
+        // Der Datepicker bringt links seinen eigenen Abstand mit.
         let cell = |col: usize| {
+            let date = col == 1 && e.prop.t == PropType::Date;
             let bad = invalid && self.active == (ix, col) && self.edit.is_some();
             let handle = (self.active == (ix, col)
                 && self.edit.is_none()
@@ -921,7 +924,7 @@ impl PropsPanel {
                 .flex()
                 .items_center()
                 .gap_1()
-                .px_2()
+                .map(|d| if date { d.pr_2() } else { d.px_2() })
                 .min_h(px(ROW_H))
                 .border_r_1()
                 .border_b_1()
