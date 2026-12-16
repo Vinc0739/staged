@@ -1,7 +1,4 @@
-# Mitmachen
-
-Danke für dein Interesse an Staged. Diese Seite beschreibt, wie Beiträge ablaufen, damit sie
-ohne Umwege angenommen werden können.
+# Contributing
 
 ## Bevor du anfängst
 
@@ -17,7 +14,7 @@ ohne Umwege angenommen werden können.
 
 1. [rustup](https://rustup.rs) installieren. `rust-toolchain.toml` legt die Toolchain samt
    rustfmt und clippy fest.
-2. Die Systembibliotheken von GPUI installieren (README, Abschnitt „Selbst bauen“).
+2. Die Systembibliotheken von GPUI installieren (README, Abschnitt Source bauen“).
 3. `cargo run` startet die App, `cargo test` die Tests. Sie laufen ohne Fenster und GPU.
 
 ## Vor dem Pull Request
@@ -41,7 +38,7 @@ mit einem Screenshot zeigen.
 - **Ein Thema pro Pull Request**, von `main` abgezweigt. Beschreiben, was sich ändert und warum.
 - **Tests gehören zur Änderung.** Ein behobener Fehler bekommt einen Test, der ohne die
   Korrektur fehlschlägt.
-- **Sprache:** Kommentare, Dokumentation, Commit- und PR-Titel auf Deutsch. Bezeichner im Code,
+- **Sprache:** Kommentare, Dokumentation, Commit- und PR-Titel auf Deutsch oder Englisch. Bezeichner im Code,
   Dateinamen und Einstellungsschlüssel auf Englisch. Die Oberfläche ist deutsch, bis die
   englische Übersetzung kommt.
 - **Titel** als kurzer Satz, der beschreibt, was sich für Nutzerinnen und Nutzer ändert, ohne
