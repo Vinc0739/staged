@@ -602,6 +602,12 @@ impl NoteIndex {
     /// irgendwo; mehrere ergeben `Ambiguous`.
     pub fn resolve_wiki(&self, name: &str, from_dir: &Path) -> LinkTarget {
         let mut name = name.trim().replace('\\', "/");
+        // Führendes `/`: nur vom Notizordner aus.
+        let from_dir = if name.starts_with('/') {
+            self.root.as_path()
+        } else {
+            from_dir
+        };
         while name.starts_with('/') {
             name.remove(0);
         }
@@ -1025,6 +1031,14 @@ mod tests {
             ix.resolve_wiki("../../../", from),
             LinkTarget::Missing(_)
         ));
+        let twice = NoteIndex::new(
+            Path::new("/n"),
+            ["/n/x/Y.md", "/n/a/x/Y.md"].map(PathBuf::from),
+        );
+        let a = Path::new("/n/a");
+        assert_eq!(twice.resolve_wiki("x/Y", a), page("/n/a/x/Y.md"));
+        assert_eq!(twice.resolve_wiki("/x/Y", a), page("/n/x/Y.md"));
+        assert_eq!(twice.resolve_wiki("/x/", a), page("/n/x/.ordner.md"));
         assert_eq!(folder_name_for(Path::new("/n/a"), from), "../");
         assert_eq!(folder_name_for(from, from), "./");
         assert_eq!(folder_name_for(Path::new("/n/c"), from), "../../c/");

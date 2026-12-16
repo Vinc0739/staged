@@ -9970,6 +9970,11 @@ mod tests {
         cx.simulate_input(w.into(), "[[.\\SUB\\..\\sub\\tief#Ziel]]");
         assert_eq!(text(&w, cx), "[[sub/Tief#Ziel]]");
         assert_eq!(selection(&w, cx).head, "[[sub/Tief#Ziel]]".len());
+        // Ein eigener Schritt: Strg+Z holt das Getippte zurück.
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
+        assert_eq!(text(&w, cx), "[[.\\SUB\\..\\sub\\tief#Ziel]]");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-y"));
+        assert_eq!(text(&w, cx), "[[sub/Tief#Ziel]]");
         // Ins Leere oder ohne Pfad: bleibt, wie getippt.
         cx.simulate_input(w.into(), " [[./weg/x]] [[tief]]");
         assert_eq!(text(&w, cx), "[[sub/Tief#Ziel]] [[./weg/x]] [[tief]]");

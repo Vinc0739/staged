@@ -170,7 +170,6 @@ impl EditorView {
         };
         let range = link.target_range.start..link.target_range.start + path.len();
         let at = head - path.len() + tidy.len();
-        self.edit(cx, |b| b.seal());
         self.apply_outcome(
             ops::Outcome {
                 edits: vec![ops::Edit { range, text: tidy }],
@@ -179,7 +178,6 @@ impl EditorView {
             window,
             cx,
         );
-        self.edit(cx, |b| b.seal());
     }
 
     /// Hält das Popup zum Text passend; schließt es, wenn `[[` weg ist, der
