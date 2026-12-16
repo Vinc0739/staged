@@ -4866,14 +4866,13 @@ impl EditorView {
 
 /// Aktuelle Ortszeit als `Stamp`.
 fn local_stamp() -> Stamp {
-    use chrono::{Datelike, Timelike};
-    let now = chrono::Local::now();
+    let now = jiff::ZonedDateTime::now();
     Stamp {
         year: now.year().max(0) as u64,
-        month: u64::from(now.month()),
-        day: u64::from(now.day()),
-        hour: u64::from(now.hour()),
-        minute: u64::from(now.minute()),
+        month: now.month() as u64,
+        day: now.day() as u64,
+        hour: now.hour() as u64,
+        minute: now.minute() as u64,
     }
 }
 

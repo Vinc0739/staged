@@ -498,10 +498,27 @@ impl Workspace {
             }
             LinkTarget::Missing(target) => {
                 let dir = from.parent().unwrap_or(&root).to_path_buf();
-                let file = dir.join(target.split('#').next().unwrap_or_default());
-                if !crate::notes::links::is_note_target(&target) && file.is_file() {
-                    cx.open_with_system(&file);
-                    return;
+                if !crate::notes::links::is_note_target(&target) {
+                    use crate::notes::links::Attachment;
+                    match crate::notes::links::attachment(&root, &dir, &target) {
+                        Some(Attachment::Open(file)) => return cx.open_with_system(&file),
+                        Some(Attachment::Reveal(file)) => {
+                            if let Err(e) = crate::reveal::reveal(&file) {
+                                self.say(Notice::info(e.to_string(), vec![]), cx);
+                            }
+                            return;
+                        }
+                        Some(Attachment::Refuse) => {
+                            return self.say(
+                                Notice::info(
+                                    format!("„{target}“ liegt außerhalb des Notizordners und wird nicht geöffnet."),
+                                    vec![],
+                                ),
+                                cx,
+                            )
+                        }
+                        None => {}
+                    }
                 }
                 self.say(
                     Notice::new(

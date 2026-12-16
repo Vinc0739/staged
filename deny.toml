@@ -12,8 +12,6 @@ version = 2
 # „Unmaintained“-Hinweise nur für direkte Abhängigkeiten.
 unmaintained = "workspace"
 ignore = [
-  # chrono wird kaum gepflegt, hat aber keine bekannte Schwachstelle; später ersetzen (jiff/time).
-  "RUSTSEC-2026-0543",
   # ttf-parser ist nur eine Dev-Abhängigkeit (Schriftprüfungen in Tests).
   "RUSTSEC-2026-0192",
 ]

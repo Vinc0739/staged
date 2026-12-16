@@ -356,6 +356,50 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// Was ein Klick auf eine Datei neben den Notizen tun darf. Notizen können
+/// von anderen stammen: ein Link darf nie ein Programm starten.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Attachment {
+    Open(PathBuf),
+    /// Unbekannter Typ: nur im Dateimanager zeigen.
+    Reveal(PathBuf),
+    /// Außerhalb des Notizordners.
+    Refuse,
+}
+
+/// Typen, die ihr Standardprogramm nur anzeigt (ohne Makros und Skripte).
+const SAFE: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "pdf", "txt", "csv", "docx", "xlsx", "pptx", "odt",
+    "ods", "odp", "mp3", "wav", "mp4",
+];
+
+/// `None`, wenn es die Datei nicht gibt.
+pub fn attachment(root: &Path, note_dir: &Path, target: &str) -> Option<Attachment> {
+    let file = lexical(&note_dir.join(target.split('#').next().unwrap_or_default()));
+    // Vor jedem Zugriff: ein Netzwerkpfad würde schon beim Nachsehen verbinden.
+    if !file.starts_with(root) {
+        return Some(Attachment::Refuse);
+    }
+    if !file.is_file() {
+        return None;
+    }
+    let (Ok(real), Ok(real_root)) = (file.canonicalize(), root.canonicalize()) else {
+        return Some(Attachment::Refuse);
+    };
+    if !real.starts_with(real_root) {
+        return Some(Attachment::Refuse);
+    }
+    let safe = real
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SAFE.contains(&e.to_ascii_lowercase().as_str()));
+    Some(if safe {
+        Attachment::Open(file)
+    } else {
+        Attachment::Reveal(file)
+    })
+}
+
 fn has_scheme(target: &str) -> bool {
     let Some(colon) = target.find(':') else {
         return false;
@@ -663,6 +707,28 @@ pub fn find_heading(text: &str, anchor: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_link_never_starts_a_program_or_leaves_the_notes_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("notes");
+        std::fs::create_dir(&root).unwrap();
+        for f in ["notes/bild.PNG", "notes/setup.exe", "draussen.txt"] {
+            std::fs::write(d.path().join(f), "x").unwrap();
+        }
+        let of = |t: &str| attachment(&root, &root, t);
+        assert_eq!(
+            of("bild.PNG"),
+            Some(Attachment::Open(root.join("bild.PNG")))
+        );
+        assert_eq!(
+            of("setup.exe"),
+            Some(Attachment::Reveal(root.join("setup.exe")))
+        );
+        assert_eq!(of("../draussen.txt"), Some(Attachment::Refuse));
+        assert_eq!(of("//server/teilen/x.exe"), Some(Attachment::Refuse));
+        assert_eq!(of("fehlt.pdf"), None);
+    }
+
     #[test]
     fn path_keys_ignore_separator_prefix_and_optionally_case() {
         let a = Path::new(r"\\?\C:\Users\X\Notes\Github\ende.md");

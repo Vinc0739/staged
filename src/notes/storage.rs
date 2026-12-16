@@ -380,8 +380,23 @@ pub fn read_meta(dir: &Path) -> TreeMeta {
         .unwrap_or_default()
 }
 
+/// Fehler, wenn die Metadatei da, aber unlesbar ist (Merge-Konflikt, Tippfehler,
+/// neuere Version): als leer gelesen, würde sie sonst überschrieben.
+pub fn check_meta(dir: &Path) -> Result<()> {
+    let path = dir.join(TREE_META);
+    let unreadable = || format!("{} ist nicht lesbar", path.display());
+    match std::fs::read_to_string(&path) {
+        Ok(s) => toml::from_str::<TreeMeta>(&s)
+            .map(drop)
+            .with_context(unreadable),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(unreadable),
+    }
+}
+
 /// Schreibt die Metadatei atomar; ein Standardwert entfernt sie.
 pub fn write_meta(dir: &Path, meta: &TreeMeta) -> Result<()> {
+    check_meta(dir)?;
     let path = dir.join(TREE_META);
     if *meta == TreeMeta::default() {
         return match std::fs::remove_file(&path) {
@@ -421,6 +436,15 @@ fn publish_note_bytes(path: &Path, bytes: &[u8], overwrite: bool) -> Result<()> 
         .with_context(|| format!("{}", path.display()))?;
     tmp.write_all(bytes)
         .with_context(|| format!("{}", tmp.path().display()))?;
+    // Ersetzen behält die Rechte (z. B. ausführbar im Repo).
+    #[cfg(unix)]
+    if let Ok(old) = std::fs::metadata(path) {
+        tmp.as_file().set_permissions(old.permissions())?;
+    }
+    // Erst auf der Platte, dann umbenennen: sonst bleibt nach Stromausfall eine leere Datei.
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("{}", path.display()))?;
     if overwrite {
         tmp.persist(path)
     } else {

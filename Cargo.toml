@@ -26,17 +26,13 @@ toml_edit = "0.25"
 notify = "9"
 ropey = "1"
 unicode-segmentation = "1"
-pulldown-cmark = "0.13"
 fuzzy-matcher = "0.3"
 keyring = "3"
 ureq = "3"
 hayro = "0.10"
-zip = "9"
-quick-xml = "0.42"
 trash = "5"
 regex = "1"
 tempfile = "3"
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

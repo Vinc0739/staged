@@ -504,6 +504,9 @@ impl NoteTree {
             bail!("Der Name darf nicht leer sein");
         }
         let e = self.movable(id)?.clone();
+        if e.kind == NodeKind::Tree {
+            storage::check_meta(&e.path)?; // vor dem Umbenennen auf der Platte
+        }
         let dir = e.path.parent().ok_or_else(|| anyhow!("kein Ordner"))?;
         let cur_stem = stem_of(&e.path, e.kind);
         let wanted = sanitize_file_name(title);
@@ -612,18 +615,6 @@ impl NoteTree {
         change: impl FnOnce(&mut Vec<storage::Prop>, &mut Layout) -> Result<()>,
     ) -> Result<()> {
         let e = self.get(id).ok_or_else(|| anyhow!("weg"))?;
-        // Eine unlesbare Metadatei (z. B. Merge-Konflikt) würde sonst überschrieben.
-        if e.kind == NodeKind::Tree {
-            let meta = e.path.join(storage::TREE_META);
-            if meta.exists()
-                && std::fs::read_to_string(&meta)
-                    .ok()
-                    .and_then(|s| toml::from_str::<storage::TreeMeta>(&s).ok())
-                    .is_none()
-            {
-                bail!("{} ist nicht lesbar", meta.display());
-            }
-        }
         let (mut props, mut layout) = (e.props.clone(), e.layout.clone());
         change(&mut props, &mut layout)?;
         self.write_props(id, props, layout)
@@ -808,6 +799,7 @@ impl NoteTree {
     pub fn move_to(&mut self, id: EntryId, new_parent: EntryId, index: usize) -> Result<()> {
         let e = self.movable(id)?.clone();
         let target_dir = self.dir_of(new_parent)?;
+        storage::check_meta(&target_dir)?; // vor dem Verschieben auf der Platte
         if self.is_within(new_parent, id) {
             bail!("Ein Ordner lässt sich nicht in sich selbst verschieben");
         }
@@ -1692,6 +1684,9 @@ mod tests {
         let meta = t.get(f).unwrap().path.join(storage::TREE_META);
         fs::write(&meta, "<<<<<<< HEAD\n").unwrap();
         assert!(t.set_inherit(f, false).is_err());
+        assert!(t.set_icon(f, None).is_err());
+        assert!(t.rename(f, "Neu").is_err());
+        assert!(t.move_to(n, f, 0).is_err());
         assert_eq!(fs::read_to_string(&meta).unwrap(), "<<<<<<< HEAD\n");
     }
 

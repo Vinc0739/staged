@@ -163,16 +163,6 @@ pub fn redact(text: &str, secrets: &[&str]) -> String {
     cur
 }
 
-fn no_hooks_dir() -> PathBuf {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let d = std::env::temp_dir().join(format!("staged-no-hooks-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&d);
-        d
-    })
-    .clone()
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitError {
     /// `git` ist nicht installiert oder nicht auffindbar.
@@ -584,8 +574,8 @@ impl Git {
                 cmd.args(["-c", "credential.helper="]);
             }
             cmd.args(["-c", "credential.interactive=never"]);
-            cmd.arg("-c")
-                .arg(format!("core.hooksPath={}", no_hooks_dir().display()));
+            // Kein Ordner, den jemand vorher anlegen könnte.
+            cmd.args(["-c", "core.hooksPath=/dev/null"]);
             cmd.env("GCM_INTERACTIVE", "Never").env("GIT_ASKPASS", "");
         }
         cmd.args(args)
