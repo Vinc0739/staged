@@ -58,14 +58,11 @@ impl Dock {
         }
     }
 
-    /// Die Kante, der `p` am nächsten liegt. Neben Blöcken nur links oder rechts.
-    fn nearest(p: Point<Pixels>, area: Bounds<Pixels>, sides_only: bool) -> Self {
+    /// Die Kante, der `p` am nächsten liegt.
+    fn nearest(p: Point<Pixels>, area: Bounds<Pixels>) -> Self {
         let rel = p - area.origin;
         let x = f32::from(rel.x) / f32::from(area.size.width).max(1.);
         let y = f32::from(rel.y) / f32::from(area.size.height).max(1.);
-        if sides_only {
-            return if x < 0.5 { Dock::Left } else { Dock::Right };
-        }
         [
             (x, Dock::Left),
             (1. - x, Dock::Right),
@@ -207,7 +204,7 @@ impl EditorView {
             }
             None => {}
         }
-        if self.options.toolbar_mode == Mode::Always {
+        {
             groups.push((
                 "Format",
                 vec![
@@ -381,83 +378,22 @@ impl EditorView {
         )
     }
 
-    /// `(schwebend neben dem Block, angedockt am Editorrand)`: höchstens eines.
+    /// Die Leiste am Editorrand, die den Editor verkleinert. `None` bei „Nie“.
     pub(super) fn toolbar_elements(
         &self,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> (Option<gpui::AnyElement>, Option<gpui::AnyElement>) {
-        if self.options.toolbar_mode == Mode::Never {
-            return (None, None);
-        }
-        let dock = self.options.toolbar_dock;
-        if self.options.toolbar_mode == Mode::Always {
-            let bar = self.toolbar_bar(dock, theme, cx).map(|bar| {
-                bar.flex_none()
-                    .when(dock.vertical(), |d| d.h_full().w(px(BAR_W)))
-                    .when(!dock.vertical(), |d| d.w_full())
-                    .into_any_element()
-            });
-            return (None, bar);
-        }
-        if !self.focused {
-            return (None, None);
-        }
-        (self.beside_block(theme, cx), None)
-    }
-
-    fn beside_block(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let right = self.options.toolbar_dock == Dock::Right;
-        let side = if right { Dock::Right } else { Dock::Left };
-        let bar = self.toolbar_bar(side, theme, cx)?;
-        let head = self.selection(cx).head;
-        let flow = self.flow.as_ref()?;
-        let top = flow.block_top(head)?;
-        let caret = &flow.lines[flow.line_at_offset(head)];
-        let (caret_top, caret_bottom) = (caret.y, caret.y + caret.height);
-        let text = self.text_bounds;
-        // Kein Platz auf der gewählten Seite: die andere nehmen.
-        // shortcut: ohne Platz auf beiden Seiten liegt sie über dem Textrand.
-        let view = self.scroll.bounds();
-        let space = |right: bool| {
-            if right {
-                view.right() - text.right()
-            } else {
-                text.left() - view.left()
-            }
-        };
-        // Code- und Formelkästen ragen etwas über den Text hinaus.
-        let gap = px(18.);
-        let right = if space(right) >= px(BAR_W) + gap || space(right) >= space(!right) {
-            right
-        } else {
-            !right
-        };
-        let x = if right {
-            text.right() + gap
-        } else {
-            text.left() - gap - px(BAR_W)
-        };
-        // Weggescrollt: keine Leiste, die ins Leere zeigt.
-        if text.origin.y + caret_bottom < view.top() || text.origin.y + caret_top > view.bottom() {
+    ) -> Option<gpui::AnyElement> {
+        if self.options.toolbar_mode != Mode::Always {
             return None;
         }
-        // Neben dem Blockanfang, aber ganz innerhalb des Editors.
-        let count: usize = self.toolbar_groups(cx).iter().map(|g| g.1.len()).sum();
-        let height = px(16. + 14. + count as f32 * (BTN + 2.) + 24.);
-        let y = (text.origin.y + top)
-            .min(view.bottom() - height)
-            .max(view.top() + px(4.));
-        let max_h = (view.bottom() - view.top() - px(8.)).max(px(120.));
-        Some(
-            gpui::deferred(
-                gpui::anchored()
-                    .position(point(x, y))
-                    .snap_to_window_with_margin(px(8.))
-                    .child(bar.shadow_md().max_h(max_h)),
-            )
-            .into_any_element(),
-        )
+        let dock = self.options.toolbar_dock;
+        self.toolbar_bar(dock, theme, cx).map(|bar| {
+            bar.flex_none()
+                .when(dock.vertical(), |d| d.h_full().w(px(BAR_W)))
+                .when(!dock.vertical(), |d| d.w_full())
+                .into_any_element()
+        })
     }
 
     /// Während des Ziehens: fängt die Maus und zeigt die Kante, an der die Leiste landet.
@@ -468,7 +404,6 @@ impl EditorView {
     ) -> Option<gpui::AnyElement> {
         let target = self.toolbar_drag?;
         let area = self.scroll.bounds();
-        let sides_only = self.options.toolbar_mode != Mode::Always;
         let w = px(BAR_W);
         let size = if target.vertical() {
             gpui::size(w, area.size.height)
@@ -503,14 +438,14 @@ impl EditorView {
                     .on_mouse_move(cx.listener(move |t, ev: &MouseMoveEvent, _, cx| {
                         // Außerhalb losgelassen: abbrechen, nichts ändern.
                         t.toolbar_drag = (ev.pressed_button == Some(MouseButton::Left))
-                            .then(|| Dock::nearest(ev.position, area, sides_only));
+                            .then(|| Dock::nearest(ev.position, area));
                         cx.notify();
                     }))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(move |t, ev: &MouseUpEvent, window, cx| {
                             t.toolbar_drag = None;
-                            let dock = Dock::nearest(ev.position, area, sides_only);
+                            let dock = Dock::nearest(ev.position, area);
                             window.dispatch_action(dock.action(), cx);
                             cx.notify();
                         }),
@@ -538,12 +473,10 @@ mod tests {
     #[test]
     fn dragging_snaps_to_the_nearest_edge() {
         let area = Bounds::new(point(px(100.), px(50.)), gpui::size(px(800.), px(600.)));
-        let at = |x: f32, y: f32, sides| Dock::nearest(point(px(x), px(y)), area, sides);
-        assert_eq!(at(120., 350., false), Dock::Left);
-        assert_eq!(at(880., 350., false), Dock::Right);
-        assert_eq!(at(500., 60., false), Dock::Top);
-        assert_eq!(at(500., 640., false), Dock::Bottom);
-        assert_eq!(at(480., 60., true), Dock::Left);
-        assert_eq!(at(520., 640., true), Dock::Right);
+        let at = |x: f32, y: f32| Dock::nearest(point(px(x), px(y)), area);
+        assert_eq!(at(120., 350.), Dock::Left);
+        assert_eq!(at(880., 350.), Dock::Right);
+        assert_eq!(at(500., 60.), Dock::Top);
+        assert_eq!(at(500., 640.), Dock::Bottom);
     }
 }

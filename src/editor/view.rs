@@ -1964,22 +1964,6 @@ impl Flow {
         (p.x >= px(-4.) && p.x <= right + px(6. + TABLE_ADD + 6.)).then_some(line.start)
     }
 
-    /// Oberkante (Fluss-y) des Blocks, zu dem `offset` gehört: Code, Formel oder Tabelle.
-    fn block_top(&self, offset: usize) -> Option<Pixels> {
-        let mut ix = self.line_at_offset(offset);
-        let line = self.lines.get(ix)?;
-        if line.grid.is_some() {
-            return Some(self.table_extent(offset).0);
-        }
-        if line.block != Block::Code {
-            return None;
-        }
-        while ix > 0 && !self.lines[ix].opens && self.lines[ix - 1].block == Block::Code {
-            ix -= 1;
-        }
-        Some(self.lines[ix].y)
-    }
-
     /// Knopf oder Griff einer Tabelle an Flussposition `p`.
     fn table_hit(&self, p: Point<Pixels>) -> Option<TableHit> {
         let ix = self.lines.partition_point(|l| l.y + l.height <= p.y);
@@ -6251,7 +6235,7 @@ impl Render for EditorView {
             let t = text_for_toolbar.clone();
             self.toolbar_element(&theme, &t, &spans_for_toolbar, window, cx)
         };
-        let (block_bar, docked_bar) = self.toolbar_elements(&theme, cx);
+        let docked_bar = self.toolbar_elements(&theme, cx);
         let toolbar_drag = self.toolbar_drag_element(&theme, cx);
         let dock = self.options.toolbar_dock;
         let add_block = self.add_block_element(cx);
@@ -6742,7 +6726,6 @@ impl Render for EditorView {
             .flex_col()
             .children(banner)
             .children(find_bar)
-            .children(block_bar)
             .children(add_block)
             .child(toolbar::beside(editor, docked_bar, dock))
             .children(toolbar_drag)
@@ -9285,22 +9268,21 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_toolbar_shows_in_blocks_only_unless_set_to_always(cx: &mut TestAppContext) {
+    fn the_toolbar_sits_at_the_edge_in_always_mode_with_block_tools_inside_a_block(
+        cx: &mut TestAppContext,
+    ) {
         setup(cx);
         let (_d, p) = note_file("Text\n\n```rust\nfn a() {}\n```\n");
-        for always in [false, true] {
+        for dock in [toolbar::Dock::Left, toolbar::Dock::Bottom] {
             let w = open_view(
                 cx,
                 &p,
                 options(|o| {
-                    o.toolbar_mode = if always {
-                        toolbar::Mode::Always
-                    } else {
-                        toolbar::Mode::Near
-                    }
+                    o.toolbar_mode = toolbar::Mode::Always;
+                    o.toolbar_dock = dock;
                 }),
             );
-            let shown = |cx: &mut TestAppContext, at: usize| {
+            let at = |cx: &mut TestAppContext, at: usize| {
                 w.update(cx, |v, window, cx| {
                     window.focus(&v.focus_handle(cx), cx);
                     v.set_selection(
@@ -9316,11 +9298,33 @@ mod tests {
                 draw(&w, cx);
                 draw(&w, cx);
                 VisualTestContext::from_window(w.into(), cx)
-                    .debug_bounds("block-bar")
-                    .is_some()
             };
-            assert_eq!(shown(cx, 0), always, "im Fließtext");
-            assert!(shown(cx, 14), "im Code-Block");
+            let mut vcx = at(cx, 0);
+            assert!(
+                vcx.debug_bounds("block-bar").is_some(),
+                "{dock:?} im Fließtext"
+            );
+            assert!(vcx.debug_bounds("block-group-Format").is_some());
+            assert!(vcx.debug_bounds("block-group-Code").is_none());
+            let mut vcx = at(cx, 14);
+            assert!(
+                vcx.debug_bounds("block-group-Code").is_some(),
+                "{dock:?} im Code"
+            );
+            assert!(vcx.debug_bounds("block-group-Format").is_some());
+            let bar = vcx.debug_bounds("block-bar").unwrap();
+            let area = w.read_with(cx, |v, _| v.scroll.bounds()).unwrap();
+            match dock {
+                // Die Leiste grenzt an den Textbereich, sie schwebt nicht darüber.
+                toolbar::Dock::Left => assert!(
+                    (area.left() - bar.right()).abs() <= px(4.),
+                    "{bar:?} {area:?}"
+                ),
+                _ => assert!(
+                    (bar.top() - area.bottom()).abs() <= px(4.),
+                    "{bar:?} {area:?}"
+                ),
+            }
         }
     }
 
