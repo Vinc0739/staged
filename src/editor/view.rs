@@ -6094,6 +6094,8 @@ impl EntityInputHandler for EditorView {
                     self.apply_outcome(o, window, cx);
                     if ch == '[' {
                         self.link_popup_open(cx);
+                    } else if ch == ']' {
+                        self.link_tidy(window, cx);
                     }
                     return;
                 }
@@ -6106,6 +6108,8 @@ impl EntityInputHandler for EditorView {
             self.slash_open(cx);
         } else if plain && text == "[" {
             self.link_popup_open(cx);
+        } else if plain && text == "]" {
+            self.link_tidy(window, cx);
         }
     }
 
@@ -9955,6 +9959,20 @@ mod tests {
         cx.simulate_keystrokes(w.into(), "enter");
         assert_eq!(text(&w, cx), "[[sub/]]");
         assert!(w.read_with(cx, |v, _| v.link_popup.is_none()).unwrap());
+    }
+
+    #[gpui::test]
+    fn closing_brackets_tidy_a_typed_path_and_leave_the_rest(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p) = note_file("");
+        link_env(cx, d.path(), &["n", "sub/Tief"]);
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "[[.\\SUB\\..\\sub\\tief#Ziel]]");
+        assert_eq!(text(&w, cx), "[[sub/Tief#Ziel]]");
+        assert_eq!(selection(&w, cx).head, "[[sub/Tief#Ziel]]".len());
+        // Ins Leere oder ohne Pfad: bleibt, wie getippt.
+        cx.simulate_input(w.into(), " [[./weg/x]] [[tief]]");
+        assert_eq!(text(&w, cx), "[[sub/Tief#Ziel]] [[./weg/x]] [[tief]]");
     }
 
     #[gpui::test]

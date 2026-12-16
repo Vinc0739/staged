@@ -143,6 +143,45 @@ impl EditorView {
         }
     }
 
+    /// Nach einem getippten `]]`: den Pfad darin bereinigen (eigener Schritt
+    /// für Strg+Z).
+    pub(super) fn link_tidy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = cx.try_global::<LinkEnv>().map(|e| e.index.clone()) else {
+            return;
+        };
+        let from = self.note.read(cx).path().to_path_buf();
+        let from_dir = from.parent().unwrap_or(index.root());
+        let b = self.note.read(cx).buffer();
+        let head = b.selection().head;
+        if head < 2 || b.slice(head - 2..head) != "]]" {
+            return;
+        }
+        let text = b.text();
+        let Some(link) = links::links(&text)
+            .into_iter()
+            .find(|l| l.kind == LinkKind::Wiki && l.range.end == head)
+        else {
+            return;
+        };
+        let raw = &text[link.target_range.clone()];
+        let path = &raw[..raw.find('#').unwrap_or(raw.len())];
+        let Some(tidy) = index.tidy_path(path, from_dir) else {
+            return;
+        };
+        let range = link.target_range.start..link.target_range.start + path.len();
+        let at = head - path.len() + tidy.len();
+        self.edit(cx, |b| b.seal());
+        self.apply_outcome(
+            ops::Outcome {
+                edits: vec![ops::Edit { range, text: tidy }],
+                selection: Selection::caret(at),
+            },
+            window,
+            cx,
+        );
+        self.edit(cx, |b| b.seal());
+    }
+
     /// Hält das Popup zum Text passend; schließt es, wenn `[[` weg ist, der
     /// Cursor die Zeile verlässt oder `|` getippt wurde.
     pub(super) fn link_popup_sync(&mut self, cx: &App) {

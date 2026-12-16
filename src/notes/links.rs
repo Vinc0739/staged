@@ -547,6 +547,29 @@ impl NoteIndex {
         &self.folders
     }
 
+    /// Ein getippter Pfad in seiner kürzesten Schreibweise von `from_dir` aus.
+    /// `None`: kein Pfad, führt ins Leere oder ist schon so.
+    pub fn tidy_path(&self, path: &str, from_dir: &Path) -> Option<String> {
+        if !path.contains(['/', '\\']) && !matches!(path.trim(), "." | "..") {
+            return None;
+        }
+        let LinkTarget::Note(target) = self.resolve_wiki(path, from_dir) else {
+            return None;
+        };
+        let parent = target.parent()?;
+        let tidy = if is_folder_page(&target) && is_folder_form(path) {
+            folder_name_for(parent, from_dir)
+        } else {
+            let stem = target.file_stem()?.to_string_lossy();
+            if parent == from_dir {
+                stem.into_owned()
+            } else {
+                format!("{}{stem}", folder_name_for(parent, from_dir))
+            }
+        };
+        (tidy != path).then_some(tidy)
+    }
+
     /// Der Ordner zu `dir`, wie er wirklich heißt: Groß- und Kleinschreibung egal.
     pub fn folder(&self, dir: &Path) -> Option<&PathBuf> {
         self.folders.get(dir).or_else(|| {
