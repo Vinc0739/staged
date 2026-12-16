@@ -2707,6 +2707,11 @@ impl gpui::Element for FlowElement {
                 cx.defer(|cx| cx.refresh_windows());
             }
             v.flow_rev = rev;
+            // Das „+“ unter dem Text steht nach den Maßen des letzten Bildes: ändern sie
+            // sich (z. B. klappt der Seitenkopf auf), braucht es noch ein Bild.
+            if v.text_bounds != bounds || v.flow.as_ref().is_none_or(|f| f.height != flow.height) {
+                cx.defer(|cx| cx.refresh_windows());
+            }
             v.flow = Some(flow);
             v.text_bounds = bounds;
             v.focus_changed(focus.is_focused(window), cx);

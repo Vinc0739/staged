@@ -41,6 +41,7 @@ use crate::gitsvc::GitSettings;
 use crate::notes::headings::{current_heading, outline};
 use crate::notes::links::link_at;
 use crate::notes::search::collect_notes;
+use crate::notes::search::SearchContext;
 use crate::notes::storage::write_atomic;
 use crate::notes::tabs::{
     is_start, recent_from_rel, recent_to_rel, start_path, OpenMode, SessionFile, TabModel,
@@ -64,6 +65,7 @@ use crate::views::hotkeys::{HotkeyEvent, HotkeySheet};
 use crate::views::note_header::{NoteHeader, NoteHeaderEvent};
 use crate::views::outline::{OutlineEvent, OutlineView};
 use crate::views::pdf::PdfView;
+use crate::views::properties::{PropsOpen, PropsPanel};
 use crate::views::search::{SearchEvent, SearchView};
 use crate::views::settings::{SettingsEvent, SettingsView};
 use crate::views::sidebar::{breadcrumb, SidebarEvent, SidebarOptions, SidebarView, ToastUndo};
@@ -582,6 +584,8 @@ pub struct Workspace {
     note_header: Entity<NoteHeader>,
     /// Kopf der zweiten Seite einer Teilung.
     split_header: Entity<NoteHeader>,
+    note_props: Entity<PropsPanel>,
+    split_props: Entity<PropsPanel>,
     /// Startansicht ohne offene Notiz.
     start: Entity<StartView>,
     /// Wie die nächste Seitenleisten-Öffnung als Tab erscheint.
@@ -679,27 +683,6 @@ fn drop_zone(a: Bounds<gpui::Pixels>, p: gpui::Point<gpui::Pixels>) -> Option<Dr
     }
 }
 
-/// Eigenschaften des Eintrags und seiner Ordner: die nähere gewinnt, die Ordner stehen vorn.
-fn inherited_props(
-    tree: &crate::notes::tree::NoteTree,
-    id: EntryId,
-) -> Vec<crate::notes::storage::Prop> {
-    let mut chain = vec![id];
-    while let Some(p) = tree.parent(*chain.last().unwrap_or(&id)) {
-        chain.push(p);
-    }
-    let mut out: Vec<crate::notes::storage::Prop> = Vec::new();
-    for e in chain.iter().rev().filter_map(|i| tree.get(*i)) {
-        for p in &e.props {
-            match out.iter_mut().find(|o| o.k == p.k) {
-                Some(o) => *o = p.clone(),
-                None => out.push(p.clone()),
-            }
-        }
-    }
-    out
-}
-
 /// Kleinster Anteil einer Seite.
 const SPLIT_MIN: f32 = 0.15;
 /// Breite der Trennlinie zum Ziehen.
@@ -742,6 +725,8 @@ impl Workspace {
         let outline = cx.new(OutlineView::new);
         let note_header = cx.new(|cx| NoteHeader::new(window, cx));
         let split_header = cx.new(|cx| NoteHeader::new(window, cx));
+        let note_props = cx.new(|cx| PropsPanel::new(overlay.clone(), cx));
+        let split_props = cx.new(|cx| PropsPanel::new(overlay.clone(), cx));
         let start = cx.new(StartView::new);
         let outline_visible = cx
             .try_global::<AppSettings>()
@@ -766,6 +751,7 @@ impl Workspace {
             let StartEvent::OpenNote(path) = ev;
             this.open_path(path, None, cx);
         }));
+        subs.push(cx.observe_global::<PropsOpen>(|this, cx| this.save_session(cx)));
         for header in [&note_header, &split_header] {
             subs.push(cx.subscribe_in(
                 header,
@@ -874,6 +860,8 @@ impl Workspace {
             titlebar,
             note_header,
             split_header,
+            note_props,
+            split_props,
             start,
             pending_mode: None,
             session_path: session_path(cx),
@@ -1037,14 +1025,12 @@ impl Workspace {
             window,
             |this, sidebar, ev: &SidebarEvent, window, cx| {
                 match ev {
-                    SidebarEvent::Open(id) => {
-                        let path = sidebar.read(cx).tree().get(*id).map(|e| e.path.clone());
-                        if let Some(path) = path {
-                            this.on_open(*id, &path, window, cx);
-                        }
-                    }
+                    SidebarEvent::Open(id) => match sidebar.read(cx).tree().ensure_page(*id) {
+                        Ok(path) => this.on_open(*id, &path, window, cx),
+                        Err(e) => this.say(Notice::info(format!("{e:#}"), vec![]), cx),
+                    },
                     SidebarEvent::Pin(id) => {
-                        let path = sidebar.read(cx).tree().get(*id).map(|e| e.path.clone());
+                        let path = sidebar.read(cx).tree().page_path(*id);
                         if let Some(path) = path {
                             this.tabs.make_permanent(&path);
                             this.tabs_changed(cx);
@@ -1305,16 +1291,16 @@ impl Workspace {
         };
         let id = sidebar.read(cx).tree().find(path);
         let Some(id) = id.filter(|id| {
-            sidebar
-                .read(cx)
-                .tree()
-                .get(*id)
-                .is_some_and(|e| e.kind == NodeKind::Node)
+            let tree = sidebar.read(cx).tree();
+            tree.get(*id).is_some_and(|e| e.kind == NodeKind::Node)
+                || tree
+                    .page_path(*id)
+                    .is_some_and(|p| p.file_name() == path.file_name())
         }) else {
             return false;
         };
         self.navigating = cursor;
-        sidebar.update(cx, |sb, cx| sb.reveal_and_open(id, cx));
+        sidebar.update(cx, |sb, cx| sb.open_page(id, cx));
         true
     }
 
@@ -1681,7 +1667,6 @@ impl Workspace {
         sb: &Entity<SidebarView>,
         id: EntryId,
         header: &Entity<NoteHeader>,
-        theme: &crate::theme::Theme,
         cx: &mut Context<Self>,
     ) -> Rc<dyn Fn(&App) -> gpui::AnyElement> {
         let (title, icon, color) = sb
@@ -1691,8 +1676,14 @@ impl Workspace {
             .map(|e| (e.title.clone(), e.icon.clone(), e.icon_color.clone()))
             .unwrap_or_default();
         header.update(cx, |h, _| h.set_page(Some(id), &title, icon, color));
-        let props = inherited_props(sb.read(cx).tree(), id);
-        let (sb, header, theme) = (sb.clone(), header.clone(), theme.clone());
+        let panel = if *header == self.split_header {
+            &self.split_props
+        } else {
+            &self.note_props
+        }
+        .clone();
+        panel.update(cx, |p, cx| p.set_page(sb, id, cx));
+        let (sb, header) = (sb.clone(), header.clone());
         Rc::new(move |cx: &App| {
             div()
                 .flex()
@@ -1700,7 +1691,7 @@ impl Workspace {
                 .gap_2()
                 .child(breadcrumb(&sb, id, cx))
                 .child(header.clone())
-                .children(crate::views::note_header::prop_chips(&props, &theme))
+                .child(panel.clone())
                 .into_any_element()
         })
     }
@@ -2652,6 +2643,7 @@ impl Workspace {
         let mut state = self.tabs.session(&root, &|p| self.cursor_of(p, cx));
         state.recent = recent_to_rel(&self.recent, &root, MAX_RECENT);
         state.panel_width = self.changes_width.map(|w| w.round().max(0.) as u32);
+        state.props_open = crate::views::properties::is_open(cx);
         for (path, mode) in &self.view_modes {
             let rel = path.strip_prefix(&root).ok().map(|r| {
                 r.components()
@@ -2706,6 +2698,7 @@ impl Workspace {
         };
         let (model, cursors) = TabModel::restore(&state, &root, &|p| p.is_file());
         self.changes_width = state.panel_width.map(|w| w as f32);
+        cx.set_global(PropsOpen(state.props_open));
         self.view_modes = state
             .modes
             .iter()
@@ -3222,6 +3215,14 @@ impl Workspace {
                     .then(|| (path.clone(), note.buffer().text()))
             })
             .collect();
+        let context = SearchContext {
+            root: root.clone(),
+            props: self
+                .sidebar
+                .as_ref()
+                .map(|s| s.read(cx).tree().prop_index())
+                .unwrap_or_default(),
+        };
         let view = SearchView::open(
             &self.overlay,
             root,
@@ -3232,6 +3233,7 @@ impl Workspace {
             window,
             cx,
         );
+        view.update(cx, |v, _| v.set_context(context));
         cx.subscribe_in(&view, window, |this, _, ev: &SearchEvent, window, cx| {
             let SearchEvent::Open {
                 path,
@@ -3930,7 +3932,7 @@ impl Render for Workspace {
         }
         let (header, main_lead) = match page {
             Some((sb, id, _)) => {
-                let f = self.page_header(&sb, id, &self.note_header, &theme, cx);
+                let f = self.page_header(&sb, id, &self.note_header, cx);
                 (f(&*cx), Some(f))
             }
             None => (
@@ -3946,7 +3948,7 @@ impl Render for Workspace {
         let other_header = self.split.as_ref().and_then(|sp| {
             let sb = self.sidebar.clone()?;
             let id = sb.read(cx).tree().find(sp.path.as_ref()?)?;
-            let f = self.page_header(&sb, id, &self.split_header, &theme, cx);
+            let f = self.page_header(&sb, id, &self.split_header, cx);
             Some((f(&*cx), f))
         });
         let page_pattern = self.page_pattern();
@@ -7680,32 +7682,6 @@ mod tests {
     }
 
     #[test]
-    fn notes_show_the_properties_of_their_folders_and_the_nearer_one_wins() {
-        use crate::notes::storage::Prop;
-        use crate::notes::tree::{NodeKind, NoteTree};
-        let d = tempfile::tempdir().unwrap();
-        let mut t = NoteTree::load(d.path()).unwrap();
-        let p = |k: &str, v: &str| Prop {
-            k: k.into(),
-            v: v.into(),
-            i: None,
-        };
-        let f = t.create(t.root_id(), NodeKind::Tree, "Mathe").unwrap();
-        let n = t.create(f, NodeKind::Node, "Woche").unwrap();
-        t.set_props(f, vec![p("Raum", "204"), p("Lehrer", "B")])
-            .unwrap();
-        t.set_props(n, vec![p("Raum", "305")]).unwrap();
-        assert_eq!(
-            inherited_props(&t, n),
-            vec![p("Raum", "305"), p("Lehrer", "B")]
-        );
-        assert_eq!(
-            inherited_props(&t, f),
-            vec![p("Raum", "204"), p("Lehrer", "B")]
-        );
-    }
-
-    #[test]
     fn drop_zones_are_the_outer_quarters_of_the_pane() {
         let a = Bounds::new(point(px(100.), px(50.)), size(px(400.), px(200.)));
         let z = |x: f32, y: f32| drop_zone(a, point(px(x), px(y)));
@@ -7875,7 +7851,7 @@ mod tests {
                     let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
                     press(cx);
                     assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
-                    cx.simulate_input(w.into(), "Ziel B");
+                    cx.simulate_input(w.into(), "\"Ziel B\"");
                     cx.executor()
                         .advance_clock(crate::views::search::DEBOUNCE * 2);
                     cx.run_until_parked();
@@ -8781,25 +8757,117 @@ mod tests {
     fn double_click_on_a_tree_row_starts_the_inline_rename(cx: &mut TestAppContext) {
         init(cx);
         let d = notes_fixture(&["Eins"]);
-        std::fs::create_dir(d.path().join("Ordner")).unwrap();
         let w = open_window(cx, d.path());
         let sb = sidebar_of(cx, w);
-        for (title, new) in [("Eins", "Zwei"), ("Ordner", "Mappe")] {
-            let id = entry_of(cx, w, title);
-            w.update(cx, |_, window, cx| {
-                sb.update(cx, |s, cx| {
-                    s.click_row_n(id, 1, window, cx);
-                    s.click_row_n(id, 2, window, cx);
-                })
+        let id = entry_of(cx, w, "Eins");
+        w.update(cx, |_, window, cx| {
+            sb.update(cx, |s, cx| {
+                s.click_row_n(id, 1, window, cx);
+                s.click_row_n(id, 2, window, cx);
             })
-            .unwrap();
-            cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a"));
-            cx.simulate_input(w.into(), new);
-            cx.simulate_keystrokes(w.into(), "enter");
-            cx.run_until_parked();
-        }
+        })
+        .unwrap();
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-a"));
+        cx.simulate_input(w.into(), "Zwei");
+        cx.simulate_keystrokes(w.into(), "enter");
+        cx.run_until_parked();
         assert!(d.path().join("Zwei.md").exists());
-        assert!(d.path().join("Mappe").is_dir());
+    }
+
+    #[gpui::test]
+    fn a_folder_tab_comes_back_after_a_restart(cx: &mut TestAppContext) {
+        init(cx);
+        let d = notes_fixture(&[]);
+        std::fs::create_dir(d.path().join("Mathe")).unwrap();
+        let cfg = crate::test_keys::tempdir();
+        install_settings(cx, cfg.path());
+        let w = open_window(cx, d.path());
+        let sb = sidebar_of(cx, w);
+        let folder = entry_of(cx, w, "Mathe");
+        w.update(cx, |_, window, cx| {
+            sb.update(cx, |s, cx| {
+                s.click_row_n(folder, 1, window, cx);
+                s.click_row_n(folder, 2, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(shown_note(cx, w).as_deref(), Some(".ordner"));
+        let w2 = open_window(cx, d.path());
+        cx.run_until_parked();
+        assert_eq!(shown_note(cx, w2).as_deref(), Some(".ordner"));
+    }
+
+    #[gpui::test]
+    fn folder_double_click_opens_its_page_and_properties_are_edited_under_the_title(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::notes::props::PropType;
+        use crate::notes::storage::Prop;
+        use gpui::{Modifiers, VisualTestContext};
+        init(cx);
+        let d = notes_fixture(&[]);
+        std::fs::create_dir(d.path().join("Mathe")).unwrap();
+        std::fs::write(d.path().join("Mathe").join("Woche.md"), "Text").unwrap();
+        let w = open_window(cx, d.path());
+        let sb = sidebar_of(cx, w);
+        let folder = entry_of(cx, w, "Mathe");
+        w.update(cx, |_, window, cx| {
+            sb.update(cx, |s, cx| {
+                s.change_tree(cx, |t| {
+                    t.add_prop(
+                        folder,
+                        Prop {
+                            k: "Fertig".into(),
+                            t: PropType::Checkbox,
+                            ..Prop::default()
+                        },
+                    )
+                });
+                s.click_row_n(folder, 1, window, cx);
+                s.click_row_n(folder, 2, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(shown_note(cx, w).as_deref(), Some(".ordner"));
+        assert!(d.path().join("Mathe").join(".ordner.md").exists());
+
+        let note = sb.read_with(cx, |s, _| s.tree().children(folder)[0]);
+        sb.update(cx, |s, cx| s.open_page(note, cx));
+        cx.run_until_parked();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        let mut click = |id: &'static str| {
+            vcx.run_until_parked();
+            let at = vcx.debug_bounds(id).expect(id);
+            vcx.simulate_click(at.center(), Modifiers::none());
+            vcx.run_until_parked();
+        };
+        click("props-toggle");
+        click("prop-value-0");
+        let text = std::fs::read_to_string(d.path().join("Mathe").join("Woche.md")).unwrap();
+        assert!(
+            text.contains(r#"prop: { k = "Fertig", v = "true", t = "checkbox" }"#),
+            "{text}"
+        );
+        assert!(text.ends_with("Text"));
+        // Das Plus unten legt sofort eine Zeile an, deren Name getippt wird.
+        click("props-add");
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a"));
+        vcx.simulate_input("Stufe");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        let text = std::fs::read_to_string(d.path().join("Mathe").join("Woche.md")).unwrap();
+        assert!(text.contains(r#"prop: { k = "Stufe", v = "" }"#), "{text}");
+        // Zwei Spalten, und das Block-Plus bleibt unter Kopf und Text.
+        let value = vcx.debug_bounds("prop-value-1").expect("Wert");
+        let name = vcx.debug_bounds("prop-name-1").expect("Name");
+        assert!(value.left() >= name.right() && (value.top() - name.top()).abs() < px(4.));
+        let head = vcx
+            .debug_bounds("props-add")
+            .expect("Plus der Eigenschaften");
+        let block = vcx.debug_bounds("add-block").expect("Block-Plus");
+        assert!(block.top() >= head.bottom(), "{block:?} {head:?}");
     }
 
     #[gpui::test]

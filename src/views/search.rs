@@ -8,7 +8,7 @@ use crate::actions::menu;
 use crate::icons::{icon, ICON_SM};
 use crate::notes::search::{
     collect_notes, excerpt, search_files, FileHits, Limits, Matcher, Outcome, QueryError,
-    SearchQuery,
+    SearchContext, SearchQuery,
 };
 use crate::theme::{Fonts, ThemeExt};
 use crate::ui::overlay::{OverlayStack, Placement};
@@ -134,6 +134,8 @@ pub struct SearchView {
     task: Option<Task<()>>,
     /// Text offener, ungespeicherter Notizen: er geht der Platte vor.
     unsaved: Arc<HashMap<PathBuf, String>>,
+    /// Eigenschaften aller Notizen beim Öffnen der Suche.
+    context: Arc<SearchContext>,
     #[cfg(test)]
     cancel_after_batches: Option<usize>,
     #[cfg(test)]
@@ -250,6 +252,7 @@ impl SearchView {
                 cancel: Arc::new(AtomicBool::new(false)),
                 task: None,
                 unsaved: Arc::new(unsaved),
+                context: Arc::default(),
                 #[cfg(test)]
                 cancel_after_batches: None,
                 #[cfg(test)]
@@ -391,6 +394,10 @@ impl SearchView {
 
     /// Startet die Suche neu. Die Arbeit läuft im Hintergrund in Häppchen;
     /// jedes Ergebnis kommt zurück in die Ansicht, solange die Suche noch gilt.
+    pub fn set_context(&mut self, context: SearchContext) {
+        self.context = Arc::new(context);
+    }
+
     pub fn run(&mut self, cx: &mut Context<Self>) {
         self.cancel.store(true, Ordering::Relaxed);
         self.generation += 1;
@@ -398,6 +405,7 @@ impl SearchView {
         self.reset();
         let generation = self.generation;
         let query = SearchQuery {
+            context: self.context.clone(),
             text: self.query.read(cx).text().to_string(),
             case_sensitive: self.case_sensitive,
             whole_word: self.whole_word,
