@@ -2796,7 +2796,6 @@ fn paint_gutter(g: &GutterPaint, flow: &Flow, origin: Point<Pixels>, window: &mu
 
 pub struct EditorView {
     /// Die Werkzeugleiste wird gezogen: Kante, an der sie einrasten würde.
-    toolbar_drag: Option<toolbar::Dock>,
     /// Maus am Rand der Werkzeugleiste („In der Nähe“).
     toolbar_near: bool,
     note: Entity<NoteBuffer>,
@@ -3064,7 +3063,6 @@ impl EditorView {
             autoscroll: None,
             find: None,
             find_closing: None,
-            toolbar_drag: None,
             toolbar_near: false,
             find_serial: 0,
             find_fade_task: None,
@@ -6239,8 +6237,6 @@ impl Render for EditorView {
             self.toolbar_element(&theme, &t, &spans_for_toolbar, window, cx)
         };
         let docked_bar = self.toolbar_elements(&theme, cx);
-        let near_bar = self.toolbar_overlay(&theme, cx);
-        let toolbar_drag = self.toolbar_drag_element(&theme, cx);
         let dock = self.options.toolbar_dock;
         let add_block = self.add_block_element(cx);
         let code_headers = self.code_header_elements(&theme, cx);
@@ -6749,8 +6745,6 @@ impl Render for EditorView {
             .children(find_bar)
             .children(add_block)
             .child(toolbar::beside(editor, docked_bar, dock))
-            .children(near_bar)
-            .children(toolbar_drag)
             .children(slash)
             .children(completion)
             .children(link_popup)
@@ -9351,7 +9345,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn near_mode_shows_the_bar_only_while_the_mouse_is_at_the_edge(cx: &mut TestAppContext) {
+    fn near_mode_shows_the_bar_in_a_reserved_slot_next_to_the_editor(cx: &mut TestAppContext) {
         setup(cx);
         let (_d, p) = note_file("Text\n\n```rust\nfn a() {}\n```\n");
         let w = open_view(
@@ -9368,7 +9362,7 @@ mod tests {
         let text_before = w.read_with(cx, |v, _| v.text_bounds).unwrap();
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
         let mid = area.center();
-        let edge = point(area.right() - px(10.), mid.y);
+        let slot = point(area.right() + px(10.), mid.y);
         let shown = |vcx: &mut VisualTestContext| {
             vcx.run_until_parked();
             vcx.update(|window, _| window.refresh());
@@ -9377,13 +9371,25 @@ mod tests {
         };
         vcx.simulate_mouse_move(mid, None, Modifiers::default());
         assert!(!shown(&mut vcx), "Maus in der Mitte");
-        vcx.simulate_mouse_move(edge, None, Modifiers::default());
+        vcx.simulate_mouse_move(slot, None, Modifiers::default());
         assert!(shown(&mut vcx), "Maus am Rand");
-        let text_now = w.read_with(&vcx, |v, _| v.text_bounds).unwrap();
-        assert_eq!(text_now, text_before, "der Text rückt nicht");
+        let after = w
+            .read_with(&vcx, |v, _| (v.text_bounds, v.scroll.bounds()))
+            .unwrap();
+        assert_eq!(after.0, text_before, "der Text rückt nicht");
+        assert_eq!(after.1, area, "der Editor behält seine Größe");
+        let bar = vcx.debug_bounds("block-bar").unwrap();
+        // Neben dem Editor, nicht darüber.
+        assert!(bar.left() >= area.right() - px(4.), "{bar:?} {area:?}");
+        assert!(
+            (bar.top() - area.top()).abs() <= px(4.)
+                && (bar.bottom() - area.bottom()).abs() <= px(4.),
+            "{bar:?} {area:?}"
+        );
+        assert!(vcx.debug_bounds("toolbar-grip").is_none(), "kein Ziehgriff");
         vcx.simulate_mouse_move(mid, None, Modifiers::default());
         assert!(!shown(&mut vcx), "Maus wieder in der Mitte");
-        vcx.simulate_mouse_move(edge, None, Modifiers::default());
+        vcx.simulate_mouse_move(slot, None, Modifiers::default());
         assert!(shown(&mut vcx));
         // Aus dem Fenster heraus: die Leiste schließt.
         vcx.simulate_mouse_move(
@@ -9392,13 +9398,28 @@ mod tests {
             Modifiers::default(),
         );
         assert!(!shown(&mut vcx), "Maus außerhalb des Fensters");
-        // Beim Ziehen bleibt sie, auch mit der Maus in der Mitte.
-        w.update(&mut vcx, |v, _, _| {
-            v.toolbar_drag = Some(toolbar::Dock::Right)
-        })
-        .unwrap();
-        vcx.simulate_mouse_move(mid, None, Modifiers::default());
-        assert!(shown(&mut vcx), "beim Ziehen");
+    }
+
+    #[gpui::test]
+    fn near_and_always_give_the_editor_the_same_room(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("Text\n");
+        let mut widths = Vec::new();
+        for mode in [
+            toolbar::Mode::Near,
+            toolbar::Mode::Always,
+            toolbar::Mode::Never,
+        ] {
+            let w = open_view(cx, &p, options(|o| o.toolbar_mode = mode));
+            draw(&w, cx);
+            draw(&w, cx);
+            widths.push(
+                w.read_with(cx, |v, _| v.scroll.bounds().size.width)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(widths[0], widths[1], "der Platz ist reserviert");
+        assert!(widths[2] > widths[1], "„Nie“ gibt den Platz frei");
     }
 
     #[gpui::test]
