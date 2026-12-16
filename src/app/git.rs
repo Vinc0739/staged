@@ -1841,6 +1841,7 @@ mod tests {
             let (bindings, _) = crate::keymap::build_keymap(&|_| None, cx);
             cx.bind_keys(bindings);
             cx.bind_keys(editor_bindings());
+            cx.bind_keys(crate::views::properties::bindings());
         });
     }
 

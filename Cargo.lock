@@ -6971,6 +6971,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "hayro",
+ "jiff 1.1.0",
  "keyring",
  "libc",
  "notify",

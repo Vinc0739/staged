@@ -343,6 +343,7 @@ fn install_keymap(overrides: &HashMap<String, String>, cx: &mut App) -> Vec<Noti
     let (bindings, conflicts) = crate::keymap::build_keymap(&*lookup, cx);
     cx.bind_keys(bindings);
     cx.bind_keys(editor_bindings());
+    cx.bind_keys(crate::views::properties::bindings());
     conflicts
         .iter()
         .map(|c| {
@@ -5008,6 +5009,7 @@ mod tests {
             let (bindings, _) = crate::keymap::build_keymap(&|_| None, cx);
             cx.bind_keys(bindings);
             cx.bind_keys(editor_bindings());
+            cx.bind_keys(crate::views::properties::bindings());
         });
     }
 
@@ -8796,6 +8798,71 @@ mod tests {
         let w2 = open_window(cx, d.path());
         cx.run_until_parked();
         assert_eq!(shown_note(cx, w2).as_deref(), Some(".ordner"));
+    }
+
+    #[gpui::test]
+    fn properties_move_like_a_table_and_a_number_cell_takes_only_numbers(cx: &mut TestAppContext) {
+        use crate::notes::props::PropType;
+        use crate::notes::storage::Prop;
+        use gpui::{Modifiers, VisualTestContext};
+        init(cx);
+        let d = notes_fixture(&["Woche"]);
+        let w = open_window(cx, d.path());
+        let sb = sidebar_of(cx, w);
+        let note = entry_of(cx, w, "Woche");
+        sb.update(cx, |s, cx| {
+            for (k, t) in [("Zahl", PropType::Number), ("Ort", PropType::Text)] {
+                let prop = Prop {
+                    k: k.into(),
+                    t,
+                    ..Prop::default()
+                };
+                s.change_tree(cx, |tree| tree.add_prop(note, prop));
+            }
+            s.open_page(note, cx);
+        });
+        cx.run_until_parked();
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        for id in ["props-toggle", "prop-value-0"] {
+            vcx.run_until_parked();
+            let at = vcx.debug_bounds(id).expect(id);
+            vcx.simulate_click(at.center(), Modifiers::none());
+        }
+        vcx.run_until_parked();
+        let keys = |vcx: &mut VisualTestContext, k: &str| {
+            vcx.simulate_keystrokes(&crate::test_keys::keys(k));
+            vcx.run_until_parked();
+        };
+        // Buchstaben kommen gar nicht erst ins Feld.
+        for c in ["1", "a", ",", "5", "x", ","] {
+            vcx.simulate_input(c);
+        }
+        keys(&mut vcx, "enter");
+        // Eingabe steht jetzt eine Zeile tiefer, Umschalt+Tab beim Namen davor.
+        vcx.simulate_input("Aula");
+        keys(&mut vcx, "shift-tab");
+        vcx.simulate_input("Raum");
+        keys(&mut vcx, "tab");
+        // Rechts am Ende der letzten Zelle bleibt, Tab legt eine neue Zeile an.
+        keys(&mut vcx, "right right tab");
+        vcx.simulate_input("Neu");
+        // Strg+Pfeil hoch: Zelle darüber; Esc verwirft.
+        keys(&mut vcx, "ctrl-up");
+        vcx.simulate_input("weg");
+        keys(&mut vcx, "escape");
+        let file = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "md"))
+            .unwrap();
+        let text = std::fs::read_to_string(file).unwrap();
+        for line in [
+            r#"prop: { k = "Zahl", v = "1.5", t = "number" }"#,
+            r#"prop: { k = "Raum", v = "Aula" }"#,
+            r#"prop: { k = "Neu", v = "" }"#,
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
     }
 
     #[gpui::test]

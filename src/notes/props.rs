@@ -76,6 +76,15 @@ pub fn toggle_option(value: &str, option: &str, options: &[String]) -> String {
     on.join(SEP)
 }
 
+/// Ob sich `s` noch zu einer Zahl vervollständigen lässt; alles andere nimmt
+/// das Eingabefeld gar nicht erst an.
+pub fn number_prefix(s: &str) -> bool {
+    let s = s.strip_prefix('-').unwrap_or(s);
+    s.chars()
+        .all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+        && s.matches(['.', ',']).count() <= 1
+}
+
 /// Eingabe in die gespeicherte Form bringen (Datum: `JJJJ-MM-TT`, Zahl mit
 /// Punkt); leer bleibt leer.
 pub fn normalize(t: PropType, input: &str) -> Result<String, String> {

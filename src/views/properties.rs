@@ -1,5 +1,6 @@
 //! Eigenschaften unter dem Seitentitel: eine aufklappbare Liste, in der Werte
 //! direkt geändert werden. Schreiben läuft über den Baum der Seitenleiste.
+//! Die Liste ist eine Tabelle und bedient sich wie die im Editor.
 
 use crate::icons::{icon, ICON_SM};
 use crate::notes::props::{self, Effective, PropType};
@@ -9,18 +10,56 @@ use crate::theme::ThemeExt;
 use crate::ui::menu::{MenuAnchor, ROW_H};
 use crate::ui::overlay::OverlayStack;
 use crate::ui::picker::{ListPicker, PickItem};
-use crate::ui::text_field::TextField;
+use crate::ui::text_field::{TextField, TextFieldEvent};
 use crate::views::icon_picker::{ColorOptions, IconPick, IconPicker};
 use crate::views::prompt::{PromptDialog, PromptEvent, PromptKind};
 use crate::views::sidebar::SidebarView;
 use gpui::{
-    div, prelude::*, px, App, ClickEvent, Context, Entity, FocusHandle, Focusable, Global,
-    KeyDownEvent, Render, SharedString, Subscription, Window,
+    actions, div, prelude::*, px, App, ClickEvent, Context, Entity, FocusHandle, Focusable, Global,
+    KeyBinding, KeyDownEvent, Render, SharedString, Subscription, Window,
 };
+use gpui_kit::base::actions::{Cancel, Confirm};
+use gpui_kit::component::calendar::Date;
+use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
+use std::collections::HashMap;
 
 /// Linke Spalte: Dropdown (Icon) und Name.
 const NAME_W: f32 = 220.;
 const PANEL_W: f32 = 660.;
+
+actions!(
+    props,
+    [
+        CellLeft, CellRight, CellUp, CellDown, CellNext, CellPrev, CellEnter, CellCancel,
+        CellRename, CellMenu, RowUp, RowDown,
+    ]
+);
+
+pub fn bindings() -> Vec<KeyBinding> {
+    let c = Some("Props");
+    let picker = Some("DatePicker");
+    vec![
+        // Die App ersetzt beim Laden alle Kürzel, auch die des Datepickers.
+        KeyBinding::new("enter", Confirm { secondary: false }, picker),
+        KeyBinding::new("escape", Cancel, picker),
+        KeyBinding::new("left", CellLeft, c),
+        KeyBinding::new("ctrl-left", CellLeft, c),
+        KeyBinding::new("right", CellRight, c),
+        KeyBinding::new("ctrl-right", CellRight, c),
+        KeyBinding::new("up", CellUp, c),
+        KeyBinding::new("ctrl-up", CellUp, c),
+        KeyBinding::new("down", CellDown, c),
+        KeyBinding::new("ctrl-down", CellDown, c),
+        KeyBinding::new("tab", CellNext, c),
+        KeyBinding::new("shift-tab", CellPrev, c),
+        KeyBinding::new("enter", CellEnter, c),
+        KeyBinding::new("escape", CellCancel, c),
+        KeyBinding::new("f2", CellRename, c),
+        KeyBinding::new("shift-f10", CellMenu, c),
+        KeyBinding::new("alt-up", RowUp, c),
+        KeyBinding::new("alt-down", RowDown, c),
+    ]
+}
 
 /// Ob die Liste aufgeklappt ist: gilt für alle Seiten, die Sitzung merkt es sich.
 #[derive(Default)]
@@ -54,7 +93,17 @@ struct Edit {
     /// Bearbeitet wird der Name, nicht der Wert.
     rename: bool,
     field: Entity<TextField>,
-    _blur: Subscription,
+    /// Letzter angenommene Stand; eine Zahl fällt darauf zurück.
+    last: String,
+    _subscriptions: [Subscription; 2],
+}
+
+/// Wo der Cursor beim Betreten einer Zelle steht.
+#[derive(Clone, Copy)]
+enum Caret {
+    All,
+    Start,
+    End,
 }
 
 pub struct PropsPanel {
@@ -63,6 +112,11 @@ pub struct PropsPanel {
     overlay: Entity<OverlayStack>,
     focus: FocusHandle,
     edit: Option<Edit>,
+    /// Zelle (Zeile, Spalte), auf der die Tastatur steht.
+    active: (usize, usize),
+    /// Fokus einer Zelle ohne Eingabefeld.
+    cell: FocusHandle,
+    dates: HashMap<String, (Entity<DatePickerState>, Subscription)>,
     _observe: Option<Subscription>,
 }
 
@@ -80,6 +134,9 @@ impl PropsPanel {
             overlay,
             focus: cx.focus_handle(),
             edit: None,
+            active: (0, 1),
+            cell: cx.focus_handle().tab_stop(true),
+            dates: HashMap::new(),
             _observe: None,
         }
     }
@@ -92,6 +149,8 @@ impl PropsPanel {
         if self.id != Some(id) {
             self.id = Some(id);
             self.edit = None;
+            self.active = (0, 1);
+            self.dates.clear();
         }
     }
 
@@ -209,10 +268,200 @@ impl PropsPanel {
                 });
             }
             PropType::Multi => self.pick_multi(name, 0, window, cx),
-            PropType::Text | PropType::Number | PropType::Date => {
+            PropType::Text | PropType::Number => {
                 let text = props::display(e.prop.t, &e.prop.v);
                 self.begin_edit(&name, &text, false, window, cx)
             }
+            PropType::Date => {
+                if let Some((state, _)) = self.dates.get(&name) {
+                    window.focus(&state.focus_handle(cx), cx);
+                }
+            }
+        }
+    }
+
+    /// Die Zelle mit dem Fokus, falls er in der Tabelle steht.
+    fn current(&self, window: &Window, cx: &App) -> Option<(usize, usize)> {
+        let focused = |h: FocusHandle| h.is_focused(window);
+        let inside = focused(self.cell.clone())
+            || self
+                .edit
+                .as_ref()
+                .is_some_and(|ed| focused(ed.field.focus_handle(cx)))
+            || self
+                .dates
+                .values()
+                .any(|(s, _)| s.focus_handle(cx).contains_focused(window, cx));
+        inside.then_some(self.active)
+    }
+
+    /// Verlässt die bearbeitete Zelle und betritt `(row, col)`; Text steht
+    /// gleich im Eingabefeld.
+    fn go(
+        &mut self,
+        row: usize,
+        col: usize,
+        caret: Caret,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit(cx);
+        self.close_calendars(window, cx);
+        let all = self.props(cx);
+        let Some(e) = all.get(row) else { return };
+        let name = e.prop.k.clone();
+        self.active = (row, col);
+        let text = match (col, e.prop.t) {
+            (0, _) if !e.inherited => Some(name.clone()),
+            (1, PropType::Text | PropType::Number) => Some(props::display(e.prop.t, &e.prop.v)),
+            _ => None,
+        };
+        match text {
+            Some(text) => {
+                self.begin_edit(&name, &text, col == 0, window, cx);
+                if let Some(ed) = &self.edit {
+                    ed.field.update(cx, |f, cx| match caret {
+                        Caret::All => {}
+                        Caret::Start => f.set_caret(0, cx),
+                        Caret::End => f.set_caret(usize::MAX, cx),
+                    });
+                }
+            }
+            None => match self.dates.get(&name) {
+                Some((state, _)) if col == 1 && e.prop.t == PropType::Date => {
+                    window.focus(&state.focus_handle(cx), cx)
+                }
+                _ => window.focus(&self.cell, cx),
+            },
+        }
+        cx.notify();
+    }
+
+    fn close_calendars(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for (state, _) in self.dates.values() {
+            // `set_date` schließt den Kalender; sonst bliebe er offen stehen.
+            state.update(cx, |s, cx| s.set_date(s.date(), window, cx));
+        }
+    }
+
+    /// Links/Rechts: im Text erst am Rand in die Nachbarzelle.
+    fn side(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((row, col)) = self.current(window, cx) else {
+            return cx.propagate();
+        };
+        if let Some(ed) = &self.edit {
+            let f = ed.field.read(cx);
+            let edge = if right { f.text().len() } else { 0 };
+            if !f.selection().is_empty() || f.caret() != edge {
+                return cx.propagate();
+            }
+        }
+        let at = row * 2 + col;
+        let to = if right { at + 1 } else { at.saturating_sub(1) };
+        if to != at && to < self.props(cx).len() * 2 && !self.invalid(cx) {
+            let caret = if right { Caret::Start } else { Caret::End };
+            self.go(to / 2, to % 2, caret, window, cx);
+        }
+    }
+
+    fn vertical(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((row, col)) = self.current(window, cx) else {
+            return cx.propagate();
+        };
+        let to = row.saturating_add_signed(delta);
+        if to != row && to < self.props(cx).len() && !self.invalid(cx) {
+            self.go(to, col, Caret::End, window, cx);
+        }
+    }
+
+    /// Tab und Umschalt+Tab; hinter der letzten Zelle entsteht eine neue Zeile.
+    fn step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((row, col)) = self.current(window, cx) else {
+            return cx.propagate();
+        };
+        if self.invalid(cx) {
+            return;
+        }
+        let at = row * 2 + col;
+        let to = if forward {
+            at + 1
+        } else {
+            at.saturating_sub(1)
+        };
+        if to >= self.props(cx).len() * 2 {
+            self.commit(cx);
+            self.add(window, cx);
+        } else if to != at {
+            self.go(to / 2, to % 2, Caret::All, window, cx);
+        }
+    }
+
+    /// Eingabe: Auswahlzellen öffnen sich, sonst geht es eine Zeile tiefer.
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((row, col)) = self.current(window, cx) else {
+            return cx.propagate();
+        };
+        if self.invalid(cx) {
+            return;
+        }
+        let all = self.props(cx);
+        let Some(e) = all.get(row) else { return };
+        let choice = matches!(
+            e.prop.t,
+            PropType::Checkbox | PropType::Select | PropType::Multi
+        );
+        if self.edit.is_none() && col == 1 && choice {
+            let name = e.prop.k.clone();
+            self.activate(&name, window, cx);
+        } else if row + 1 < all.len() {
+            self.go(row + 1, col, Caret::End, window, cx);
+        } else {
+            self.commit(cx);
+            window.focus(&self.cell, cx);
+        }
+    }
+
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.take().is_none() {
+            return cx.propagate();
+        }
+        window.focus(&self.cell, cx);
+        cx.notify();
+    }
+
+    /// Aktion auf der Zeile der aktiven Zelle.
+    fn on_row(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &str, &mut Window, &mut Context<Self>),
+    ) {
+        let row = self.current(window, cx).map(|c| c.0);
+        match row.and_then(|r| self.props(cx).into_iter().nth(r)) {
+            Some(e) => f(self, &e.prop.k, window, cx),
+            None => cx.propagate(),
+        }
+    }
+
+    fn move_row(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_row(window, cx, |this, name, window, cx| {
+            this.commit(cx);
+            this.move_by(name, delta, cx);
+            let at = this.props(cx).iter().position(|e| e.prop.k == name);
+            this.active.0 = at.unwrap_or(this.active.0);
+            window.focus(&this.cell, cx);
+        });
+    }
+
+    /// Ob die laufende Eingabe so nicht gespeichert werden kann.
+    fn invalid(&self, cx: &App) -> bool {
+        let Some(ed) = &self.edit else { return false };
+        let text = ed.field.read(cx).text().trim();
+        if ed.rename {
+            text.is_empty() || (text != ed.name && self.props(cx).iter().any(|e| e.prop.k == text))
+        } else {
+            self.prop(&ed.name, cx)
+                .is_some_and(|e| props::normalize(e.prop.t, text).is_err())
         }
     }
 
@@ -256,25 +505,55 @@ impl PropsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let number = !rename
+            && self
+                .prop(name, cx)
+                .is_some_and(|e| e.prop.t == PropType::Number);
         let field = cx.new(|cx| {
-            let mut f = TextField::new("prop-value", "", cx);
+            let mut f = TextField::new("prop-value", "", cx).bare();
             f.set_text(text, cx);
             f.select_all(cx);
             f
         });
         let focus = field.read(cx).focus_handle(cx);
         let blur = cx.on_focus_out(&focus, window, |this, _, _, cx| this.commit(cx));
+        let changed = cx.subscribe(&field, move |this, field, _: &TextFieldEvent, cx| {
+            let Some(ed) = &mut this.edit else { return };
+            let now = field.read(cx).text().to_string();
+            if number && !props::number_prefix(&now) {
+                let last = ed.last.clone();
+                field.update(cx, |f, cx| {
+                    let at = f
+                        .caret()
+                        .saturating_sub(now.len().saturating_sub(last.len()));
+                    f.set_text(&last, cx);
+                    f.set_caret(at, cx);
+                });
+            } else {
+                ed.last = now;
+            }
+            cx.notify();
+        });
         window.focus(&focus, cx);
+        if let Some(row) = self.props(cx).iter().position(|e| e.prop.k == name) {
+            self.active = (row, usize::from(!rename));
+        }
         self.edit = Some(Edit {
             name: name.to_string(),
             rename,
             field,
-            _blur: blur,
+            last: text.to_string(),
+            _subscriptions: [blur, changed],
         });
         cx.notify();
     }
 
     fn commit(&mut self, cx: &mut Context<Self>) {
+        // Ungültiges wird verworfen; die Zelle hat es beim Tippen schon angezeigt.
+        if self.invalid(cx) {
+            self.edit = None;
+            cx.notify();
+        }
         let Some(edit) = self.edit.take() else { return };
         let text = edit.field.read(cx).text().to_string();
         let Some(e) = self.prop(&edit.name, cx) else {
@@ -554,7 +833,13 @@ impl PropsPanel {
         names
     }
 
-    fn row(&self, ix: usize, e: &Effective, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn row(
+        &self,
+        ix: usize,
+        e: &Effective,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let theme = cx.theme().clone();
         let name = e.prop.k.clone();
         let own = !e.inherited;
@@ -584,6 +869,7 @@ impl PropsPanel {
         let editing = self.edit.as_ref().filter(|ed| ed.name == name);
         let renaming = editing.is_some_and(|ed| ed.rename);
         let editing = editing.filter(|ed| !ed.rename);
+        let invalid = self.invalid(cx);
         let label: gpui::AnyElement = match &self.edit {
             Some(ed) if renaming => ed.field.clone().into_any_element(),
             _ => div()
@@ -593,6 +879,16 @@ impl PropsPanel {
         };
         let value: gpui::AnyElement = match editing {
             Some(ed) => ed.field.clone().into_any_element(),
+            None if e.prop.t == PropType::Date => match self.dates.get(&name) {
+                Some((state, _)) => DatePicker::new(state)
+                    .appearance(false)
+                    .h(px(ROW_H - 2.))
+                    .text_base()
+                    .cleanable(true)
+                    .placeholder("Leer")
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
             None if e.prop.t == PropType::Checkbox => icon(if e.prop.v == "true" {
                 "check-square"
             } else {
@@ -609,22 +905,46 @@ impl PropsPanel {
                 .child(SharedString::from(props::display(e.prop.t, &e.prop.v)))
                 .into_any_element(),
         };
-        let (n_click, n_menu, n_key, n_drop) =
-            (name.clone(), name.clone(), name.clone(), name.clone());
+        let (n_click, n_menu, n_drop) = (name.clone(), name.clone(), name.clone());
         let n_name = name.clone();
         let drag_label = SharedString::from(name.clone());
         let (focus_bg, focus_border) = crate::ui::controls::focus_colors(&theme);
+        // Gitterlinien rechts und unten; links und oben zieht die Tabelle.
+        let cell = |col: usize| {
+            let bad = invalid && self.active == (ix, col) && self.edit.is_some();
+            let handle = (self.active == (ix, col)
+                && self.edit.is_none()
+                && !(col == 1 && e.prop.t == PropType::Date))
+                .then(|| self.cell.clone());
+            div()
+                .id((if col == 0 { "prop-first" } else { "prop-value" }, ix))
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .min_h(px(ROW_H))
+                .border_r_1()
+                .border_b_1()
+                .border_color(if bad {
+                    theme.danger
+                } else {
+                    theme.border_default
+                })
+                .when(bad, |d| d.border_1())
+                .when_some(handle, |d, h| {
+                    d.track_focus(&h)
+                        .focus(move |s| s.bg(focus_bg).border_color(focus_border))
+                })
+        };
+        let picking = self
+            .dates
+            .get(&name)
+            .is_some_and(|(s, _)| s.focus_handle(cx).contains_focused(window, cx));
+        let space = name.clone();
         div()
             .id(SharedString::from(format!("prop-{name}")))
             .debug_selector(move || format!("prop-row-{ix}"))
             .flex()
-            .items_center()
-            .gap_2()
-            .min_h(px(ROW_H))
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .tab_stop(true)
-            .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
             .on_drag(DraggedProp { name: name.clone() }, move |_, _, _, cx| {
                 cx.new(|_| DragLabel(drag_label.clone()))
             })
@@ -636,34 +956,14 @@ impl PropsPanel {
                 }
             }))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                if this.edit.is_some() {
-                    match ev.keystroke.key.as_str() {
-                        "enter" => this.commit(cx),
-                        "escape" => {
-                            this.edit = None;
-                            cx.notify();
-                        }
-                        _ => return,
-                    }
-                    window.focus(&this.focus, cx);
-                    return cx.stop_propagation();
+                if this.edit.is_none() && this.active.1 == 1 && ev.keystroke.key == "space" {
+                    this.activate(&space, window, cx);
+                    cx.stop_propagation();
                 }
-                match (ev.keystroke.key.as_str(), ev.keystroke.modifiers.alt) {
-                    ("up", true) => this.move_by(&n_key, -1, cx),
-                    ("down", true) => this.move_by(&n_key, 1, cx),
-                    ("enter" | "space", false) => this.activate(&n_key, window, cx),
-                    ("f2", false) => this.rename(&n_key, window, cx),
-                    ("f10", false) if ev.keystroke.modifiers.shift => this.menu(&n_key, window, cx),
-                    _ => return,
-                }
-                cx.stop_propagation();
             }))
             .child(
-                div()
-                    .flex()
+                cell(0)
                     .flex_none()
-                    .items_center()
-                    .gap_1()
                     .w(px(NAME_W))
                     .child(
                         div()
@@ -700,15 +1000,18 @@ impl PropsPanel {
                     ),
             )
             .child(
-                div()
-                    .id(("prop-value", ix))
+                cell(1)
+                    .when(picking, |d| d.bg(focus_bg).border_color(focus_border))
                     .debug_selector(move || format!("prop-value-{ix}"))
                     .flex_1()
                     .min_w_0()
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme.bg_hover))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if this.edit.as_ref().is_none_or(|ed| ed.name != n_click) {
+                            this.commit(cx);
+                            this.active = (ix, 1);
+                            // Der Datepicker hat seinen eigenen Fokus.
+                            window.focus(&this.cell, cx);
                             this.activate(&n_click, window, cx)
                         }
                     }))
@@ -716,10 +1019,37 @@ impl PropsPanel {
             )
             .into_any_element()
     }
+
+    /// Legt je Datumszeile den Datepicker an und gleicht ihn mit dem Wert ab.
+    fn sync_dates(&mut self, all: &[Effective], window: &mut Window, cx: &mut Context<Self>) {
+        for e in all.iter().filter(|e| e.prop.t == PropType::Date) {
+            let name = e.prop.k.clone();
+            let (state, _) = self.dates.entry(name.clone()).or_insert_with(|| {
+                let state = cx.new(|cx| {
+                    DatePickerState::new(window, cx)
+                        .date_format("%d.%m.%Y")
+                        .first_day_of_week(jiff::civil::Weekday::Monday)
+                });
+                let changed = cx.subscribe(&state, move |this, _, ev: &DatePickerEvent, cx| {
+                    let DatePickerEvent::Change(value) = ev;
+                    let value = value.start().map(|d| d.date().to_string());
+                    this.set_value(&name, &value.unwrap_or_default(), cx);
+                });
+                (state, changed)
+            });
+            let date = Date::Single(e.prop.v.parse::<jiff::civil::Date>().ok());
+            // Nur bei Abweichung: `set_date` schließt den Kalender.
+            if state.read(cx).date() != date {
+                state
+                    .clone()
+                    .update(cx, |s, cx| s.set_date(date, window, cx));
+            }
+        }
+    }
 }
 
 impl Render for PropsPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let empty = div().into_any_element();
         let Some((entry, parent_has_props)) = self.tree(cx).zip(self.id).and_then(|(t, id)| {
@@ -786,22 +1116,46 @@ impl Render for PropsPanel {
                 ));
             }
         }
-        let rows: Vec<gpui::AnyElement> = if open {
-            all.iter()
-                .enumerate()
-                .map(|(ix, e)| self.row(ix, e, cx))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let table = (open && !all.is_empty()).then(|| {
+            self.sync_dates(&all, window, cx);
+            self.active.0 = self.active.0.min(all.len() - 1);
+            div()
+                .flex()
+                .flex_col()
+                .border_t_1()
+                .border_l_1()
+                .border_color(theme.border_default)
+                .children(
+                    all.iter()
+                        .enumerate()
+                        .map(|(ix, e)| self.row(ix, e, window, cx)),
+                )
+        });
         div()
             .id("note-props")
             .track_focus(&self.focus)
             .flex()
             .flex_col()
             .max_w(px(PANEL_W))
+            .key_context("Props")
+            .on_action(cx.listener(|t, _: &CellLeft, w, cx| t.side(false, w, cx)))
+            .on_action(cx.listener(|t, _: &CellRight, w, cx| t.side(true, w, cx)))
+            .on_action(cx.listener(|t, _: &CellUp, w, cx| t.vertical(-1, w, cx)))
+            .on_action(cx.listener(|t, _: &CellDown, w, cx| t.vertical(1, w, cx)))
+            .on_action(cx.listener(|t, _: &CellNext, w, cx| t.step(true, w, cx)))
+            .on_action(cx.listener(|t, _: &CellPrev, w, cx| t.step(false, w, cx)))
+            .on_action(cx.listener(|t, _: &CellEnter, w, cx| t.confirm(w, cx)))
+            .on_action(cx.listener(|t, _: &CellCancel, w, cx| t.cancel(w, cx)))
+            .on_action(cx.listener(|t, _: &CellRename, w, cx| {
+                t.on_row(w, cx, |t, name, w, cx| t.rename(name, w, cx))
+            }))
+            .on_action(cx.listener(|t, _: &CellMenu, w, cx| {
+                t.on_row(w, cx, |t, name, w, cx| t.menu(name, w, cx))
+            }))
+            .on_action(cx.listener(|t, _: &RowUp, w, cx| t.move_row(-1, w, cx)))
+            .on_action(cx.listener(|t, _: &RowDown, w, cx| t.move_row(1, w, cx)))
             .child(bar)
-            .children(rows)
+            .children(table)
             .when(open || all.is_empty(), |d| {
                 d.child(
                     div()
