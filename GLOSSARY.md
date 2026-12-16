@@ -25,6 +25,24 @@ _Vermeiden_: Widget, Zelle
 Ein Bereich des Fensters, der eine Notiz zeigt; das Fenster lässt sich in Seiten teilen.
 _Vermeiden_: Pane, Split, Panel
 
+## Eigenschaften
+
+**Eigenschaft**:
+Ein benannter, typisierter Wert an einer Notiz oder einem Ordner.
+_Vermeiden_: Attribut, Feld, Tag, Property
+
+**Typ**:
+Die Art einer Eigenschaft: Text, Zahl, Datum, Auswahl, Mehrfachauswahl oder Checkbox.
+_Vermeiden_: Format
+
+**Vererbung**:
+Notizen erhalten die Eigenschaften ihrer Ordner und können den Wert überschreiben; je Notiz
+abschaltbar, standardmäßig an.
+
+**Beschreibung**:
+Der freie Text eines Ordners.
+_Vermeiden_: Ordnernotiz
+
 ## Git
 
 **Sicherung**:
