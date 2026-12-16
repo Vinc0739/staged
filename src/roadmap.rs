@@ -64,7 +64,11 @@ mod tests {
         let s = parse("# T\nvorab\n## A\n- [ ] eins\n- [x] zwei\n## leer\n## B\n- drei\n");
         assert_eq!(s.len(), 2);
         assert_eq!(s[0].title, "A");
-        let a: Vec<_> = s[0].items.iter().map(|i| (i.text.as_str(), i.done)).collect();
+        let a: Vec<_> = s[0]
+            .items
+            .iter()
+            .map(|i| (i.text.as_str(), i.done))
+            .collect();
         assert_eq!(a, [("eins", false), ("zwei", true)]);
         assert_eq!(s[1].items[0].text, "drei");
         assert!(!s[1].items[0].done);
@@ -83,7 +87,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase();
-        assert!(s[..s.len() - 1].iter().flat_map(|s| &s.items).all(|i| !i.done));
+        assert!(s[..s.len() - 1]
+            .iter()
+            .flat_map(|s| &s.items)
+            .all(|i| !i.done));
         assert!(s.last().unwrap().items.iter().all(|i| i.done));
         for w in [
             "repositories",
