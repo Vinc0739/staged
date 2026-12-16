@@ -6,6 +6,27 @@
 use super::*;
 use crate::actions::{DockToolbarBottom, DockToolbarLeft, DockToolbarRight, DockToolbarTop};
 
+/// Wann die Leiste zu sehen ist (`editor.toolbar_mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Fest am Rand, nimmt dem Editor Platz.
+    Always,
+    /// Erscheint, wenn die Maus an die Kante kommt.
+    Near,
+    /// Gar nicht.
+    Never,
+}
+
+impl Mode {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "always" => Mode::Always,
+            "never" => Mode::Never,
+            _ => Mode::Near,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dock {
     Left,
@@ -186,7 +207,7 @@ impl EditorView {
             }
             None => {}
         }
-        if self.options.toolbar_always {
+        if self.options.toolbar_mode == Mode::Always {
             groups.push((
                 "Format",
                 vec![
@@ -366,11 +387,11 @@ impl EditorView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> (Option<gpui::AnyElement>, Option<gpui::AnyElement>) {
-        if !self.options.block_toolbar {
+        if self.options.toolbar_mode == Mode::Never {
             return (None, None);
         }
         let dock = self.options.toolbar_dock;
-        if self.options.toolbar_always {
+        if self.options.toolbar_mode == Mode::Always {
             let bar = self.toolbar_bar(dock, theme, cx).map(|bar| {
                 bar.flex_none()
                     .when(dock.vertical(), |d| d.h_full().w(px(BAR_W)))
@@ -447,7 +468,7 @@ impl EditorView {
     ) -> Option<gpui::AnyElement> {
         let target = self.toolbar_drag?;
         let area = self.scroll.bounds();
-        let sides_only = !self.options.toolbar_always;
+        let sides_only = self.options.toolbar_mode != Mode::Always;
         let w = px(BAR_W);
         let size = if target.vertical() {
             gpui::size(w, area.size.height)
@@ -504,6 +525,15 @@ impl EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mode_parses_always_and_never_and_treats_everything_else_as_near() {
+        assert_eq!(Mode::parse("always"), Mode::Always);
+        assert_eq!(Mode::parse("never"), Mode::Never);
+        for s in ["near", "blocks", "", "xyz"] {
+            assert_eq!(Mode::parse(s), Mode::Near, "{s}");
+        }
+    }
 
     #[test]
     fn dragging_snaps_to_the_nearest_edge() {

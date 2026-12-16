@@ -4165,8 +4165,18 @@ impl Render for Workspace {
                 this.toggle_page_width(window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleToolbar, window, cx| {
-                let on = !this.editor_options.block_toolbar;
-                this.set_toolbar("editor.block_toolbar", Value::Boolean(on), window, cx)
+                use crate::editor::view::toolbar::Mode;
+                let next = if this.editor_options.toolbar_mode == Mode::Never {
+                    "always"
+                } else {
+                    "never"
+                };
+                this.set_toolbar(
+                    "editor.toolbar_mode",
+                    Value::String(next.into()),
+                    window,
+                    cx,
+                )
             }))
             .on_action(
                 cx.listener(|this, _: &DockToolbarLeft, w, cx| this.dock_toolbar("left", w, cx)),
@@ -5748,7 +5758,7 @@ mod tests {
         cx.update(|cx| {
             let store = &cx.global::<AppSettings>().0;
             assert_eq!(store.get_str("editor.toolbar_dock"), "bottom");
-            assert!(!store.get_bool("editor.block_toolbar"));
+            assert_eq!(store.get_str("editor.toolbar_mode"), "never");
         });
     }
 

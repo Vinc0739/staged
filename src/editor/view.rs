@@ -92,10 +92,8 @@ pub struct EditorOptions {
     pub cursor_blink: bool,
     /// Schwebende Formatleiste an der Auswahl (`editor.selection_toolbar`).
     pub selection_toolbar: bool,
-    /// Werkzeugleiste (`editor.block_toolbar`).
-    pub block_toolbar: bool,
-    /// Immer am Editorrand statt nur neben Blöcken (`editor.toolbar_mode`).
-    pub toolbar_always: bool,
+    /// Wann die Werkzeugleiste zu sehen ist (`editor.toolbar_mode`).
+    pub toolbar_mode: toolbar::Mode,
     /// Kante, an der die Werkzeugleiste liegt (`editor.toolbar_dock`).
     pub toolbar_dock: toolbar::Dock,
     /// Geschriebene Textfarben dem Theme anpassen (`editor.adapt_text_colors`).
@@ -130,8 +128,7 @@ impl Default for EditorOptions {
             wrap: true,
             cursor_blink: true,
             selection_toolbar: true,
-            block_toolbar: true,
-            toolbar_always: false,
+            toolbar_mode: toolbar::Mode::Near,
             toolbar_dock: toolbar::Dock::Left,
             adapt_text_colors: false,
             cursor_style: CursorShape::Bar,
@@ -164,8 +161,7 @@ impl EditorOptions {
             wrap: store.get_bool("editor.wrap"),
             cursor_blink: store.get_bool("editor.cursor_blink"),
             selection_toolbar: store.get_bool("editor.selection_toolbar"),
-            block_toolbar: store.get_bool("editor.block_toolbar"),
-            toolbar_always: store.get_str("editor.toolbar_mode") == "always",
+            toolbar_mode: toolbar::Mode::parse(store.get_str("editor.toolbar_mode")),
             toolbar_dock: toolbar::Dock::parse(store.get_str("editor.toolbar_dock")),
             adapt_text_colors: store.get_bool("editor.adapt_text_colors"),
             link_click_plain: store.get_str("editor.link_click") != "ctrl_click",
@@ -9293,7 +9289,17 @@ mod tests {
         setup(cx);
         let (_d, p) = note_file("Text\n\n```rust\nfn a() {}\n```\n");
         for always in [false, true] {
-            let w = open_view(cx, &p, options(|o| o.toolbar_always = always));
+            let w = open_view(
+                cx,
+                &p,
+                options(|o| {
+                    o.toolbar_mode = if always {
+                        toolbar::Mode::Always
+                    } else {
+                        toolbar::Mode::Near
+                    }
+                }),
+            );
             let shown = |cx: &mut TestAppContext, at: usize| {
                 w.update(cx, |v, window, cx| {
                     window.focus(&v.focus_handle(cx), cx);
