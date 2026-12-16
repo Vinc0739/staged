@@ -603,7 +603,8 @@ impl NoteIndex {
     pub fn resolve_wiki(&self, name: &str, from_dir: &Path) -> LinkTarget {
         let mut name = name.trim().replace('\\', "/");
         // Führendes `/`: nur vom Notizordner aus.
-        let from_dir = if name.starts_with('/') {
+        let rooted = name.starts_with('/');
+        let from_dir = if rooted {
             self.root.as_path()
         } else {
             from_dir
@@ -626,12 +627,15 @@ impl NoteIndex {
             return LinkTarget::Missing(String::new());
         }
         let lower = name.to_lowercase();
-        if name.contains('/') {
+        if rooted || name.contains('/') {
             for base in [from_dir, self.root.as_path()] {
                 let joined = lexical(&base.join(format!("{name}.md")));
                 if let Some(ixs) = self.rel_key(&joined).and_then(|k| self.by_rel.get(&k)) {
                     return self.pick(ixs);
                 }
+            }
+            if rooted {
+                return LinkTarget::Missing(name);
             }
             let tail = format!("/{lower}.md");
             let hits: Vec<usize> = (0..self.notes.len())
@@ -705,7 +709,13 @@ impl NoteIndex {
             .strip_prefix(&self.root)
             .map(rel_slash)
             .unwrap_or_else(|_| stem.clone());
-        rel.strip_suffix(".md").map(str::to_string).unwrap_or(rel)
+        let rel = rel.strip_suffix(".md").map(str::to_string).unwrap_or(rel);
+        // Liegt neben der Notiz derselbe Pfad, hilft nur das führende `/`.
+        if self.resolve_wiki(&rel, from_dir) == LinkTarget::Note(target.to_path_buf()) {
+            rel
+        } else {
+            format!("/{rel}")
+        }
     }
 }
 
@@ -1039,6 +1049,20 @@ mod tests {
         assert_eq!(twice.resolve_wiki("x/Y", a), page("/n/a/x/Y.md"));
         assert_eq!(twice.resolve_wiki("/x/Y", a), page("/n/x/Y.md"));
         assert_eq!(twice.resolve_wiki("/x/", a), page("/n/x/.ordner.md"));
+        // Ohne `/` träfe `x/Y` die Nachbarin, also wird es mit eingesetzt.
+        let from_a = Path::new("/n/a/N.md");
+        assert_eq!(twice.wiki_name_for(Path::new("/n/x/Y.md"), from_a), "/x/Y");
+        assert_eq!(
+            twice.wiki_name_for(Path::new("/n/a/x/Y.md"), from_a),
+            "a/x/Y"
+        );
+        // Mit `/` wird nirgends sonst gesucht.
+        for gone in ["/Y", "/x/Z", "/b/x/Y"] {
+            assert!(matches!(
+                twice.resolve_wiki(gone, a),
+                LinkTarget::Missing(_)
+            ));
+        }
         assert_eq!(folder_name_for(Path::new("/n/a"), from), "../");
         assert_eq!(folder_name_for(from, from), "./");
         assert_eq!(folder_name_for(Path::new("/n/c"), from), "../../c/");
