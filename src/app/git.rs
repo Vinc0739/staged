@@ -1140,6 +1140,8 @@ impl Workspace {
         if let Some(root) = self.root.clone() {
             let abs: Vec<PathBuf> = rel.iter().map(|p| root.join(p)).collect();
             notify_disk_changed(&abs, cx);
+            // Der Datei-Watcher meldet Git-Änderungen nicht verlässlich: Links nachführen.
+            self.links_files_changed(&abs, cx);
         }
         self.prune_tabs(cx);
         self.reload_history(cx);
@@ -2588,6 +2590,54 @@ mod tests {
         });
         assert!(titles.contains(&"Fern".to_string()), "{titles:?}");
         assert!(titles.contains(&"Eins".to_string()), "{titles:?}");
+    }
+
+    /// Fehler #34: Was Git in den Notizordner schreibt, muss den Link-Index auch
+    /// ohne Datei-Watcher erreichen, sonst gehen Links erst nach einem Neustart.
+    #[gpui::test]
+    fn files_changed_by_git_reach_the_link_index(cx: &mut TestAppContext) {
+        let r = rig(cx, "", None);
+        let neu = r.notes.join("Neu.md");
+        std::fs::write(&neu, "siehe [[Eins]]\n").unwrap();
+        r.w.update(cx, |ws, _, cx| {
+            ws.git_files_changed(&[PathBuf::from("Neu.md")], cx);
+            assert!(ws.links.dirty.contains(&neu), "{:?}", ws.links.dirty);
+        })
+        .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+        let eins = r.notes.join("Eins.md");
+        let from: Vec<PathBuf> =
+            r.w.read_with(cx, |s, _| {
+                let mut g = s.links.index.lock().unwrap();
+                g.backlinks(&eins).into_iter().map(|b| b.from).collect()
+            })
+            .unwrap();
+        assert!(from.contains(&neu), "{from:?}");
+    }
+
+    /// Fehler #34: Änderungen, die während des Aufbaus eintreffen, gehen nicht verloren.
+    #[gpui::test]
+    fn changes_during_indexing_are_applied_when_the_build_ends(cx: &mut TestAppContext) {
+        let r = rig(cx, "", None);
+        let neu = r.notes.join("Neu.md");
+        std::fs::write(&neu, "siehe [[Eins]]\n").unwrap();
+        r.w.update(cx, |ws, _, cx| {
+            ws.links_root_changed(cx);
+            assert!(ws.links.indexing);
+            ws.links_files_changed(std::slice::from_ref(&neu), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+        r.w.read_with(cx, |s, _| {
+            assert!(!s.links.indexing);
+            assert!(s.links.dirty.is_empty(), "{:?}", s.links.dirty);
+        })
+        .unwrap();
     }
 
     #[gpui::test]

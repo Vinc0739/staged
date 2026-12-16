@@ -119,6 +119,9 @@ impl Workspace {
                 }
                 this.links.indexing = false;
                 this.links_publish(cx);
+                // Was während des Aufbaus gemeldet wurde, nachholen.
+                let late: Vec<PathBuf> = this.links.dirty.iter().cloned().collect();
+                this.links_files_changed(&late, cx);
             })
             .ok();
         }));
