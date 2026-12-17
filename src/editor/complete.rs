@@ -58,8 +58,8 @@ impl Group {
     pub fn icon(self) -> &'static str {
         match self {
             Group::Structure => "brackets-curly",
-            Group::Operators => "sigma",
-            Group::Greek => "function",
+            Group::Operators => "math-operations",
+            Group::Greek => "pi",
             Group::Symbols => "plus-minus",
             Group::Arrows => "arrow-right",
             Group::Fonts => "text-aa",
@@ -191,6 +191,35 @@ impl Group {
             }
         }
         (Group::Symbols, Group::ALL.len() * 1000)
+    }
+}
+
+impl Item {
+    /// LaTeX für die Vorschau neben dem Vorschlag: die Lücken des Einfügetextes sind mit
+    /// Beispielbuchstaben gefüllt. Nur LaTeX-Befehle haben eine.
+    pub fn preview(&self) -> Option<String> {
+        self.group?;
+        let t = &self.insert;
+        if let Some(rest) = t.strip_prefix("\\begin{") {
+            let env = &rest[..rest.find('}')?];
+            let body = if env == "aligned" {
+                "a &= b \\\\ &= c"
+            } else {
+                "a & b \\\\ c & d"
+            };
+            return Some(format!("\\begin{{{env}}} {body} \\end{{{env}}}"));
+        }
+        let mut letters = "abcd".chars();
+        let mut out = String::new();
+        let mut rest = t.as_str();
+        while let Some(i) = rest.find("{}") {
+            out.push_str(&rest[..=i]);
+            out.push(letters.next().unwrap_or('x'));
+            out.push('}');
+            rest = &rest[i + 2..];
+        }
+        out.push_str(rest);
+        Some(out)
     }
 }
 
@@ -819,6 +848,58 @@ mod tests {
         assert!(offer(doc, at(doc, "\\")).unwrap().items.len() > 20);
         // Außerhalb eines Formelblocks kein Vorschlag.
         assert!(offer("a \\fr b", 5).is_none());
+    }
+
+    #[test]
+    fn previews_fill_the_gaps_with_sample_letters_so_every_command_sets_something() {
+        let prev = |name: &str| {
+            let (n, d, t) = COMMANDS.iter().find(|(n, _, _)| *n == name).unwrap();
+            item_from(&format!("\\{n}"), d, t)
+        };
+        let mut it = prev("frac");
+        it.group = Some(Group::Structure);
+        assert_eq!(it.preview().as_deref(), Some("\\frac{a}{b}"));
+        let mut it = prev("alpha");
+        it.group = Some(Group::Greek);
+        assert_eq!(it.preview().as_deref(), Some("\\alpha"));
+        let mut it = prev("sum");
+        it.group = Some(Group::Operators);
+        assert_eq!(it.preview().as_deref(), Some("\\sum_{a}^{b}"));
+        let mut it = prev("pmatrix");
+        it.group = Some(Group::Structure);
+        assert_eq!(
+            it.preview().as_deref(),
+            Some("\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}")
+        );
+        // Ohne Rubrik (Sprachen, Funktionen) gibt es keine Vorschau.
+        assert_eq!(lang_item("rust").preview(), None);
+    }
+
+    #[test]
+    fn every_command_has_a_preview_that_sets_without_unknown_commands() {
+        for (name, d, t) in COMMANDS {
+            let mut it = item_from(&format!("\\{name}"), d, t);
+            it.group = Some(Group::of(name).0);
+            let src = it.preview().unwrap();
+            assert!(!src.contains("{}"), "{name}: {src}");
+        }
+    }
+
+    #[test]
+    fn every_command_is_listed_in_exactly_one_group_and_icons_differ() {
+        for (name, _, _) in COMMANDS {
+            let n = Group::ALL
+                .iter()
+                .filter(|g| g.names().contains(name))
+                .count();
+            assert_eq!(n, 1, "\\{name} steht in {n} Rubriken");
+        }
+        let icons: std::collections::HashSet<_> = Group::ALL.iter().map(|g| g.icon()).collect();
+        assert_eq!(
+            icons.len(),
+            Group::ALL.len(),
+            "jede Rubrik hat ein eigenes Icon"
+        );
     }
 
     #[test]

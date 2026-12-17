@@ -2,18 +2,23 @@
 //! Overlay-Stapel: der Fokus bleibt im Text, damit Tippen, Umschalt-7 und
 //! AltGr/Tottasten weiter ganz normal in den Text gehen.
 
+use crate::editor::math;
 use crate::icons::{icon, ICON_MD};
 use crate::theme::Theme;
 use crate::ui::motion::{fade_in, Motion};
 use crate::ui::overlay::{place, Placement, Side};
 use gpui::{
-    anchored, deferred, div, prelude::*, px, size, App, Bounds, MouseButton, Pixels, ScrollHandle,
-    SharedString, Size, Window,
+    anchored, canvas, deferred, div, fill, point, prelude::*, px, size, App, Bounds, Font,
+    FontFeatures, FontStyle, FontWeight, Hsla, MouseButton, Pixels, ScrollHandle, ShapedLine,
+    SharedString, Size, TextAlign, TextRun, Window,
 };
 use std::rc::Rc;
 
-pub const ROW_H: f32 = 28.;
-const MENU_W: f32 = 280.;
+pub const ROW_H: f32 = 34.;
+const MENU_W: f32 = 380.;
+/// Breite der Spalte mit dem gesetzten Symbol.
+const GLYPH_W: f32 = 64.;
+const GLYPH_SIZE: f32 = 15.;
 const MAX_ROWS: f32 = 8.;
 
 /// Wird mit dem Index der gewählten Zeile aufgerufen.
@@ -28,6 +33,8 @@ pub struct SlashHandlers {
     pub on_hover: OnPick,
     pub on_close: OnClose,
     pub motion: Motion,
+    /// Schrift für die gesetzten Symbole.
+    pub font: SharedString,
 }
 
 /// Abstand zum Fensterrand.
@@ -58,6 +65,8 @@ pub struct SlashRow {
     pub icon: &'static str,
     /// Gedämpfter Zusatz rechts (z. B. der Ordner).
     pub detail: SharedString,
+    /// LaTeX, das links gesetzt gezeigt wird (das, was der Befehl erzeugt).
+    pub glyph: Option<SharedString>,
 }
 
 /// Das Menü, verankert bei `at` (unter dem Cursor). `on_pick` bekommt den
@@ -76,6 +85,7 @@ pub fn slash_menu(
         on_hover,
         on_close,
         motion,
+        font,
     } = handlers;
     let theme = theme.clone();
     let body = if rows.is_empty() {
@@ -106,11 +116,21 @@ pub fn slash_menu(
                     .cursor_pointer()
                     .when(ix == selected, |d| d.bg(theme.bg_hover))
                     .child(icon(row.icon).size(ICON_MD).color(theme.fg_muted))
-                    .child(div().flex_1().truncate().child(row.label.clone()))
+                    .when_some(row.glyph.clone(), |d, src| {
+                        d.child(glyph(src, &font, theme.fg_default))
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .when(row.glyph.is_some(), |d| d.w(px(104.)))
+                            .truncate()
+                            .child(row.label.clone()),
+                    )
                     .when(!row.detail.is_empty(), |d| {
                         d.child(
                             div()
-                                .max_w(px(110.))
+                                .flex_1()
+                                .min_w_0()
                                 .truncate()
                                 .text_color(theme.fg_muted)
                                 .child(row.detail.clone()),
@@ -147,17 +167,128 @@ pub fn slash_menu(
                         .text_color(theme.fg_default)
                         .children(body),
                 )
-                .child(crate::ui::scrollbar::scrollbar("slash-scrollbar", scroll)),
+                .child(crate::ui::scrollbar::scrollbar("slash-scrollbar", scroll).pinned()),
             "slash-menu-in",
             &motion,
         )),
     )
 }
 
+/// Misst Text für die Formelsetzung mit dem Textsystem des Fensters.
+struct GlyphMeasure<'a> {
+    window: &'a Window,
+    font: &'a SharedString,
+    color: Hsla,
+}
+
+impl GlyphMeasure<'_> {
+    fn shape(&self, text: &str, size: f32, italic: bool) -> ShapedLine {
+        let text = SharedString::from(text.to_string());
+        let run = TextRun {
+            len: text.len(),
+            font: Font {
+                family: self.font.clone(),
+                features: FontFeatures::default(),
+                fallbacks: None,
+                weight: FontWeight::NORMAL,
+                style: if italic {
+                    FontStyle::Italic
+                } else {
+                    FontStyle::Normal
+                },
+            },
+            color: self.color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        self.window
+            .text_system()
+            .shape_line(text, px(size), &[run], None)
+    }
+}
+
+impl math::Measure for GlyphMeasure<'_> {
+    fn width(&self, text: &str, size: f32, italic: bool) -> f32 {
+        f32::from(self.shape(text, size, italic).width())
+    }
+}
+
+/// Eine kleine gesetzte Formel in fester Spalte, mittig in der Zeile.
+fn glyph(src: SharedString, font: &SharedString, color: Hsla) -> impl IntoElement {
+    let font = font.clone();
+    div().flex_none().w(px(GLYPH_W)).h_full().child(
+        canvas(
+            |bounds, _, _| bounds,
+            move |bounds: Bounds<Pixels>, _, window, cx| {
+                // Erst setzen und formen (borgt das Fenster), dann zeichnen.
+                let (l, shaped) = {
+                    let m = GlyphMeasure {
+                        window,
+                        font: &font,
+                        color,
+                    };
+                    let l = math::layout(&src, GLYPH_SIZE, &m);
+                    let shaped: Vec<Option<ShapedLine>> = l
+                        .items
+                        .iter()
+                        .map(|it| match it {
+                            math::Item::Text {
+                                text, size, italic, ..
+                            } => Some(m.shape(text, *size, *italic)),
+                            _ => None,
+                        })
+                        .collect();
+                    (l, shaped)
+                };
+                // Zu breite Formeln (Matrizen) beginnen links, schmale stehen mittig.
+                let x0 = bounds.origin.x + px(((GLYPH_W - l.w) / 2.).max(0.));
+                let base = bounds.origin.y
+                    + (bounds.size.height - px(l.ascent + l.descent)) / 2.
+                    + px(l.ascent);
+                for (it, line) in l.items.iter().zip(shaped) {
+                    match it {
+                        math::Item::Text { x, y, size, .. } => {
+                            let at = point(x0 + px(*x), base + px(*y - *size * 0.8));
+                            if let Some(line) = line {
+                                line.paint(at, px(*size), TextAlign::Left, None, window, cx)
+                                    .ok();
+                            }
+                        }
+                        math::Item::Rule { x, y, w, h } => {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(x0 + px(*x), base + px(*y)),
+                                    size(px(*w), px(*h)),
+                                ),
+                                color,
+                            ));
+                        }
+                        math::Item::Line { points, thickness } => {
+                            let mut b = gpui::PathBuilder::stroke(px(*thickness));
+                            for (i, (px_, py_)) in points.iter().enumerate() {
+                                let at = point(x0 + px(*px_), base + px(*py_));
+                                if i == 0 {
+                                    b.move_to(at);
+                                } else {
+                                    b.line_to(at);
+                                }
+                            }
+                            if let Ok(path) = b.build() {
+                                window.paint_path(path, color);
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        .size_full(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::point;
 
     fn caret(x: f32, y: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(2.), px(24.)))
