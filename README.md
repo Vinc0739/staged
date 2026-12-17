@@ -7,8 +7,6 @@
 
 # Staged
 
-**Stage your thoughts. Commit your work.**
-
 Eine schnelle Notiz-App für den Desktop, per Tastatur bedienbar, mit eingebauter Git-Sicherung.<br>
 Geschrieben in Rust mit [GPUI](https://www.gpui.rs).
 
