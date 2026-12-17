@@ -2300,7 +2300,8 @@ impl FlowElement {
         cx: &mut App,
     ) {
         let lines = &flow.lines[run];
-        let caret = self.style.caret.start;
+        // Der Auswahlkopf zählt, nicht der sortierte Anfang der Auswahl.
+        let caret = self.selection.head;
         // Zeile mit dem Cursor unter den Quelltextzeilen des Blocks (zählt ohne Zäune).
         let current = lines
             .iter()
@@ -3579,6 +3580,8 @@ impl EditorView {
         };
         if let Some(new) = crate::editor::markdown::toggle_info_flag(line, "ln") {
             self.replace_keep_caret(fence, &new, window, cx);
+            // Ein Klick auf den Schalter lässt die Ansicht stehen, auch wenn der Cursor woanders ist.
+            self.reveal = false;
         }
     }
 
@@ -8043,6 +8046,22 @@ mod tests {
         })
         .unwrap();
         assert!(text(&w, &mut vcx).contains("\\times"));
+    }
+
+    #[gpui::test]
+    fn the_line_number_switch_in_the_header_does_not_scroll_to_the_cursor(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("a\n```rust\nlet x = 1;\n```\nb\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        w.update(&mut vcx, |v, window, cx| {
+            v.toggle_line_numbers(2..9, window, cx);
+            assert!(!v.reveal, "die Ansicht springt nicht zum Cursor");
+        })
+        .unwrap();
+        assert!(text(&w, &mut vcx).contains("```rust ln"));
     }
 
     #[test]
