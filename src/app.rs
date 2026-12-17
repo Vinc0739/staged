@@ -8833,7 +8833,7 @@ mod tests {
                     t,
                     ..Prop::default()
                 };
-                s.change_tree(cx, |tree| tree.add_prop(note, prop));
+                s.change_tree(cx, note, |tree| tree.add_prop(note, prop));
             }
             s.open_page(note, cx);
         });
@@ -8908,7 +8908,7 @@ mod tests {
                     v: v.into(),
                     ..Prop::default()
                 };
-                s.change_tree(cx, |tree| tree.add_prop(a, prop));
+                s.change_tree(cx, a, |tree| tree.add_prop(a, prop));
             }
             s.open_page(a, cx);
         });
@@ -8951,7 +8951,7 @@ mod tests {
                 v: "alt".into(),
                 ..Prop::default()
             };
-            s.change_tree(cx, |tree| tree.add_prop(a, prop));
+            s.change_tree(cx, a, |tree| tree.add_prop(a, prop));
             s.open_page(a, cx);
         });
         cx.run_until_parked();
@@ -8967,7 +8967,7 @@ mod tests {
         // Offen, nichts getippt, der Wert ändert sich von außen.
         click(&mut vcx, "prop-value-0");
         sb.update(&mut vcx, |s, cx| {
-            s.change_tree(cx, |t| t.set_value(a, "Ort", "neu"))
+            s.change_tree(cx, a, |t| t.set_value(a, "Ort", "neu"))
         });
         vcx.run_until_parked();
         vcx.simulate_keystrokes("enter");
@@ -9004,7 +9004,7 @@ mod tests {
         let folder = entry_of(cx, w, "Mathe");
         w.update(cx, |_, window, cx| {
             sb.update(cx, |s, cx| {
-                s.change_tree(cx, |t| {
+                s.change_tree(cx, folder, |t| {
                     t.add_prop(
                         folder,
                         Prop {

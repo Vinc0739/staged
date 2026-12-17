@@ -1669,10 +1669,22 @@ impl SidebarView {
     pub fn change_tree(
         &mut self,
         cx: &mut Context<Self>,
+        id: EntryId,
         change: impl FnOnce(&mut NoteTree) -> anyhow::Result<()>,
     ) -> bool {
         let ok = match change(&mut self.tree) {
-            Ok(()) => true,
+            Ok(()) => {
+                // Die geschriebene Datei melden (bei Ordnern `.tree.toml`), damit Git
+                // und offene Editoren davon erfahren.
+                if let Some(e) = self.tree.get(id) {
+                    let path = match e.kind {
+                        NodeKind::Tree => e.path.join(crate::notes::storage::TREE_META),
+                        NodeKind::Node => e.path.clone(),
+                    };
+                    cx.emit(SidebarEvent::FilesChanged(vec![path]));
+                }
+                true
+            }
             Err(e) => {
                 self.fail(format!("Eigenschaft nicht speicherbar: {e}"), None, cx);
                 false

@@ -23,6 +23,7 @@ use gpui_kit::component::calendar::Date;
 use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
 use gpui_kit::component::{Sizable as _, Size};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// Linke Spalte: Dropdown (Icon) und Name.
 const NAME_W: f32 = 220.;
@@ -102,6 +103,9 @@ struct Edit {
 }
 
 /// Wo der Cursor beim Betreten einer Zelle steht.
+/// Antwort eines Textdialogs: `false`, wenn das Schreiben scheiterte.
+type AskThen = Rc<dyn Fn(&mut PropsPanel, &str, &mut Window, &mut Context<PropsPanel>) -> bool>;
+
 #[derive(Clone, Copy)]
 enum Caret {
     All,
@@ -184,7 +188,7 @@ impl PropsPanel {
         f: impl FnOnce(&mut NoteTree, EntryId) -> anyhow::Result<()>,
     ) -> bool {
         let ok = match (self.sidebar.clone(), self.id) {
-            (Some(sb), Some(id)) => sb.update(cx, |s, cx| s.change_tree(cx, |t| f(t, id))),
+            (Some(sb), Some(id)) => sb.update(cx, |s, cx| s.change_tree(cx, id, |t| f(t, id))),
             _ => true,
         };
         cx.notify();
@@ -232,8 +236,23 @@ impl PropsPanel {
         placeholder: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
-        then: impl Fn(&mut Self, &str, &mut Window, &mut Context<Self>) + 'static,
+        then: impl Fn(&mut Self, &str, &mut Window, &mut Context<Self>) -> bool + 'static,
     ) {
+        self.ask_shared(title, initial, placeholder, window, cx, Rc::new(then));
+    }
+
+    /// Der Dialog schließt sich nach dem Abschicken. Scheitert das Schreiben, öffnet er
+    /// mit der Eingabe erneut, damit nichts verloren geht.
+    fn ask_shared(
+        &mut self,
+        title: String,
+        initial: String,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: AskThen,
+    ) {
+        let again = (title.clone(), then.clone());
         let dialog = PromptDialog::open(
             &self.overlay,
             PromptKind::Text {
@@ -251,8 +270,18 @@ impl PropsPanel {
             window,
             move |this, _, ev: &PromptEvent, window, cx| {
                 let PromptEvent::Submit(text) = ev;
-                let (text, then) = (text.clone(), &then);
-                then(this, &text, window, cx);
+                let text = text.clone();
+                if then(this, &text, window, cx) {
+                    return;
+                }
+                let (title, then) = again.clone();
+                // Der Dialog nimmt sich erst nach dem Abschicken vom Stapel: zweimal
+                // aufschieben, damit der neue nicht mit ihm verschwindet.
+                cx.defer_in(window, move |_, window, cx| {
+                    cx.defer_in(window, move |this, window, cx| {
+                        this.ask_shared(title, text, "z. B. offen, fertig", window, cx, then);
+                    });
+                });
             },
         )
         .detach();
@@ -634,6 +663,11 @@ impl PropsPanel {
     fn set_type(&mut self, prop: Prop, t: PropType, window: &mut Window, cx: &mut Context<Self>) {
         let name = prop.k.clone();
         let prop_type = prop.t;
+        // Das Menü hat eine Kopie aus der Zeit des Öffnens: den aktuellen Stand nehmen.
+        let Some(current) = self.prop(&name, cx).filter(|e| e.prop.t == prop_type) else {
+            return;
+        };
+        let prop = current.prop;
         let v = props::normalize(t, &prop.v).unwrap_or_default();
         let next = Prop { t, v, ..prop };
         if t.has_options() {
@@ -643,10 +677,10 @@ impl PropsPanel {
             let next_name = name.clone();
             self.ask_options(&next, window, cx, move |this, o, cx| {
                 let Some(cur) = this.prop(&next_name, cx) else {
-                    return;
+                    return true;
                 };
                 if cur.prop.t != from {
-                    return;
+                    return true;
                 }
                 let v = props::normalize(t, &cur.prop.v).unwrap_or_default();
                 this.update(
@@ -658,7 +692,7 @@ impl PropsPanel {
                         ..cur.prop
                     },
                     cx,
-                );
+                )
             });
         } else {
             self.update(
@@ -733,7 +767,7 @@ impl PropsPanel {
         prop: &Prop,
         window: &mut Window,
         cx: &mut Context<Self>,
-        then: impl Fn(&mut Self, Vec<String>, &mut Context<Self>) + 'static,
+        then: impl Fn(&mut Self, Vec<String>, &mut Context<Self>) -> bool + 'static,
     ) {
         self.ask(
             format!("Werte von „{}“, mit Komma getrennt", prop.k),
@@ -748,7 +782,7 @@ impl PropsPanel {
                         o.push(v.to_string());
                     }
                 }
-                then(this, o, cx);
+                then(this, o, cx)
             },
         );
     }
@@ -840,9 +874,9 @@ impl PropsPanel {
                     let key = name.clone();
                     this.ask_options(&prop, window, cx, move |this, o, cx| {
                         let Some(cur) = this.prop(&key, cx) else {
-                            return;
+                            return true;
                         };
-                        this.update(key.clone(), Prop { o, ..cur.prop }, cx);
+                        this.update(key.clone(), Prop { o, ..cur.prop }, cx)
                     })
                 }
                 Do::Rename => this.rename(&name, window, cx),

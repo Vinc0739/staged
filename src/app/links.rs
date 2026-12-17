@@ -408,7 +408,8 @@ impl Workspace {
                 .as_ref()
                 .map(|e| e.read(cx).note().read(cx).buffer().text())
         } else {
-            read_note(path)
+            // Nur Notizen im Notizordner: ein Link darf keine fremde Datei lesen.
+            read_note_in(self.root.as_deref()?, path)
         }?;
         find_heading(&text, anchor)
     }
@@ -455,9 +456,24 @@ impl Workspace {
         match index.resolve_link(&link, &from) {
             LinkTarget::Note(path) => {
                 // Die Seite eines Ordners entsteht beim ersten Öffnen.
-                if crate::notes::links::is_folder_page(&path) && !path.exists() {
-                    if let Err(e) = crate::notes::storage::write_atomic_new(&path, b"") {
-                        return self.say(Notice::info(format!("{e:#}"), vec![]), cx);
+                if crate::notes::links::is_folder_page(&path) {
+                    // Erst nachsehen, ohne einem Link zu folgen.
+                    match std::fs::symlink_metadata(&path) {
+                        Ok(m) if m.file_type().is_symlink() => {
+                            return self.say(
+                                Notice::info(
+                                    "Die Seite dieses Ordners ist ein Link und wird nicht geöffnet.",
+                                    vec![],
+                                ),
+                                cx,
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            if let Err(e) = crate::notes::storage::write_atomic_new(&path, b"") {
+                                return self.say(Notice::info(format!("{e:#}"), vec![]), cx);
+                            }
+                        }
                     }
                 }
                 if crate::debug::enabled(cx) {
