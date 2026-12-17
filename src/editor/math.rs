@@ -1774,6 +1774,71 @@ pub fn layout(src: &str, size: f32, m: &dyn Measure) -> Layout {
     place(&parse(src), m, size)
 }
 
+/// Farbbereiche einer Quelltextzeile (Byte-Lage): Befehle (`\frac`) als Schlüsselwort, Zahlen,
+/// Operatoren (`= + - < >`) wie Zeichenketten, Gerüst (`{ } [ ] ^ _ &`) und `%`-Kommentare gedämpft.
+pub fn highlight(line: &str) -> Vec<(std::ops::Range<usize>, crate::editor::highlight::Tok)> {
+    use crate::editor::highlight::Tok;
+    let mut out = Vec::new();
+    let mut it = line.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        let end = |it: &mut std::iter::Peekable<std::str::CharIndices>, ok: fn(char) -> bool| {
+            let mut e = i + c.len_utf8();
+            while let Some(&(j, d)) = it.peek() {
+                if !ok(d) {
+                    break;
+                }
+                e = j + d.len_utf8();
+                it.next();
+            }
+            e
+        };
+        match c {
+            '%' => {
+                out.push((i..line.len(), Tok::Comment));
+                break;
+            }
+            '\\' => {
+                // `\\` (Zeilenumbruch) und `\,` sind ein einzelnes Zeichen, sonst ein Wort.
+                let e = match it.peek() {
+                    Some(&(j, d)) if d.is_alphabetic() => {
+                        it.next();
+                        end_word(&mut it, j + d.len_utf8())
+                    }
+                    Some(&(j, d)) => {
+                        it.next();
+                        j + d.len_utf8()
+                    }
+                    None => i + 1,
+                };
+                out.push((i..e, Tok::Keyword));
+            }
+            '0'..='9' => {
+                let e = end(&mut it, |d| d.is_ascii_digit() || d == '.');
+                out.push((i..e, Tok::Number));
+            }
+            '=' | '+' | '-' | '<' | '>' | '*' | '/' | '|' => {
+                out.push((i..i + 1, Tok::Str));
+            }
+            '{' | '}' | '[' | ']' | '^' | '_' | '&' => {
+                out.push((i..i + 1, Tok::Comment));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn end_word(it: &mut std::iter::Peekable<std::str::CharIndices>, mut e: usize) -> usize {
+    while let Some(&(j, d)) = it.peek() {
+        if !d.is_alphabetic() {
+            break;
+        }
+        e = j + d.len_utf8();
+        it.next();
+    }
+    e
+}
+
 /// Löst `$$ … $$` aus Zeilen heraus. Ein Block ist eine Zeile `$$ x $$` oder eine Folge
 /// von `$$` bis zur nächsten `$$`-Zeile.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2061,6 +2126,40 @@ mod tests {
             Some("$$ right")
         );
         assert_eq!(with_numbers_toggled("x = 1"), None);
+    }
+
+    #[test]
+    fn the_source_gets_colours_for_commands_numbers_operators_structure_and_comments() {
+        use crate::editor::highlight::Tok::*;
+        let src = r"\frac{12}{x} = 3.5 % Rest";
+        let got: Vec<(&str, _)> = highlight(src)
+            .into_iter()
+            .map(|(r, t)| (&src[r], t))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("\\frac", Keyword),
+                ("{", Comment),
+                ("12", Number),
+                ("}", Comment),
+                ("{", Comment),
+                ("}", Comment),
+                ("=", Str),
+                ("3.5", Number),
+                ("% Rest", Comment),
+            ]
+        );
+        let src = r"a \\ b \, \%";
+        let got: Vec<&str> = highlight(src)
+            .iter()
+            .map(|(r, _)| &src[r.clone()])
+            .collect();
+        assert_eq!(
+            got,
+            vec!["\\\\", "\\,", "\\%"],
+            "Umbruch, Abstand und \\% sind je ein Zeichen"
+        );
     }
 
     #[test]

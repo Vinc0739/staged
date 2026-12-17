@@ -790,6 +790,8 @@ fn bottom_margin(line: &FlowLine) -> Pixels {
 const CODE_TITLE_H: f32 = 6.;
 /// Schlanke Kopfzeile eines Formelblocks (nur zwei Knöpfe rechts).
 const MATH_HEADER_H: f32 = 24.;
+/// Breite der beiden Knöpfe in der ersten Zeile eines Formelblocks.
+const MATH_TOOLS_W: f32 = (MATH_HEADER_H + 4.) * 2.;
 /// Titelzeile eines Code-Blocks mit der Sprachauswahl.
 const CODE_HEADER_H: f32 = crate::ui::controls::CONTROL_H;
 /// Abstand über der Titelleiste und unter dem Block (außerhalb des Kastens) und Polster darunter (innen):
@@ -888,6 +890,7 @@ fn header_toggle(
         .ghost()
         .w(px(height + 4.))
         .h(px(height))
+        .px_0()
         .when(on, |b| b.bg(theme.accent_subtle))
         .child(crate::icons::icon(glyph).size(px(14.)).color(if on {
             theme.accent
@@ -1352,8 +1355,13 @@ impl WinMeasure<'_> {
     }
 
     fn shape(&self, text: &str, size: f32, italic: bool) -> ShapedLine {
+        self.shape_in(text, size, italic, self.st.fg)
+    }
+
+    fn shape_in(&self, text: &str, size: f32, italic: bool, color: Hsla) -> ShapedLine {
         let text = SharedString::from(text.to_string());
-        let run = self.run(&text, italic);
+        let mut run = self.run(&text, italic);
+        run.color = color;
         self.window
             .text_system()
             .shape_line(text, px(size), &[run], None)
@@ -1433,8 +1441,14 @@ fn math_row(src: &str, st: &FlowStyle, m: &WinMeasure) -> MathRow {
                 size,
                 italic,
             } => {
-                row.texts
-                    .push((m.shape(text, *size, *italic), px(*x), px(*y), px(*size)));
+                // Die gesetzte Formel bleibt einfarbig (Textfarbe).
+                let color = st.fg;
+                row.texts.push((
+                    m.shape_in(text, *size, *italic, color),
+                    px(*x),
+                    px(*y),
+                    px(*size),
+                ));
             }
             math::Item::Rule { x, y, w, h } => {
                 row.rules
@@ -1707,7 +1721,13 @@ fn build_flow(
                 .unwrap_or_default();
             hl_state = Default::default();
         }
-        let code_tokens = if in_fence
+        let code_tokens = if editing_math
+            && !st.raw
+            && math::open_marker(content).is_none()
+            && !math::close_marker(content)
+        {
+            math::highlight(content)
+        } else if in_fence
             && was_open
             && !st.raw
             && crate::editor::markdown::fence_info(content).is_none()
@@ -1899,7 +1919,13 @@ fn build_flow(
                     })
                 })
                 .collect();
-            let wrap = width.map(|w| w.max(px(24.)));
+            // Die erste Zeile eines Formelblocks lässt rechts Platz für die beiden Knöpfe.
+            let tools = if line_ix > 0 && maths.first.contains(&(line_ix - 1)) && !st.raw {
+                px(MATH_TOOLS_W + 8.)
+            } else {
+                px(0.)
+            };
+            let wrap = width.map(|w| (w - tools).max(px(24.)));
             window
                 .text_system()
                 .shape_text(
@@ -3801,7 +3827,7 @@ impl EditorView {
                 })),
             ));
         let width = self.text_bounds.size.width;
-        let right_w = px((MATH_HEADER_H + 4.) * 2.);
+        let right_w = px(MATH_TOOLS_W);
         vec![div()
             .absolute()
             .top(code.top + px(CODE_TITLE_H + 3.))
@@ -9966,6 +9992,41 @@ mod tests {
                 vcx.debug_bounds("block-group-Code").is_some(),
                 "{dock:?} im Code"
             );
+        }
+    }
+
+    #[gpui::test]
+    fn no_button_pokes_out_of_the_bar_at_any_width(cx: &mut TestAppContext) {
+        use toolbar::Dock::*;
+        for dock in [Top, Left] {
+            let (_d, w, mut vcx) = open_host(cx, CODE_NOTE, toolbar::Mode::Always, dock);
+            put_cursor(&w, &mut vcx, 14);
+            for len in (240..1400).step_by(13) {
+                let size = if dock.vertical() {
+                    gpui::size(px(600.), px(len as f32))
+                } else {
+                    gpui::size(px(len as f32), px(600.))
+                };
+                vcx.simulate_resize(size);
+                settle(&mut vcx);
+                let bar = vcx.debug_bounds("block-bar").unwrap();
+                for ix in 0..40 {
+                    let Some(b) =
+                        vcx.debug_bounds(Box::leak(format!("toolbar-btn-{ix}").into_boxed_str()))
+                    else {
+                        continue;
+                    };
+                    let (lo, hi, blo, bhi) = if dock.vertical() {
+                        (b.top(), b.bottom(), bar.top(), bar.bottom())
+                    } else {
+                        (b.left(), b.right(), bar.left(), bar.right())
+                    };
+                    assert!(
+                        lo >= blo + px(5.) && hi <= bhi - px(5.),
+                        "{dock:?} {len}: Knopf {ix} {b:?} ragt aus {bar:?}"
+                    );
+                }
+            }
         }
     }
 
