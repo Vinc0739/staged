@@ -175,6 +175,8 @@ pub struct Scrollbar {
     id: ElementId,
     source: Source,
     axis: Axis,
+    /// Immer sichtbar, auch ohne Zeiger und Bewegung (Menüs).
+    pinned: bool,
 }
 
 /// Leiste für ein Element mit `ScrollHandle`.
@@ -183,6 +185,7 @@ pub fn scrollbar(id: impl Into<ElementId>, handle: &ScrollHandle) -> Scrollbar {
         id: id.into(),
         source: Source::Plain(handle.clone()),
         axis: Axis::Vertical,
+        pinned: false,
     }
 }
 
@@ -192,6 +195,7 @@ pub fn hscrollbar(id: impl Into<ElementId>, handle: &ScrollHandle) -> Scrollbar 
         id: id.into(),
         source: Source::Plain(handle.clone()),
         axis: Axis::Horizontal,
+        pinned: false,
     }
 }
 
@@ -241,6 +245,7 @@ pub fn virtual_scrollbar(
         id: id.into(),
         source: Source::Virtual { max, scrolled, set },
         axis: Axis::Vertical,
+        pinned: false,
     }
 }
 
@@ -250,7 +255,21 @@ pub fn list_scrollbar(id: impl Into<ElementId>, handle: &UniformListScrollHandle
         id: id.into(),
         source: Source::List(handle.clone()),
         axis: Axis::Vertical,
+        pinned: false,
     }
+}
+
+impl Scrollbar {
+    /// Der Daumen bleibt sichtbar, auch am Anfang und ohne Zeiger.
+    pub fn pinned(mut self) -> Self {
+        self.pinned = true;
+        self
+    }
+}
+
+/// Ob der Daumen gezeichnet wird.
+fn thumb_visible(pinned: bool, hovered: bool, dragging: bool, recent: bool) -> bool {
+    pinned || hovered || dragging || recent
 }
 
 impl RenderOnce for Scrollbar {
@@ -290,7 +309,7 @@ impl RenderOnce for Scrollbar {
                     .is_some_and(|t| now.duration_since(t) < LINGER),
             )
         };
-        let visible = hovered || dragging || recent;
+        let visible = thumb_visible(self.pinned, hovered, dragging, recent);
         let color = if dragging {
             theme.fg_muted
         } else {
@@ -419,6 +438,16 @@ fn install_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pinned_thumb_shows_at_rest_an_unpinned_one_hides() {
+        assert!(!thumb_visible(false, false, false, false));
+        assert!(thumb_visible(false, true, false, false));
+        assert!(
+            thumb_visible(true, false, false, false),
+            "Menüs: auch am Anfang"
+        );
+    }
 
     #[test]
     fn nothing_to_scroll_means_no_thumb() {

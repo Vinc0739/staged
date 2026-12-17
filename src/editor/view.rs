@@ -47,7 +47,7 @@ use crate::ui::menu::{MenuAnchor, MenuItem};
 use crate::views::find_bar::{FindBar, FindEvent};
 use crate::views::icon_picker::{IconPick, IconPicker};
 use crate::views::slash_menu::{
-    slash_menu, slash_placement, OnClose, OnPick, SlashHandlers, SlashRow,
+    menu_width, slash_menu, slash_placement, OnClose, OnPick, SlashHandlers, SlashRow,
 };
 use anyhow::Result;
 use gpui::{
@@ -4955,6 +4955,10 @@ impl EditorView {
             return;
         }
         self.replace_range(c.offer.start..to, &item.insert, window, cx);
+        // Der gesetzte Befehl kann Teiltreffer eines längeren sein (`\times` in `\otimes`);
+        // das Angebot bleibt für diese Stelle zu, sonst fängt es das nächste Enter ab.
+        self.completion = None;
+        self.completion_dismissed = Some(c.offer.start);
         let mut at = c.offer.start + item.caret;
         if c.offer.kind == complete::Kind::Language {
             // Der Zaun verschwindet wieder: der Cursor geht in die erste Codezeile.
@@ -4993,9 +4997,15 @@ impl EditorView {
                     complete::Kind::Icon => crate::icon_index::index()
                         .get(&i.label)
                         .map_or(icon, |e| e.name),
-                    _ => icon,
+                    // LaTeX-Befehle zeigen das Icon ihrer Rubrik.
+                    _ => i.group.map_or(icon, |g| g.icon()),
                 },
-                detail: i.detail.clone().into(),
+                // LaTeX-Befehle zeigen statt der Beschreibung ihr gesetztes Ergebnis.
+                detail: match i.group {
+                    Some(_) => SharedString::default(),
+                    None => i.detail.clone().into(),
+                },
+                glyph: i.preview().map(Into::into),
             })
             .collect();
         let at = match c.anchor {
@@ -5006,7 +5016,12 @@ impl EditorView {
             }
             None => self.caret_bounds(cx)?,
         };
-        let placement = slash_placement(at, rows.len(), window.viewport_size());
+        let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
+        let font = cx
+            .try_global::<Fonts>()
+            .map_or(SharedString::default(), |f| f.families.editor.clone());
+        let width = menu_width(&rows, ui_size, &font, window);
+        let placement = slash_placement(at, rows.len(), window.viewport_size(), width);
         let weak = cx.weak_entity();
         let pick: OnPick = {
             let weak = weak.clone();
@@ -5036,7 +5051,6 @@ impl EditorView {
             })
             .ok();
         });
-        let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
         Some(
             slash_menu(
                 &rows,
@@ -5050,6 +5064,7 @@ impl EditorView {
                     on_hover: hover,
                     on_close: close,
                     motion: crate::ui::motion::Motion::of(cx),
+                    font,
                 },
             )
             .into_any_element(),
@@ -5503,9 +5518,15 @@ impl EditorView {
                 label: c.label.into(),
                 icon: c.icon,
                 detail: SharedString::default(),
+                glyph: None,
             })
             .collect();
-        let placement = slash_placement(at, rows.len(), window.viewport_size());
+        let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
+        let font = cx
+            .try_global::<Fonts>()
+            .map_or(SharedString::default(), |f| f.families.editor.clone());
+        let width = menu_width(&rows, ui_size, &font, window);
+        let placement = slash_placement(at, rows.len(), window.viewport_size(), width);
         let weak = cx.weak_entity();
         let pick: OnPick = {
             let weak = weak.clone();
@@ -5535,7 +5556,6 @@ impl EditorView {
             })
             .ok();
         });
-        let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
         Some(
             slash_menu(
                 &rows,
@@ -5549,6 +5569,7 @@ impl EditorView {
                     on_hover: hover,
                     on_close: close,
                     motion: crate::ui::motion::Motion::of(cx),
+                    font,
                 },
             )
             .into_any_element(),
@@ -7925,6 +7946,37 @@ mod tests {
         })
         .unwrap();
         assert_eq!(text(&w, &mut vcx), "a\n```python\nlet x = 1;\n```\nb\n");
+    }
+
+    #[gpui::test]
+    fn picking_a_suggestion_does_not_open_the_list_again_for_a_partial_match(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("$$\n\n$$\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        // `\tim` bietet `\times` und `\otimes` an.
+        w.update(&mut vcx, |v, window, cx| {
+            v.replace_range(3..3, "\\tim", window, cx);
+            let c = v.completion.as_ref().expect("Angebot offen");
+            assert!(c.offer.items.len() > 1);
+            let ix = c
+                .offer
+                .items
+                .iter()
+                .position(|i| i.label == "\\times")
+                .unwrap();
+            v.completion_pick(ix, window, cx);
+            assert!(
+                v.completion.is_none(),
+                "nach der Übernahme bleibt die Liste zu, sonst blockiert sie Enter"
+            );
+        })
+        .unwrap();
+        assert!(text(&w, &mut vcx).contains("\\times"));
     }
 
     #[test]

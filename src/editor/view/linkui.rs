@@ -444,9 +444,15 @@ impl EditorView {
                     Suggestion::Create { .. } => "plus",
                 },
                 detail: s.detail().into(),
+                glyph: None,
             })
             .collect();
-        let placement = slash_placement(at, slash_rows.len(), window.viewport_size());
+        let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
+        let font = cx
+            .try_global::<Fonts>()
+            .map_or(SharedString::default(), |f| f.families.editor.clone());
+        let width = menu_width(&slash_rows, ui_size, &font, window);
+        let placement = slash_placement(at, slash_rows.len(), window.viewport_size(), width);
         let weak = cx.weak_entity();
         let pick: OnPick = {
             let weak = weak.clone();
@@ -476,7 +482,6 @@ impl EditorView {
             })
             .ok();
         });
-        let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
         Some(
             slash_menu(
                 &slash_rows,
@@ -490,6 +495,7 @@ impl EditorView {
                     on_hover: hover,
                     on_close: close,
                     motion: crate::ui::motion::Motion::of(cx),
+                    font,
                 },
             )
             .into_any_element(),
