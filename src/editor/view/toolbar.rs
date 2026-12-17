@@ -218,9 +218,16 @@ impl EditorView {
                             .on(align == math::MathAlign::Right),
                     ],
                 ));
+                let numbers = fences::math_open_at(&text, self.selection(cx).head)
+                    .and_then(|(l, _)| math::open_options(&text[l]))
+                    .is_some_and(|(_, n)| n);
                 groups.push((
                     "Formel",
-                    vec![item("function", "LaTeX-Befehle", ed::MathCommands)],
+                    vec![
+                        item("function", "LaTeX-Befehle", ed::MathCommands),
+                        item("hash-straight", "Zeilennummern", ed::CodeToggleLines).on(numbers),
+                        item("copy", "LaTeX kopieren", ed::CodeCopy),
+                    ],
                 ));
             }
             None => {}

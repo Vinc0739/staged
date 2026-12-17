@@ -694,6 +694,16 @@ struct MathRow {
     /// Leerer Block: er bekommt einen Rahmen mit Hinweis, damit man ihn findet.
     hint: Option<ShapedLine>,
     align: math::MathAlign,
+    /// Vorschau im Kasten: Beschriftung und wie weit die Fläche unter die Zeile reicht
+    /// (bis zum Kastenrand, wenn die schließende `$$`-Zeile verborgen ist).
+    caption: Option<ShapedLine>,
+    /// Streifen für die Beschriftung über der gesetzten Vorschau.
+    caption_h: Pixels,
+    /// Volle Höhe der gesetzten Formel (über und unter der Grundlinie).
+    full_h: Pixels,
+    tail: Pixels,
+    /// Breite des Zeilennummernstreifens links, den die Vorschau mit überdeckt.
+    gutter: Pixels,
 }
 
 /// Eine Zeile einer gezeigten Tabelle: gesetzte Zellen und die Spaltengrenzen.
@@ -747,12 +757,14 @@ struct Flow {
     code_boxes: Vec<CodeBox>,
 }
 
-/// Ein Code-Block als Kasten: Oberkante, Zaunzeile, Breite des Sprachschilds, Zeilennummern an/aus.
+/// Ein Code- oder Formelblock als Kasten: Oberkante, öffnende Zeile, Zeilennummern an/aus.
 struct CodeBox {
     top: Pixels,
-    /// Öffnende Zaunzeile (Byte-Bereich); nur bei echtem Code.
+    /// Öffnende Zeile (Byte-Bereich): Zaun bei Code, `$$` bei einer Formel.
     fence: Option<Range<usize>>,
     ln_on: bool,
+    /// Ausrichtung, wenn der Kasten ein Formelblock ist.
+    math: Option<math::MathAlign>,
 }
 
 /// Abstand über dem Kasten in der Öffnungszeile eines Blocks (sonst 0).
@@ -776,6 +788,8 @@ fn bottom_margin(line: &FlowLine) -> Pixels {
 
 /// Höhe der Titelleiste eines Code-Blocks (die ausgeblendete Öffnungszeile).
 const CODE_TITLE_H: f32 = 6.;
+/// Schlanke Kopfzeile eines Formelblocks (nur zwei Knöpfe rechts).
+const MATH_HEADER_H: f32 = 24.;
 /// Titelzeile eines Code-Blocks mit der Sprachauswahl.
 const CODE_HEADER_H: f32 = crate::ui::controls::CONTROL_H;
 /// Abstand über der Titelleiste und unter dem Block (außerhalb des Kastens) und Polster darunter (innen):
@@ -855,6 +869,33 @@ fn tint_color(c: crate::ui::colour::Rgba, background: bool, adapt: Option<bool>)
     crate::theme::hsla_of([c.r, c.g, c.b, c.a])
 }
 
+/// Breite des Streifens für die Zeilennummern bei `count` Zeilen (Ziffern plus Polster).
+fn number_gutter(count: usize, font: Pixels) -> Pixels {
+    let digits = count.max(1).to_string().len() as f32;
+    px(digits * f32::from(font) * 0.85 * 0.62 + 12.)
+}
+
+/// Knopf der Kopfzeile: Symbol, aktiv in der Akzentfarbe auf zartem Grund.
+fn header_toggle(
+    id: (&'static str, usize),
+    glyph: &'static str,
+    on: bool,
+    height: f32,
+    theme: &Theme,
+) -> gpui_kit::component::button::Button {
+    use gpui_kit::component::button::{Button, ButtonVariants as _};
+    Button::new(id)
+        .ghost()
+        .w(px(height + 4.))
+        .h(px(height))
+        .when(on, |b| b.bg(theme.accent_subtle))
+        .child(crate::icons::icon(glyph).size(px(14.)).color(if on {
+            theme.accent
+        } else {
+            theme.fg_muted
+        }))
+}
+
 /// Zeichnet eine gesetzte Formel zentriert in ihrer Zeile.
 fn paint_math_row(
     m: &MathRow,
@@ -876,6 +917,23 @@ fn paint_math_row(
             st.muted.opacity(if m.hint.is_some() { 0.6 } else { 0.4 }),
             gpui::BorderStyle::Solid,
         ));
+    } else {
+        // Vorschau im Kasten: eigene Fläche, durch eine Linie vom Quelltext getrennt.
+        let top = origin.y + line.y + line.height - m.area_h;
+        let area = Bounds::new(
+            point(origin.x - px(8.) - m.gutter, top),
+            size(width + px(16.) + m.gutter, m.area_h + m.tail),
+        );
+        window.paint_quad(fill(area, st.math_bg));
+        window.paint_quad(gpui::outline(
+            area,
+            st.muted.opacity(0.35),
+            gpui::BorderStyle::Solid,
+        ));
+        if let Some(c) = &m.caption {
+            let at = point(origin.x, top + px(4.));
+            c.paint(at, st.body, TextAlign::Left, None, window, cx).ok();
+        }
     }
     if let Some(h) = &m.hint {
         let at = point(
@@ -897,7 +955,8 @@ fn paint_math_row(
     } else {
         line.y + (line.height - m.area_h) / 2.
     };
-    let base = origin.y + area_top + (m.area_h - (m.ascent + st.body * 0.4)) / 2. + m.ascent;
+    let top = area_top + m.caption_h;
+    let base = origin.y + top + (m.area_h - m.caption_h - m.full_h) / 2. + m.ascent;
     for r in &m.rules {
         window.paint_quad(fill(
             Bounds::new(point(x0 + r.origin.x, base + r.origin.y), r.size),
@@ -1355,10 +1414,15 @@ fn math_row(src: &str, st: &FlowStyle, m: &WinMeasure) -> MathRow {
         rules: Vec::new(),
         lines: Vec::new(),
         below: false,
-        area_h: (px(l.ascent) + px(f32::from(st.body) * 0.4) + pad * 2.)
+        area_h: (px(l.height()) + px(f32::from(st.body) * 0.4) + pad * 2.)
             .max(st.body * st.line_spacing),
         hint: None,
         align: math::MathAlign::Center,
+        caption: None,
+        caption_h: px(0.),
+        full_h: px(l.height()),
+        tail: px(0.),
+        gutter: px(0.),
     };
     for it in &l.items {
         match it {
@@ -1420,6 +1484,19 @@ fn build_math(
                 plan.open.insert(b.lines.start);
                 plan.close.insert(b.lines.end - 1);
                 last -= 1;
+                let close_end = starts[b.lines.end - 1] + raws[b.lines.end - 1].len();
+                if !touches(&st.caret, starts[b.lines.end - 1], close_end) {
+                    row.tail = px(CODE_TAIL);
+                }
+            }
+            row.caption = Some(title_label("Vorschau", st, window));
+            // Über der Formel liegt ein eigener Streifen für die Beschriftung; die Fläche ist
+            // so hoch wie die ganze Formel, damit nichts über den Rand ragt.
+            row.caption_h = st.body * 0.75 + px(8.);
+            row.area_h = (row.full_h + st.body).max(row.area_h) + row.caption_h;
+            if b.numbers {
+                let source_lines = b.lines.len().saturating_sub(2).max(1);
+                row.gutter = number_gutter(source_lines, st.body);
             }
             plan.previews.insert(last, row);
         } else {
@@ -1577,6 +1654,7 @@ fn build_flow(
         {
             let opening = maths.open.contains(&line_ix);
             let title_h = if opening {
+                // Formelblock: nur ein schmaler Rand; die Knöpfe liegen über der ersten Zeile.
                 px(CODE_TITLE_H + CODE_TOP_M)
             } else {
                 px(CODE_TAIL + CODE_MARGIN)
@@ -1907,13 +1985,25 @@ fn build_flow(
         let body: Vec<&FlowLine> = lines[i..j].iter().filter(|l| !l.fence).collect();
         if lines[i..j].iter().any(|l| l.fence) && !body.is_empty() {
             let fence_line = &text_src[lines[i].start..lines[i].end];
-            let info = crate::editor::markdown::fence_info(fence_line);
-            let ln_on = info.is_some_and(|inf| crate::editor::markdown::info_has(inf, "ln"));
-            code_boxes.push(CodeBox {
-                top: lines[i].y + top_margin(&lines[i]),
-                fence: info.map(|_| lines[i].start..lines[i].end),
-                ln_on,
-            });
+            let top = lines[i].y + top_margin(&lines[i]);
+            let range = lines[i].start..lines[i].end;
+            if let Some((align, numbers)) = math::open_options(fence_line) {
+                code_boxes.push(CodeBox {
+                    top,
+                    fence: Some(range),
+                    ln_on: numbers,
+                    math: Some(align),
+                });
+            } else {
+                let info = crate::editor::markdown::fence_info(fence_line);
+                let ln_on = info.is_some_and(|inf| crate::editor::markdown::info_has(inf, "ln"));
+                code_boxes.push(CodeBox {
+                    top,
+                    fence: info.map(|_| range),
+                    ln_on,
+                    math: None,
+                });
+            }
         }
         i = j;
     }
@@ -2283,12 +2373,11 @@ impl FlowElement {
     /// Breite des Streifens links vom Code für die Zeilennummern (Ziffern plus Polster).
     fn line_number_gutter(&self, run: &[FlowLine]) -> Pixels {
         let count = run.iter().filter(|l| !l.fence).count().max(1);
-        let digits = count.to_string().len() as f32;
         let font = run
             .iter()
             .find(|l| !l.fence)
             .map_or(self.style.body, |l| l.font_size);
-        px(digits * f32::from(font) * 0.85 * 0.62 + 12.)
+        number_gutter(count, font)
     }
 
     fn paint_line_numbers(
@@ -3598,6 +3687,9 @@ impl EditorView {
             .filter_map(|(ix, code)| {
                 let fence = code.fence.clone()?;
                 let line = text.get(fence.clone())?;
+                if code.math.is_some() {
+                    return Some(self.math_header(ix, code, fence, theme, cx));
+                }
                 let lang = crate::editor::markdown::language_range(line)
                     .map_or("", |r| &line[r])
                     .to_string();
@@ -3673,6 +3765,51 @@ impl EditorView {
             })
             .flatten()
             .collect()
+    }
+
+    /// Kopfzeile eines Formelblocks: nur das Wichtigste, rechts LaTeX kopieren und Zeilennummern.
+    /// Die Ausrichtung steht in der Werkzeugleiste.
+    fn math_header(
+        &self,
+        ix: usize,
+        code: &CodeBox,
+        open: Range<usize>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        let (copy_at, toggle_at) = (open.start, open.clone());
+        let right = div()
+            .flex()
+            .items_center()
+            .child(crate::ui::controls::tipped(
+                "LaTeX kopieren",
+                header_toggle(("math-copy", ix), "copy", false, MATH_HEADER_H, theme).on_click(
+                    cx.listener(move |this, _, _, cx| this.copy_math_source(copy_at, cx)),
+                ),
+            ))
+            .child(crate::ui::controls::tipped(
+                "Zeilennummern",
+                header_toggle(
+                    ("math-lines", ix),
+                    "hash-straight",
+                    code.ln_on,
+                    MATH_HEADER_H,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_math_numbers(toggle_at.clone(), window, cx)
+                })),
+            ));
+        let width = self.text_bounds.size.width;
+        let right_w = px((MATH_HEADER_H + 4.) * 2.);
+        vec![div()
+            .absolute()
+            .top(code.top + px(CODE_TITLE_H + 3.))
+            .left((width - right_w - px(2.)).max(px(0.)))
+            .debug_selector(move || format!("math-tools-{ix}"))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(right)
+            .into_any_element()]
     }
 
     /// „+“ unter dem letzten Block, rechtsbündig: öffnet die Blockauswahl (Slash-Menü) in einer neuen Zeile am Ende.
@@ -3990,13 +4127,25 @@ impl EditorView {
         let text = self.note.read(cx).buffer().text();
         let head = self.selection(cx).head;
         if let Some((line, _)) = fences::math_open_at(&text, head) {
-            let indent = &text[line.clone()]
-                [..text[line.clone()].len() - text[line.clone()].trim_start().len()];
-            let new = match align.word() {
-                "" => format!("{indent}$$"),
-                word => format!("{indent}$$ {word}"),
-            };
-            self.replace_keep_caret(line, &new, w, cx);
+            if let Some(new) = math::with_align(&text[line.clone()], align) {
+                self.replace_keep_caret(line, &new, w, cx);
+            }
+        }
+    }
+
+    /// Schaltet die Zeilennummern des Formelblocks mit der öffnenden Zeile `open` um.
+    fn toggle_math_numbers(&mut self, open: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
+        let text = self.note.read(cx).buffer().text();
+        if let Some(new) = text.get(open.clone()).and_then(math::with_numbers_toggled) {
+            self.replace_keep_caret(open, &new, w, cx);
+        }
+    }
+
+    /// Kopiert den LaTeX-Quelltext des Formelblocks mit der öffnenden Zeile `open`.
+    fn copy_math_source(&self, open: usize, cx: &mut Context<Self>) {
+        let text = self.note.read(cx).buffer().text();
+        if let Some(src) = fences::math_source(&text, open) {
+            cx.write_to_clipboard(ClipboardItem::new_string(src));
         }
     }
 
@@ -6788,6 +6937,8 @@ impl Render for EditorView {
                     {
                         t.replace_keep_caret(fence, &new, w, cx);
                     }
+                } else if let Some((open, _)) = fences::math_open_at(&text, head) {
+                    t.toggle_math_numbers(open, w, cx);
                 }
             }))
             .on_action(cx.listener(|t, _: &CodeTabWidth, w, cx| {
@@ -6824,6 +6975,8 @@ impl Render for EditorView {
                     cx.write_to_clipboard(ClipboardItem::new_string(
                         text[body.clone()].to_string(),
                     ));
+                } else if let Some((open, _)) = fences::math_open_at(&text, head) {
+                    t.copy_math_source(open.start, cx);
                 }
             }))
             .on_action(cx.listener(|t, _: &MathAlignLeft, w, cx| {
@@ -8185,6 +8338,49 @@ mod tests {
             text(&w, &mut vcx),
             "```rust\na\n```\n\n```python\nb\n```\n",
             "zweiter Klick schaltet wieder aus"
+        );
+    }
+
+    #[gpui::test]
+    fn the_formula_header_shows_while_editing_and_its_buttons_edit_the_opening_line(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("a\n$$\nx = 1\n$$\nb\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            vcx.debug_bounds("math-header-0").is_none(),
+            "Cursor außerhalb: gesetzte Formel ohne Kopfzeile"
+        );
+        w.update(&mut vcx, |v, window, cx| {
+            v.set_selection(Selection::caret(6), window, cx)
+        })
+        .unwrap();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let tools = vcx.debug_bounds("math-tools-0").expect("Werkzeuge rechts");
+        let step = px(crate::ui::controls::CONTROL_H);
+        let at = |b: Bounds<Pixels>, from_right: f32| {
+            point(b.right() - step * (from_right + 0.5), b.center().y)
+        };
+        // Ganz rechts: Zeilennummern.
+        vcx.simulate_click(at(tools, 0.), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(text(&w, &mut vcx), "a\n$$ ln\nx = 1\n$$\nb\n");
+        // Die Ausrichtung kommt aus der Werkzeugleiste und behält die Zeilennummern.
+        vcx.dispatch_action(MathAlignRight);
+        assert_eq!(text(&w, &mut vcx), "a\n$$ right ln\nx = 1\n$$\nb\n");
+        // Daneben: LaTeX kopieren.
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let tools = vcx.debug_bounds("math-tools-0").unwrap();
+        vcx.simulate_click(at(tools, 1.), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("x = 1")
         );
     }
 
