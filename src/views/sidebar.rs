@@ -1664,17 +1664,23 @@ impl SidebarView {
         cx.notify();
     }
 
-    /// Ändert den Baum (Eigenschaften); ein Fehler erscheint als Meldung.
+    /// Ändert den Baum (Eigenschaften); ein Fehler erscheint als Meldung und
+    /// kommt als `false` zurück.
     pub fn change_tree(
         &mut self,
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut NoteTree) -> anyhow::Result<()>,
-    ) {
-        if let Err(e) = change(&mut self.tree) {
-            self.fail(format!("Eigenschaft nicht speicherbar: {e}"), None, cx);
-        }
+    ) -> bool {
+        let ok = match change(&mut self.tree) {
+            Ok(()) => true,
+            Err(e) => {
+                self.fail(format!("Eigenschaft nicht speicherbar: {e}"), None, cx);
+                false
+            }
+        };
         self.outline.prune(&self.tree);
         cx.notify();
+        ok
     }
 
     fn duplicate_selected(&mut self, cx: &mut Context<Self>) {

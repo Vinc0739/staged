@@ -373,12 +373,39 @@ const SAFE: &[&str] = &[
     "ods", "odp", "mp3", "wav", "mp4",
 ];
 
+/// Symlink oder (unter Windows) Reparse Point wie eine Junction.
+fn is_link(m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        if m.file_attributes() & REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    m.file_type().is_symlink()
+}
+
 /// `None`, wenn es die Datei nicht gibt.
 pub fn attachment(root: &Path, note_dir: &Path, target: &str) -> Option<Attachment> {
     let file = lexical(&note_dir.join(target.split('#').next().unwrap_or_default()));
     // Vor jedem Zugriff: ein Netzwerkpfad würde schon beim Nachsehen verbinden.
     if !file.starts_with(root) {
         return Some(Attachment::Refuse);
+    }
+    // Kein Bestandteil unterhalb des Notizordners darf ein Link sein: schon das
+    // Nachsehen am Ziel (`is_file`, `canonicalize`) würde ihm folgen.
+    let Ok(below) = file.strip_prefix(root) else {
+        return Some(Attachment::Refuse);
+    };
+    let mut at = root.to_path_buf();
+    for part in below.components() {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if is_link(&m) => return Some(Attachment::Refuse),
+            Ok(_) => {}
+            Err(_) => return None,
+        }
     }
     if !file.is_file() {
         return None;
@@ -389,10 +416,13 @@ pub fn attachment(root: &Path, note_dir: &Path, target: &str) -> Option<Attachme
     if !real.starts_with(real_root) {
         return Some(Attachment::Refuse);
     }
-    let safe = real
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| SAFE.contains(&e.to_ascii_lowercase().as_str()));
+    // Beides muss harmlos sein: der Name im Link und die Datei dahinter.
+    let safe_ext = |p: &Path| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| SAFE.contains(&e.to_ascii_lowercase().as_str()))
+    };
+    let safe = safe_ext(&real) && safe_ext(&file);
     Some(if safe {
         Attachment::Open(file)
     } else {
@@ -817,6 +847,30 @@ mod tests {
         assert_eq!(of("../draussen.txt"), Some(Attachment::Refuse));
         assert_eq!(of("//server/teilen/x.exe"), Some(Attachment::Refuse));
         assert_eq!(of("fehlt.pdf"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_the_notes_folder_never_leads_outside_or_hides_its_type() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("notes");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(d.path().join("draussen.txt"), "x").unwrap();
+        std::fs::write(root.join("bild.png"), "x").unwrap();
+        symlink(d.path().join("draussen.txt"), root.join("alias.txt")).unwrap();
+        symlink(d.path(), root.join("ordner")).unwrap();
+        // Ein harmloser Name vor einem Programm: der Alias zählt nicht allein.
+        std::fs::write(root.join("start.exe"), "x").unwrap();
+        symlink(root.join("start.exe"), root.join("lustig.png")).unwrap();
+        let of = |t: &str| attachment(&root, &root, t);
+        assert_eq!(of("alias.txt"), Some(Attachment::Refuse));
+        assert_eq!(of("ordner/draussen.txt"), Some(Attachment::Refuse));
+        assert_eq!(of("lustig.png"), Some(Attachment::Refuse));
+        assert_eq!(
+            of("bild.png"),
+            Some(Attachment::Open(root.join("bild.png")))
+        );
     }
 
     #[test]

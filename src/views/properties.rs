@@ -177,19 +177,22 @@ impl PropsPanel {
     }
 
     /// Ändert den Baum; ein Fehler erscheint als Meldung.
+    /// `false`, wenn das Schreiben scheiterte (die Meldung zeigt die Seitenleiste).
     fn change(
         &mut self,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut NoteTree, EntryId) -> anyhow::Result<()>,
-    ) {
-        if let (Some(sb), Some(id)) = (self.sidebar.clone(), self.id) {
-            sb.update(cx, |s, cx| s.change_tree(cx, |t| f(t, id)));
-        }
+    ) -> bool {
+        let ok = match (self.sidebar.clone(), self.id) {
+            (Some(sb), Some(id)) => sb.update(cx, |s, cx| s.change_tree(cx, |t| f(t, id))),
+            _ => true,
+        };
         cx.notify();
+        ok
     }
 
-    fn set_value(&mut self, name: &str, value: &str, cx: &mut Context<Self>) {
-        self.change(cx, |t, id| t.set_value(id, name, value));
+    fn set_value(&mut self, name: &str, value: &str, cx: &mut Context<Self>) -> bool {
+        self.change(cx, |t, id| t.set_value(id, name, value))
     }
 
     fn toggle_open(&mut self, cx: &mut Context<Self>) {
@@ -525,7 +528,9 @@ impl PropsPanel {
             f
         });
         let focus = field.read(cx).focus_handle(cx);
-        let blur = cx.on_focus_out(&focus, window, |this, _, _, cx| this.commit(cx));
+        let blur = cx.on_focus_out(&focus, window, |this, _, _, cx| {
+            this.commit(cx);
+        });
         let changed = cx.subscribe(&field, move |this, field, _: &TextFieldEvent, cx| {
             let Some(ed) = &mut this.edit else { return };
             let now = field.read(cx).text().to_string();
@@ -559,30 +564,43 @@ impl PropsPanel {
         cx.notify();
     }
 
-    pub fn commit(&mut self, cx: &mut Context<Self>) {
+    /// Übernimmt die offene Eingabe. `false`, wenn das Schreiben scheiterte: die Eingabe
+    /// bleibt dann offen, und Schließen oder Seitenwechsel dürfen nicht weitergehen.
+    pub fn commit(&mut self, cx: &mut Context<Self>) -> bool {
         // Ungültiges wird verworfen; die Zelle hat es beim Tippen schon angezeigt.
         if self.invalid(cx) {
             self.edit = None;
             cx.notify();
         }
-        let Some(edit) = self.edit.take() else { return };
+        let Some(edit) = self.edit.take() else {
+            return true;
+        };
         let text = edit.field.read(cx).text().to_string();
         // Nichts getippt: ein inzwischen abgeglichener Wert darf nicht zurückfallen.
         if text == edit.first {
-            return cx.notify();
+            cx.notify();
+            return true;
         }
         let Some(e) = self.prop(&edit.name, cx) else {
-            return;
+            return true;
         };
-        if edit.rename {
+        let ok = if edit.rename {
             let k = text.trim().to_string();
             if !k.is_empty() && k != edit.name {
-                self.update(edit.name, Prop { k, ..e.prop }, cx);
+                self.update(edit.name.clone(), Prop { k, ..e.prop }, cx)
+            } else {
+                true
             }
         } else if props::display(e.prop.t, &e.prop.v) != text {
-            self.set_value(&edit.name, &text, cx);
+            self.set_value(&edit.name, &text, cx)
+        } else {
+            true
+        };
+        if !ok {
+            self.edit = Some(edit);
         }
         cx.notify();
+        ok
     }
 
     fn move_by(&mut self, name: &str, delta: isize, cx: &mut Context<Self>) {
@@ -615,11 +633,32 @@ impl PropsPanel {
     /// Stellt den Typ um; der alte Wert bleibt, wenn er sich im neuen lesen lässt.
     fn set_type(&mut self, prop: Prop, t: PropType, window: &mut Window, cx: &mut Context<Self>) {
         let name = prop.k.clone();
+        let prop_type = prop.t;
         let v = props::normalize(t, &prop.v).unwrap_or_default();
         let next = Prop { t, v, ..prop };
         if t.has_options() {
-            self.ask_options(next, window, cx, move |this, p, cx| {
-                this.update(name.clone(), p, cx)
+            // Der Dialog ist offen, während sich die Eigenschaft ändern kann: erst beim
+            // Bestätigen den aktuellen Stand lesen und nur Typ und Werte setzen.
+            let from = prop_type;
+            let next_name = name.clone();
+            self.ask_options(&next, window, cx, move |this, o, cx| {
+                let Some(cur) = this.prop(&next_name, cx) else {
+                    return;
+                };
+                if cur.prop.t != from {
+                    return;
+                }
+                let v = props::normalize(t, &cur.prop.v).unwrap_or_default();
+                this.update(
+                    next_name.clone(),
+                    Prop {
+                        t,
+                        v,
+                        o,
+                        ..cur.prop
+                    },
+                    cx,
+                );
             });
         } else {
             self.update(
@@ -691,10 +730,10 @@ impl PropsPanel {
 
     fn ask_options(
         &mut self,
-        prop: Prop,
+        prop: &Prop,
         window: &mut Window,
         cx: &mut Context<Self>,
-        then: impl Fn(&mut Self, Prop, &mut Context<Self>) + 'static,
+        then: impl Fn(&mut Self, Vec<String>, &mut Context<Self>) + 'static,
     ) {
         self.ask(
             format!("Werte von „{}“, mit Komma getrennt", prop.k),
@@ -709,13 +748,13 @@ impl PropsPanel {
                         o.push(v.to_string());
                     }
                 }
-                then(this, Prop { o, ..prop.clone() }, cx);
+                then(this, o, cx);
             },
         );
     }
 
-    fn update(&mut self, name: String, prop: Prop, cx: &mut Context<Self>) {
-        self.change(cx, |t, id| t.update_prop(id, &name, prop));
+    fn update(&mut self, name: String, prop: Prop, cx: &mut Context<Self>) -> bool {
+        self.change(cx, |t, id| t.update_prop(id, &name, prop))
     }
 
     /// Das Dropdown einer Zeile: Typ, Aussehen, Reihenfolge, Entfernen.
@@ -797,13 +836,21 @@ impl PropsPanel {
                 Do::Type(t) if t == prop.t => {}
                 Do::Type(t) => this.set_type(prop, t, window, cx),
                 Do::Look => this.choose_icon(&name, window, cx),
-                Do::Options => this.ask_options(prop, window, cx, move |this, p, cx| {
-                    this.update(name.clone(), p, cx)
-                }),
+                Do::Options => {
+                    let key = name.clone();
+                    this.ask_options(&prop, window, cx, move |this, o, cx| {
+                        let Some(cur) = this.prop(&key, cx) else {
+                            return;
+                        };
+                        this.update(key.clone(), Prop { o, ..cur.prop }, cx);
+                    })
+                }
                 Do::Rename => this.rename(&name, window, cx),
                 Do::Up => this.move_by(&name, -1, cx),
                 Do::Down => this.move_by(&name, 1, cx),
-                Do::Remove => this.change(cx, |t, id| t.remove_prop(id, &name)),
+                Do::Remove => {
+                    this.change(cx, |t, id| t.remove_prop(id, &name));
+                }
             }
         });
     }
@@ -1145,7 +1192,7 @@ impl Render for PropsPanel {
                 let label = format!("Vererbung: {}", if on { "an" } else { "aus" });
                 bar = bar.child(link("props-inherit", "tree-structure", label).on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.change(cx, |t, id| t.set_inherit(id, !on))
+                        this.change(cx, |t, id| t.set_inherit(id, !on));
                     }),
                 ));
             }

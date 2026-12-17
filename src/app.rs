@@ -2009,11 +2009,12 @@ impl Workspace {
     /// Sichert vor jedem Schließen alle offenen Notizen (Konflikt: Kopie daneben).
     /// Geht das nicht, bleibt das Fenster offen; `flush_ok` nennt den Grund.
     pub(crate) fn secure_for_close(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut ok = true;
         for panel in [self.note_props.clone(), self.split_props.clone()] {
-            panel.update(cx, |p, cx| p.commit(cx));
+            // Eine Eigenschaft, die sich nicht speichern ließ, hält das Fenster offen.
+            ok &= panel.update(cx, |p, cx| p.commit(cx));
         }
         let paths: Vec<PathBuf> = self.tab_views.keys().cloned().collect();
-        let mut ok = true;
         for path in &paths {
             ok &= self.flush_ok(path, cx);
         }

@@ -700,7 +700,9 @@ pub fn rename_no_clobber(from: &Path, to: &Path) -> Result<()> {
 /// Genug für das Front-Matter auch mit vielen Eigenschaften.
 const HEAD: usize = 256 * 1024;
 
-/// Liest den Anfang: 4 KB, bei längerem Front-Matter bis zu dessen Ende.
+/// Liest den Anfang: 4 KB, bei längerem Front-Matter bis zu dessen Ende. Reicht
+/// `HEAD` dafür nicht, ist der Kopf unvollständig: `None`, damit niemand auf
+/// abgeschnittenen Eigenschaften aufbaut und beim Speichern welche verliert.
 fn read_head(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
@@ -713,8 +715,11 @@ fn read_head(path: &Path) -> Option<Vec<u8>> {
                 .windows(5)
                 .any(|w| w.starts_with(b"\n---") && matches!(w[4], b'\n' | b'\r'))
         };
-        if n < 4096 || !open || closed() || buf.len() >= HEAD {
+        if n < 4096 || !open || closed() {
             return Some(buf);
+        }
+        if buf.len() >= HEAD {
+            return None;
         }
     }
 }
@@ -1387,6 +1392,23 @@ mod tests {
             );
         }
         assert!(c.take_ready(t0 + ms(1000 + 11 * 100 + 10)).is_some());
+    }
+
+    #[test]
+    fn front_matter_longer_than_the_head_is_not_taken_for_complete() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("n.md");
+        let mut long = String::from("---\ntitle: \"T\"\n");
+        while long.len() < HEAD + 10 {
+            long.push_str("Notiz: viel\n");
+        }
+        std::fs::write(&p, &long).unwrap();
+        assert_eq!(read_note_meta(&p), None, "unvollständig");
+        long.push_str("---\nx");
+        std::fs::write(&p, &long).unwrap();
+        assert_eq!(read_note_meta(&p), None, "auch geschlossen, aber zu lang");
+        std::fs::write(&p, "---\ntitle: \"T\"\n---\nx").unwrap();
+        assert!(read_note_meta(&p).is_some());
     }
 
     #[test]

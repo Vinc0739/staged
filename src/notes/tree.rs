@@ -745,8 +745,15 @@ impl NoteTree {
     /// Wie `page_path`, legt die Beschreibung eines Ordners aber an, falls sie fehlt.
     pub fn ensure_page(&self, id: EntryId) -> Result<PathBuf> {
         let path = self.page_path(id).ok_or_else(|| anyhow!("weg"))?;
-        if self.get(id).is_some_and(|e| e.kind == NodeKind::Tree) && !path.exists() {
-            storage::write_atomic_new(&path, b"")?;
+        if self.get(id).is_some_and(|e| e.kind == NodeKind::Tree) {
+            // Ein Link als Beschreibung würde auf fremde Dateien zeigen: weder lesen noch ersetzen.
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    bail!("{} ist ein Link und wird nicht geöffnet", path.display())
+                }
+                Ok(_) => {}
+                Err(_) => storage::write_atomic_new(&path, b"")?,
+            }
         }
         Ok(path)
     }
@@ -1777,5 +1784,22 @@ mod tests {
         t.refresh().unwrap();
         assert_eq!(t.find(&page), Some(f));
         assert_eq!(titles(&t, f).len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_description_that_is_a_link_is_neither_read_nor_replaced() {
+        let (d, mut t) = setup();
+        let f = t.create(t.root_id(), NodeKind::Tree, "F").unwrap();
+        let secret = d.path().join("geheim.md");
+        fs::write(&secret, "streng geheim").unwrap();
+        let page = t.page_path(f).unwrap();
+        std::os::unix::fs::symlink(&secret, &page).unwrap();
+        assert!(t.ensure_page(f).is_err());
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "streng geheim");
+        assert!(fs::symlink_metadata(&page)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 }
