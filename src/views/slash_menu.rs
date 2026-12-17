@@ -116,16 +116,16 @@ pub fn slash_menu(
                     .cursor_pointer()
                     .when(ix == selected, |d| d.bg(theme.bg_hover))
                     .child(icon(row.icon).size(ICON_MD).color(theme.fg_muted))
-                    .when_some(row.glyph.clone(), |d, src| {
-                        d.child(glyph(src, &font, theme.fg_default))
-                    })
                     .child(
                         div()
                             .flex_none()
-                            .when(row.glyph.is_some(), |d| d.w(px(120.)))
+                            .max_w(px(if row.glyph.is_some() { 150. } else { 400. }))
                             .truncate()
                             .child(row.label.clone()),
                     )
+                    .when_some(row.glyph.clone(), |d, src| {
+                        d.child(glyph(src, &font, theme.fg_default))
+                    })
                     .when(!row.detail.is_empty(), |d| {
                         d.child(
                             div()
