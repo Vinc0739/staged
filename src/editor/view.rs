@@ -1879,9 +1879,11 @@ fn build_flow(
                     } else {
                         st.fg
                     };
+                    // Die Token sind geordnet: binäre Suche statt Durchlauf je Schnittintervall.
+                    let at = code_tokens.partition_point(|(r, _)| start + r.end <= a);
                     let color = code_tokens
-                        .iter()
-                        .find(|(r, _)| start + r.start <= a && b <= start + r.end)
+                        .get(at)
+                        .filter(|(r, _)| start + r.start <= a && b <= start + r.end)
                         .map_or(color, |(_, t)| st.tok[*t as usize]);
                     // Markdown-Ansicht: Quelltext, ohne Farbe aus den Spans.
                     let background = f
@@ -1920,11 +1922,12 @@ fn build_flow(
                 })
                 .collect();
             // Die erste Zeile eines Formelblocks lässt rechts Platz für die beiden Knöpfe.
-            let tools = if line_ix > 0 && maths.first.contains(&(line_ix - 1)) && !st.raw {
-                px(MATH_TOOLS_W + 8.)
-            } else {
-                px(0.)
-            };
+            let tools =
+                if editing_math && line_ix > 0 && maths.first.contains(&(line_ix - 1)) && !st.raw {
+                    px(MATH_TOOLS_W + 8.)
+                } else {
+                    px(0.)
+                };
             let wrap = width.map(|w| (w - tools).max(px(24.)));
             window
                 .text_system()
