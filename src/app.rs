@@ -8862,8 +8862,14 @@ mod tests {
         // Rechts am Ende der letzten Zelle bleibt, Tab legt eine neue Zeile an.
         keys(&mut vcx, "right right tab");
         vcx.simulate_input("Neu");
-        // Strg+Pfeil hoch: Zelle darüber; Esc verwirft.
-        keys(&mut vcx, "ctrl-up");
+        // Strg+Pfeil hoch: Zelle darüber; Esc verwirft. Auf dem Mac ist Ctrl+Pfeil nicht
+        // belegt (Cmd+Pfeil gehört dem Eingabefeld), dort gilt der einfache Pfeil.
+        let up = if cfg!(target_os = "macos") {
+            "up"
+        } else {
+            "ctrl-up"
+        };
+        vcx.simulate_keystrokes(up);
         vcx.simulate_input("weg");
         keys(&mut vcx, "escape");
         let file = std::fs::read_dir(d.path())
