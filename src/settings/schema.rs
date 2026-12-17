@@ -167,6 +167,10 @@ const GIT_TRIGGER: &[(&str, &str)] = &[
 ];
 const INLINE_DIFF: &[(&str, &str)] = &[("off", "Aus"), ("hover", "Bei Hover"), ("always", "Immer")];
 const GUTTER: &[(&str, &str)] = &[("off", "Aus"), ("subtle", "Dezent"), ("strong", "Deutlich")];
+const LINE_NUMBERS: &[(&str, &str)] = &[
+    ("absolute", "Ganze Zeilennummer"),
+    ("relative", "Abstand zur aktuellen Zeile"),
+];
 const GIT_CONFLICT: &[(&str, &str)] = &[
     ("keep_both", "Beide behalten"),
     ("mine", "Meine"),
@@ -259,6 +263,7 @@ fn build_registry() -> Vec<SettingDef> {
         def("editor.toolbar_dock", EDI, "Platz der Werkzeugleiste", "Kante, an der die Leiste sitzt: links, rechts, oben oder unten.", Choice(TOOLBAR_DOCK), s("left"), Syncable, &["leiste", "toolbar", "links", "rechts", "oben", "unten", "andocken"]),
         def("editor.cursor_style", EDI, "Cursor-Form", "Strich, Block oder Unterstrich.", Choice(CURSOR_STYLE), s("bar"), Syncable, &["cursor", "block", "strich", "unterstrich", "caret"]),
         def("editor.link_click", EDI, "Links öffnen mit", "Strg+Klick (auf dem Mac Cmd+Klick) folgt einem Link immer. Mit „Klick“ öffnet in der Render-Ansicht schon ein einfacher Klick den Link.", Choice(LINK_CLICK), s("click"), Syncable, &["link", "klick", "verweis", "öffnen", "wiki"]),
+        def("editor.line_numbers", EDI, "Zeilennummern zählen", "Wie die Zeilennummern in Code- und Formelblöcken zählen. „Ganze Zeilennummer“ zählt 1, 2, 3 …. „Abstand zur aktuellen Zeile“ zeigt bei jeder anderen Zeile, wie weit sie von der Cursor-Zeile entfernt ist; die Cursor-Zeile zeigt ihre ganze Nummer. Ein- und ausgeschaltet werden die Nummern je Block.", Choice(LINE_NUMBERS), s("absolute"), Syncable, &["zeilennummern", "zeilen", "nummern", "relativ", "absolut", "abstand", "code", "formel"]),
         def("editor.tab_width", EDI, "Tabulatorbreite", "Anzahl der Leerzeichen pro Einrückung.", Int { min: 2, max: 8 }, Value::Integer(4), Syncable, &["tab", "einrückung", "indent"]),
         def("editor.git_gutter", EDI, "Änderungsmarken am Rand", "Zeigt links neben dem Text, welche Zeilen sich gegenüber dem letzten Commit geändert haben. Dezent ist schmal und blass, Deutlich kräftiger.", Choice(GUTTER), s("subtle"), Syncable, &["git", "gutter", "änderung", "markierung", "rand", "zeilen", "diff"]),
         def("editor.inline_diff", EDI, "Inline-Diff", "Zeigt den alten Text geänderter Zeilen direkt über ihnen (rot) und färbt neue Zeilen grün. „Bei Hover“ zeigt nur die Änderung, über der der Zeiger im Randstreifen steht. Der alte Text ist nicht wählbar und gehört nicht zur Notiz.", Choice(INLINE_DIFF), s("off"), Syncable, &["git", "diff", "inline", "alt", "original", "änderung", "zeilen", "vergleich"]),

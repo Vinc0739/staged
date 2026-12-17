@@ -94,6 +94,8 @@ pub struct EditorOptions {
     /// Tabellen zeigen Spaltenbuchstaben und Zeilennummern (`editor.table_refs`).
     pub table_refs: bool,
     pub tab_width: usize,
+    /// Zählweise der Zeilennummern in Blöcken (`editor.line_numbers`).
+    pub line_numbers: crate::editor::linenums::LineNumbers,
     pub wrap: bool,
     pub cursor_blink: bool,
     /// Schwebende Formatleiste an der Auswahl (`editor.selection_toolbar`).
@@ -133,6 +135,7 @@ impl Default for EditorOptions {
             list_continue: true,
             table_refs: false,
             tab_width: 4,
+            line_numbers: Default::default(),
             wrap: true,
             cursor_blink: true,
             selection_toolbar: true,
@@ -167,6 +170,9 @@ impl EditorOptions {
             list_continue: store.get_bool("editor.list_continue"),
             table_refs: store.get_bool("editor.table_refs"),
             tab_width: store.get_i64("editor.tab_width").clamp(1, 16) as usize,
+            line_numbers: crate::editor::linenums::LineNumbers::parse(
+                store.get_str("editor.line_numbers"),
+            ),
             wrap: store.get_bool("editor.wrap"),
             cursor_blink: store.get_bool("editor.cursor_blink"),
             selection_toolbar: store.get_bool("editor.selection_toolbar"),
@@ -609,6 +615,7 @@ struct FlowStyle {
     table_refs: bool,
     /// Einrückbreite für die Führungslinien in Code-Blöcken.
     tab_width: usize,
+    line_numbers: crate::editor::linenums::LineNumbers,
     emphasis: Hsla,
     code: Hsla,
     /// Geschriebene Text- und Hintergrundfarben dem Theme anpassen
@@ -2292,9 +2299,16 @@ impl FlowElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let mut n = 0;
-        for l in flow.lines[run].iter().filter(|l| !l.fence) {
-            n += 1;
+        let lines = &flow.lines[run];
+        // Der Auswahlkopf zählt, nicht der sortierte Anfang der Auswahl.
+        let caret = self.selection.head;
+        // Zeile mit dem Cursor unter den Quelltextzeilen des Blocks (zählt ohne Zäune).
+        let current = lines
+            .iter()
+            .filter(|l| !l.fence)
+            .position(|l| l.start <= caret && caret <= l.end);
+        for (index, l) in lines.iter().filter(|l| !l.fence).enumerate() {
+            let n = self.style.line_numbers.label(index, current);
             let text = SharedString::from(n.to_string());
             let style = TextRun {
                 len: text.len(),
@@ -2305,7 +2319,12 @@ impl FlowElement {
                     weight: FontWeight::NORMAL,
                     style: FontStyle::Normal,
                 },
-                color: self.style.muted,
+                // Die Zeile mit dem Cursor ist farbig, damit man sie in der Spalte sofort findet.
+                color: if current == Some(index) {
+                    self.style.accent
+                } else {
+                    self.style.muted
+                },
                 background_color: None,
                 underline: None,
                 strikethrough: None,
@@ -3548,6 +3567,24 @@ impl EditorView {
             .then_some(BlockKind::Math)
     }
 
+    /// Schaltet die Zeilennummern des Code-Blocks mit der Zaunzeile `fence` um.
+    fn toggle_line_numbers(
+        &mut self,
+        fence: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.note.read(cx).buffer().text();
+        let Some(line) = text.get(fence.clone()) else {
+            return;
+        };
+        if let Some(new) = crate::editor::markdown::toggle_info_flag(line, "ln") {
+            self.replace_keep_caret(fence, &new, window, cx);
+            // Ein Klick auf den Schalter lässt die Ansicht stehen, auch wenn der Cursor woanders ist.
+            self.reveal = false;
+        }
+    }
+
     /// Titelzeile jedes Code-Blocks: die Sprache, ein Klick wählt eine andere.
     fn code_header_elements(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -3570,6 +3607,7 @@ impl EditorView {
                 } else {
                     lang
                 };
+                let toggle_fence = fence.clone();
                 let button = Button::new(("code-language", ix))
                     .ghost()
                     .h(px(CODE_HEADER_H))
@@ -3594,7 +3632,26 @@ impl EditorView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_language_list(fence.clone(), cx)
                     }));
-                Some(
+                // Aktiv: Akzentfarbe auf zartem Grund, nicht die volle Fläche der Primärtaste.
+                let on = code.ln_on;
+                let toggle = crate::ui::controls::tipped(
+                    "Zeilennummern",
+                    Button::new(("code-lines", ix))
+                        .ghost()
+                        .w(px(crate::ui::controls::CONTROL_H))
+                        .h(px(CODE_HEADER_H))
+                        .when(on, |b| b.bg(theme.accent_subtle))
+                        .child(
+                            crate::icons::icon("hash-straight")
+                                .size(px(14.))
+                                .color(if on { theme.accent } else { theme.fg_muted }),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.toggle_line_numbers(toggle_fence.clone(), window, cx)
+                        })),
+                );
+                let width = self.text_bounds.size.width;
+                Some(vec![
                     div()
                         .absolute()
                         .top(code.top)
@@ -3603,8 +3660,18 @@ impl EditorView {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(button)
                         .into_any_element(),
-                )
+                    // Oben rechts im Kasten: Zeilennummern ein- und ausschalten.
+                    div()
+                        .absolute()
+                        .top(code.top)
+                        .left((width - px(crate::ui::controls::CONTROL_H) - px(2.)).max(px(0.)))
+                        .debug_selector(move || format!("code-lines-{ix}"))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(toggle)
+                        .into_any_element(),
+                ])
             })
+            .flatten()
             .collect()
     }
 
@@ -6279,6 +6346,7 @@ fn style_for(
         caret: 0..0,
         table_refs: options.table_refs,
         tab_width: options.tab_width,
+        line_numbers: options.line_numbers,
         emphasis: theme.git_modified,
         code: theme.git_added,
         adapt_tints: (options.adapt_text_colors).then_some(theme.bg_canvas.l < 0.5),
@@ -7427,6 +7495,7 @@ mod tests {
             caret: 0..0,
             table_refs: false,
             tab_width: 4,
+            line_numbers: Default::default(),
             emphasis: gpui::hsla(0.1, 1., 0.5, 1.),
             code: gpui::hsla(0.3, 1., 0.5, 1.),
             adapt_tints: None,
@@ -7979,6 +8048,22 @@ mod tests {
         assert!(text(&w, &mut vcx).contains("\\times"));
     }
 
+    #[gpui::test]
+    fn the_line_number_switch_in_the_header_does_not_scroll_to_the_cursor(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        let (_d, p) = note_file("a\n```rust\nlet x = 1;\n```\nb\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        w.update(&mut vcx, |v, window, cx| {
+            v.toggle_line_numbers(2..9, window, cx);
+            assert!(!v.reveal, "die Ansicht springt nicht zum Cursor");
+        })
+        .unwrap();
+        assert!(text(&w, &mut vcx).contains("```rust ln"));
+    }
+
     #[test]
     fn code_blocks_are_found_by_their_fences_and_unclosed_ones_run_to_the_end() {
         let doc = "a\n```rust\nlet x;\nlet y;\n```\nb\n";
@@ -8071,6 +8156,36 @@ mod tests {
         .unwrap();
         draw(&w, cx);
         assert!(state(&w, cx).iter().all(|(fence, _)| !fence));
+    }
+
+    #[gpui::test]
+    fn the_line_number_switch_in_the_code_header_toggles_its_own_block(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        // Der Cursor steht im ersten Block; der Schalter des zweiten schaltet nur den zweiten.
+        let (_d, p) = note_file("```rust\na\n```\n\n```python\nb\n```\n");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let b = vcx
+            .debug_bounds("code-lines-1")
+            .expect("Schalter im Kopf des zweiten Blocks");
+        vcx.simulate_click(b.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(
+            text(&w, &mut vcx),
+            "```rust\na\n```\n\n```python ln\nb\n```\n"
+        );
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let b = vcx.debug_bounds("code-lines-1").unwrap();
+        vcx.simulate_click(b.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(
+            text(&w, &mut vcx),
+            "```rust\na\n```\n\n```python\nb\n```\n",
+            "zweiter Klick schaltet wieder aus"
+        );
     }
 
     #[gpui::test]

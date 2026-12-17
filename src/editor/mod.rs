@@ -10,6 +10,7 @@ pub mod fences;
 pub mod find;
 pub mod gutter;
 pub mod highlight;
+pub mod linenums;
 pub mod linkenv;
 pub mod markdown;
 pub mod math;
