@@ -143,6 +143,43 @@ impl EditorView {
         }
     }
 
+    /// Nach einem getippten `]]`: den Pfad darin bereinigen (eigener Schritt
+    /// für Strg+Z).
+    pub(super) fn link_tidy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = cx.try_global::<LinkEnv>().map(|e| e.index.clone()) else {
+            return;
+        };
+        let from = self.note.read(cx).path().to_path_buf();
+        let from_dir = from.parent().unwrap_or(index.root());
+        let b = self.note.read(cx).buffer();
+        let head = b.selection().head;
+        if head < 2 || b.slice(head - 2..head) != "]]" {
+            return;
+        }
+        let text = b.text();
+        let Some(link) = links::links(&text)
+            .into_iter()
+            .find(|l| l.kind == LinkKind::Wiki && l.range.end == head)
+        else {
+            return;
+        };
+        let raw = &text[link.target_range.clone()];
+        let path = &raw[..raw.find('#').unwrap_or(raw.len())];
+        let Some(tidy) = index.tidy_path(path, from_dir) else {
+            return;
+        };
+        let range = link.target_range.start..link.target_range.start + path.len();
+        let at = head - path.len() + tidy.len();
+        self.apply_outcome(
+            ops::Outcome {
+                edits: vec![ops::Edit { range, text: tidy }],
+                selection: Selection::caret(at),
+            },
+            window,
+            cx,
+        );
+    }
+
     /// Hält das Popup zum Text passend; schließt es, wenn `[[` weg ist, der
     /// Cursor die Zeile verlässt oder `|` getippt wurde.
     pub(super) fn link_popup_sync(&mut self, cx: &App) {
@@ -207,11 +244,12 @@ impl EditorView {
         let (rows, note) = match &input {
             PopupInput::Note { query } => {
                 let rows = match cx.try_global::<LinkEnv>() {
-                    Some(e) => link_suggest::rank_notes(
+                    Some(e) => link_suggest::suggest(
                         query,
                         &e.entries,
+                        &e.index,
                         &e.recent,
-                        Some(&from),
+                        &from,
                         MAX_SUGGESTIONS,
                     ),
                     None => link_suggest::rank_notes(query, &[], &[], None, 0),
@@ -283,6 +321,33 @@ impl EditorView {
             return;
         };
         self.link_rows = None;
+        // In einen Ordner gehen: nur die Eingabe ändert sich, das Popup bleibt.
+        if let Suggestion::Path {
+            typed, open: true, ..
+        } = &pick
+        {
+            let text = format!("[[{typed}");
+            let at = popup.start + text.len();
+            let end = self
+                .note
+                .read(cx)
+                .buffer()
+                .selection()
+                .head
+                .max(popup.start);
+            let range = popup.start..end;
+            self.link_popup = Some(popup);
+            self.apply_outcome(
+                ops::Outcome {
+                    edits: vec![ops::Edit { range, text }],
+                    selection: Selection::caret(at),
+                },
+                window,
+                cx,
+            );
+            self.link_popup_sync(cx);
+            return;
+        }
         let from = self.note.read(cx).path().to_path_buf();
         let text = match cx.try_global::<LinkEnv>() {
             Some(e) => link_suggest::insertion(&pick, note.as_deref(), &e.index, &from),
@@ -374,6 +439,8 @@ impl EditorView {
                 icon: match s {
                     Suggestion::Note { .. } => "file-text",
                     Suggestion::Heading { .. } => "hash",
+                    Suggestion::Path { typed, .. } if typed.ends_with('/') => "folder",
+                    Suggestion::Path { .. } => "file-text",
                     Suggestion::Create { .. } => "plus",
                 },
                 detail: s.detail().into(),

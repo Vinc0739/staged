@@ -382,49 +382,51 @@ impl Render for ChangesPanel {
             ChangeKind::Deleted => theme.git_deleted,
         };
         let branch_name = self.branch.clone().unwrap_or_else(|| "kein Branch".into());
+        // Eine Zeile: nur der Branch-Name kürzt sich, das X bleibt oben rechts.
         let header = div()
             .flex_none()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap_x_2()
-            .gap_y_1()
-            .min_h(px(40.))
-            .py_1()
+            .gap_1()
+            .h(px(40.))
             .px_3()
             .border_b_1()
             .border_color(theme.border_default)
-            .child(div().child("Git"))
             .child(
-                button("changes-branch", "", ButtonKind::Secondary, cx)
-                    .gap_1()
-                    .h(px(24.))
-                    .min_w_0()
-                    .max_w(px(160.))
-                    .tooltip(branch_name.clone())
-                    .child(div().flex_none().child(icon("git-branch").size(px(12.))))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(SharedString::from(branch_name)),
-                    )
-                    .on_click(
-                        cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ChangesEvent::PickBranch)),
-                    ),
+                div().flex_1().min_w_0().flex().child(
+                    button("changes-branch", "", ButtonKind::Secondary, cx)
+                        .gap_1()
+                        .h(px(24.))
+                        .w_full()
+                        .max_w(px(160.))
+                        .tooltip(branch_name.clone())
+                        .child(div().flex_none().child(icon("git-branch").size(px(12.))))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(SharedString::from(branch_name)),
+                        )
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.emit(ChangesEvent::PickBranch)
+                        })),
+                ),
             )
-            .child(div().flex_1())
             .child(
                 button("changes-history", "", ButtonKind::Ghost, cx)
+                    .flex_none()
+                    .px_1()
                     .gap_1()
+                    .tooltip("History")
                     .child(icon("clock-counter-clockwise").size(ICON_SM))
-                    .child("History")
                     .on_click(
                         cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ChangesEvent::ShowHistory)),
                     ),
             )
             .child(
                 button("changes-pull", "", ButtonKind::Ghost, cx)
+                    .flex_none()
+                    .px_1()
                     .gap_1()
                     .child(icon("cloud-arrow-down").size(ICON_SM))
                     .child(SharedString::from(self.behind.to_string()))
@@ -432,15 +434,28 @@ impl Render for ChangesPanel {
             )
             .child(
                 button("changes-push", "", ButtonKind::Ghost, cx)
+                    .flex_none()
+                    .px_1()
                     .gap_1()
                     .child(icon("cloud-arrow-up").size(ICON_SM))
                     .child(SharedString::from(self.ahead.to_string()))
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ChangesEvent::Push))),
             )
             .child(
-                button("changes-close", "", ButtonKind::Ghost, cx)
-                    .child(icon("x").size(ICON_SM))
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ChangesEvent::Close))),
+                div()
+                    .debug_selector(|| "changes-close".into())
+                    .flex_none()
+                    .child(
+                        button("changes-close", "", ButtonKind::Ghost, cx)
+                            .flex_none()
+                            .px_1()
+                            .child(icon("x").size(ICON_SM))
+                            .on_click(
+                                cx.listener(|_, _: &ClickEvent, _, cx| {
+                                    cx.emit(ChangesEvent::Close)
+                                }),
+                            ),
+                    ),
             );
         let tabs = div()
             .flex_none()
@@ -1070,6 +1085,26 @@ mod tests {
         let focus = panel.read_with(vcx, |p, _| p.focus.clone());
         vcx.update(|window, cx| window.focus(&focus, cx));
         (panel, events, vcx)
+    }
+
+    #[gpui::test]
+    fn the_close_button_stays_top_right_in_a_narrow_panel(cx: &mut TestAppContext) {
+        let (panel, _, cx) = setup(cx);
+        cx.simulate_resize(gpui::size(px(PANEL_MIN_W), px(600.)));
+        let long = ChangesData {
+            branch: Some("feature/ein-sehr-langer-branch-name".into()),
+            ahead: 120,
+            behind: 340,
+            ..data()
+        };
+        panel.update(cx, |p, cx| p.set_data(long, cx));
+        cx.run_until_parked();
+        let x = cx.debug_bounds("changes-close").expect("X");
+        assert!(x.top() < px(12.), "erste Zeile: {x:?}");
+        assert!(
+            x.right() > px(PANEL_MIN_W - 16.) && x.right() <= px(PANEL_MIN_W),
+            "rechter Rand: {x:?}"
+        );
     }
 
     #[gpui::test]

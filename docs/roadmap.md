@@ -21,7 +21,6 @@ festgelegt. Details stehen im [Plan](plan.md).
 
 - [ ] PDF: Text markieren, kopieren und durchsuchen
 - [ ] PowerPoint-Dateien anzeigen
-- [ ] Eigenschaftstypen (Text, Zahl, Datum, Auswahl) mit Filtern und Sortieren
 - [ ] Rechtschreibprüfung
 - [ ] Themes aus dem Notiz-Repository
 
@@ -42,10 +41,13 @@ festgelegt. Details stehen im [Plan](plan.md).
 - [ ] Englische Oberfläche (Sprache wählbar)
 - [ ] Canvas zum freien Anordnen von Notizen
 - [ ] Vim-Bewegungen
+- [ ] Graph der Notizen und ihrer Links
 
 ## Fertig
 
 - [x] Notizbaum mit Ordnern, Icons, Farben und eigenen Eigenschaften
+- [x] Eigenschaftstypen (Text, Zahl, Datum, Auswahl, Mehrfachauswahl, Checkbox) mit Vererbung, Filtern und Sortieren
+- [x] Ordnerseiten mit Beschreibung
 - [x] Blöcke: Tabellen mit Formeln, LaTeX-Formeln, Code mit Syntaxfarben
 - [x] Werkzeugleiste und Slash-Menü für Blöcke
 - [x] Werkzeugleiste fest am Rand (oben, unten, links, rechts), immer, in der Nähe oder nie sichtbar

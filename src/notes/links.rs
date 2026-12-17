@@ -4,7 +4,7 @@
 //! `link_index`, die Vorschläge beim Tippen in `link_suggest`.
 
 use crate::editor::markdown::FenceTracker;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
@@ -342,7 +342,7 @@ fn decode_percent(s: &str) -> String {
 }
 
 /// Entfernt `.` und `..` rein sprachlich.
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
@@ -354,6 +354,80 @@ fn lexical(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Was ein Klick auf eine Datei neben den Notizen tun darf. Notizen können
+/// von anderen stammen: ein Link darf nie ein Programm starten.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Attachment {
+    Open(PathBuf),
+    /// Unbekannter Typ: nur im Dateimanager zeigen.
+    Reveal(PathBuf),
+    /// Außerhalb des Notizordners.
+    Refuse,
+}
+
+/// Typen, die ihr Standardprogramm nur anzeigt (ohne Makros und Skripte).
+const SAFE: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "pdf", "txt", "csv", "docx", "xlsx", "pptx", "odt",
+    "ods", "odp", "mp3", "wav", "mp4",
+];
+
+/// Symlink oder (unter Windows) Reparse Point wie eine Junction.
+fn is_link(m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        if m.file_attributes() & REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    m.file_type().is_symlink()
+}
+
+/// `None`, wenn es die Datei nicht gibt.
+pub fn attachment(root: &Path, note_dir: &Path, target: &str) -> Option<Attachment> {
+    let file = lexical(&note_dir.join(target.split('#').next().unwrap_or_default()));
+    // Vor jedem Zugriff: ein Netzwerkpfad würde schon beim Nachsehen verbinden.
+    if !file.starts_with(root) {
+        return Some(Attachment::Refuse);
+    }
+    // Kein Bestandteil unterhalb des Notizordners darf ein Link sein: schon das
+    // Nachsehen am Ziel (`is_file`, `canonicalize`) würde ihm folgen.
+    let Ok(below) = file.strip_prefix(root) else {
+        return Some(Attachment::Refuse);
+    };
+    let mut at = root.to_path_buf();
+    for part in below.components() {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if is_link(&m) => return Some(Attachment::Refuse),
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+    if !file.is_file() {
+        return None;
+    }
+    let (Ok(real), Ok(real_root)) = (file.canonicalize(), root.canonicalize()) else {
+        return Some(Attachment::Refuse);
+    };
+    if !real.starts_with(real_root) {
+        return Some(Attachment::Refuse);
+    }
+    // Beides muss harmlos sein: der Name im Link und die Datei dahinter.
+    let safe_ext = |p: &Path| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| SAFE.contains(&e.to_ascii_lowercase().as_str()))
+    };
+    let safe = safe_ext(&real) && safe_ext(&file);
+    Some(if safe {
+        Attachment::Open(file)
+    } else {
+        Attachment::Reveal(file)
+    })
 }
 
 fn has_scheme(target: &str) -> bool {
@@ -440,6 +514,29 @@ pub struct NoteIndex {
     by_stem: HashMap<String, Vec<usize>>,
     /// Kleingeschriebener Pfad ab Wurzel mit `/` und `.md`.
     by_rel: HashMap<String, Vec<usize>>,
+    /// Ordner unter der Wurzel, in denen (auch tiefer) Notizen liegen.
+    // shortcut: ganz leere Ordner fehlen, bis der Index auch Ordner sammelt.
+    folders: BTreeSet<PathBuf>,
+}
+
+/// Die Seite eines Ordners (Beschreibung und Eigenschaften).
+pub fn is_folder_page(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n == super::storage::DESCRIPTION)
+}
+
+/// `Projekte/`, `..` und `../`: der Link meint einen Ordner.
+pub fn is_folder_form(name: &str) -> bool {
+    let name = name.trim().replace('\\', "/");
+    name.ends_with('/') || matches!(name.rsplit('/').next(), Some("." | ".."))
+}
+
+/// So verweist `[[…]]` von `from_dir` aus auf den Ordner `dir`.
+pub fn folder_name_for(dir: &Path, from_dir: &Path) -> String {
+    match relative_path(from_dir, dir).as_str() {
+        "" | "." => "./".to_string(),
+        rel => format!("{}/", rel.trim_end_matches('/')),
+    }
 }
 
 impl NoteIndex {
@@ -453,6 +550,12 @@ impl NoteIndex {
             ..NoteIndex::default()
         };
         for (i, n) in notes.iter().enumerate() {
+            idx.folders.extend(
+                n.ancestors()
+                    .skip(1)
+                    .take_while(|a| a.starts_with(root) && *a != root)
+                    .map(Path::to_path_buf),
+            );
             let stem = n
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_lowercase())
@@ -468,6 +571,43 @@ impl NoteIndex {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn folders(&self) -> &BTreeSet<PathBuf> {
+        &self.folders
+    }
+
+    /// Ein getippter Pfad in seiner kürzesten Schreibweise von `from_dir` aus.
+    /// `None`: kein Pfad, führt ins Leere oder ist schon so.
+    pub fn tidy_path(&self, path: &str, from_dir: &Path) -> Option<String> {
+        if !path.contains(['/', '\\']) && !matches!(path.trim(), "." | "..") {
+            return None;
+        }
+        let LinkTarget::Note(target) = self.resolve_wiki(path, from_dir) else {
+            return None;
+        };
+        let parent = target.parent()?;
+        let tidy = if is_folder_page(&target) && is_folder_form(path) {
+            folder_name_for(parent, from_dir)
+        } else {
+            let stem = target.file_stem()?.to_string_lossy();
+            if parent == from_dir {
+                stem.into_owned()
+            } else {
+                format!("{}{stem}", folder_name_for(parent, from_dir))
+            }
+        };
+        (tidy != path).then_some(tidy)
+    }
+
+    /// Der Ordner zu `dir`, wie er wirklich heißt: Groß- und Kleinschreibung egal.
+    pub fn folder(&self, dir: &Path) -> Option<&PathBuf> {
+        self.folders.get(dir).or_else(|| {
+            let key = self.rel_key(dir)?;
+            self.folders
+                .iter()
+                .find(|f| self.rel_key(f).as_ref() == Some(&key))
+        })
     }
 
     pub fn notes(&self) -> &[PathBuf] {
@@ -492,8 +632,23 @@ impl NoteIndex {
     /// irgendwo; mehrere ergeben `Ambiguous`.
     pub fn resolve_wiki(&self, name: &str, from_dir: &Path) -> LinkTarget {
         let mut name = name.trim().replace('\\', "/");
+        // Führendes `/`: nur vom Notizordner aus.
+        let rooted = name.starts_with('/');
+        let from_dir = if rooted {
+            self.root.as_path()
+        } else {
+            from_dir
+        };
         while name.starts_with('/') {
             name.remove(0);
+        }
+        if is_folder_form(&name) {
+            return [from_dir, self.root.as_path()]
+                .iter()
+                .find_map(|base| self.folder(&lexical(&base.join(&name))))
+                .map_or(LinkTarget::Missing(name), |dir| {
+                    LinkTarget::Note(dir.join(super::storage::DESCRIPTION))
+                });
         }
         if name.to_ascii_lowercase().ends_with(".md") {
             name.truncate(name.len() - 3);
@@ -502,12 +657,15 @@ impl NoteIndex {
             return LinkTarget::Missing(String::new());
         }
         let lower = name.to_lowercase();
-        if name.contains('/') {
+        if rooted || name.contains('/') {
             for base in [from_dir, self.root.as_path()] {
                 let joined = lexical(&base.join(format!("{name}.md")));
                 if let Some(ixs) = self.rel_key(&joined).and_then(|k| self.by_rel.get(&k)) {
                     return self.pick(ixs);
                 }
+            }
+            if rooted {
+                return LinkTarget::Missing(name);
             }
             let tail = format!("/{lower}.md");
             let hits: Vec<usize> = (0..self.notes.len())
@@ -581,7 +739,13 @@ impl NoteIndex {
             .strip_prefix(&self.root)
             .map(rel_slash)
             .unwrap_or_else(|_| stem.clone());
-        rel.strip_suffix(".md").map(str::to_string).unwrap_or(rel)
+        let rel = rel.strip_suffix(".md").map(str::to_string).unwrap_or(rel);
+        // Liegt neben der Notiz derselbe Pfad, hilft nur das führende `/`.
+        if self.resolve_wiki(&rel, from_dir) == LinkTarget::Note(target.to_path_buf()) {
+            rel
+        } else {
+            format!("/{rel}")
+        }
     }
 }
 
@@ -663,6 +827,52 @@ pub fn find_heading(text: &str, anchor: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_link_never_starts_a_program_or_leaves_the_notes_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("notes");
+        std::fs::create_dir(&root).unwrap();
+        for f in ["notes/bild.PNG", "notes/setup.exe", "draussen.txt"] {
+            std::fs::write(d.path().join(f), "x").unwrap();
+        }
+        let of = |t: &str| attachment(&root, &root, t);
+        assert_eq!(
+            of("bild.PNG"),
+            Some(Attachment::Open(root.join("bild.PNG")))
+        );
+        assert_eq!(
+            of("setup.exe"),
+            Some(Attachment::Reveal(root.join("setup.exe")))
+        );
+        assert_eq!(of("../draussen.txt"), Some(Attachment::Refuse));
+        assert_eq!(of("//server/teilen/x.exe"), Some(Attachment::Refuse));
+        assert_eq!(of("fehlt.pdf"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_the_notes_folder_never_leads_outside_or_hides_its_type() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("notes");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(d.path().join("draussen.txt"), "x").unwrap();
+        std::fs::write(root.join("bild.png"), "x").unwrap();
+        symlink(d.path().join("draussen.txt"), root.join("alias.txt")).unwrap();
+        symlink(d.path(), root.join("ordner")).unwrap();
+        // Ein harmloser Name vor einem Programm: der Alias zählt nicht allein.
+        std::fs::write(root.join("start.exe"), "x").unwrap();
+        symlink(root.join("start.exe"), root.join("lustig.png")).unwrap();
+        let of = |t: &str| attachment(&root, &root, t);
+        assert_eq!(of("alias.txt"), Some(Attachment::Refuse));
+        assert_eq!(of("ordner/draussen.txt"), Some(Attachment::Refuse));
+        assert_eq!(of("lustig.png"), Some(Attachment::Refuse));
+        assert_eq!(
+            of("bild.png"),
+            Some(Attachment::Open(root.join("bild.png")))
+        );
+    }
+
     #[test]
     fn path_keys_ignore_separator_prefix_and_optionally_case() {
         let a = Path::new(r"\\?\C:\Users\X\Notes\Github\ende.md");
@@ -860,6 +1070,56 @@ mod tests {
     #[cfg(unix)]
     fn wiki(ix: &NoteIndex, name: &str, from: &str) -> LinkTarget {
         ix.resolve_wiki(name, Path::new(from))
+    }
+
+    #[test]
+    fn a_trailing_slash_links_the_folder_page() {
+        let ix = NoteIndex::new(
+            Path::new("/n"),
+            ["/n/a/b/X.md", "/n/a/Y.md", "/n/c/Z.md"].map(PathBuf::from),
+        );
+        let from = Path::new("/n/a/b");
+        let page = |p: &str| LinkTarget::Note(PathBuf::from(p));
+        assert_eq!(ix.resolve_wiki("../", from), page("/n/a/.ordner.md"));
+        assert_eq!(ix.resolve_wiki("..\\", from), page("/n/a/.ordner.md"));
+        assert_eq!(ix.resolve_wiki("../../c/", from), page("/n/c/.ordner.md"));
+        assert_eq!(ix.resolve_wiki("c/", from), page("/n/c/.ordner.md"));
+        assert_eq!(ix.resolve_wiki("./", from), page("/n/a/b/.ordner.md"));
+        assert_eq!(ix.resolve_wiki("C/", from), page("/n/c/.ordner.md"));
+        // Die Wurzel hat keine Seite, und hinaus geht es nicht.
+        assert!(matches!(
+            ix.resolve_wiki("../../", from),
+            LinkTarget::Missing(_)
+        ));
+        assert!(matches!(
+            ix.resolve_wiki("../../../", from),
+            LinkTarget::Missing(_)
+        ));
+        let twice = NoteIndex::new(
+            Path::new("/n"),
+            ["/n/x/Y.md", "/n/a/x/Y.md"].map(PathBuf::from),
+        );
+        let a = Path::new("/n/a");
+        assert_eq!(twice.resolve_wiki("x/Y", a), page("/n/a/x/Y.md"));
+        assert_eq!(twice.resolve_wiki("/x/Y", a), page("/n/x/Y.md"));
+        assert_eq!(twice.resolve_wiki("/x/", a), page("/n/x/.ordner.md"));
+        // Ohne `/` träfe `x/Y` die Nachbarin, also wird es mit eingesetzt.
+        let from_a = Path::new("/n/a/N.md");
+        assert_eq!(twice.wiki_name_for(Path::new("/n/x/Y.md"), from_a), "/x/Y");
+        assert_eq!(
+            twice.wiki_name_for(Path::new("/n/a/x/Y.md"), from_a),
+            "a/x/Y"
+        );
+        // Mit `/` wird nirgends sonst gesucht.
+        for gone in ["/Y", "/x/Z", "/b/x/Y"] {
+            assert!(matches!(
+                twice.resolve_wiki(gone, a),
+                LinkTarget::Missing(_)
+            ));
+        }
+        assert_eq!(folder_name_for(Path::new("/n/a"), from), "../");
+        assert_eq!(folder_name_for(from, from), "./");
+        assert_eq!(folder_name_for(Path::new("/n/c"), from), "../../c/");
     }
 
     #[test]

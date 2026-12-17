@@ -19,7 +19,7 @@ use gpui::{
     div, point, prelude::*, px, size, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
     Focusable, Render, SharedString, Subscription, Task, WeakEntity, Window,
 };
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const VIEW_W: f32 = 640.;
 const VIEW_H: f32 = 720.;
@@ -1104,9 +1104,6 @@ impl Render for ManageView {
             ))
     }
 }
-
-#[allow(dead_code)]
-fn _path_type_check(_: &Path) {}
 
 #[cfg(test)]
 mod tests {

@@ -477,14 +477,18 @@ impl TextField {
         }
     }
 
-    #[cfg(test)]
     pub fn caret(&self) -> usize {
         self.edit.caret()
     }
 
-    #[cfg(test)]
     pub fn selection(&self) -> std::ops::Range<usize> {
         self.edit.selection()
+    }
+
+    /// Setzt den Cursor auf die Byte-Stelle `at`, ohne Auswahl.
+    pub fn set_caret(&mut self, at: usize, cx: &mut Context<Self>) {
+        self.edit.set_caret(at.min(self.edit.text().len()), false);
+        cx.notify();
     }
 
     /// Verbirgt die Eingabe (Punkte) und sperrt Kopieren und Ausschneiden.

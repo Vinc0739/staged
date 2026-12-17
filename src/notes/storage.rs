@@ -1,6 +1,7 @@
 //! Ordner und Markdown-Dateien auf der Platte: sichere Dateinamen,
 //! Front-Matter, Papierkorb, Verzeichnis-Scan und Watcher. Kein GPUI.
 
+use super::props::{Layout, PropType};
 use anyhow::{anyhow, bail, Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,8 @@ use std::time::SystemTime;
 pub const MAX_NAME_BYTES: usize = 100;
 /// Name der Metadatei eines Ordners (Titel, Icon, manuelle Reihenfolge).
 pub const TREE_META: &str = ".tree.toml";
+/// Beschreibung eines Ordners: eine versteckte Notiz darin.
+pub const DESCRIPTION: &str = ".ordner.md";
 
 /// Ob ein Name versteckt ist (`.git`, `.staged`, Metadateien). Versteckte
 /// Einträge erscheinen nie im Baum.
@@ -104,6 +107,10 @@ pub struct FrontMatter {
     pub background: Option<String>,
     /// Eigene Eigenschaften der Notiz.
     pub props: Vec<Prop>,
+    /// Keine Eigenschaften der Ordner übernehmen (`inherit: false`).
+    pub no_inherit: bool,
+    /// Eigene Reihenfolge der Eigenschaften.
+    pub prop_order: Vec<String>,
 }
 
 /// Zerlegt Text in (Zeilen des Front-Matters, Rest). `None`, wenn kein
@@ -179,7 +186,9 @@ pub fn parse_front_matter(text: &str) -> (FrontMatter, &str) {
             Some(("icon_color", v)) => {
                 fm.icon_color = crate::icon_color::normalize(&parse_value(v))
             }
-            Some(("props", v)) => fm.props = decode_props(v),
+            Some(("prop", v)) => fm.props.extend(decode_prop(v)),
+            Some(("inherit", v)) => fm.no_inherit = parse_value(v) == "false",
+            Some(("prop_order", v)) => fm.prop_order = decode_names(v),
             Some(("background", v)) => {
                 fm.background =
                     crate::appearance::Pattern::parse(&parse_value(v)).map(|p| p.id().to_string())
@@ -216,18 +225,39 @@ pub fn with_front_matter(text: &str, fm: &FrontMatter) -> String {
             (None, None) => {}
         }
     }
-    let props = (!fm.props.is_empty()).then(|| format!("props: {}", encode_props(&fm.props)));
-    let pos = lines
-        .iter()
-        .position(|l| key_of(l).is_some_and(|(k, _)| k == "props"));
-    match (pos, props) {
-        (Some(p), Some(n)) => lines[p] = n,
-        (Some(p), None) => {
-            lines.remove(p);
+    let order = (!fm.prop_order.is_empty()).then(|| {
+        let names: Vec<String> = fm.prop_order.iter().map(|n| quote_value(n)).collect();
+        format!("prop_order: [{}]", names.join(", "))
+    });
+    for (key, new) in [
+        (
+            "inherit",
+            fm.no_inherit.then(|| "inherit: false".to_string()),
+        ),
+        ("prop_order", order),
+    ] {
+        let pos = lines
+            .iter()
+            .position(|l| key_of(l).is_some_and(|(k, _)| k == key));
+        match (pos, new) {
+            (Some(p), Some(n)) => lines[p] = n,
+            (Some(p), None) => {
+                lines.remove(p);
+            }
+            (None, Some(n)) => lines.push(n),
+            (None, None) => {}
         }
-        (None, Some(n)) => lines.push(n),
-        (None, None) => {}
     }
+    // Eine Zeile je Eigenschaft: der Git-Diff zeigt genau die geänderte.
+    let is_prop = |l: &String| key_of(l).is_some_and(|(k, _)| k == "prop");
+    let at = lines.iter().position(is_prop).unwrap_or(lines.len());
+    // Unlesbare Zeilen (z. B. von Hand vertippt) bleiben stehen.
+    lines.retain(|l| !is_prop(l) || key_of(l).is_some_and(|(_, v)| decode_prop(v).is_none()));
+    let at = at.min(lines.len());
+    lines.splice(
+        at..at,
+        fm.props.iter().map(|p| format!("prop: {}", encode_prop(p))),
+    );
     if lines.is_empty() {
         return body.to_string();
     }
@@ -245,56 +275,75 @@ pub fn set_page_background(path: &Path, pattern: Option<crate::appearance::Patte
 
 /// Das Muster einer Seite aus dem Kopf der Datei (liest nur den Anfang).
 pub fn read_page_background(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let mut head = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(4096)
-        .read_to_end(&mut head)
-        .ok()?;
-    let text = String::from_utf8_lossy(&head);
+    let text = String::from_utf8_lossy(&read_head(path)?).into_owned();
     parse_front_matter(&text).0.background
 }
 
 // ------------------------------------------------------------------ Metadatei
 
-/// Eigene Eigenschaft einer Notiz oder eines Ordners (z. B. Raum = 204), optional mit Icon.
+/// Eigene Eigenschaft einer Notiz oder eines Ordners (z. B. Raum = 204).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Prop {
     pub k: String,
+    #[serde(default)]
     pub v: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub i: Option<String>,
+    #[serde(default, skip_serializing_if = "is_text")]
+    pub t: PropType,
+    /// Eigene Farbe des Icons als `#rrggbb`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c: Option<String>,
+    /// Werte einer (Mehrfach-)Auswahl.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub o: Vec<String>,
 }
 
-/// Eigenschaften einer Notiz stehen in einer Zeile des Front-Matters:
-/// `props: [{ k = "Raum", v = "204", i = "door" }]`.
-pub fn encode_props(props: &[Prop]) -> String {
-    let items: Vec<String> = props
-        .iter()
-        .map(|p| {
-            let icon =
-                p.i.as_ref()
-                    .map(|i| format!(", i = {}", quote_value(i)))
-                    .unwrap_or_default();
-            format!(
-                "{{ k = {}, v = {}{icon} }}",
-                quote_value(&p.k),
-                quote_value(&p.v)
-            )
-        })
-        .collect();
-    format!("[{}]", items.join(", "))
+fn is_text(t: &PropType) -> bool {
+    *t == PropType::Text
 }
 
-/// Gegenstück zu `encode_props`; kaputte Zeilen ergeben keine Eigenschaften.
-pub fn decode_props(raw: &str) -> Vec<Prop> {
+/// Im Front-Matter steht je Eigenschaft eine Zeile:
+/// `prop: { k = "Raum", v = "204", t = "number" }`.
+pub fn encode_prop(p: &Prop) -> String {
+    let mut out = format!("{{ k = {}, v = {}", quote_value(&p.k), quote_value(&p.v));
+    if let Some(i) = &p.i {
+        out.push_str(&format!(", i = {}", quote_value(i)));
+    }
+    if let Some(c) = &p.c {
+        out.push_str(&format!(", c = {}", quote_value(c)));
+    }
+    if p.t != PropType::Text {
+        out.push_str(&format!(
+            ", t = \"{}\"",
+            format!("{:?}", p.t).to_lowercase()
+        ));
+    }
+    if !p.o.is_empty() {
+        let o: Vec<String> = p.o.iter().map(|o| quote_value(o)).collect();
+        out.push_str(&format!(", o = [{}]", o.join(", ")));
+    }
+    out + " }"
+}
+
+/// Gegenstück zu `encode_prop`; eine kaputte Zeile ergibt keine Eigenschaft.
+pub fn decode_prop(raw: &str) -> Option<Prop> {
     #[derive(serde::Deserialize)]
     struct W {
-        p: Vec<Prop>,
+        p: Prop,
     }
     toml::from_str::<W>(&format!("p = {}", raw.trim()))
+        .ok()
         .map(|w| w.p)
+}
+
+fn decode_names(raw: &str) -> Vec<String> {
+    #[derive(serde::Deserialize)]
+    struct W {
+        n: Vec<String>,
+    }
+    toml::from_str::<W>(&format!("n = {}", raw.trim()))
+        .map(|w| w.n)
         .unwrap_or_default()
 }
 
@@ -311,9 +360,16 @@ pub struct TreeMeta {
     /// Manuelle Reihenfolge als Dateinamen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<String>,
-    /// Eigene Eigenschaften des Ordners.
+    /// Eigene Eigenschaften des Ordners (Definition samt Vorgabewert).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub props: Vec<Prop>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_inherit: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prop_order: Vec<String>,
+    /// Kinder nach dieser Eigenschaft sortieren (`-Name`: absteigend).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_by: Option<String>,
 }
 
 /// Liest die Metadatei; fehlt sie oder ist sie kaputt, gilt der Standard.
@@ -324,8 +380,23 @@ pub fn read_meta(dir: &Path) -> TreeMeta {
         .unwrap_or_default()
 }
 
+/// Fehler, wenn die Metadatei da, aber unlesbar ist (Merge-Konflikt, Tippfehler,
+/// neuere Version): als leer gelesen, würde sie sonst überschrieben.
+pub fn check_meta(dir: &Path) -> Result<()> {
+    let path = dir.join(TREE_META);
+    let unreadable = || format!("{} ist nicht lesbar", path.display());
+    match std::fs::read_to_string(&path) {
+        Ok(s) => toml::from_str::<TreeMeta>(&s)
+            .map(drop)
+            .with_context(unreadable),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(unreadable),
+    }
+}
+
 /// Schreibt die Metadatei atomar; ein Standardwert entfernt sie.
 pub fn write_meta(dir: &Path, meta: &TreeMeta) -> Result<()> {
+    check_meta(dir)?;
     let path = dir.join(TREE_META);
     if *meta == TreeMeta::default() {
         return match std::fs::remove_file(&path) {
@@ -365,6 +436,15 @@ fn publish_note_bytes(path: &Path, bytes: &[u8], overwrite: bool) -> Result<()> 
         .with_context(|| format!("{}", path.display()))?;
     tmp.write_all(bytes)
         .with_context(|| format!("{}", tmp.path().display()))?;
+    // Ersetzen behält die Rechte (z. B. ausführbar im Repo).
+    #[cfg(unix)]
+    if let Ok(old) = std::fs::metadata(path) {
+        tmp.as_file().set_permissions(old.permissions())?;
+    }
+    // Erst auf der Platte, dann umbenennen: sonst bleibt nach Stromausfall eine leere Datei.
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("{}", path.display()))?;
     if overwrite {
         tmp.persist(path)
     } else {
@@ -393,6 +473,7 @@ pub struct DiskEntry {
     pub icon: Option<String>,
     pub icon_color: Option<String>,
     pub props: Vec<Prop>,
+    pub layout: Layout,
     pub modified: SystemTime,
 }
 
@@ -466,7 +547,6 @@ fn hidden_readme(root: &Path, path: &Path, show: bool) -> bool {
 /// `.staged`), Symlinks, Namen ohne UTF-8, Nicht-Markdown-Dateien und Dateien
 /// mit ungültigem UTF-8 werden übersprungen; einzelne Fehler sind nie fatal.
 pub fn read_dir_entries(dir: &Path, root: &Path) -> Result<Vec<DiskEntry>> {
-    use std::io::Read;
     let mut out = Vec::new();
     let meta_of_dir = |p: &Path| read_meta(p);
     for entry in std::fs::read_dir(dir).with_context(|| format!("{}", dir.display()))? {
@@ -495,6 +575,11 @@ pub fn read_dir_entries(dir: &Path, root: &Path) -> Result<Vec<DiskEntry>> {
                     .icon_color
                     .as_deref()
                     .and_then(crate::icon_color::normalize),
+                layout: Layout {
+                    no_inherit: m.no_inherit,
+                    order: m.prop_order,
+                    sort_by: m.sort_by,
+                },
                 props: m.props,
                 file_name,
                 kind: DiskKind::Dir,
@@ -506,6 +591,7 @@ pub fn read_dir_entries(dir: &Path, root: &Path) -> Result<Vec<DiskEntry>> {
                 icon: None,
                 icon_color: None,
                 props: Vec::new(),
+                layout: Layout::default(),
                 file_name,
                 kind: DiskKind::File,
                 modified,
@@ -514,12 +600,9 @@ pub fn read_dir_entries(dir: &Path, root: &Path) -> Result<Vec<DiskEntry>> {
             if is_hidden_readme(root, &path) {
                 continue;
             }
-            let mut buf = vec![0u8; 4096];
-            let Ok(mut f) = std::fs::File::open(&path) else {
+            let Some(buf) = read_head(&path) else {
                 continue;
             };
-            let Ok(n) = f.read(&mut buf) else { continue };
-            buf.truncate(n);
             if !utf8_prefix_ok(&buf) {
                 continue;
             }
@@ -531,6 +614,11 @@ pub fn read_dir_entries(dir: &Path, root: &Path) -> Result<Vec<DiskEntry>> {
                 icon: fm.icon,
                 icon_color: fm.icon_color,
                 props: fm.props,
+                layout: Layout {
+                    no_inherit: fm.no_inherit,
+                    order: fm.prop_order,
+                    sort_by: None,
+                },
                 file_name,
                 kind: DiskKind::File,
                 modified,
@@ -609,13 +697,37 @@ pub fn rename_no_clobber(from: &Path, to: &Path) -> Result<()> {
     std::fs::rename(from, to).with_context(|| format!("{} → {}", from.display(), to.display()))
 }
 
+/// Genug für das Front-Matter auch mit vielen Eigenschaften.
+const HEAD: usize = 256 * 1024;
+
+/// Liest den Anfang: 4 KB, bei längerem Front-Matter bis zu dessen Ende. Reicht
+/// `HEAD` dafür nicht, ist der Kopf unvollständig: `None`, damit niemand auf
+/// abgeschnittenen Eigenschaften aufbaut und beim Speichern welche verliert.
+fn read_head(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    loop {
+        let n = (&mut file).take(4096).read_to_end(&mut buf).ok()?;
+        let open = buf.starts_with(b"---\n") || buf.starts_with(b"---\r\n");
+        let closed = || {
+            buf[3..]
+                .windows(5)
+                .any(|w| w.starts_with(b"\n---") && matches!(w[4], b'\n' | b'\r'))
+        };
+        if n < 4096 || !open || closed() {
+            return Some(buf);
+        }
+        if buf.len() >= HEAD {
+            return None;
+        }
+    }
+}
+
 /// Titel und Icon einer Notiz aus ihren ersten Bytes. `None`, wenn die Datei
 /// nicht lesbar oder kein gültiges UTF-8 ist.
 pub fn read_note_meta(path: &Path) -> Option<NoteMeta> {
-    use std::io::Read;
-    let mut buf = vec![0u8; 4096];
-    let n = std::fs::File::open(path).ok()?.read(&mut buf).ok()?;
-    buf.truncate(n);
+    let buf = read_head(path)?;
     if !utf8_prefix_ok(&buf) {
         return None;
     }
@@ -625,6 +737,12 @@ pub fn read_note_meta(path: &Path) -> Option<NoteMeta> {
         title: fm.title.unwrap_or(stem),
         icon: fm.icon,
         icon_color: fm.icon_color,
+        props: fm.props,
+        layout: Layout {
+            no_inherit: fm.no_inherit,
+            order: fm.prop_order,
+            sort_by: None,
+        },
     })
 }
 
@@ -634,6 +752,8 @@ pub struct NoteMeta {
     pub title: String,
     pub icon: Option<String>,
     pub icon_color: Option<String>,
+    pub props: Vec<Prop>,
+    pub layout: Layout,
 }
 
 /// Fasst Watcher-Meldungen zusammen: erst wenn `quiet` lang nichts Neues kam
@@ -1147,6 +1267,7 @@ mod tests {
                 icon_color: Some("#ff8800".into()),
                 background: None,
                 props: Vec::new(),
+                ..FrontMatter::default()
             },
         );
         assert!(out.starts_with(
@@ -1194,8 +1315,9 @@ mod tests {
             props: vec![Prop {
                 k: "Raum".into(),
                 v: "204".into(),
-                i: None,
+                ..Prop::default()
             }],
+            ..TreeMeta::default()
         };
         write_meta(d.path(), &m).unwrap();
         assert_eq!(read_meta(d.path()), m);
@@ -1273,6 +1395,23 @@ mod tests {
     }
 
     #[test]
+    fn front_matter_longer_than_the_head_is_not_taken_for_complete() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("n.md");
+        let mut long = String::from("---\ntitle: \"T\"\n");
+        while long.len() < HEAD + 10 {
+            long.push_str("Notiz: viel\n");
+        }
+        std::fs::write(&p, &long).unwrap();
+        assert_eq!(read_note_meta(&p), None, "unvollständig");
+        long.push_str("---\nx");
+        std::fs::write(&p, &long).unwrap();
+        assert_eq!(read_note_meta(&p), None, "auch geschlossen, aber zu lang");
+        std::fs::write(&p, "---\ntitle: \"T\"\n---\nx").unwrap();
+        assert!(read_note_meta(&p).is_some());
+    }
+
+    #[test]
     fn read_note_meta_reads_front_matter_and_rejects_binary() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("n.md");
@@ -1282,6 +1421,8 @@ mod tests {
                 title: t.into(),
                 icon: i.map(Into::into),
                 icon_color: c.map(Into::into),
+                props: Vec::new(),
+                layout: Layout::default(),
             })
         };
         assert_eq!(read_note_meta(&p), meta("T", Some("star"), None));
@@ -1433,11 +1574,14 @@ mod tests {
                 k: "Raum".into(),
                 v: "204".into(),
                 i: Some("door".into()),
+                c: Some("#ff8800".into()),
+                t: PropType::Multi,
+                o: vec!["a".into(), "b \"c\"".into()],
             },
             Prop {
                 k: "Lehrer \"in\"".into(),
                 v: "Frau B".into(),
-                i: None,
+                ..Prop::default()
             },
         ];
         let text = "---\ntitle: \"Mathe\"\nfremd: 1\n---\nText";
@@ -1446,8 +1590,13 @@ mod tests {
         let out = with_front_matter(text, &fm);
         assert!(out.contains("fremd: 1") && out.ends_with("Text"), "{out:?}");
         assert_eq!(parse_front_matter(&out).0.props, props);
+        assert_eq!(
+            out.matches("\nprop: ").count(),
+            2,
+            "eine Zeile je Eigenschaft"
+        );
         fm.props.clear();
-        assert!(!with_front_matter(&out, &fm).contains("props"));
-        assert!(decode_props("kaputt").is_empty());
+        assert!(!with_front_matter(&out, &fm).contains("prop:"));
+        assert!(decode_prop("kaputt").is_none());
     }
 }

@@ -7,7 +7,8 @@
 //! Datei nachgeführt und ist in Größe und Linkzahl begrenzt.
 
 use crate::notes::links::{
-    links, rel_slash, relative_path, split_anchor, Link, LinkKind, LinkTarget, NoteIndex,
+    folder_name_for, is_folder_form, is_folder_page, links, rel_slash, relative_path, split_anchor,
+    Link, LinkKind, LinkTarget, NoteIndex,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -256,7 +257,11 @@ impl LinkIndex {
             .iter()
             .filter(|(from, links)| {
                 links.iter().any(|il| {
-                    matches!(notes.resolve_link(&il.link, from), LinkTarget::Note(t) if targets.contains(&t))
+                    // Die Seite eines Ordners muss noch nicht als Datei existieren.
+                    matches!(notes.resolve_link(&il.link, from), LinkTarget::Note(t)
+                        if targets.contains(&t)
+                            || is_folder_page(&t)
+                                && t.parent().is_some_and(|d| targets.iter().any(|x| x.starts_with(d))))
                 })
             })
             .map(|(p, _)| p.clone())
@@ -327,6 +332,9 @@ fn rewritten_target(
     let had_md = path_raw.to_ascii_lowercase().ends_with(".md");
     let from_dir = f_new.parent().unwrap_or(notes.root());
     let name = match link.kind {
+        LinkKind::Wiki if is_folder_page(t_new) && is_folder_form(path_raw) => {
+            folder_name_for(t_new.parent().unwrap_or(notes.root()), from_dir)
+        }
         LinkKind::Wiki => {
             let stem = t_new
                 .file_stem()
@@ -444,10 +452,13 @@ pub fn plan_link_updates(
             let LinkTarget::Note(t_old) = old_index.resolve_link(&link, f_old) else {
                 continue;
             };
-            let Some(t_new) = new_of.get(t_old.as_path()) else {
-                continue;
+            let t_new = match new_of.get(t_old.as_path()) {
+                Some(t) => t.to_path_buf(),
+                None if is_folder_page(&t_old) => map_moved(&t_old, moves),
+                None => continue,
             };
-            if f_old == f_new && &t_old == t_new {
+            let t_new = t_new.as_path();
+            if f_old == f_new && t_old == t_new {
                 continue;
             }
             // Ein Link auf die eigene Überschrift (`[[#Kopf]]`) bleibt.
@@ -628,6 +639,15 @@ mod tests {
                     .to_string()
             )]
         );
+    }
+
+    #[test]
+    fn folder_links_follow_a_renamed_folder() {
+        let moves = [(p("/n/alt"), p("/n/neu"))];
+        let now = [p("/n/neu/A.md"), p("/n/X.md")];
+        let read = |_: &Path| Some("[[alt/]]".to_string());
+        let out = plan_link_updates(Path::new("/n"), &moves, &now, &[p("/n/X.md")], &read);
+        assert_eq!(out[0].edits[0].text, "neu/");
     }
 
     #[test]

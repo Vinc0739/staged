@@ -193,6 +193,8 @@ pub fn ensure_ignore(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+// Eigene Fassung von `notes::storage::write_atomic`: die Git-Tests bauen dieses
+// Modul ohne die Notizen.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path
         .parent()
@@ -206,6 +208,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     let mut tmp = builder.tempfile_in(dir).map_err(io)?;
     tmp.write_all(bytes).map_err(io)?;
+    #[cfg(unix)]
+    if let Ok(old) = std::fs::metadata(path) {
+        tmp.as_file()
+            .set_permissions(old.permissions())
+            .map_err(io)?;
+    }
+    tmp.as_file().sync_all().map_err(io)?;
     tmp.persist(path).map_err(|e| io(e.error))?;
     Ok(())
 }
@@ -418,8 +427,7 @@ pub fn conflict_copy_name(path: &Path, date: &str, exists: &dyn Fn(&Path) -> boo
 }
 
 fn today() -> String {
-    use chrono::Datelike;
-    let d = chrono::Local::now();
+    let d = jiff::ZonedDateTime::now();
     format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day())
 }
 
@@ -443,7 +451,7 @@ fn write_file(git: &Git, rel: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = full.parent() {
         std::fs::create_dir_all(dir).map_err(io)?;
     }
-    std::fs::write(&full, bytes).map_err(io)
+    write_atomic(&full, bytes)
 }
 
 fn exists_in_repo(git: &Git, rel: &Path) -> bool {

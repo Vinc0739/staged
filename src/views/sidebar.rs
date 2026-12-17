@@ -870,8 +870,16 @@ impl SidebarView {
         }
         self.outline.select(id);
         match self.tree.get(id).map(|e| e.kind) {
-            Some(NodeKind::Tree) if clicks < 2 => self.outline.toggle(id),
-            Some(NodeKind::Tree) => {}
+            // Der zweite Klick nimmt das Auf- oder Zuklappen zurück und öffnet die Ordnerseite.
+            Some(NodeKind::Tree) if clicks <= 2 => {
+                self.outline.toggle(id);
+                if clicks == 2 {
+                    self.open_page(id, cx);
+                    cx.emit(SidebarEvent::Pin(id));
+                }
+                return cx.notify();
+            }
+            Some(NodeKind::Tree) => return,
             Some(NodeKind::Node) => self.open_note(id, cx),
             None => {}
         }
@@ -1636,112 +1644,55 @@ impl SidebarView {
         );
     }
 
-    fn show_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Öffnet die Seite des gewählten Eintrags und klappt die Eigenschaften auf.
+    fn show_properties(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.selected() else { return };
-        let Some(e) = self.tree.get(id) else { return };
-        let mut items = vec![
-            PickItem::new("Name").detail(e.title.clone()).disabled(),
-            PickItem::new("Art")
-                .detail(match e.kind {
-                    NodeKind::Node => "Notiz",
-                    NodeKind::Tree => "Ordner",
-                })
-                .disabled(),
-            PickItem::new("Pfad")
-                .detail(e.path.display().to_string())
-                .disabled(),
-        ];
-        if e.kind == NodeKind::Tree {
-            items.push(
-                PickItem::new("Notizen darin")
-                    .detail(self.tree.note_count(id).to_string())
-                    .disabled(),
-            );
-        }
-        let infos = items.len();
-        let props = e.props.clone();
-        let editable = !crate::notes::storage::is_pdf_name(&e.path.to_string_lossy());
-        for p in &props {
-            let mut it = PickItem::new(p.k.clone()).detail(p.v.clone());
-            if let Some(i) =
-                p.i.as_deref()
-                    .and_then(|n| crate::icon_index::index().get(n).map(|e| e.name))
-            {
-                it = it.icon(i);
-            }
-            items.push(it);
-        }
-        if editable {
-            items.push(PickItem::new("Eigenschaft hinzufügen …").icon("plus"));
-        }
-        let this = cx.entity().downgrade();
-        ListPicker::open(
-            &self.overlay,
-            items,
-            infos,
-            self.anchor_for(id),
-            self.focus.clone(),
-            window,
-            cx,
-            move |ix, window, cx| {
-                if ix >= infos {
-                    this.update(cx, |this, cx| {
-                        this.edit_property(id, ix - infos, window, cx)
-                    })
-                    .ok();
-                }
-            },
-        );
+        cx.set_global(crate::views::properties::PropsOpen(true));
+        self.open_page(id, cx);
+        cx.emit(SidebarEvent::Pin(id));
+        cx.refresh_windows();
     }
 
-    /// Fragt Name und Wert einer Eigenschaft ab (`index` hinter der letzten: neu).
-    fn edit_property(
+    /// Öffnet eine Notiz oder die Seite eines Ordners als Tab.
+    pub fn open_page(&mut self, id: EntryId, cx: &mut Context<Self>) {
+        self.outline.reveal(&self.tree, id);
+        self.outline.select(id);
+        self.scroll_to_selected();
+        if self.tree.page_path(id).is_some() {
+            self.open_note(id, cx);
+        }
+        cx.notify();
+    }
+
+    /// Ändert den Baum (Eigenschaften); ein Fehler erscheint als Meldung und
+    /// kommt als `false` zurück.
+    pub fn change_tree(
         &mut self,
-        id: EntryId,
-        index: usize,
-        window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(e) = self.tree.get(id) else { return };
-        let old = e.props.get(index).map(|p| match &p.i {
-            Some(i) => format!("{} = {} @{i}", p.k, p.v),
-            None => format!("{} = {}", p.k, p.v),
-        });
-        let dialog = crate::views::prompt::PromptDialog::open(
-            &self.overlay,
-            crate::views::prompt::PromptKind::Property {
-                target: e.title.clone(),
-                old,
-            },
-            Vec::new(),
-            self.focus.clone(),
-            window,
-            cx,
-        );
-        cx.subscribe(
-            &dialog,
-            move |this, _, ev: &crate::views::prompt::PromptEvent, cx| {
-                let crate::views::prompt::PromptEvent::Submit(text) = ev;
-                let Some(mut props) = this.tree.get(id).map(|e| e.props.clone()) else {
-                    return;
-                };
-                match crate::views::prompt::parse_property(text) {
-                    Some((k, v, i)) if index < props.len() => {
-                        props[index] = crate::notes::storage::Prop { k, v, i };
-                    }
-                    Some((k, v, i)) => props.push(crate::notes::storage::Prop { k, v, i }),
-                    None if index < props.len() => {
-                        props.remove(index);
-                    }
-                    None => {}
+        id: EntryId,
+        change: impl FnOnce(&mut NoteTree) -> anyhow::Result<()>,
+    ) -> bool {
+        let ok = match change(&mut self.tree) {
+            Ok(()) => {
+                // Die geschriebene Datei melden (bei Ordnern `.tree.toml`), damit Git
+                // und offene Editoren davon erfahren.
+                if let Some(e) = self.tree.get(id) {
+                    let path = match e.kind {
+                        NodeKind::Tree => e.path.join(crate::notes::storage::TREE_META),
+                        NodeKind::Node => e.path.clone(),
+                    };
+                    cx.emit(SidebarEvent::FilesChanged(vec![path]));
                 }
-                if let Err(e) = this.tree.set_props(id, props) {
-                    this.fail(format!("Eigenschaft nicht speicherbar: {e}"), None, cx);
-                }
-                cx.notify();
-            },
-        )
-        .detach();
+                true
+            }
+            Err(e) => {
+                self.fail(format!("Eigenschaft nicht speicherbar: {e}"), None, cx);
+                false
+            }
+        };
+        self.outline.prune(&self.tree);
+        cx.notify();
+        ok
     }
 
     fn duplicate_selected(&mut self, cx: &mut Context<Self>) {
@@ -2372,11 +2323,7 @@ impl Render for SidebarView {
             .on_action(cx.listener(|this, _: &CutEntry, _, cx| this.cut_selected(cx)))
             .on_action(cx.listener(|this, _: &PasteEntry, _, cx| this.paste_cut(cx)))
             .on_action(cx.listener(|this, _: &PickIcon, window, cx| this.pick_icon(window, cx)))
-            .on_action(
-                cx.listener(|this, _: &ShowProperties, window, cx| {
-                    this.show_properties(window, cx)
-                }),
-            )
+            .on_action(cx.listener(|this, _: &ShowProperties, _, cx| this.show_properties(cx)))
             .on_action(cx.listener(|this, _: &Duplicate, _, cx| this.duplicate_selected(cx)))
             .on_action(cx.listener(|this, _: &RevealInFiles, _, cx| this.reveal_in_files(cx)))
             .on_action(cx.listener(|this, _: &ShowNoteHistory, _, cx| this.show_note_history(cx)))

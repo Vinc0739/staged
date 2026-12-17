@@ -460,6 +460,7 @@ impl TabModel {
             modes: BTreeMap::new(),
             recent: Vec::new(),
             panel_width: None,
+            props_open: false,
         }
     }
 
@@ -569,6 +570,9 @@ pub struct WindowSession {
     /// Breite des Git-Panels rechts in Pixeln; fehlt sie, gilt die Standardbreite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panel_width: Option<u32>,
+    /// Ob die Eigenschaften unter dem Titel aufgeklappt sind.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub props_open: bool,
 }
 
 /// Die zuletzt geöffneten Notizen als Pfade relativ zu `root` (höchstens

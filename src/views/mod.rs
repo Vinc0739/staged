@@ -15,6 +15,7 @@ pub mod onboarding;
 pub mod outline;
 pub mod pdf;
 pub mod prompt;
+pub mod properties;
 pub mod search;
 pub mod selection_toolbar;
 pub mod settings;

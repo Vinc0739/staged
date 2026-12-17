@@ -2707,6 +2707,11 @@ impl gpui::Element for FlowElement {
                 cx.defer(|cx| cx.refresh_windows());
             }
             v.flow_rev = rev;
+            // Das „+“ unter dem Text steht nach den Maßen des letzten Bildes: ändern sie
+            // sich (z. B. klappt der Seitenkopf auf), braucht es noch ein Bild.
+            if v.text_bounds != bounds || v.flow.as_ref().is_none_or(|f| f.height != flow.height) {
+                cx.defer(|cx| cx.refresh_windows());
+            }
             v.flow = Some(flow);
             v.text_bounds = bounds;
             v.focus_changed(focus.is_focused(window), cx);
@@ -4861,14 +4866,13 @@ impl EditorView {
 
 /// Aktuelle Ortszeit als `Stamp`.
 fn local_stamp() -> Stamp {
-    use chrono::{Datelike, Timelike};
-    let now = chrono::Local::now();
+    let now = jiff::ZonedDateTime::now();
     Stamp {
         year: now.year().max(0) as u64,
-        month: u64::from(now.month()),
-        day: u64::from(now.day()),
-        hour: u64::from(now.hour()),
-        minute: u64::from(now.minute()),
+        month: now.month() as u64,
+        day: now.day() as u64,
+        hour: now.hour() as u64,
+        minute: now.minute() as u64,
     }
 }
 
@@ -6090,6 +6094,8 @@ impl EntityInputHandler for EditorView {
                     self.apply_outcome(o, window, cx);
                     if ch == '[' {
                         self.link_popup_open(cx);
+                    } else if ch == ']' {
+                        self.link_tidy(window, cx);
                     }
                     return;
                 }
@@ -6102,6 +6108,8 @@ impl EntityInputHandler for EditorView {
             self.slash_open(cx);
         } else if plain && text == "[" {
             self.link_popup_open(cx);
+        } else if plain && text == "]" {
+            self.link_tidy(window, cx);
         }
     }
 
@@ -9932,6 +9940,44 @@ mod tests {
         assert_eq!(text(&w, cx), "[[Planung]]");
         assert!(w.read_with(cx, |v, _| v.link_popup.is_none()).unwrap());
         assert_eq!(selection(&w, cx).head, "[[Planung]]".len());
+    }
+
+    #[gpui::test]
+    fn picking_a_folder_walks_into_it_and_keeps_the_popup_open(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p) = note_file("");
+        link_env(cx, d.path(), &["n", "sub/Tief"]);
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "[[./");
+        cx.simulate_keystrokes(w.into(), "enter");
+        assert_eq!(text(&w, cx), "[[sub/]]");
+        assert_eq!(selection(&w, cx).head, "[[sub/".len());
+        assert_eq!(
+            link_labels(&w, cx),
+            ["Ordner „sub“ verlinken", "../", "Tief"]
+        );
+        cx.simulate_keystrokes(w.into(), "enter");
+        assert_eq!(text(&w, cx), "[[sub/]]");
+        assert!(w.read_with(cx, |v, _| v.link_popup.is_none()).unwrap());
+    }
+
+    #[gpui::test]
+    fn closing_brackets_tidy_a_typed_path_and_leave_the_rest(cx: &mut TestAppContext) {
+        setup(cx);
+        let (d, p) = note_file("");
+        link_env(cx, d.path(), &["n", "sub/Tief"]);
+        let w = open_view(cx, &p, EditorOptions::default());
+        cx.simulate_input(w.into(), "[[.\\SUB\\..\\sub\\tief#Ziel]]");
+        assert_eq!(text(&w, cx), "[[sub/Tief#Ziel]]");
+        assert_eq!(selection(&w, cx).head, "[[sub/Tief#Ziel]]".len());
+        // Ein eigener Schritt: Strg+Z holt das Getippte zurück.
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-z"));
+        assert_eq!(text(&w, cx), "[[.\\SUB\\..\\sub\\tief#Ziel]]");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-y"));
+        assert_eq!(text(&w, cx), "[[sub/Tief#Ziel]]");
+        // Ins Leere oder ohne Pfad: bleibt, wie getippt.
+        cx.simulate_input(w.into(), " [[./weg/x]] [[tief]]");
+        assert_eq!(text(&w, cx), "[[sub/Tief#Ziel]] [[./weg/x]] [[tief]]");
     }
 
     #[gpui::test]

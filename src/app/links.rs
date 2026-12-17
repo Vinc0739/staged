@@ -408,7 +408,8 @@ impl Workspace {
                 .as_ref()
                 .map(|e| e.read(cx).note().read(cx).buffer().text())
         } else {
-            read_note(path)
+            // Nur Notizen im Notizordner: ein Link darf keine fremde Datei lesen.
+            read_note_in(self.root.as_deref()?, path)
         }?;
         find_heading(&text, anchor)
     }
@@ -454,6 +455,27 @@ impl Workspace {
         };
         match index.resolve_link(&link, &from) {
             LinkTarget::Note(path) => {
+                // Die Seite eines Ordners entsteht beim ersten Öffnen.
+                if crate::notes::links::is_folder_page(&path) {
+                    // Erst nachsehen, ohne einem Link zu folgen.
+                    match std::fs::symlink_metadata(&path) {
+                        Ok(m) if m.file_type().is_symlink() => {
+                            return self.say(
+                                Notice::info(
+                                    "Die Seite dieses Ordners ist ein Link und wird nicht geöffnet.",
+                                    vec![],
+                                ),
+                                cx,
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            if let Err(e) = crate::notes::storage::write_atomic_new(&path, b"") {
+                                return self.say(Notice::info(format!("{e:#}"), vec![]), cx);
+                            }
+                        }
+                    }
+                }
                 if crate::debug::enabled(cx) {
                     let found = self
                         .sidebar
@@ -496,12 +518,34 @@ impl Workspace {
                     .collect();
                 self.pick_notes(entries, window, cx);
             }
+            LinkTarget::Missing(target) if crate::notes::links::is_folder_form(&target) => self
+                .say(
+                    Notice::info(format!("Den Ordner „{target}“ gibt es nicht."), vec![]),
+                    cx,
+                ),
             LinkTarget::Missing(target) => {
                 let dir = from.parent().unwrap_or(&root).to_path_buf();
-                let file = dir.join(target.split('#').next().unwrap_or_default());
-                if !crate::notes::links::is_note_target(&target) && file.is_file() {
-                    cx.open_with_system(&file);
-                    return;
+                if !crate::notes::links::is_note_target(&target) {
+                    use crate::notes::links::Attachment;
+                    match crate::notes::links::attachment(&root, &dir, &target) {
+                        Some(Attachment::Open(file)) => return cx.open_with_system(&file),
+                        Some(Attachment::Reveal(file)) => {
+                            if let Err(e) = crate::reveal::reveal(&file) {
+                                self.say(Notice::info(e.to_string(), vec![]), cx);
+                            }
+                            return;
+                        }
+                        Some(Attachment::Refuse) => {
+                            return self.say(
+                                Notice::info(
+                                    format!("„{target}“ liegt außerhalb des Notizordners und wird nicht geöffnet."),
+                                    vec![],
+                                ),
+                                cx,
+                            )
+                        }
+                        None => {}
+                    }
                 }
                 self.say(
                     Notice::new(

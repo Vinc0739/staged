@@ -3,6 +3,7 @@
 //! Platte ist die einzige Wahrheit, manuelle Änderungen laufen über denselben
 //! Weg (`apply_changes`). Ids bleiben über Umbenennen und Verschieben stabil.
 
+use super::props::{self, Effective, Layout};
 use super::storage::{
     self, existing_names, existing_stems, is_hidden_path, join_safe, read_dir_entries, read_meta,
     rename_no_clobber, sanitize_file_name, unique_name, with_front_matter, write_atomic,
@@ -71,6 +72,8 @@ pub struct Entry {
     pub icon_color: Option<String>,
     /// Eigene Eigenschaften (Raum, Lehrer, …).
     pub props: Vec<storage::Prop>,
+    /// Vererbung, Reihenfolge und Sortierung.
+    pub layout: Layout,
     pub children: Vec<EntryId>,
     pub path: PathBuf,
 }
@@ -240,6 +243,10 @@ impl NoteTree {
         if let Some(id) = self.by_path.get(path) {
             return Some(*id);
         }
+        // Die Beschreibung eines Ordners gehört zum Ordner.
+        if path.file_name().is_some_and(|n| n == storage::DESCRIPTION) {
+            return self.find(path.parent()?).filter(|id| *id != self.root_id);
+        }
         // Gleicher Pfad in anderer Schreibweise (Trenner, `\\?\\`, unter Windows Groß- und
         // Kleinschreibung): Links aus dem Index und Pfade des Baums müssen sich trotzdem treffen.
         let fold = cfg!(windows);
@@ -360,6 +367,11 @@ impl NoteTree {
                     .as_deref()
                     .and_then(crate::icon_color::normalize),
                 props: meta.props.clone(),
+                layout: Layout {
+                    no_inherit: meta.no_inherit,
+                    order: meta.prop_order.clone(),
+                    sort_by: meta.sort_by.clone(),
+                },
                 children: Vec::new(),
                 path: self.root.clone(),
             },
@@ -410,6 +422,8 @@ impl NoteTree {
                     e.title == m.title
                         && e.icon == m.icon.as_deref().and_then(IconChoice::decode)
                         && e.icon_color == m.icon_color
+                        && e.props == m.props
+                        && e.layout == m.layout
                 })
             });
             if unchanged {
@@ -490,6 +504,9 @@ impl NoteTree {
             bail!("Der Name darf nicht leer sein");
         }
         let e = self.movable(id)?.clone();
+        if e.kind == NodeKind::Tree {
+            storage::check_meta(&e.path)?; // vor dem Umbenennen auf der Platte
+        }
         let dir = e.path.parent().ok_or_else(|| anyhow!("kein Ordner"))?;
         let cur_stem = stem_of(&e.path, e.kind);
         let wanted = sanitize_file_name(title);
@@ -518,8 +535,19 @@ impl NoteTree {
         Ok(())
     }
 
-    /// Ersetzt die Eigenschaften (leer entfernt sie). Eine PDF-Datei hat keine.
+    /// Ersetzt die eigenen Eigenschaften (leer entfernt sie). Eine PDF-Datei hat keine.
+    #[cfg(test)]
     pub fn set_props(&mut self, id: EntryId, props: Vec<storage::Prop>) -> Result<()> {
+        let layout = self.get(id).ok_or_else(|| anyhow!("weg"))?.layout.clone();
+        self.write_props(id, props, layout)
+    }
+
+    fn write_props(
+        &mut self,
+        id: EntryId,
+        props: Vec<storage::Prop>,
+        layout: Layout,
+    ) -> Result<()> {
         let e = self.entries.get(&id).ok_or_else(|| anyhow!("weg"))?.clone();
         let props: Vec<_> = props
             .into_iter()
@@ -529,6 +557,9 @@ impl NoteTree {
             NodeKind::Tree => {
                 let mut meta = read_meta(&e.path);
                 meta.props = props;
+                meta.no_inherit = layout.no_inherit;
+                meta.prop_order = layout.order;
+                meta.sort_by = layout.sort_by;
                 write_meta(&e.path, &meta)?;
             }
             NodeKind::Node if storage::is_pdf_name(&file_name_of(&e.path)) => {
@@ -538,11 +569,193 @@ impl NoteTree {
                 let text = read_text(&e.path)?;
                 let (mut fm, _) = storage::parse_front_matter(&text);
                 fm.props = props;
+                fm.no_inherit = layout.no_inherit;
+                fm.prop_order = layout.order;
                 write_atomic(&e.path, with_front_matter(&text, &fm).as_bytes())?;
             }
         }
         self.rescan(&[])?;
         Ok(())
+    }
+
+    /// Von der Wurzel bis `id`.
+    fn chain(&self, id: EntryId) -> Vec<EntryId> {
+        let mut chain: Vec<EntryId> =
+            std::iter::successors(Some(id), |i| self.parent(*i)).collect();
+        chain.reverse();
+        chain
+    }
+
+    /// Titel des Ordners, der eine geerbte Eigenschaft von `id` definiert.
+    pub fn origin(&self, id: EntryId, e: &Effective) -> Option<String> {
+        let from = *self.chain(id).get(e.level).filter(|_| e.inherited)?;
+        Some(self.get(from)?.title.clone())
+    }
+
+    /// Alle Eigenschaften, die an `id` gelten, die geerbten eingeschlossen.
+    pub fn effective_props(&self, id: EntryId) -> Vec<Effective> {
+        let levels: Vec<(&[storage::Prop], &Layout)> = self
+            .chain(id)
+            .iter()
+            .filter_map(|i| self.get(*i))
+            .map(|e| (e.props.as_slice(), &e.layout))
+            .collect();
+        props::effective(&levels)
+    }
+
+    /// Eigenschaften aller Notizen und Ordnerbeschreibungen nach Dateipfad (Suche).
+    pub fn prop_index(&self) -> HashMap<PathBuf, Vec<storage::Prop>> {
+        self.entries
+            .keys()
+            .filter_map(|id| {
+                let props = self.effective_props(*id);
+                Some((
+                    self.page_path(*id)?,
+                    props.into_iter().map(|e| e.prop).collect(),
+                ))
+            })
+            .collect()
+    }
+
+    fn changed_props(
+        &mut self,
+        id: EntryId,
+        change: impl FnOnce(&mut Vec<storage::Prop>, &mut Layout) -> Result<()>,
+    ) -> Result<()> {
+        let e = self.get(id).ok_or_else(|| anyhow!("weg"))?;
+        let (mut props, mut layout) = (e.props.clone(), e.layout.clone());
+        change(&mut props, &mut layout)?;
+        self.write_props(id, props, layout)
+    }
+
+    /// Setzt den Wert einer geltenden Eigenschaft; an einer geerbten entsteht eine eigene Zeile.
+    pub fn set_value(&mut self, id: EntryId, name: &str, value: &str) -> Result<()> {
+        let mut prop = self
+            .effective_props(id)
+            .into_iter()
+            .find(|e| e.prop.k == name)
+            .ok_or_else(|| anyhow!("Die Eigenschaft „{name}“ gibt es nicht."))?
+            .prop;
+        prop.v = props::normalize(prop.t, value).map_err(|e| anyhow!(e))?;
+        self.changed_props(id, |own, _| {
+            match own.iter_mut().find(|p| p.k == name) {
+                Some(p) => p.v = prop.v,
+                None => own.push(prop),
+            }
+            Ok(())
+        })
+    }
+
+    /// Legt eine neue eigene Eigenschaft an.
+    pub fn add_prop(&mut self, id: EntryId, mut prop: storage::Prop) -> Result<()> {
+        prop.k = prop.k.trim().to_string();
+        if prop.k.is_empty() {
+            bail!("Die Eigenschaft braucht einen Namen.");
+        }
+        if self.effective_props(id).iter().any(|e| e.prop.k == prop.k) {
+            bail!("Eine Eigenschaft „{}“ gibt es hier schon.", prop.k);
+        }
+        self.changed_props(id, |own, _| {
+            own.push(prop);
+            Ok(())
+        })
+    }
+
+    /// Ändert Name, Typ, Icon oder Optionen einer hier definierten Eigenschaft.
+    // shortcut: Notizen darunter behalten unter dem alten Namen eigene Werte; bei
+    // Bedarf die Werte beim Umbenennen mitziehen.
+    pub fn update_prop(&mut self, id: EntryId, name: &str, new: storage::Prop) -> Result<()> {
+        let all = self.effective_props(id);
+        if all.iter().any(|e| e.prop.k == name && e.inherited) {
+            bail!("„{name}“ ist geerbt und wird am Ordner geändert.");
+        }
+        if new.k.trim().is_empty() || (new.k != name && all.iter().any(|e| e.prop.k == new.k)) {
+            bail!("Der Name ist leer oder schon vergeben.");
+        }
+        self.changed_props(id, |own, layout| {
+            let p = own
+                .iter_mut()
+                .find(|p| p.k == name)
+                .ok_or_else(|| anyhow!("weg"))?;
+            for n in &mut layout.order {
+                if n == name {
+                    *n = new.k.clone();
+                }
+            }
+            *p = new;
+            Ok(())
+        })
+    }
+
+    /// Entfernt die eigene Zeile; bei einer geerbten gilt wieder die Vorgabe.
+    pub fn remove_prop(&mut self, id: EntryId, name: &str) -> Result<()> {
+        self.changed_props(id, |own, _| {
+            own.retain(|p| p.k != name);
+            Ok(())
+        })
+    }
+
+    /// Setzt die Eigenschaft an Stelle `to` (nur für diesen Eintrag und darunter).
+    pub fn move_prop(&mut self, id: EntryId, name: &str, to: usize) -> Result<()> {
+        let mut names: Vec<String> = self
+            .effective_props(id)
+            .into_iter()
+            .map(|e| e.prop.k)
+            .collect();
+        let from = names
+            .iter()
+            .position(|n| n == name)
+            .ok_or_else(|| anyhow!("weg"))?;
+        let moved = names.remove(from);
+        names.insert(to.min(names.len()), moved);
+        self.changed_props(id, |_, layout| {
+            layout.order = names;
+            Ok(())
+        })
+    }
+
+    pub fn set_inherit(&mut self, id: EntryId, inherit: bool) -> Result<()> {
+        self.changed_props(id, |_, layout| {
+            layout.no_inherit = !inherit;
+            Ok(())
+        })
+    }
+
+    /// Ordner: Kinder nach einer Eigenschaft sortieren (`-Name`: absteigend).
+    pub fn set_sort_by(&mut self, id: EntryId, by: Option<String>) -> Result<()> {
+        if self.get(id).is_none_or(|e| e.kind != NodeKind::Tree) {
+            bail!("kein Ordner");
+        }
+        self.changed_props(id, |_, layout| {
+            layout.sort_by = by;
+            Ok(())
+        })
+    }
+
+    /// Die Datei, die als Seite von `id` geöffnet wird.
+    pub fn page_path(&self, id: EntryId) -> Option<PathBuf> {
+        let e = self.get(id)?;
+        match e.kind {
+            NodeKind::Node => Some(e.path.clone()),
+            NodeKind::Tree if id != self.root_id => Some(e.path.join(storage::DESCRIPTION)),
+            NodeKind::Tree => None,
+        }
+    }
+
+    /// Wie `page_path`, legt die Beschreibung eines Ordners aber an, falls sie fehlt.
+    pub fn ensure_page(&self, id: EntryId) -> Result<PathBuf> {
+        let path = self.page_path(id).ok_or_else(|| anyhow!("weg"))?;
+        if self.get(id).is_some_and(|e| e.kind == NodeKind::Tree) {
+            // Ein Link als Beschreibung würde auf fremde Dateien zeigen: weder lesen noch ersetzen.
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    bail!("{} ist ein Link und wird nicht geöffnet", path.display())
+                }
+                Ok(_) => {}
+                Err(_) => storage::write_atomic_new(&path, b"")?,
+            }
+        }
+        Ok(path)
     }
 
     /// Setzt oder entfernt das Icon.
@@ -601,6 +814,7 @@ impl NoteTree {
     pub fn move_to(&mut self, id: EntryId, new_parent: EntryId, index: usize) -> Result<()> {
         let e = self.movable(id)?.clone();
         let target_dir = self.dir_of(new_parent)?;
+        storage::check_meta(&target_dir)?; // vor dem Verschieben auf der Platte
         if self.is_within(new_parent, id) {
             bail!("Ein Ordner lässt sich nicht in sich selbst verschieben");
         }
@@ -632,6 +846,16 @@ impl NoteTree {
         let new_name = file_name_of(&final_path);
         names.insert(index.min(names.len()), new_name);
         let mut meta = read_meta(&target_dir);
+        // Die Sortierung würde die neue Reihenfolge verdecken.
+        if old_parent == new_parent {
+            let now = self.children(new_parent).iter().position(|c| *c == id);
+            if let Some(by) = &meta.sort_by {
+                if now != names.iter().position(|n| *n == own_name) {
+                    let by = by.trim_start_matches('-');
+                    bail!("Der Ordner ist nach „{by}“ sortiert. Zum Umsortieren „Sortieren: Standard“ wählen.");
+                }
+            }
+        }
         meta.order = names;
         write_meta(&target_dir, &meta)?;
         self.rescan(&[(&e.path, &final_path)])?;
@@ -796,7 +1020,28 @@ impl Fresh {
         let meta = read_meta(dir);
         let pos = |n: &str| meta.order.iter().position(|o| o == n);
         let sort = self.sort;
+        // shortcut: ohne eigenen Wert zählt nur die Vorgabe dieses Ordners, nicht die
+        // eines Ordners darüber.
+        let by = meta.sort_by.as_deref().map(|s| match s.strip_prefix('-') {
+            Some(name) => (name, true),
+            None => (s, false),
+        });
+        let value = |e: &storage::DiskEntry, name: &str| {
+            let find = |p: &[storage::Prop]| p.iter().find(|p| p.k == name).map(|p| p.v.clone());
+            find(&e.props)
+                .or_else(|| find(&meta.props))
+                .filter(|v| !v.is_empty())
+        };
         items.sort_by(|a, b| {
+            if let Some((name, desc)) = by {
+                // Ohne Wert immer ans Ende.
+                return match (value(a, name), value(b, name)) {
+                    (Some(x), Some(y)) if desc => props::compare(&y, &x),
+                    (Some(x), Some(y)) => props::compare(&x, &y),
+                    (x, y) => y.is_some().cmp(&x.is_some()),
+                }
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+            }
             let key = |e: &storage::DiskEntry| {
                 (pos(&e.file_name).is_none(), pos(&e.file_name).unwrap_or(0))
             };
@@ -828,6 +1073,7 @@ impl Fresh {
                     icon: it.icon.as_deref().and_then(IconChoice::decode),
                     icon_color: it.icon_color,
                     props: it.props,
+                    layout: it.layout,
                     children: Vec::new(),
                     path: path.clone(),
                 },
@@ -922,6 +1168,7 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notes::props::PropType;
     use crate::notes::storage::FolderTrash;
     use std::fs;
 
@@ -1406,7 +1653,7 @@ mod tests {
         let p = |k: &str, v: &str| storage::Prop {
             k: k.into(),
             v: v.into(),
-            i: None,
+            ..Default::default()
         };
         t.set_props(
             f,
@@ -1425,5 +1672,134 @@ mod tests {
         t.rescan(&[]).unwrap();
         let pdf = t.find(&t.root().join("a.pdf")).unwrap();
         assert!(t.set_props(pdf, vec![p("x", "y")]).is_err());
+    }
+
+    #[test]
+    fn a_large_front_matter_loses_no_property_and_a_broken_meta_file_is_not_overwritten() {
+        let (_d, mut t) = setup();
+        let f = t.create(t.root_id(), NodeKind::Tree, "Mathe").unwrap();
+        let n = t.create(f, NodeKind::Node, "A").unwrap();
+        for i in 0..200 {
+            t.add_prop(
+                n,
+                storage::Prop {
+                    k: format!("Eigenschaft {i}"),
+                    v: "x".repeat(20),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        t.set_value(n, "Eigenschaft 0", "neu").unwrap();
+        assert_eq!(t.get(n).unwrap().props.len(), 200);
+        let path = t.get(n).unwrap().path.clone();
+        storage::set_page_background(&path, Some(crate::appearance::Pattern::Dots)).unwrap();
+        assert!(storage::read_page_background(&path).is_some());
+        // Ein Merge-Konflikt in `.tree.toml` darf nicht überschrieben werden.
+        let meta = t.get(f).unwrap().path.join(storage::TREE_META);
+        fs::write(&meta, "<<<<<<< HEAD\n").unwrap();
+        assert!(t.set_inherit(f, false).is_err());
+        assert!(t.set_icon(f, None).is_err());
+        assert!(t.rename(f, "Neu").is_err());
+        assert!(t.move_to(n, f, 0).is_err());
+        assert_eq!(fs::read_to_string(&meta).unwrap(), "<<<<<<< HEAD\n");
+    }
+
+    #[test]
+    fn three_folders_stack_their_properties_and_name_the_origin() {
+        let (_d, mut t) = setup();
+        let prop = |k: &str, v: &str| storage::Prop {
+            k: k.into(),
+            v: v.into(),
+            ..Default::default()
+        };
+        let a = t.create(t.root_id(), NodeKind::Tree, "Schule").unwrap();
+        let b = t.create(a, NodeKind::Tree, "Mathe").unwrap();
+        let c = t.create(b, NodeKind::Tree, "Analysis").unwrap();
+        let n = t.create(c, NodeKind::Node, "Blatt").unwrap();
+        t.add_prop(a, prop("Jahr", "2026")).unwrap();
+        t.add_prop(b, prop("Lehrer", "Huber")).unwrap();
+        t.add_prop(c, prop("Raum", "204")).unwrap();
+        // Ein Ordner dazwischen überschreibt den Wert von ganz oben.
+        t.set_value(b, "Jahr", "2027").unwrap();
+        let seen = |t: &NoteTree| -> Vec<(String, String, Option<String>)> {
+            t.effective_props(n)
+                .iter()
+                .map(|e| (e.prop.k.clone(), e.prop.v.clone(), t.origin(n, e)))
+                .collect()
+        };
+        let row = |k: &str, v: &str, o: &str| (k.into(), v.into(), Some(o.into()));
+        assert_eq!(
+            seen(&t),
+            [
+                row("Jahr", "2027", "Schule"),
+                row("Lehrer", "Huber", "Mathe"),
+                row("Raum", "204", "Analysis"),
+            ]
+        );
+        // Ohne Vererbung in der Mitte beginnt die Kette dort neu.
+        t.set_inherit(b, false).unwrap();
+        assert_eq!(
+            seen(&t),
+            [
+                row("Lehrer", "Huber", "Mathe"),
+                row("Jahr", "2027", "Mathe"),
+                row("Raum", "204", "Analysis"),
+            ]
+        );
+    }
+
+    #[test]
+    fn folder_properties_are_inherited_overridden_reordered_and_sort_the_notes() {
+        let (_d, mut t) = setup();
+        let f = t.create(t.root_id(), NodeKind::Tree, "Mathe").unwrap();
+        t.add_prop(
+            f,
+            storage::Prop {
+                k: "Note".into(),
+                t: PropType::Number,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let a = t.create(f, NodeKind::Node, "A").unwrap();
+        let b = t.create(f, NodeKind::Node, "B").unwrap();
+        t.create(f, NodeKind::Node, "C").unwrap();
+        t.set_value(a, "Note", "10").unwrap();
+        t.set_value(b, "Note", "2,5").unwrap();
+        assert!(t.set_value(b, "Note", "gut").is_err());
+        t.set_sort_by(f, Some("Note".into())).unwrap();
+        assert_eq!(titles(&t, f), ["B", "A", "C"]);
+        t.set_sort_by(f, Some("-Note".into())).unwrap();
+        assert_eq!(titles(&t, f), ["A", "B", "C"]);
+        assert!(t.move_to(a, f, 2).is_err(), "sortiert: nicht von Hand");
+        assert_eq!(t.get(f).unwrap().layout.sort_by.as_deref(), Some("-Note"));
+        t.set_inherit(a, false).unwrap();
+        assert_eq!(t.effective_props(a).len(), 1, "der eigene Wert bleibt");
+        t.set_inherit(a, true).unwrap();
+        t.remove_prop(a, "Note").unwrap();
+        assert_eq!(t.effective_props(a)[0].prop.v, "");
+        // Die Beschreibung gehört zum Ordner und taucht nicht im Baum auf.
+        let page = t.ensure_page(f).unwrap();
+        t.refresh().unwrap();
+        assert_eq!(t.find(&page), Some(f));
+        assert_eq!(titles(&t, f).len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_description_that_is_a_link_is_neither_read_nor_replaced() {
+        let (d, mut t) = setup();
+        let f = t.create(t.root_id(), NodeKind::Tree, "F").unwrap();
+        let secret = d.path().join("geheim.md");
+        fs::write(&secret, "streng geheim").unwrap();
+        let page = t.page_path(f).unwrap();
+        std::os::unix::fs::symlink(&secret, &page).unwrap();
+        assert!(t.ensure_page(f).is_err());
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "streng geheim");
+        assert!(fs::symlink_metadata(&page)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 }

@@ -2,12 +2,14 @@
 //! die begrenzte, abbrechbare Dateisuche. Reine Logik ohne GPUI; die Ansicht
 //! ruft sie in Häppchen im Hintergrund auf.
 
-use crate::notes::storage::{is_hidden_name, parse_front_matter};
+use crate::notes::props::{self, PropType};
+use crate::notes::storage::{is_hidden_name, parse_front_matter, Prop};
 use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Was gesucht wird.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -18,6 +20,15 @@ pub struct SearchQuery {
     pub regex: bool,
     /// Nur in diesem Ordner (samt Unterordnern) suchen.
     pub folder: Option<PathBuf>,
+    /// Eigenschaften und Wurzelordner für `name:wert` und `path:`.
+    pub context: Arc<SearchContext>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SearchContext {
+    pub root: PathBuf,
+    /// Geltende Eigenschaften je Datei.
+    pub props: HashMap<PathBuf, Vec<Prop>>,
 }
 
 /// Warum aus einer Anfrage keine Suche wird.
@@ -80,10 +91,65 @@ fn explain(err: &regex::Error) -> String {
         .unwrap_or_default()
 }
 
-/// Die übersetzte Anfrage.
+/// Die übersetzte Anfrage: ODER-Gruppen, deren Teile alle zutreffen müssen.
 #[derive(Clone)]
 pub struct Matcher {
-    re: Regex,
+    groups: Vec<Group>,
+    context: Arc<SearchContext>,
+}
+
+#[derive(Clone, Default)]
+struct Group {
+    need: Vec<Regex>,
+    not: Vec<Regex>,
+    /// (verneint, Bedingung)
+    filters: Vec<(bool, Filter)>,
+}
+
+#[derive(Clone)]
+enum Filter {
+    /// Teil des Pfads unter dem Notizordner, klein geschrieben.
+    Path(String),
+    /// Eigenschaft, Vergleich (`:`, `<`, `>`), Wert.
+    Prop(String, char, String),
+}
+
+/// Wörter; `"…"` hält Leerzeichen zusammen. Das Flag sagt, ob das Stück in
+/// Anführungszeichen begann (dann gilt es wörtlich).
+fn tokens(text: &str) -> Vec<(bool, bool, String)> {
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    while chars.peek().is_some() {
+        if chars.next_if(|c| c.is_whitespace()).is_some() {
+            continue;
+        }
+        let mut negated = false;
+        let mut word = String::new();
+        if chars.next_if_eq(&'-').is_some() {
+            if chars.peek().is_some_and(|c| !c.is_whitespace()) {
+                negated = true;
+            } else {
+                word.push('-');
+            }
+        }
+        let mut literal = word.is_empty() && chars.peek() == Some(&'"');
+        let mut quoted = false;
+        while let Some(c) = chars.next_if(|c| quoted || !c.is_whitespace()) {
+            if c == '"' {
+                quoted = !quoted;
+                // `"Fällig am":morgen` ist ein Filter, kein wörtlicher Text.
+                if !quoted && chars.peek().is_some_and(|c| ":<>".contains(*c)) {
+                    literal = false;
+                }
+            } else {
+                word.push(c);
+            }
+        }
+        if !word.is_empty() {
+            out.push((negated, literal, word));
+        }
+    }
+    out
 }
 
 impl Matcher {
@@ -91,32 +157,133 @@ impl Matcher {
         if query.text.trim().is_empty() {
             return Err(QueryError::Empty);
         }
-        let mut pattern = if query.regex {
-            query.text.clone()
-        } else {
-            regex::escape(&query.text)
+        let build = |term: &str| {
+            let mut pattern = if query.regex {
+                term.to_string()
+            } else {
+                regex::escape(term)
+            };
+            if query.whole_word {
+                pattern = format!(r"\b(?:{pattern})\b");
+            }
+            RegexBuilder::new(&pattern)
+                .case_insensitive(!query.case_sensitive)
+                // Begrenzt Speicher und Zeit: das Regex-Modul läuft linear, aber
+                // riesige Ausdrücke werden gar nicht erst gebaut.
+                .size_limit(1 << 20)
+                .dfa_size_limit(4 << 20)
+                .build()
+                .map_err(|e| QueryError::Invalid(explain(&e)))
         };
-        if query.whole_word {
-            pattern = format!(r"\b(?:{pattern})\b");
+        let mut groups = vec![Group::default()];
+        if query.regex {
+            groups[0].need.push(build(&query.text)?);
+        } else {
+            for (negated, literal, word) in tokens(&query.text) {
+                if word == "OR" && !negated && !literal {
+                    groups.push(Group::default());
+                    continue;
+                }
+                let filter = (!literal)
+                    .then(|| filter_of(&word, &query.context))
+                    .flatten();
+                let group = groups.last_mut().expect("nie leer");
+                match filter {
+                    Some(f) => group.filters.push((negated, f)),
+                    None if negated => group.not.push(build(&word)?),
+                    None => group.need.push(build(&word)?),
+                }
+            }
         }
-        RegexBuilder::new(&pattern)
-            .case_insensitive(!query.case_sensitive)
-            // Begrenzt Speicher und Zeit: das Regex-Modul läuft linear, aber
-            // riesige Ausdrücke werden gar nicht erst gebaut.
-            .size_limit(1 << 20)
-            .dfa_size_limit(4 << 20)
-            .build()
-            .map(|re| Matcher { re })
-            .map_err(|e| QueryError::Invalid(explain(&e)))
+        groups.retain(|g| !(g.need.is_empty() && g.not.is_empty() && g.filters.is_empty()));
+        if groups.is_empty() {
+            return Err(QueryError::Empty);
+        }
+        Ok(Matcher {
+            groups,
+            context: query.context.clone(),
+        })
     }
 
-    /// Treffer in einer Zeile; leere Treffer zählen nicht.
-    fn find_in_line<'a>(&'a self, line: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
-        self.re
-            .find_iter(line)
-            .filter(|m| !m.is_empty())
-            .map(|m| m.range())
+    /// Die Suchwörter aller Gruppen, die auf die Datei zutreffen; `None`, wenn
+    /// keine zutrifft.
+    fn terms_for(&self, path: &Path, body: &str) -> Option<Vec<&Regex>> {
+        let found = |re: &Regex| {
+            body.lines()
+                .any(|l| hits_in(re, trim_eol(l)).next().is_some())
+        };
+        let props = self.context.props.get(path).map(Vec::as_slice);
+        let relative = path
+            .strip_prefix(&self.context.root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_lowercase();
+        let holds = |f: &Filter| match f {
+            Filter::Path(part) => relative.contains(part),
+            Filter::Prop(name, op, value) => props
+                .unwrap_or_default()
+                .iter()
+                .any(|p| p.k.to_lowercase() == *name && prop_matches(p, *op, value)),
+        };
+        let mut any = false;
+        let mut terms = Vec::new();
+        for g in &self.groups {
+            if g.filters.iter().all(|(not, f)| holds(f) != *not)
+                && g.need.iter().all(found)
+                && !g.not.iter().any(found)
+            {
+                any = true;
+                terms.extend(&g.need);
+            }
+        }
+        any.then_some(terms)
     }
+}
+
+fn filter_of(word: &str, context: &SearchContext) -> Option<Filter> {
+    let at = word.find([':', '<', '>'])?;
+    let (name, value) = (word[..at].to_lowercase(), &word[at + 1..]);
+    let op = word[at..].chars().next()?;
+    if name == "path" && op == ':' {
+        return Some(Filter::Path(value.to_lowercase()));
+    }
+    // Nur bekannte Namen sind Filter; `http://` oder `a<b` bleiben Text.
+    context
+        .props
+        .values()
+        .flatten()
+        .any(|p| p.k.to_lowercase() == name)
+        .then(|| Filter::Prop(name, op, value.to_string()))
+}
+
+fn prop_matches(p: &Prop, op: char, wanted: &str) -> bool {
+    if wanted.is_empty() {
+        return true;
+    }
+    let lower = wanted.to_lowercase();
+    if p.t == PropType::Checkbox {
+        return (p.v == "true") == matches!(lower.as_str(), "true" | "ja" | "x");
+    }
+    let wanted = props::normalize(p.t, wanted).unwrap_or_else(|_| wanted.to_string());
+    match op {
+        '<' => !p.v.is_empty() && props::compare(&p.v, &wanted).is_lt(),
+        '>' => !p.v.is_empty() && props::compare(&p.v, &wanted).is_gt(),
+        _ => match p.t {
+            PropType::Multi => props::selected(&p.v)
+                .iter()
+                .any(|v| v.to_lowercase() == lower),
+            PropType::Text => p.v.to_lowercase().contains(&lower),
+            _ => props::compare(&p.v, &wanted).is_eq(),
+        },
+    }
+}
+
+/// Treffer in einer Zeile; leere Treffer zählen nicht.
+fn hits_in<'a>(re: &'a Regex, line: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+    re.find_iter(line)
+        .filter(|m| !m.is_empty())
+        .map(|m| m.range())
 }
 
 /// Ein Treffer samt Zeile und Nachbarzeilen.
@@ -165,13 +332,30 @@ fn trim_eol(line: &str) -> &str {
     line.strip_suffix('\r').unwrap_or(line)
 }
 
-/// Sucht in einem Text; höchstens `max` Treffer. Das Flag sagt, ob es mehr gab.
-pub fn search_text(m: &Matcher, text: &str, max: usize) -> (Vec<LineHit>, bool) {
+/// Sucht in der Notiz unter `path`; höchstens `max` Treffer. Das Flag sagt, ob es mehr gab.
+pub fn search_text(m: &Matcher, path: &Path, text: &str, max: usize) -> (Vec<LineHit>, bool) {
+    let Some(terms) = m.terms_for(path, text) else {
+        return (Vec::new(), false);
+    };
     let all: Vec<&str> = text.split('\n').collect();
     let mut hits = Vec::new();
     for (line, raw) in all.iter().enumerate() {
         let content = trim_eol(raw);
-        for r in m.find_in_line(content) {
+        let mut ranges: Vec<Range<usize>> =
+            terms.iter().flat_map(|re| hits_in(re, content)).collect();
+        // Trifft keine Gruppe ein Wort (nur Filter), steht die erste Zeile für die Notiz.
+        if terms.is_empty() && hits.is_empty() && (!content.is_empty() || line + 1 == all.len()) {
+            ranges.push(0..0);
+        }
+        ranges.sort_by_key(|r| (r.start, r.end));
+        // Überlappende Treffer zweier Wörter zählen einmal.
+        let mut end = 0;
+        ranges.retain(|r| {
+            let keep = r.start >= end;
+            end = end.max(r.end);
+            keep
+        });
+        for r in ranges {
             if hits.len() >= max {
                 return (hits, true);
             }
@@ -255,7 +439,7 @@ pub fn collect_notes(
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if is_hidden_name(&name) {
+            if is_hidden_name(&name) && name != crate::notes::storage::DESCRIPTION {
                 continue;
             }
             let Ok(kind) = entry.file_type() else {
@@ -344,7 +528,7 @@ pub fn search_files(
         } else {
             parse_front_matter(&text).1
         };
-        let (hits, more) = search_text(m, body, limits.max_hits_per_file.min(left));
+        let (hits, more) = search_text(m, path, body, limits.max_hits_per_file.min(left));
         if hits.is_empty() {
             continue;
         }
@@ -376,7 +560,7 @@ mod tests {
 
     fn lines(text: &str, query: &SearchQuery) -> Vec<(usize, String)> {
         let m = Matcher::new(query).unwrap();
-        let (hits, _) = search_text(&m, text, 100);
+        let (hits, _) = search_text(&m, Path::new("n.md"), text, 100);
         hits.iter()
             .map(|h| (h.line, h.text[h.start..h.end].to_string()))
             .collect()
@@ -432,7 +616,8 @@ mod tests {
     #[test]
     fn hits_carry_byte_ranges_and_context_lines() {
         let m = Matcher::new(&q("mitte")).unwrap();
-        let (hits, truncated) = search_text(&m, "eins\r\nzwei Mitte\r\ndrei", 10);
+        let (hits, truncated) =
+            search_text(&m, Path::new("n.md"), "eins\r\nzwei Mitte\r\ndrei", 10);
         assert!(!truncated);
         assert_eq!(hits.len(), 1);
         let h = &hits[0];
@@ -440,11 +625,82 @@ mod tests {
         assert_eq!(h.text, "zwei Mitte", "ohne Zeilenende");
         assert_eq!(h.before.as_deref(), Some("eins"));
         assert_eq!(h.after.as_deref(), Some("drei"));
-        let (hits, _) = search_text(&m, "Mitte", 10);
+        let (hits, _) = search_text(&m, Path::new("n.md"), "Mitte", 10);
         assert_eq!(
             (hits[0].before.clone(), hits[0].after.clone()),
             (None, None)
         );
+    }
+
+    #[test]
+    fn words_or_negation_phrases_and_property_filters_select_notes() {
+        let context = Arc::new(SearchContext {
+            root: PathBuf::from("r"),
+            props: HashMap::from([(
+                PathBuf::from("r/Mathe/n.md"),
+                vec![
+                    Prop {
+                        k: "Note".into(),
+                        v: "2.5".into(),
+                        t: PropType::Number,
+                        ..Prop::default()
+                    },
+                    Prop {
+                        k: "Fällig am".into(),
+                        v: "morgen".into(),
+                        ..Prop::default()
+                    },
+                    Prop {
+                        k: "Tags".into(),
+                        v: "a, b".into(),
+                        t: PropType::Multi,
+                        ..Prop::default()
+                    },
+                ],
+            )]),
+        });
+        let found = |text: &str| {
+            let m = Matcher::new(&SearchQuery {
+                context: context.clone(),
+                ..q(text)
+            })
+            .unwrap();
+            let (hits, _) = search_text(
+                &m,
+                Path::new("r/Mathe/n.md"),
+                "rote Katze\nhttp://x blau",
+                100,
+            );
+            !hits.is_empty()
+        };
+        for yes in [
+            "blau katze",
+            "grün OR katze",
+            "katze -hund",
+            "\"rote Katze\"",
+            "path:mathe",
+            "note:2,5",
+            "note<3 katze",
+            "tags:b",
+            "\"fällig am\":morgen",
+            "tags:",
+            "-note>3",
+            "http://x",
+        ] {
+            assert!(found(yes), "{yes}");
+        }
+        for no in [
+            "katze hund",
+            "katze -blau",
+            "\"Katze rote\"",
+            "path:deutsch",
+            "note>3",
+            "-tags:a",
+            "\"fällig am\":heute",
+            "\"note:2.5\"",
+        ] {
+            assert!(!found(no), "{no}");
+        }
     }
 
     #[test]
@@ -485,7 +741,7 @@ mod tests {
         let m = Matcher::new(&re).unwrap();
         let text = format!("{}b", "a".repeat(200_000));
         let start = std::time::Instant::now();
-        let _ = search_text(&m, &text, 10);
+        let _ = search_text(&m, Path::new("n.md"), &text, 10);
         assert!(start.elapsed().as_secs() < 5, "lineare Laufzeit");
         // Riesige Wiederholungen werden abgelehnt statt Speicher zu fressen.
         let big = SearchQuery {
@@ -498,7 +754,7 @@ mod tests {
     #[test]
     fn hits_per_file_are_capped_and_flagged() {
         let m = Matcher::new(&q("a")).unwrap();
-        let (hits, truncated) = search_text(&m, &"a\n".repeat(50), 10);
+        let (hits, truncated) = search_text(&m, Path::new("n.md"), &"a\n".repeat(50), 10);
         assert_eq!(hits.len(), 10);
         assert!(truncated);
     }
@@ -638,7 +894,7 @@ mod tests {
             ..SearchQuery::default()
         })
         .unwrap();
-        let (hits, _) = search_text(&m, &line, 10);
+        let (hits, _) = search_text(&m, Path::new("n.md"), &line, 10);
         assert_eq!(hits.len(), 1);
         let h = &hits[0];
         let (text, range) = excerpt(&h.text, h.start, h.end, 110);
