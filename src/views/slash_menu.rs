@@ -15,9 +15,9 @@ use gpui::{
 use std::rc::Rc;
 
 pub const ROW_H: f32 = 34.;
-const MENU_W: f32 = 380.;
-/// Breite der Spalte mit dem gesetzten Symbol.
-const GLYPH_W: f32 = 64.;
+const MENU_W: f32 = 340.;
+/// Innenabstand der gesetzten Symbole zum Zeilenrand.
+const GLYPH_PAD: f32 = 3.;
 const GLYPH_SIZE: f32 = 15.;
 const MAX_ROWS: f32 = 8.;
 
@@ -122,7 +122,7 @@ pub fn slash_menu(
                     .child(
                         div()
                             .flex_none()
-                            .when(row.glyph.is_some(), |d| d.w(px(104.)))
+                            .when(row.glyph.is_some(), |d| d.w(px(120.)))
                             .truncate()
                             .child(row.label.clone()),
                     )
@@ -214,10 +214,20 @@ impl math::Measure for GlyphMeasure<'_> {
     }
 }
 
-/// Eine kleine gesetzte Formel in fester Spalte, mittig in der Zeile.
+/// Kleinste Schriftgröße, auf die ein gesetztes Symbol schrumpft.
+const MIN_GLYPH: f32 = 8.;
+
+/// Um wie viel (höchstens 1) eine Formel der Größe `w` × `h` schrumpfen muss, um in `aw` × `ah` zu passen.
+pub fn fit_scale(w: f32, h: f32, aw: f32, ah: f32) -> f32 {
+    let kw = if w > 0. { aw / w } else { 1. };
+    let kh = if h > 0. { ah / h } else { 1. };
+    kw.min(kh).clamp(0., 1.)
+}
+
+/// Eine kleine gesetzte Formel, links in der Restbreite der Zeile und mittig in der Höhe.
 fn glyph(src: SharedString, font: &SharedString, color: Hsla) -> impl IntoElement {
     let font = font.clone();
-    div().flex_none().w(px(GLYPH_W)).h_full().child(
+    div().flex_1().min_w_0().h_full().overflow_hidden().child(
         canvas(
             |bounds, _, _| bounds,
             move |bounds: Bounds<Pixels>, _, window, cx| {
@@ -228,7 +238,16 @@ fn glyph(src: SharedString, font: &SharedString, color: Hsla) -> impl IntoElemen
                         font: &font,
                         color,
                     };
-                    let l = math::layout(&src, GLYPH_SIZE, &m);
+                    // Zu hohe oder breite Formeln (Matrizen) werden verkleinert, bis sie in die Zeile passen.
+                    let (aw, ah) = (
+                        f32::from(bounds.size.width) - 2. * GLYPH_PAD,
+                        f32::from(bounds.size.height) - 2. * GLYPH_PAD,
+                    );
+                    let mut l = math::layout(&src, GLYPH_SIZE, &m);
+                    let k = fit_scale(l.w, l.height(), aw, ah);
+                    if k < 1. {
+                        l = math::layout(&src, (GLYPH_SIZE * k).max(MIN_GLYPH), &m);
+                    }
                     let shaped: Vec<Option<ShapedLine>> = l
                         .items
                         .iter()
@@ -241,8 +260,7 @@ fn glyph(src: SharedString, font: &SharedString, color: Hsla) -> impl IntoElemen
                         .collect();
                     (l, shaped)
                 };
-                // Zu breite Formeln (Matrizen) beginnen links, schmale stehen mittig.
-                let x0 = bounds.origin.x + px(((GLYPH_W - l.w) / 2.).max(0.));
+                let x0 = bounds.origin.x + px(GLYPH_PAD);
                 let base = bounds.origin.y
                     + (bounds.size.height - px(l.ascent + l.descent)) / 2.
                     + px(l.ascent);
@@ -292,6 +310,19 @@ mod tests {
 
     fn caret(x: f32, y: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(2.), px(24.)))
+    }
+
+    #[test]
+    fn a_formula_that_fits_keeps_its_size_and_a_tall_one_shrinks_to_the_row() {
+        assert_eq!(fit_scale(40., 12., 100., 28.), 1.);
+        let k = fit_scale(50., 56., 100., 28.);
+        assert!(
+            (k - 0.5).abs() < 1e-6,
+            "Matrix halb so hoch wie die Zeile: {k}"
+        );
+        let k = fit_scale(200., 10., 100., 28.);
+        assert!((k - 0.5).abs() < 1e-6, "zu breit: {k}");
+        assert_eq!(fit_scale(0., 0., 100., 28.), 1.);
     }
 
     #[test]

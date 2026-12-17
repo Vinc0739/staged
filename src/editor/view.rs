@@ -4996,8 +4996,9 @@ impl EditorView {
                     // LaTeX-Befehle zeigen das Icon ihrer Rubrik.
                     _ => i.group.map_or(icon, |g| g.icon()),
                 },
+                // LaTeX-Befehle zeigen statt der Beschreibung ihr gesetztes Ergebnis.
                 detail: match i.group {
-                    Some(g) => format!("{} · {}", g.label(), i.detail).into(),
+                    Some(_) => SharedString::default(),
                     None => i.detail.clone().into(),
                 },
                 glyph: i.preview().map(Into::into),

@@ -42,18 +42,6 @@ impl Group {
         Group::Functions,
     ];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Group::Structure => "Struktur",
-            Group::Operators => "Operatoren",
-            Group::Greek => "Griechisch",
-            Group::Symbols => "Symbole",
-            Group::Arrows => "Pfeile",
-            Group::Fonts => "Schriften",
-            Group::Functions => "Funktionen",
-        }
-    }
-
     /// Icon der Rubrik (Phosphor-Name).
     pub fn icon(self) -> &'static str {
         match self {
