@@ -68,6 +68,16 @@ pub fn math_open_at(text: &str, at: usize) -> Option<(std::ops::Range<usize>, ma
         })
 }
 
+/// Der LaTeX-Quelltext des Formelblocks, dessen öffnende `$$`-Zeile bei `open` beginnt: die Zeilen
+/// zwischen den Markierungen, unverändert (zum Kopieren).
+pub fn math_source(text: &str, open: usize) -> Option<String> {
+    let (lines, starts) = lines_of(text);
+    let line = starts.binary_search(&open).ok()?;
+    math::open_marker(lines[line])?;
+    let close = (line + 1..lines.len()).find(|&i| math::close_marker(lines[i]))?;
+    Some(lines[line + 1..close].join("\n"))
+}
+
 /// Alle Blöcke mit eigener Öffnungs- und Schlusszeile.
 pub fn scan(lines: &[&str]) -> Vec<Fenced> {
     let mut out = Vec::new();
@@ -342,6 +352,14 @@ $$
         assert_eq!(&t[body_at(t, 17).unwrap()], "z");
         assert_eq!(body_at(t, 0), None, "außerhalb");
         assert_eq!(body_at("```\n```", 1), None, "leer");
+    }
+
+    #[test]
+    fn the_math_source_is_what_stands_between_the_markers() {
+        let t = "a\n$$ left ln\nx &= 1\\\\\n  y\n$$\nb";
+        assert_eq!(math_source(t, 2).as_deref(), Some("x &= 1\\\\\n  y"));
+        assert_eq!(math_source(t, 0), None, "keine Öffnungszeile");
+        assert_eq!(math_source("$$\nx", 0), None, "nicht geschlossen");
     }
 
     #[test]

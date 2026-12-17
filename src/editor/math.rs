@@ -1784,6 +1784,8 @@ pub struct MathBlock {
     pub src: String,
     /// Lage der Formel in der Zeile: `$$ left`, `$$ right`, sonst Mitte.
     pub align: MathAlign,
+    /// Zeilennummern im Quelltext (`$$ ln`).
+    pub numbers: bool,
 }
 
 /// Wo die gesetzte Formel in der Zeile steht.
@@ -1860,11 +1862,60 @@ pub fn strip_comment(line: &str) -> &str {
 /// Öffnende Zeile eines Formelblocks (`$$`, `$$ left`, `$$ right`, `\[`, `\begin{equation}` …): die
 /// Ausrichtung, sonst `None`.
 pub fn open_marker(line: &str) -> Option<MathAlign> {
+    open_options(line).map(|(align, _)| align)
+}
+
+/// Wie [`open_marker`], dazu ob der Block Zeilennummern zeigt (`$$ left ln`).
+pub fn open_options(line: &str) -> Option<(MathAlign, bool)> {
     let t = line.trim();
     if t == "\\[" || env_open(line).is_some() {
-        return Some(MathAlign::Center);
+        return Some((MathAlign::Center, false));
     }
-    MathAlign::from_word(t.strip_prefix("$$")?.trim())
+    marker_words(t.strip_prefix("$$")?)
+}
+
+/// Die Wörter hinter `$$`: Ausrichtung und das Wort `ln`, in beliebiger Reihenfolge.
+/// Steht dort etwas anderes, beginnt die Formel schon in dieser Zeile.
+fn marker_words(rest: &str) -> Option<(MathAlign, bool)> {
+    let mut align = MathAlign::Center;
+    let mut numbers = false;
+    for w in rest.split_whitespace() {
+        if w == "ln" {
+            numbers = true;
+        } else {
+            align = MathAlign::from_word(w)?;
+        }
+    }
+    Some((align, numbers))
+}
+
+/// Die öffnende Zeile mit neuer Ausrichtung; die Zeilennummern bleiben, wie sie sind.
+pub fn with_align(line: &str, align: MathAlign) -> Option<String> {
+    let (_, numbers) = open_options(line)?;
+    Some(marker_line(indent_of(line), align, numbers))
+}
+
+/// Die öffnende Zeile mit umgeschalteten Zeilennummern; die Ausrichtung bleibt.
+pub fn with_numbers_toggled(line: &str) -> Option<String> {
+    let (align, numbers) = open_options(line)?;
+    Some(marker_line(indent_of(line), align, !numbers))
+}
+
+fn indent_of(line: &str) -> &str {
+    &line[..line.len() - line.trim_start().len()]
+}
+
+/// Die öffnende Zeile eines Formelblocks mit Ausrichtung und Zeilennummern, z. B. `$$ right ln`.
+pub fn marker_line(indent: &str, align: MathAlign, numbers: bool) -> String {
+    let mut line = format!("{indent}$$");
+    if !align.word().is_empty() {
+        line.push(' ');
+        line.push_str(align.word());
+    }
+    if numbers {
+        line.push_str(" ln");
+    }
+    line
 }
 
 /// Schließende Zeile eines Formelblocks (`$$`, `\]`, `\end{…}`).
@@ -1910,6 +1961,7 @@ pub fn find_blocks(lines: &[&str], fenced: &[bool]) -> Vec<MathBlock> {
                         lines: i..j + 1,
                         src: src.trim().to_string(),
                         align: MathAlign::Center,
+                        numbers: false,
                     });
                     i = j + 1;
                     continue;
@@ -1926,14 +1978,15 @@ pub fn find_blocks(lines: &[&str], fenced: &[bool]) -> Vec<MathBlock> {
                 lines: i..i + 1,
                 src: body.trim().to_string(),
                 align: MathAlign::Center,
+                numbers: false,
             });
             i += 1;
             continue;
         }
         // Mehrzeilig: bis zur Zeile, die mit `$$` endet. Ein Ausrichtungswort hinter `$$` gehört
         // nicht zur Formel.
-        let align = MathAlign::from_word(rest.trim());
-        let mut body = vec![if align.is_some() {
+        let marker = marker_words(rest);
+        let mut body = vec![if marker.is_some() {
             String::new()
         } else {
             rest.trim().to_string()
@@ -1955,7 +2008,8 @@ pub fn find_blocks(lines: &[&str], fenced: &[bool]) -> Vec<MathBlock> {
             out.push(MathBlock {
                 lines: i..j,
                 src: body.join(" ").trim().to_string(),
-                align: align.unwrap_or_default(),
+                align: marker.map_or(MathAlign::Center, |m| m.0),
+                numbers: marker.is_some_and(|m| m.1),
             });
             i = j;
         } else {
@@ -1968,6 +2022,46 @@ pub fn find_blocks(lines: &[&str], fenced: &[bool]) -> Vec<MathBlock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ln_word_turns_on_line_numbers_without_changing_the_formula() {
+        let lines = ["$$ right ln", "x = 1", "$$"];
+        let b = &find_blocks(&lines, &[false; 3])[0];
+        assert_eq!(
+            (b.align, b.numbers, b.src.as_str()),
+            (MathAlign::Right, true, "x = 1")
+        );
+        let lines = ["$$", "x = 1", "$$"];
+        assert!(!find_blocks(&lines, &[false; 3])[0].numbers);
+        assert_eq!(marker_line("  ", MathAlign::Left, true), "  $$ left ln");
+        assert_eq!(marker_line("", MathAlign::Center, true), "$$ ln");
+        assert_eq!(marker_line("", MathAlign::Center, false), "$$");
+        assert_eq!(
+            open_options(&marker_line("", MathAlign::Right, true)),
+            Some((MathAlign::Right, true))
+        );
+    }
+
+    #[test]
+    fn changing_the_alignment_keeps_the_line_numbers_and_the_other_way_round() {
+        assert_eq!(
+            with_align("$$ ln", MathAlign::Right).as_deref(),
+            Some("$$ right ln")
+        );
+        assert_eq!(
+            with_align("  $$ left ln", MathAlign::Center).as_deref(),
+            Some("  $$ ln")
+        );
+        assert_eq!(
+            with_numbers_toggled("$$ right").as_deref(),
+            Some("$$ right ln")
+        );
+        assert_eq!(
+            with_numbers_toggled("$$ right ln").as_deref(),
+            Some("$$ right")
+        );
+        assert_eq!(with_numbers_toggled("x = 1"), None);
+    }
 
     #[test]
     fn right_arrows_are_not_mistaken_for_right_and_braces_keep_both_scripts() {
@@ -2209,6 +2303,11 @@ mod tests {
         assert_eq!((b[0].src.as_str(), b[0].align), ("x^2", MathAlign::Right));
         assert_eq!(b[1].align, MathAlign::Center);
         assert_eq!(open_marker("$$ left"), Some(MathAlign::Left));
+        assert_eq!(open_options("$$ right ln"), Some((MathAlign::Right, true)));
+        assert_eq!(open_options("$$ ln left"), Some((MathAlign::Left, true)));
+        assert_eq!(open_options("$$ ln"), Some((MathAlign::Center, true)));
+        assert_eq!(open_options("$$"), Some((MathAlign::Center, false)));
+        assert_eq!(open_options("$$ ln x"), None);
         assert_eq!(open_marker("$$ x"), None);
     }
 
