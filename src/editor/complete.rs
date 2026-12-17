@@ -14,6 +14,184 @@ pub struct Item {
     pub insert: String,
     /// Cursorlage im eingefügten Text (Byte).
     pub caret: usize,
+    /// Rubrik der LaTeX-Befehle; sonst `None`.
+    pub group: Option<Group>,
+}
+
+/// Rubrik eines LaTeX-Befehls in der Vorschlagsliste.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    Structure,
+    Operators,
+    Greek,
+    Symbols,
+    Arrows,
+    Fonts,
+    Functions,
+}
+
+impl Group {
+    /// Reihenfolge in der Liste.
+    pub const ALL: [Group; 7] = [
+        Group::Structure,
+        Group::Operators,
+        Group::Greek,
+        Group::Symbols,
+        Group::Arrows,
+        Group::Fonts,
+        Group::Functions,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Group::Structure => "Struktur",
+            Group::Operators => "Operatoren",
+            Group::Greek => "Griechisch",
+            Group::Symbols => "Symbole",
+            Group::Arrows => "Pfeile",
+            Group::Fonts => "Schriften",
+            Group::Functions => "Funktionen",
+        }
+    }
+
+    /// Icon der Rubrik (Phosphor-Name).
+    pub fn icon(self) -> &'static str {
+        match self {
+            Group::Structure => "brackets-curly",
+            Group::Operators => "sigma",
+            Group::Greek => "function",
+            Group::Symbols => "plus-minus",
+            Group::Arrows => "arrow-right",
+            Group::Fonts => "text-aa",
+            Group::Functions => "function",
+        }
+    }
+
+    /// Die Befehle der Rubrik, häufigste zuerst.
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            Group::Structure => &[
+                "frac",
+                "sqrt",
+                "left",
+                "binom",
+                "text",
+                "pmatrix",
+                "bmatrix",
+                "vmatrix",
+                "cases",
+                "align",
+                "boxed",
+                "cancel",
+                "overbrace",
+                "underbrace",
+                "overset",
+                "underset",
+                "quad",
+            ],
+            Group::Operators => &[
+                "sum", "int", "prod", "lim", "oint", "iint", "bigcup", "bigcap", "sup", "inf",
+                "max", "min",
+            ],
+            Group::Greek => &[
+                "alpha", "beta", "gamma", "delta", "epsilon", "theta", "lambda", "mu", "pi", "rho",
+                "sigma", "tau", "phi", "omega", "Delta", "Sigma", "Omega",
+            ],
+            Group::Symbols => &[
+                "infty",
+                "pm",
+                "times",
+                "cdot",
+                "div",
+                "leq",
+                "geq",
+                "neq",
+                "approx",
+                "in",
+                "notin",
+                "forall",
+                "exists",
+                "partial",
+                "nabla",
+                "subset",
+                "subseteq",
+                "supset",
+                "supseteq",
+                "cup",
+                "cap",
+                "setminus",
+                "emptyset",
+                "neg",
+                "land",
+                "lor",
+                "equiv",
+                "cong",
+                "sim",
+                "propto",
+                "perp",
+                "parallel",
+                "ldots",
+                "cdots",
+                "vdots",
+                "ddots",
+                "hbar",
+                "ell",
+                "Re",
+                "Im",
+                "aleph",
+                "therefore",
+                "because",
+                "oplus",
+                "otimes",
+                "circ",
+            ],
+            Group::Arrows => &[
+                "to",
+                "Rightarrow",
+                "rightarrow",
+                "leftarrow",
+                "leftrightarrow",
+                "Leftarrow",
+                "Leftrightarrow",
+                "iff",
+                "implies",
+                "impliedby",
+                "mapsto",
+                "longrightarrow",
+                "Longrightarrow",
+                "Longleftarrow",
+                "Longleftrightarrow",
+                "uparrow",
+                "downarrow",
+                "xrightarrow",
+            ],
+            Group::Fonts => &[
+                "mathbb",
+                "mathcal",
+                "mathbf",
+                "mathrm",
+                "mathfrak",
+                "vec",
+                "hat",
+                "bar",
+                "tilde",
+                "dot",
+                "overline",
+                "underline",
+            ],
+            Group::Functions => &["sin", "cos", "tan", "log", "ln", "exp"],
+        }
+    }
+
+    /// Rubrik eines Befehls und seine Rangstelle in der Liste (kleiner = weiter vorn).
+    fn of(name: &str) -> (Group, usize) {
+        for (g_ix, g) in Group::ALL.iter().enumerate() {
+            if let Some(pos) = g.names().iter().position(|n| *n == name) {
+                return (*g, g_ix * 1000 + pos);
+            }
+        }
+        (Group::Symbols, Group::ALL.len() * 1000)
+    }
 }
 
 /// Vorschläge samt dem Stück Text, das sie ersetzen.
@@ -232,6 +410,7 @@ fn item_from(label: &str, detail: &str, template: &str) -> Item {
         detail: detail.to_string(),
         insert: template.replacen('|', "", 1),
         caret,
+        group: None,
     }
 }
 
@@ -328,6 +507,7 @@ fn icon_offer(text: &str, caret: usize, ls: usize) -> Option<Offer> {
                 detail: "Icon".into(),
                 caret: insert.len(),
                 insert,
+                group: None,
             }
         })
         .collect();
@@ -342,6 +522,7 @@ fn icon_offer(text: &str, caret: usize, ls: usize) -> Option<Offer> {
                     detail: "Emoji".into(),
                     insert: emoji.to_string(),
                     caret: emoji.len(),
+                    group: None,
                 }
             }),
     );
@@ -452,6 +633,7 @@ fn lang_item(l: &str) -> Item {
         detail: String::new(),
         insert: l.to_string(),
         caret: l.len(),
+        group: None,
     }
 }
 
@@ -475,11 +657,23 @@ fn math_offer(text: &str, caret: usize, line_start: usize) -> Option<Offer> {
     if !typed.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
-    let items: Vec<Item> = COMMANDS
+    let typed_lc = typed.to_lowercase();
+    // Präfixtreffer vor Teiltreffern; innerhalb davon Rubrik und Häufigkeit.
+    let mut hits: Vec<(bool, usize, Item)> = COMMANDS
         .iter()
-        .filter(|(name, _, _)| name.to_lowercase().starts_with(&typed.to_lowercase()))
-        .map(|(name, detail, tpl)| item_from(&format!("\\{name}"), detail, tpl))
+        .filter_map(|(name, detail, tpl)| {
+            let lc = name.to_lowercase();
+            let prefix = lc.starts_with(&typed_lc);
+            (prefix || lc.contains(&typed_lc)).then(|| {
+                let (group, rank) = Group::of(name);
+                let mut it = item_from(&format!("\\{name}"), detail, tpl);
+                it.group = Some(group);
+                (!prefix, rank, it)
+            })
+        })
         .collect();
+    hits.sort_by_key(|(partial, rank, _)| (*partial, *rank));
+    let items: Vec<Item> = hits.into_iter().map(|(_, _, it)| it).collect();
     // Ein vollständig getippter Befehl ohne weitere Treffer braucht keinen Vorschlag.
     if items.is_empty() || (items.len() == 1 && items[0].insert == format!("\\{typed}")) {
         return None;
@@ -625,6 +819,58 @@ mod tests {
         assert!(offer(doc, at(doc, "\\")).unwrap().items.len() > 20);
         // Außerhalb eines Formelblocks kein Vorschlag.
         assert!(offer("a \\fr b", 5).is_none());
+    }
+
+    #[test]
+    fn a_lone_backslash_lists_everything_grouped_with_structure_first() {
+        let doc = "$$\n\\\n$$";
+        let o = offer(doc, at(doc, "\\")).unwrap();
+        let groups: Vec<Group> = o.items.iter().map(|i| i.group.expect("Gruppe")).collect();
+        assert_eq!(groups[0], Group::Structure);
+        assert_eq!(o.items[0].label, "\\frac", "häufigster Befehl zuerst");
+        // Jede Gruppe steht an einem Stück, in der Reihenfolge von `Group::ALL`.
+        let mut seen: Vec<Group> = Vec::new();
+        for g in &groups {
+            if seen.last() != Some(g) {
+                assert!(!seen.contains(g), "{g:?} zerfällt in mehrere Stücke");
+                seen.push(*g);
+            }
+        }
+        let order: Vec<Group> = Group::ALL
+            .iter()
+            .copied()
+            .filter(|g| seen.contains(g))
+            .collect();
+        assert_eq!(seen, order);
+    }
+
+    #[test]
+    fn prefix_matches_come_before_partial_matches_and_common_ones_first() {
+        let doc = "$$\n\\in\n$$";
+        let o = offer(doc, at(doc, "\\in")).unwrap();
+        let labels: Vec<&str> = o.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels[0], "\\int", "häufigster Präfixtreffer zuerst");
+        let first_partial = labels
+            .iter()
+            .position(|l| !l.starts_with("\\in"))
+            .expect("Teiltreffer wie \\sin");
+        assert!(labels[first_partial..]
+            .iter()
+            .all(|l| !l.starts_with("\\in")));
+        assert!(labels.contains(&"\\sin"));
+    }
+
+    #[test]
+    fn symbol_commands_carry_their_group() {
+        let doc = "$$\n\\alp\n$$";
+        let o = offer(doc, at(doc, "\\alp")).unwrap();
+        assert_eq!(o.items[0].group, Some(Group::Greek));
+        let doc = "$$\n\\righta\n$$";
+        let o = offer(doc, at(doc, "\\righta")).unwrap();
+        assert_eq!(o.items[0].group, Some(Group::Arrows));
+        // Listen für Sprachen und Funktionen haben keine Gruppen.
+        let o = offer("```ru\nx\n```\n", 5).unwrap();
+        assert!(o.items.iter().all(|i| i.group.is_none()));
     }
 
     #[test]

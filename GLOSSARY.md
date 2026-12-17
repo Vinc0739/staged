@@ -21,6 +21,22 @@ _Vermeiden_: Anhang
 Ein abgegrenzter Abschnitt einer Notiz mit eigenem Werkzeug: Tabelle, Formel oder Code.
 _Vermeiden_: Widget, Zelle
 
+**Kopfzeile**:
+Die Leiste über einem Code- oder Formelblock mit Namen und Werkzeugen; sichtbar, solange der Cursor im Block ist.
+_Vermeiden_: Titelleiste, Header, Toolbar
+
+**Vorschau**:
+Die gesetzte Formel unter dem Quelltext eines Formelblocks, vom Quelltext optisch getrennt.
+_Vermeiden_: Preview, Render
+
+**Vorschlag**:
+Ein Eintrag der Liste, die beim Tippen erscheint (LaTeX-Befehl, Funktion, Sprache, Icon).
+_Vermeiden_: Autovervollständigung, Completion
+
+**Zeilennummern**:
+Die Zählung der Quelltextzeilen links in einem Code- oder Formelblock, je Block ein- und ausschaltbar; absolut oder relativ zur aktuellen Zeile.
+_Vermeiden_: Zeilenzähler
+
 **Seite**:
 Ein Bereich des Fensters, der eine Notiz zeigt; das Fenster lässt sich in Seiten teilen.
 _Vermeiden_: Pane, Split, Panel

@@ -4993,9 +4993,13 @@ impl EditorView {
                     complete::Kind::Icon => crate::icon_index::index()
                         .get(&i.label)
                         .map_or(icon, |e| e.name),
-                    _ => icon,
+                    // LaTeX-Befehle zeigen das Icon ihrer Rubrik.
+                    _ => i.group.map_or(icon, |g| g.icon()),
                 },
-                detail: i.detail.clone().into(),
+                detail: match i.group {
+                    Some(g) => format!("{} · {}", g.label(), i.detail).into(),
+                    None => i.detail.clone().into(),
+                },
             })
             .collect();
         let at = match c.anchor {
