@@ -3624,17 +3624,23 @@ impl EditorView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_language_list(fence.clone(), cx)
                     }));
+                // Aktiv: Akzentfarbe auf zartem Grund, nicht die volle Fläche der Primärtaste.
+                let on = code.ln_on;
                 let toggle = crate::ui::controls::tipped(
                     "Zeilennummern",
-                    crate::ui::controls::icon_button(
-                        ("code-lines", ix),
-                        "hash-straight",
-                        code.ln_on,
-                        cx,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_line_numbers(toggle_fence.clone(), window, cx)
-                    })),
+                    Button::new(("code-lines", ix))
+                        .ghost()
+                        .w(px(crate::ui::controls::CONTROL_H))
+                        .h(px(CODE_HEADER_H))
+                        .when(on, |b| b.bg(theme.accent_subtle))
+                        .child(
+                            crate::icons::icon("hash-straight")
+                                .size(px(14.))
+                                .color(if on { theme.accent } else { theme.fg_muted }),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.toggle_line_numbers(toggle_fence.clone(), window, cx)
+                        })),
                 );
                 let width = self.text_bounds.size.width;
                 Some(vec![
