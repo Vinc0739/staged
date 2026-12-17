@@ -53,15 +53,15 @@ impl Dock {
 /// Wie alle Symbolknöpfe der App.
 const BTN: f32 = crate::ui::controls::CONTROL_H;
 /// Breite der senkrechten Leiste samt Rahmen und Innenabstand.
-pub(super) const BAR_W: f32 = BTN + 6.;
+pub(super) const BAR_W: f32 = BTN + 10.;
 /// Platz eines Knopfs in der Reihe samt Lücke.
 const STEP: f32 = BTN + 2.;
 /// Der Knopf der Tabbreite trägt eine Zahl und ist breiter.
 const WIDE_STEP: f32 = STEP + 16.;
-/// Trenner zwischen zwei Gruppen.
-const SEP: f32 = 9.;
+/// Trenner zwischen zwei Gruppen samt den beiden Lücken daneben (1 + 2 × 4 Rand + 2 × 2 Lücke).
+const SEP: f32 = 13.;
 /// Rahmen und Innenabstand der Leiste, beide Seiten zusammen.
-const FRAME: f32 = 6.;
+const FRAME: f32 = 10.;
 /// Platz, den der Schließen-Knopf einer geteilten Seite in der Ecke braucht.
 const CORNER: f32 = 28.;
 
@@ -308,6 +308,8 @@ impl EditorView {
         let focus = self.focus.clone();
         let button = Button::new(("toolbar-item", ix))
             .h(px(BTN))
+            // Der Standard-Innenabstand schneidet das Symbol seitlich ab.
+            .px_0()
             .child(
                 div()
                     .flex()
@@ -330,6 +332,7 @@ impl EditorView {
         div()
             .id(("toolbar-tip", ix))
             .flex_none()
+            .debug_selector(move || format!("toolbar-btn-{ix}"))
             .group(group)
             .when(delete, |d| d.hover(|d| d.bg(theme.danger.opacity(0.15))))
             .tooltip(crate::ui::controls::text_tooltip(tip))
@@ -469,7 +472,7 @@ impl EditorView {
             .flex_none()
             .items_center()
             .gap_0p5()
-            .p_0p5()
+            .p_1()
             .justify_center()
             .overflow_hidden()
             .bg(theme.bg_overlay)
