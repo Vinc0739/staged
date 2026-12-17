@@ -2318,7 +2318,12 @@ impl FlowElement {
                     weight: FontWeight::NORMAL,
                     style: FontStyle::Normal,
                 },
-                color: self.style.muted,
+                // Die Zeile mit dem Cursor ist farbig, damit man sie in der Spalte sofort findet.
+                color: if current == Some(index) {
+                    self.style.accent
+                } else {
+                    self.style.muted
+                },
                 background_color: None,
                 underline: None,
                 strikethrough: None,
