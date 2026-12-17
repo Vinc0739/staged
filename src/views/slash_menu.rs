@@ -15,7 +15,11 @@ use gpui::{
 use std::rc::Rc;
 
 pub const ROW_H: f32 = 34.;
-const MENU_W: f32 = 340.;
+/// Schmalste und breiteste Breite des Menüs.
+const MIN_W: f32 = 200.;
+const MAX_W: f32 = 440.;
+/// Breiteste Befehlsspalte, wenn rechts ein gesetztes Ergebnis steht.
+const MAX_LABEL_W: f32 = 150.;
 /// Innenabstand der gesetzten Symbole zum Zeilenrand.
 const GLYPH_PAD: f32 = 3.;
 const GLYPH_SIZE: f32 = 15.;
@@ -43,7 +47,12 @@ const MARGIN: f32 = 8.;
 /// Wo das Menü für `rows` Zeilen zum Cursor `caret` im Fenster `viewport`
 /// liegt: unter der Zeile, bei Platzmangel darüber, auf den freien Platz
 /// gekürzt (`scrolls`) und waagerecht im Fenster gehalten.
-pub fn slash_placement(caret: Bounds<Pixels>, rows: usize, viewport: Size<Pixels>) -> Placement {
+pub fn slash_placement(
+    caret: Bounds<Pixels>,
+    rows: usize,
+    viewport: Size<Pixels>,
+    width: f32,
+) -> Placement {
     let height = ROW_H * (rows.max(1) as f32).min(MAX_ROWS) + 8.;
     let anchor = Bounds::new(
         caret.origin,
@@ -51,11 +60,48 @@ pub fn slash_placement(caret: Bounds<Pixels>, rows: usize, viewport: Size<Pixels
     );
     place(
         anchor,
-        size(px(MENU_W), px(height)),
+        size(px(width), px(height)),
         Bounds::new(gpui::point(px(0.), px(0.)), viewport),
         Side::Below,
         px(MARGIN),
     )
+}
+
+/// Breite des Menüs aus der breitesten Befehlsspalte und dem breitesten Zusatz (gesetztes
+/// Ergebnis oder Beschreibung): Icon, Abstände und Ränder kommen dazu.
+pub fn width_for(max_label: f32, max_extra: f32) -> f32 {
+    // Ränder (2 × 12), Icon (16) und zwei Abstände (2 × 8).
+    let chrome = 24. + 16. + 16.;
+    let gap = if max_extra > 0. { 8. } else { 0. };
+    (chrome + max_label + gap + max_extra).clamp(MIN_W, MAX_W)
+}
+
+/// Breite, die `rows` brauchen: gemessen am längsten Befehl und am breitesten Ergebnis.
+pub fn menu_width(rows: &[SlashRow], ui_size: Pixels, font: &SharedString, window: &Window) -> f32 {
+    let ui = f32::from(ui_size);
+    let (mut label_w, mut extra_w) = (0f32, 0f32);
+    for r in rows {
+        let l = r.label.chars().count() as f32 * ui * 0.6;
+        label_w = label_w.max(if r.glyph.is_some() {
+            l.min(MAX_LABEL_W)
+        } else {
+            l
+        });
+        let extra = match &r.glyph {
+            Some(src) => {
+                let m = GlyphMeasure {
+                    window,
+                    font,
+                    color: gpui::black(),
+                };
+                let l = math::layout(src, GLYPH_SIZE, &m);
+                l.w * fit_scale(l.w, l.height(), f32::MAX, ROW_H - 2. * GLYPH_PAD) + 2. * GLYPH_PAD
+            }
+            None => (r.detail.chars().count() as f32 * ui * 0.55).min(160.),
+        };
+        extra_w = extra_w.max(extra);
+    }
+    width_for(label_w, extra_w)
 }
 
 /// Eine Zeile des Menüs.
@@ -326,25 +372,36 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_is_as_wide_as_its_longest_entry_within_bounds() {
+        assert_eq!(width_for(0., 0.), MIN_W, "leer: Mindestbreite");
+        let short = width_for(40., 20.);
+        let long = width_for(150., 120.);
+        assert!(short < long, "{short} < {long}");
+        assert_eq!(width_for(10_000., 10_000.), MAX_W, "nie breiter als MAX_W");
+        // Platz für Icon und Ränder (56) plus Befehl, Abstand (8) und Ergebnis.
+        assert_eq!(width_for(100., 100.), 56. + 100. + 8. + 100.);
+    }
+
+    #[test]
     fn menu_sits_below_the_caret_when_there_is_room() {
-        let p = slash_placement(caret(100., 100.), 17, size(px(1000.), px(800.)));
+        let p = slash_placement(caret(100., 100.), 17, size(px(1000.), px(800.)), 340.);
         assert!(p.origin.y > px(100.) && !p.flipped_y);
         assert_eq!(p.size.height, px(ROW_H * 8. + 8.), "höchstens acht Zeilen");
     }
 
     #[test]
     fn menu_flips_above_when_below_is_too_tight() {
-        let p = slash_placement(caret(100., 700.), 17, size(px(1000.), px(800.)));
+        let p = slash_placement(caret(100., 700.), 17, size(px(1000.), px(800.)), 340.);
         assert!(p.flipped_y);
         assert!(p.origin.y + p.size.height <= px(700.), "{p:?}");
     }
 
     #[test]
     fn menu_is_clamped_horizontally_and_shrinks_in_a_tiny_window() {
-        let p = slash_placement(caret(990., 100.), 17, size(px(1000.), px(800.)));
+        let p = slash_placement(caret(990., 100.), 17, size(px(1000.), px(800.)), 340.);
         assert!(p.origin.x + p.size.width <= px(1000. - MARGIN));
         let tiny = size(px(200.), px(120.));
-        let p = slash_placement(caret(150., 60.), 17, tiny);
+        let p = slash_placement(caret(150., 60.), 17, tiny, 340.);
         assert!(p.size.width <= px(200. - 2. * MARGIN), "{p:?}");
         assert!(p.size.height <= px(120. - 2. * MARGIN), "{p:?}");
         assert!(p.origin.x >= px(MARGIN) && p.origin.y >= px(MARGIN));
@@ -353,7 +410,7 @@ mod tests {
 
     #[test]
     fn few_rows_make_a_short_menu() {
-        let p = slash_placement(caret(10., 10.), 2, size(px(1000.), px(800.)));
+        let p = slash_placement(caret(10., 10.), 2, size(px(1000.), px(800.)), 340.);
         assert_eq!(p.size.height, px(ROW_H * 2. + 8.));
         assert!(!p.scrolls);
     }

@@ -47,7 +47,7 @@ use crate::ui::menu::{MenuAnchor, MenuItem};
 use crate::views::find_bar::{FindBar, FindEvent};
 use crate::views::icon_picker::{IconPick, IconPicker};
 use crate::views::slash_menu::{
-    slash_menu, slash_placement, OnClose, OnPick, SlashHandlers, SlashRow,
+    menu_width, slash_menu, slash_placement, OnClose, OnPick, SlashHandlers, SlashRow,
 };
 use anyhow::Result;
 use gpui::{
@@ -5012,7 +5012,12 @@ impl EditorView {
             }
             None => self.caret_bounds(cx)?,
         };
-        let placement = slash_placement(at, rows.len(), window.viewport_size());
+        let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
+        let font = cx
+            .try_global::<Fonts>()
+            .map_or(SharedString::default(), |f| f.families.editor.clone());
+        let width = menu_width(&rows, ui_size, &font, window);
+        let placement = slash_placement(at, rows.len(), window.viewport_size(), width);
         let weak = cx.weak_entity();
         let pick: OnPick = {
             let weak = weak.clone();
@@ -5042,10 +5047,6 @@ impl EditorView {
             })
             .ok();
         });
-        let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
-        let font = cx
-            .try_global::<Fonts>()
-            .map_or(SharedString::default(), |f| f.families.editor.clone());
         Some(
             slash_menu(
                 &rows,
@@ -5516,7 +5517,12 @@ impl EditorView {
                 glyph: None,
             })
             .collect();
-        let placement = slash_placement(at, rows.len(), window.viewport_size());
+        let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
+        let font = cx
+            .try_global::<Fonts>()
+            .map_or(SharedString::default(), |f| f.families.editor.clone());
+        let width = menu_width(&rows, ui_size, &font, window);
+        let placement = slash_placement(at, rows.len(), window.viewport_size(), width);
         let weak = cx.weak_entity();
         let pick: OnPick = {
             let weak = weak.clone();
@@ -5546,10 +5552,6 @@ impl EditorView {
             })
             .ok();
         });
-        let ui_size = cx.try_global::<Fonts>().map_or(px(14.), |f| f.scale.ui);
-        let font = cx
-            .try_global::<Fonts>()
-            .map_or(SharedString::default(), |f| f.families.editor.clone());
         Some(
             slash_menu(
                 &rows,
