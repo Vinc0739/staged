@@ -1,4 +1,4 @@
-; Inno-Setup-Skript. Bauen: iscc /DAppVersion=0.2.0 /DAppNumVersion=0.2.0 packaging\windows\staged.iss
+; Inno-Setup-Skript. Bauen: iscc /DAppVersion=0.2.1 /DAppNumVersion=0.2.1 packaging\windows\staged.iss
 ; AppNumVersion ist die Version nur aus Zahlen (ohne -rc.1, -test), für die Dateiversion.
 ;
 ; Updates: Ein neues Setup ersetzt die alte Version an Ort und Stelle (gleiche AppId).

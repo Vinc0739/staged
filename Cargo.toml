@@ -1,6 +1,6 @@
 [package]
 name = "staged"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Staged: Notiz-App für den Desktop mit eingebauter Git-Sicherung"
 license = "Apache-2.0"
