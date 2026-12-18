@@ -318,6 +318,7 @@ const GIT: &[Entry] = &[
 
 const HELP: &[Entry] = &[
     A("OpenStart"),
+    A("ShowFirstSteps"),
     A("OpenPalette"),
     A("ShowHotkeys"),
     Sep,

@@ -69,6 +69,16 @@ _Vermeiden_: Backup, Speichern
 Pull und Push mit dem verbundenen Remote.
 _Vermeiden_: Sync, Synchronisation
 
+## Einstieg
+
+**Erste Schritte**:
+Die Karte auf der Startseite mit den ersten Aufgaben (Ordner, Git, erste Notiz, Befehlspalette); sie hakt sich selbst ab und lässt sich ausblenden.
+_Vermeiden_: Onboarding, Walkthrough, Tour
+
+**Git-Einrichtung**:
+Der Dialog, in dem man sich anmeldet und ein Repository mit dem Notizordner verbindet.
+_Vermeiden_: Onboarding
+
 ## Verteilung
 
 **Release**:

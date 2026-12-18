@@ -181,6 +181,11 @@ impl Render for FirstRunView {
                 body = body
                     .child(
                         div()
+                            .text_color(theme.fg_muted)
+                            .child("Willkommen bei Staged. Deine Notizen sind Markdown-Dateien in einem Ordner, auf Wunsch mit Git gesichert."),
+                    )
+                    .child(
+                        div()
                             .text_size(display)
                             .child("Wo sollen deine Notizen liegen?"),
                     )

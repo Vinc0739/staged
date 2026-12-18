@@ -31,7 +31,6 @@ festgelegt. Details stehen im [Plan](plan.md).
 
 ## Git und Anmeldung
 
-- [ ] GitHub-Anmeldung mit Rückkehr in die App
 - [ ] GitLab-Anmeldung und mehrere Repositories
 - [ ] Branches zusammenführen
 
@@ -44,6 +43,7 @@ festgelegt. Details stehen im [Plan](plan.md).
 
 ## Fertig
 
+- [x] GitHub-Anmeldung mit Rückkehr in die App
 - [x] Notizbaum mit Ordnern, Icons, Farben und eigenen Eigenschaften
 - [x] Eigenschaftstypen (Text, Zahl, Datum, Auswahl, Mehrfachauswahl, Checkbox) mit Vererbung, Filtern und Sortieren
 - [x] Ordnerseiten mit Beschreibung

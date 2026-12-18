@@ -10,6 +10,7 @@ pub mod cli;
 pub mod diff;
 pub mod history;
 pub mod linediff;
+pub mod loopback;
 pub mod message;
 #[cfg(test)]
 pub mod mock;

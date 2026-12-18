@@ -2,7 +2,7 @@
 name = "staged"
 version = "0.2.0"
 edition = "2021"
-description = "Staged: Stage your thoughts. Commit your work."
+description = "Staged: Notiz-App für den Desktop mit eingebauter Git-Sicherung"
 license = "Apache-2.0"
 repository = "https://github.com/Vinc0739/staged"
 
@@ -33,6 +33,9 @@ hayro = "0.10"
 trash = "5"
 regex = "1"
 tempfile = "3"
+base64 = "0.22"
+sha2 = "0.10"
+getrandom = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

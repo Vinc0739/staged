@@ -13,7 +13,7 @@
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>CFBundleGetInfoString</key><string>Staged: Stage your thoughts. Commit your work.</string>
+  <key>CFBundleGetInfoString</key><string>Staged: Notiz-App für den Desktop mit eingebauter Git-Sicherung</string>
   <key>NSHumanReadableCopyright</key><string>Apache-2.0</string>
 </dict>
 </plist>

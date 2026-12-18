@@ -23,10 +23,11 @@ use crate::actions::{
     PageBackgroundCrosses, PageBackgroundDefault, PageBackgroundDots, PageBackgroundGrid,
     PageBackgroundLines, PageBackgroundNone, PinTab, PrevTab, QuickOpen, RecentNotes, RenameBranch,
     ReopenClosedTab, RestoreFileVersion, RestoreFromTrash, RevealInTree, RevertCommit, SaveAll,
-    ShowAllTabs, ShowBacklinks, ShowHistory, ShowHotkeys, ShowLicenses, ShowNoteHistory, ShowTrash,
-    SplitDown, SplitRight, SwitchBranch, SyncNow, TabLeft, TabRight, ToggleChanges, ToggleDebug,
-    ToggleFullscreen, ToggleInlineDiff, ToggleOutline, TogglePageWidth, ToggleSelectionToolbar,
-    ToggleSidebar, ToggleToolbar, ToggleViewMode, ToggleZen, UiZoomIn, UiZoomOut, UiZoomReset,
+    ShowAllTabs, ShowBacklinks, ShowFirstSteps, ShowHistory, ShowHotkeys, ShowLicenses,
+    ShowNoteHistory, ShowTrash, SplitDown, SplitRight, SwitchBranch, SyncNow, TabLeft, TabRight,
+    ToggleChanges, ToggleDebug, ToggleFullscreen, ToggleInlineDiff, ToggleOutline, TogglePageWidth,
+    ToggleSelectionToolbar, ToggleSidebar, ToggleToolbar, ToggleViewMode, ToggleZen, UiZoomIn,
+    UiZoomOut, UiZoomReset,
 };
 use crate::actions::{
     SetSyncInterval, SyncModeAuto, SyncModeManual, SyncTriggerInterval, SyncTriggerOnClose,
@@ -259,6 +260,9 @@ struct Snapshot {
     show_outline: bool,
     update_links_on_rename: bool,
     show_start_view: bool,
+    /// Karte „Erste Schritte“ ausgeblendet; Befehlspalette schon geöffnet.
+    first_steps_hidden: bool,
+    palette_used: bool,
     alt_opens_menu: bool,
     /// Täglich nach einer neuen Release sehen (`updates.check`).
     update_check: bool,
@@ -290,6 +294,8 @@ impl Snapshot {
             show_outline: store.get_bool("appearance.show_outline"),
             update_links_on_rename: store.get_bool("notes.update_links_on_rename"),
             show_start_view: store.get_bool("general.show_start_view"),
+            first_steps_hidden: store.get_bool("general.first_steps_hidden"),
+            palette_used: store.get_bool("general.palette_used"),
             alt_opens_menu: store.get_bool("general.alt_opens_menu"),
             update_check: store.get_bool("updates.check"),
             window: (
@@ -595,6 +601,8 @@ pub struct Workspace {
     cycle_task: Option<Task<()>>,
     /// Die Startseite wurde gerade gezeigt: beim nächsten Zeichnen den Fokus holen.
     focus_start: bool,
+    /// „Erste Schritte anzeigen“ wurde gewählt: die Karte zeigt sich auch bei erledigten Schritten.
+    first_steps_forced: bool,
     editor_options: EditorOptions,
     sidebar_options: SidebarOptions,
     statusbar: Entity<StatusBar>,
@@ -748,10 +756,17 @@ impl Workspace {
                 this.on_tab_bar_event(ev, window, cx)
             }),
         );
-        subs.push(cx.subscribe(&start, |this, _, ev: &StartEvent, cx| {
-            let StartEvent::OpenNote(path) = ev;
-            this.open_path(path, None, cx);
-        }));
+        subs.push(
+            cx.subscribe(&start, |this, _, ev: &StartEvent, cx| match ev {
+                StartEvent::OpenNote(path) => {
+                    this.open_path(path, None, cx);
+                }
+                StartEvent::HideFirstSteps => {
+                    this.first_steps_forced = false;
+                    this.set_first_steps_hidden(true, cx);
+                }
+            }),
+        );
         subs.push(cx.observe_global::<PropsOpen>(|this, cx| this.save_session(cx)));
         for header in [&note_header, &split_header] {
             subs.push(cx.subscribe_in(
@@ -871,6 +886,7 @@ impl Workspace {
             session_path: session_path(cx),
             cycle_task: None,
             focus_start: false,
+            first_steps_forced: false,
             editor_options,
             sidebar_options,
             statusbar,
@@ -2271,6 +2287,29 @@ impl Workspace {
         window.focus(&focus, cx);
     }
 
+    /// Zeigt die Karte „Erste Schritte“ wieder und öffnet die Startseite dafür.
+    fn show_first_steps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Auch wenn alles erledigt ist, bleibt die Karte jetzt sichtbar (bis „Ausblenden“).
+        self.first_steps_forced = true;
+        self.set_first_steps_hidden(false, cx);
+        if self.root.is_none() {
+            return;
+        }
+        // Eine offene Vorschau-Notiz weicht der Startseite: erst sichern, dann freigeben.
+        let mut probe = self.tabs.clone();
+        if let Some(old) = probe.open(&start_path(), OpenMode::Preview).replaced {
+            if !self.flush_ok(&old, cx) {
+                self.tabs.make_permanent(&old);
+            }
+        }
+        if let Some(old) = self.tabs.open(&start_path(), OpenMode::Preview).replaced {
+            self.drop_view(&old, cx);
+        }
+        self.show_start_tab(cx);
+        let focus = self.start.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
     /// Ohne offenen Tab erscheint die Startseite als Tab (Einstellung
     /// `general.show_start_view`). Geschlossen bleibt sie zu: dann gilt der
     /// schlichte Leerzustand.
@@ -2302,11 +2341,51 @@ impl Workspace {
             }
             _ => Vec::new(),
         };
+        let has_notes = self.sidebar.as_ref().is_some_and(|sb| {
+            let tree = sb.read(cx).tree();
+            tree.all_paths().into_iter().any(|(id, path)| {
+                // PDFs stehen auch als Knoten im Baum, sind aber keine Notiz.
+                let pdf = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(crate::notes::storage::is_pdf_name);
+                !pdf && tree.get(id).is_some_and(|e| e.kind == NodeKind::Node)
+            })
+        });
+        let progress = crate::views::start::Progress {
+            folder_missing: self.root.is_none(),
+            git_connected: self.git.settings.is_some(),
+            has_notes,
+            palette_used: Self::flag(cx, "general.palette_used"),
+            hidden: Self::flag(cx, "general.first_steps_hidden"),
+            forced: self.first_steps_forced,
+        };
+        let step_ids = [
+            ("NewNote", "file-plus"),
+            ("OpenPalette", "magnifying-glass"),
+        ];
         StartData {
             root: self.root.clone(),
             recent,
             start: crate::views::start::rows_for(crate::views::start::START_ACTIONS, &lookup, mac),
+            steps: crate::views::start::first_steps(&progress),
+            step_keys: crate::views::start::rows_for(&step_ids, &lookup, mac),
         }
+    }
+
+    /// Ein gemerkter Ja/Nein-Wert aus den Nutzerdaten.
+    fn flag(cx: &App, key: &str) -> bool {
+        snapshot(cx).is_some_and(|s| match key {
+            "general.first_steps_hidden" => s.first_steps_hidden,
+            "general.palette_used" => s.palette_used,
+            _ => false,
+        })
+    }
+
+    /// Blendet die Karte „Erste Schritte“ aus oder wieder ein.
+    fn set_first_steps_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        self.persist("general.first_steps_hidden", Value::Boolean(hidden), cx);
+        cx.notify();
     }
 
     fn key_lookup(cx: &App) -> KeyOverrides {
@@ -2362,6 +2441,10 @@ impl Workspace {
             None => take_prefill_for(&self.overlay, cx),
         };
         let restore = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        // Der Schritt „Befehlspalette ausprobieren“ in den Ersten Schritten.
+        if !Self::flag(cx, "general.palette_used") {
+            self.persist("general.palette_used", Value::Boolean(true), cx);
+        }
         let lookup = Self::key_lookup(cx);
         let mut items = registry_items(&*lookup, cfg!(target_os = "macos"));
         for item in items.iter_mut().filter(|i| i.kind == PaletteKind::Action) {
@@ -4144,6 +4227,11 @@ impl Render for Workspace {
                 this.toggle_inline_diff(window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenStart, window, cx| this.open_start(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ShowFirstSteps, window, cx| {
+                    this.show_first_steps(window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &SyncModeAuto, _, cx| {
                 this.set_sync_option("git.mode", "auto", cx)
             }))
@@ -5204,8 +5292,9 @@ mod tests {
         // Fokus per Ring, Pfeiltasten wählen, Eingabe öffnet die letzte Notiz.
         cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
         let start = w.read_with(cx, |s, _| s.start.clone()).unwrap();
-        // Start: Neue Notiz, Neuer Ordner, Notiz öffnen, dann die Notiz.
-        cx.simulate_keystrokes(w.into(), "down down down down");
+        // Erste Schritte: Git verbinden, Befehlspalette (die Notiz gibt es schon), Ausblenden;
+        // dann Start: Neue Notiz, Neuer Ordner, Notiz öffnen, dann die Notiz.
+        cx.simulate_keystrokes(w.into(), "down down down down down down down");
         assert!(matches!(
             start.read_with(cx, |v, _| v.selected_item().cloned()),
             Some(crate::views::start::StartItem::Note(p)) if p.ends_with("Eins.md")
@@ -5733,6 +5822,16 @@ mod tests {
                         w.read_with(cx, |s, _| s.tabs.tabs().iter().filter(|t| is_start(&t.path)).count()).unwrap(),
                         0
                     );
+                }
+                "ShowFirstSteps" => {
+                    // Auch mit offener Notiz kommt die Karte zurück: als Vorschau-Tab der Startseite.
+                    press(cx, id);
+                    assert_eq!(
+                        w.read_with(cx, |s, _| s.tabs.tabs().iter().filter(|t| is_start(&t.path)).count()).unwrap(),
+                        1
+                    );
+                    // Die nächste geöffnete Notiz ersetzt den Vorschau-Tab und gibt den Fokus zurück.
+                    open_note(cx, w, "Zwei");
                 }
                 "OpenPalette" | "ShowHotkeys" | "ShowLicenses" | "QuickOpen" | "ShowTrash" => {
                     press(cx, id);
