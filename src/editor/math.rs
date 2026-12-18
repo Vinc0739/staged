@@ -99,6 +99,8 @@ struct P<'a> {
     /// Tiefe verschachtelter Umgebungen: `&` und `\\` beenden dann eine Zelle.
     env: usize,
     _src: &'a str,
+    /// Gefundene Fehler: Zeichenbereich und Meldung.
+    errs: Vec<(usize, usize, String)>,
 }
 
 fn greek(name: &str) -> Option<&'static str> {
@@ -515,6 +517,8 @@ impl P<'_> {
                 None => break,
                 Some('}') if stop_at_brace => break,
                 Some('}') => {
+                    self.errs
+                        .push((self.i, self.i + 1, "Klammer `}` ohne öffnendes `{`".into()));
                     self.i += 1;
                 }
                 Some('\\') if self.at_right() => break,
@@ -607,10 +611,14 @@ impl P<'_> {
     fn arg(&mut self) -> Node {
         self.skip_ws();
         if self.peek() == Some('{') {
+            let open = self.i;
             self.i += 1;
             let n = self.row(true);
             if self.peek() == Some('}') {
                 self.i += 1;
+            } else {
+                self.errs
+                    .push((open, open + 1, "Klammer `{` wird nicht geschlossen".into()));
             }
             n
         } else {
@@ -621,9 +629,18 @@ impl P<'_> {
     fn atom(&mut self) -> Node {
         self.skip_ws();
         let Some(ch) = self.peek() else {
+            let end = self.c.len();
+            self.errs
+                .push((end.saturating_sub(1), end, "Es fehlt ein Argument".into()));
             return Node::Row(Vec::new());
         };
         match ch {
+            // Eine schließende Klammer gehört zur umgebenden Gruppe, nicht zum Argument.
+            '}' => {
+                self.errs
+                    .push((self.i, self.i + 1, "Es fehlt ein Argument".into()));
+                Node::Row(Vec::new())
+            }
             '{' => self.arg(),
             '\\' => self.command(),
             c if c.is_ascii_digit() || c == '.' => {
@@ -664,6 +681,7 @@ impl P<'_> {
     }
 
     fn command(&mut self) -> Node {
+        let at = self.i;
         self.i += 1; // Backslash
         let Some(first) = self.peek() else {
             return Node::Text {
@@ -703,7 +721,7 @@ impl P<'_> {
             }
             "sqrt" => {
                 self.skip_ws();
-                let index = self.optional().map(|src| Box::new(parse(&src)));
+                let index = self.optional_node();
                 Node::Sqrt(Box::new(self.arg()), index)
             }
             "text" | "mathrm" | "operatorname" | "mbox" | "textrm" | "textnormal" => {
@@ -764,7 +782,7 @@ impl P<'_> {
             }
             "xrightarrow" | "xleftarrow" => {
                 self.skip_ws();
-                let under = self.optional().map(|src| Box::new(parse(&src)));
+                let under = self.optional_node();
                 let over = Some(Box::new(self.arg()));
                 Node::XArrow {
                     right: name == "xrightarrow",
@@ -946,12 +964,25 @@ impl P<'_> {
                         italic: false,
                     };
                 }
+                self.errs
+                    .push((at, self.i, format!("Unbekannter Befehl `\\{n}`")));
                 Node::Text {
                     s: format!("\\{n}"),
                     italic: false,
                 }
             }
         }
+    }
+
+    /// Optionales Argument `[..]` als Teilformel; ihre Fehler gelten für den ganzen Bereich.
+    fn optional_node(&mut self) -> Option<Box<Node>> {
+        let at = self.i;
+        let src = self.optional()?;
+        let (n, errs) = parse_checked(&src);
+        if let Some((_, _, msg)) = errs.into_iter().next() {
+            self.errs.push((at, self.i, msg));
+        }
+        Some(Box::new(n))
     }
 
     /// Eckige Klammer `[..]` als Quelltext, wenn eine folgt.
@@ -977,10 +1008,15 @@ impl P<'_> {
         self.skip_ws();
         let mut s = String::new();
         if self.peek() != Some('{') {
+            let end = self.c.len();
+            self.errs
+                .push((end.saturating_sub(1), end, "Es fehlt ein Argument".into()));
             return s;
         }
+        let open = self.i;
         self.i += 1;
         let mut depth = 1;
+        let mut closed = false;
         while let Some(c) = self.peek() {
             self.i += 1;
             match c {
@@ -988,12 +1024,17 @@ impl P<'_> {
                 '}' => {
                     depth -= 1;
                     if depth == 0 {
+                        closed = true;
                         break;
                     }
                 }
                 _ => {}
             }
             s.push(c);
+        }
+        if !closed {
+            self.errs
+                .push((open, open + 1, "Klammer `{` wird nicht geschlossen".into()));
         }
         s
     }
@@ -1028,6 +1069,13 @@ impl P<'_> {
                     self.raw_group();
                 } else if self.peek() == Some('}') {
                     self.i += 1;
+                } else if self.peek().is_none() {
+                    let end = self.c.len();
+                    self.errs.push((
+                        end.saturating_sub(1),
+                        end,
+                        "Der Block wird nicht beendet".into(),
+                    ));
                 }
                 break;
             }
@@ -1106,13 +1154,57 @@ impl P<'_> {
 }
 
 fn parse(src: &str) -> Node {
+    parse_checked(src).0
+}
+
+fn parse_checked(src: &str) -> (Node, Vec<(usize, usize, String)>) {
     let mut p = P {
         c: src.chars().collect(),
         i: 0,
         env: 0,
         _src: src,
+        errs: Vec::new(),
     };
-    p.row(false)
+    let n = p.row(false);
+    // `row` hält vor einem `\right` ohne `\left`; der Rest wird trotzdem geprüft.
+    while p.i < p.c.len() {
+        let at = p.i;
+        if p.at_right() {
+            p.errs.push((at, at + 6, "`\\right` ohne `\\left`".into()));
+            p.i += 6;
+            p.delim();
+        } else {
+            p.i += 1;
+        }
+        p.row(false);
+    }
+    (n, p.errs)
+}
+
+/// Ein Fehler im Formelquelltext: Byte-Bereich in `src` und Meldung.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MathError {
+    pub range: std::ops::Range<usize>,
+    pub message: String,
+}
+
+/// Prüft `src` (ohne `$$`) auf unbekannte Befehle, unpaarige Klammern und fehlende Argumente.
+pub fn check(src: &str) -> Vec<MathError> {
+    let bytes: Vec<usize> = src
+        .char_indices()
+        .map(|(b, _)| b)
+        .chain(std::iter::once(src.len()))
+        .collect();
+    let mut out: Vec<MathError> = parse_checked(src)
+        .1
+        .into_iter()
+        .map(|(a, b, message)| MathError {
+            range: bytes[a.min(bytes.len() - 1)]..bytes[b.min(bytes.len() - 1)],
+            message,
+        })
+        .collect();
+    out.sort_by_key(|e| e.range.start);
+    out
 }
 
 // ------------------------------------------------------------------ Setzen
@@ -2408,6 +2500,45 @@ mod tests {
         assert_eq!(open_options("$$"), Some((MathAlign::Center, false)));
         assert_eq!(open_options("$$ ln x"), None);
         assert_eq!(open_marker("$$ x"), None);
+    }
+
+    #[test]
+    fn mistakes_are_found_with_their_place_and_a_message() {
+        assert!(check(r"\frac{a}{b} + \alpha_1^2 \left( x \right)").is_empty());
+        let e = check(r"x + \foo y");
+        assert_eq!(e.len(), 1);
+        assert_eq!(&r"x + \foo y"[e[0].range.clone()], r"\foo");
+        assert!(e[0].message.contains("\\foo"));
+        let e = check(r"\frac{1}{2");
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert_eq!(e[0].range, 8..9, "die offene Klammer");
+        let e = check("a + b}");
+        assert_eq!(e[0].range, 5..6);
+        let e = check(r"\frac{1}");
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].message.contains("Argument"));
+        let e = check("ä + \\nope");
+        assert_eq!(
+            &"ä + \\nope"[e[0].range.clone()],
+            "\\nope",
+            "Bytebereiche bei Umlauten"
+        );
+    }
+
+    #[test]
+    fn nested_and_trailing_mistakes_are_reported_too() {
+        assert_eq!(check(r"\frac{1}}").len(), 2, "fehlendes Argument und `}}`");
+        let e = check(r"\sqrt[\foo]{x}");
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].message.contains("foo"));
+        let e = check(r"x \right) \foo");
+        assert!(e.iter().any(|e| e.message.contains("right")), "{e:?}");
+        assert!(e.iter().any(|e| e.message.contains("foo")), "{e:?}");
+        assert!(!check(r"\text{a").is_empty());
+        assert!(!check(r"\text").is_empty());
+        assert!(!check(r"\substack{a").is_empty());
+        assert!(check(r"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}").is_empty());
+        assert!(check(r"\sqrt[3]{x} + \left( \frac{a}{b} \right)").is_empty());
     }
 
     #[test]
