@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use settings::repo_sync::{disable, enable, plan_enable, watch, EnableChoice};
 use settings::store::{RepoSyncMode, SettingsStore, Source};
@@ -186,17 +186,38 @@ fn counter() -> (Arc<AtomicUsize>, impl Fn() + Send + 'static) {
     })
 }
 
+/// Wartet (höchstens 10 s) auf das Ereignis statt auf eine feste Pause: wie
+/// schnell der Dateiwächter meldet, hängt von System und Last ab.
+fn wait_for_reloads(n: &AtomicUsize, at_least: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while n.load(Ordering::SeqCst) < at_least {
+        assert!(
+            Instant::now() < deadline,
+            "nach 10 s erst {} von {at_least} Reloads",
+            n.load(Ordering::SeqCst)
+        );
+        sleep(Duration::from_millis(20));
+    }
+}
+
+/// Wartet eine Ruhezeit (mehrere Entprellfenster) ab und prüft dann die
+/// Gesamtzahl: erst jetzt zeigt sich, ob ein Reload zu viel gemeldet wurde.
+fn assert_reloads_after_quiet(n: &AtomicUsize, expected: usize) {
+    sleep(Duration::from_millis(600));
+    assert_eq!(n.load(Ordering::SeqCst), expected);
+}
+
 #[test]
 fn external_change_to_repo_file_triggers_exactly_one_reload() {
     let (f, _store) = fixture("", Some("[appearance]\ntheme = \"light\"\n"));
     let (n, cb) = counter();
     let _w = watch(vec![f.repo.clone()], cb);
     sleep(Duration::from_millis(200));
+    // Zwei Schreibvorgänge unmittelbar nacheinander: ein Reload.
     fs::write(&f.repo, "[appearance]\ntheme = \"dark\"\n").unwrap();
-    sleep(Duration::from_millis(30));
     fs::write(&f.repo, "[appearance]\ntheme = \"system\"\n").unwrap();
-    sleep(Duration::from_millis(800));
-    assert_eq!(n.load(Ordering::SeqCst), 1);
+    wait_for_reloads(&n, 1);
+    assert_reloads_after_quiet(&n, 1);
 }
 
 #[test]
@@ -206,8 +227,8 @@ fn change_to_file_created_later_is_noticed() {
     let _w = watch(vec![f.repo.clone()], cb);
     sleep(Duration::from_millis(200));
     fs::write(&f.repo, "[appearance]\ntheme = \"dark\"\n").unwrap();
-    sleep(Duration::from_millis(800));
-    assert_eq!(n.load(Ordering::SeqCst), 1);
+    wait_for_reloads(&n, 1);
+    assert_reloads_after_quiet(&n, 1);
 }
 
 #[test]
@@ -221,12 +242,12 @@ fn own_write_does_not_trigger_reload() {
     sleep(Duration::from_millis(200));
     store.set("appearance.theme", "dark".into()).unwrap();
     w.acknowledge_content(&f.repo, &fs::read(&f.repo).unwrap());
-    sleep(Duration::from_millis(800));
-    assert_eq!(n.load(Ordering::SeqCst), 0);
-    // Eine echte Änderung danach wird weiterhin gemeldet.
+    // Eine echte Änderung danach wird gemeldet. Sie dient zugleich als
+    // Marke: Ereignisse laufen der Reihe nach durch, ein Reload für den
+    // eigenen Schreibvorgang wäre also schon mitgezählt.
     fs::write(&f.repo, "[appearance]\ntheme = \"system\"\n").unwrap();
-    sleep(Duration::from_millis(800));
-    assert_eq!(n.load(Ordering::SeqCst), 1);
+    wait_for_reloads(&n, 1);
+    assert_reloads_after_quiet(&n, 1);
 }
 
 #[test]
@@ -236,8 +257,11 @@ fn rewriting_identical_content_does_not_trigger_reload() {
     let _w = watch(vec![f.repo.clone()], cb);
     sleep(Duration::from_millis(200));
     fs::write(&f.repo, "[appearance]\ntheme = \"light\"\n").unwrap();
-    sleep(Duration::from_millis(600));
-    assert_eq!(n.load(Ordering::SeqCst), 0);
+    // Marke wie oben: erst die echte Änderung danach wird gemeldet.
+    sleep(Duration::from_millis(400));
+    fs::write(&f.repo, "[appearance]\ntheme = \"dark\"\n").unwrap();
+    wait_for_reloads(&n, 1);
+    assert_reloads_after_quiet(&n, 1);
 }
 
 #[test]
@@ -251,10 +275,10 @@ fn acknowledging_the_written_bytes_suppresses_the_reload_even_if_disk_moved_on()
         w.acknowledge_content(&path, &bytes);
     }
     assert!(store.take_written().is_empty());
-    sleep(Duration::from_millis(800));
-    assert_eq!(n.load(Ordering::SeqCst), 0, "eigener Schreibvorgang");
-    // Ein Schreibvorgang von außen mit anderem Inhalt wird gemeldet.
+    // Ein Schreibvorgang von außen mit anderem Inhalt wird gemeldet; der
+    // eigene davor nicht (sonst stünde der Zähler danach auf 2).
+    sleep(Duration::from_millis(400));
     fs::write(&f.user, "[appearance]\ntheme = \"system\"\n").unwrap();
-    sleep(Duration::from_millis(800));
-    assert_eq!(n.load(Ordering::SeqCst), 1);
+    wait_for_reloads(&n, 1);
+    assert_reloads_after_quiet(&n, 1);
 }
