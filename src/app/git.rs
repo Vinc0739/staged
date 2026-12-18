@@ -2367,6 +2367,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn onboarding_error_disappears_when_the_user_types_again(cx: &mut TestAppContext) {
+        let r = rig(cx, "", None);
+        r.w.update(cx, |ws, window, cx| ws.open_onboarding(window, cx))
+            .unwrap();
+        let view =
+            r.w.read_with(cx, |s, _| {
+                s.git.onboarding.clone().unwrap().upgrade().unwrap()
+            })
+            .unwrap();
+        view.update(cx, |v, cx| v.submit_token(cx));
+        assert!(
+            view.read_with(cx, |v, _| v.error().is_some()),
+            "leer: Fehler"
+        );
+        view.update(cx, |v, cx| {
+            v.token_field().update(cx, |f, cx| {
+                f.set_text("ghp_", cx);
+                // Wie beim Tippen meldet das Feld die Änderung.
+                cx.emit(crate::ui::text_field::TextFieldEvent::Changed);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.error().map(str::to_string)),
+            None
+        );
+    }
+
+    #[gpui::test]
     fn onboarding_with_a_pasted_token_creates_the_repo_and_connects_the_folder(
         cx: &mut TestAppContext,
     ) {

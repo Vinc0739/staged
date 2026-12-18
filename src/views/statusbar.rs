@@ -197,19 +197,33 @@ impl Notice {
     }
 }
 
-/// So lange bleibt ein Hinweis stehen (Fehler bleiben, bis sie geschlossen werden).
+/// So lange bleibt ein Hinweis stehen.
 pub const INFO_TTL: Duration = Duration::from_secs(5);
 /// Hinweise mit Handlung (z. B. „Rückgängig“) bleiben länger.
 pub const INFO_ACTION_TTL: Duration = Duration::from_secs(8);
+/// So lange bleibt ein Fehler stehen, bevor er von selbst verschwindet.
+pub const ERROR_TTL: Duration = Duration::from_secs(20);
 /// Takt, in dem der Fortschrittsbalken läuft.
 const TOAST_TICK: Duration = Duration::from_millis(40);
 /// Breite einer Meldung am rechten Rand.
 const TOAST_W: f32 = 340.;
 
+/// Ob die Meldung ungesicherten Text betrifft („Erneut speichern“, „Kopie
+/// speichern“); sie darf nicht von selbst verschwinden.
+fn guards_unsaved_text(notice: &Notice) -> bool {
+    notice.actions.iter().any(|a| {
+        matches!(
+            a.kind,
+            NoticeActionKind::RetrySave(_) | NoticeActionKind::SaveCopy(_)
+        )
+    })
+}
+
 /// Anzeigedauer einer Meldung; `None`: bleibt bis zum Schließen.
 pub fn notice_ttl(notice: &Notice) -> Option<Duration> {
     match notice.level {
-        NoticeLevel::Error => None,
+        NoticeLevel::Error if guards_unsaved_text(notice) => None,
+        NoticeLevel::Error => Some(ERROR_TTL),
         NoticeLevel::Info if notice.actions.is_empty() => Some(INFO_TTL),
         NoticeLevel::Info => Some(INFO_ACTION_TTL),
     }
@@ -1105,9 +1119,25 @@ mod tests {
     fn ttl_and_progress_follow_level_and_actions() {
         assert_eq!(
             notice_ttl(&Notice::new("x", vec![])),
-            None,
-            "Fehler bleiben"
+            Some(ERROR_TTL),
+            "Fehler verschwinden nach einer Weile"
         );
+        let unsaved = Notice::new(
+            "x",
+            vec![NoticeAction::new(
+                "Erneut speichern",
+                NoticeActionKind::RetrySave(PathBuf::from("a.md")),
+            )],
+        );
+        assert_eq!(notice_ttl(&unsaved), None, "ungesicherter Text bleibt");
+        let copy = Notice::new(
+            "x",
+            vec![NoticeAction::new(
+                "Kopie speichern",
+                NoticeActionKind::SaveCopy(PathBuf::from("a.md")),
+            )],
+        );
+        assert_eq!(notice_ttl(&copy), None);
         assert_eq!(notice_ttl(&Notice::info("x", vec![])), Some(INFO_TTL));
         let with_action = Notice::info(
             "x",
@@ -1121,19 +1151,31 @@ mod tests {
     }
 
     #[gpui::test]
-    fn infos_dismiss_themselves_errors_stay_and_hover_pauses(cx: &mut gpui::TestAppContext) {
+    fn infos_and_errors_dismiss_themselves_unsaved_text_stays_and_hover_pauses(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let window = setup(cx);
         let bar = window.root(cx).unwrap();
         bar.update(cx, |b, cx| {
             b.push_notice(Notice::info("Hinweis", vec![]), cx);
             b.push_notice(Notice::new("Fehler", vec![]), cx);
+            b.push_notice(
+                Notice::new(
+                    "Nicht gespeichert",
+                    vec![NoticeAction::new(
+                        "Erneut speichern",
+                        NoticeActionKind::RetrySave(PathBuf::from("a.md")),
+                    )],
+                ),
+                cx,
+            );
         });
         // Maus über dem Hinweis: die Zeit steht still.
         let serial = bar.read_with(cx, |b, _| b.serials[0]);
         bar.update(cx, |b, cx| b.set_hovered(serial, true, cx));
-        cx.executor().advance_clock(INFO_TTL * 3);
+        cx.executor().advance_clock(INFO_TTL);
         cx.run_until_parked();
-        assert_eq!(bar.read_with(cx, |b, _| b.notices().len()), 2, "pausiert");
+        assert_eq!(bar.read_with(cx, |b, _| b.notices().len()), 3, "pausiert");
         bar.update(cx, |b, cx| b.set_hovered(serial, false, cx));
         cx.executor()
             .advance_clock(INFO_TTL + Duration::from_secs(1));
@@ -1144,8 +1186,26 @@ mod tests {
                 .map(|n| n.text.clone())
                 .collect::<Vec<_>>()
         });
-        assert_eq!(texts, ["Fehler"], "Hinweis weg, Fehler bleibt");
-        cx.executor().advance_clock(Duration::from_secs(120));
+        assert_eq!(
+            texts,
+            ["Fehler", "Nicht gespeichert"],
+            "Hinweis weg, Fehler noch da"
+        );
+        cx.executor()
+            .advance_clock(ERROR_TTL + Duration::from_secs(1));
+        cx.run_until_parked();
+        let texts = bar.read_with(cx, |b, _| {
+            b.notices()
+                .iter()
+                .map(|n| n.text.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            texts,
+            ["Nicht gespeichert"],
+            "nur ungesicherter Text bleibt"
+        );
+        cx.executor().advance_clock(Duration::from_secs(300));
         cx.run_until_parked();
         assert_eq!(bar.read_with(cx, |b, _| b.notices().len()), 1, "sticky");
     }
