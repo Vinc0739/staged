@@ -488,12 +488,13 @@ impl StatusBar {
         self.serials.push(self.next_serial);
         self.elapsed.push(Duration::ZERO);
         while self.notices.len() > MAX_NOTICES {
-            // Zuerst fällt der älteste Hinweis heraus, erst dann der älteste
-            // Fehler: ein Fehler verschwindet nie wegen eines Hinweises.
+            // Zuerst fällt der älteste Hinweis heraus, dann der älteste Fehler ohne
+            // Bezug zu ungesichertem Text; solche Warnungen gehen zuletzt.
             let victim = self
                 .notices
                 .iter()
                 .position(|n| n.level == NoticeLevel::Info)
+                .or_else(|| self.notices.iter().position(|n| !guards_unsaved_text(n)))
                 .unwrap_or(0);
             self.notices.remove(victim);
             self.serials.remove(victim);
@@ -1123,6 +1124,10 @@ mod tests {
             }
             assert_eq!(b.notices().len(), MAX_NOTICES);
             assert_eq!(b.notices()[2].text, "Fehler 4");
+            assert!(
+                b.notices().contains(&retry()),
+                "die Warnung vor ungesichertem Text wird nicht verdrängt"
+            );
         });
     }
 
