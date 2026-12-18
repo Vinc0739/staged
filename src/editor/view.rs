@@ -977,13 +977,14 @@ fn paint_math_row(
 /// über den Rand zu rutschen.
 fn math_x_offset(align: math::MathAlign, width: Pixels, w: Pixels) -> Pixels {
     let inset = px(8.);
-    if w + inset * 2. > width {
+    if w > width {
         return inset;
     }
+    // Passt die Formel, nutzt der Innenabstand höchstens den Restplatz.
     match align {
-        math::MathAlign::Left => inset,
+        math::MathAlign::Left => inset.min(width - w),
         math::MathAlign::Center => (width - w) / 2.,
-        math::MathAlign::Right => width - w - inset,
+        math::MathAlign::Right => (width - w - inset).max(px(0.)),
     }
 }
 
@@ -11441,6 +11442,10 @@ mod tests {
         assert_eq!(math_x_offset(Left, width, px(100.)), px(8.));
         assert_eq!(math_x_offset(Center, width, px(100.)), px(100.));
         assert_eq!(math_x_offset(Right, width, px(100.)), px(192.));
+        // Knapp passend: der Innenabstand schrumpft, nichts wird abgeschnitten.
+        assert_eq!(math_x_offset(Center, width, px(295.)), px(2.5));
+        assert_eq!(math_x_offset(Left, width, px(295.)), px(5.));
+        assert_eq!(math_x_offset(Right, width, px(295.)), px(0.));
         // Zu breit: immer links im Rahmen, nie links davor oder rechts davon.
         for align in [Left, Center, Right] {
             assert_eq!(math_x_offset(align, width, px(400.)), px(8.), "{align:?}");
