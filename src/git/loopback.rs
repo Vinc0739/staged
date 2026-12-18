@@ -180,8 +180,15 @@ impl Listener {
             };
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            // Die Anfragezeile kann in Teilen ankommen: lesen, bis sie komplett ist.
             let mut buf = [0u8; 2048];
-            let n = stream.read(&mut buf).unwrap_or(0);
+            let mut n = 0;
+            while n < buf.len() && !buf[..n].contains(&b'\n') {
+                match stream.read(&mut buf[n..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(k) => n += k,
+                }
+            }
             let text = String::from_utf8_lossy(&buf[..n]);
             let line = text.lines().next().unwrap_or("");
             match parse_callback(line, state) {
@@ -312,6 +319,22 @@ mod tests {
             page.contains("200") && page.contains("Angemeldet"),
             "{page}"
         );
+        assert_eq!(t.join().unwrap(), Ok("XYZ".to_string()));
+    }
+
+    #[test]
+    fn server_reads_a_request_that_arrives_in_pieces() {
+        let l = Listener::bind().unwrap();
+        let port = l.port();
+        let t = std::thread::spawn(move || l.wait_for_code("S", Duration::from_secs(5)));
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(b"GET /callback?code=XYZ&sta").unwrap();
+        s.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        s.write_all(b"te=S HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        assert!(out.contains("200"), "{out}");
         assert_eq!(t.join().unwrap(), Ok("XYZ".to_string()));
     }
 

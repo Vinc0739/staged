@@ -118,6 +118,8 @@ impl IntroStep {
 /// Woran sich die Schritte abhaken.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
+    /// Kein Notizordner offen (der Erststart-Dialog wurde ohne Wahl geschlossen).
+    pub folder_missing: bool,
     pub git_connected: bool,
     pub has_notes: bool,
     /// Die Befehlspalette war schon einmal offen (gemerkt in den Nutzerdaten).
@@ -142,7 +144,7 @@ pub fn first_steps(p: &Progress) -> Option<Vec<StepRow>> {
         return None;
     }
     let rows = [
-        (IntroStep::Folder, true),
+        (IntroStep::Folder, !p.folder_missing),
         (IntroStep::Git, p.git_connected),
         (IntroStep::FirstNote, p.has_notes),
         (IntroStep::Palette, p.palette_used),
@@ -820,6 +822,15 @@ mod tests {
     }
 
     #[test]
+    fn first_step_folder_is_open_while_no_notes_folder_is_chosen() {
+        let p = Progress {
+            folder_missing: true,
+            ..Progress::default()
+        };
+        assert!(!first_steps(&p).unwrap()[0].done);
+    }
+
+    #[test]
     fn first_steps_vanish_when_hidden_or_all_done() {
         let hidden = Progress {
             hidden: true,
@@ -847,6 +858,7 @@ mod tests {
             palette_used: true,
             hidden: true,
             forced: true,
+            folder_missing: false,
         };
         let rows = first_steps(&all).expect("ausdrücklich angefordert: sichtbar");
         assert!(rows.iter().all(|r| r.done), "alles bleibt abgehakt");

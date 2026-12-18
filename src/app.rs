@@ -2294,7 +2294,16 @@ impl Workspace {
         if self.root.is_none() {
             return;
         }
-        self.tabs.open(&start_path(), OpenMode::Preview);
+        // Eine offene Vorschau-Notiz weicht der Startseite: erst sichern, dann freigeben.
+        let mut probe = self.tabs.clone();
+        if let Some(old) = probe.open(&start_path(), OpenMode::Preview).replaced {
+            if !self.flush_ok(&old, cx) {
+                self.tabs.make_permanent(&old);
+            }
+        }
+        if let Some(old) = self.tabs.open(&start_path(), OpenMode::Preview).replaced {
+            self.drop_view(&old, cx);
+        }
         self.show_start_tab(cx);
         let focus = self.start.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -2333,11 +2342,17 @@ impl Workspace {
         };
         let has_notes = self.sidebar.as_ref().is_some_and(|sb| {
             let tree = sb.read(cx).tree();
-            tree.all_paths()
-                .into_iter()
-                .any(|(id, _)| tree.get(id).is_some_and(|e| e.kind == NodeKind::Node))
+            tree.all_paths().into_iter().any(|(id, path)| {
+                // PDFs stehen auch als Knoten im Baum, sind aber keine Notiz.
+                let pdf = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(crate::notes::storage::is_pdf_name);
+                !pdf && tree.get(id).is_some_and(|e| e.kind == NodeKind::Node)
+            })
         });
         let progress = crate::views::start::Progress {
+            folder_missing: self.root.is_none(),
             git_connected: self.git.settings.is_some(),
             has_notes,
             palette_used: Self::flag(cx, "general.palette_used"),

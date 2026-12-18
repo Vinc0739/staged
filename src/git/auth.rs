@@ -159,8 +159,11 @@ impl Provider {
         if self != Provider::GitHub {
             return None;
         }
+        // Das eingebettete Secret gehört zur Standard-App: wer eine eigene
+        // Client-ID setzt, braucht auch ein eigenes Secret, sonst Device Flow.
+        let own_id = env(self.env_var()).is_some_and(|s| !s.trim().is_empty());
         env("STAGED_GITHUB_CLIENT_SECRET")
-            .or_else(|| embedded.map(str::to_string))
+            .or_else(|| embedded.filter(|_| !own_id).map(str::to_string))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     }
@@ -1052,6 +1055,15 @@ impl Api {
     /// erneuern (GitHub-Doku „Refreshing user access tokens“), solche aus dem
     /// Device Flow nicht; das Secret wird mitgeschickt, wenn eines eingebettet ist.
     pub fn refresh(&self, client_id: &str, token: &Token) -> Result<Token, ApiError> {
+        self.refresh_with_secret(client_id, token, self.provider.client_secret().as_deref())
+    }
+
+    fn refresh_with_secret(
+        &self,
+        client_id: &str,
+        token: &Token,
+        secret: Option<&str>,
+    ) -> Result<Token, ApiError> {
         let Some(rt) = token.refresh_token() else {
             return Err(ApiError::Unauthorized);
         };
@@ -1064,8 +1076,7 @@ impl Api {
             ("refresh_token", rt),
         ];
         // Tokens aus dem Web-Flow lassen sich nur mit dem Secret erneuern.
-        let secret = self.provider.client_secret();
-        if let Some(sec) = secret.as_deref() {
+        if let Some(sec) = secret {
             form.push(("client_secret", sec));
         }
         let r = finish(req.send_form(form))?;
@@ -1855,7 +1866,7 @@ mod tests {
     }
 
     #[test]
-    fn github_refresh_needs_no_client_secret_and_handles_a_used_refresh_token() {
+    fn github_refresh_without_secret_sends_none_and_handles_a_used_refresh_token() {
         let (base, seen) = mock(vec![
             (
                 200,
@@ -1867,20 +1878,46 @@ mod tests {
             ),
         ]);
         let a = api(Provider::GitHub, &base);
-        let store = MemoryStore::default();
-        store
-            .save(
-                Provider::GitHub,
-                &Token::with_refresh("ghu_1", Some("ghr_1".into()), Some(10)),
-            )
-            .unwrap();
-        let fresh = ensure_fresh(&store, &a, Some("CID"), 5000, false)
-            .unwrap()
-            .unwrap();
+        let old = Token::with_refresh("ghu_1", Some("ghr_1".into()), Some(10));
+        let fresh = a.refresh_with_secret("CID", &old, None).unwrap();
         assert_eq!(fresh.expose(), "ghu_2");
         assert!(!seen.lock().unwrap()[0].2.contains("client_secret"));
         // Der alte Erneuerungs-Token gilt nur einmal: ein zweiter Versuch mit ihm scheitert.
+        assert_eq!(
+            a.refresh_with_secret("CID", &old, None),
+            Err(ApiError::Unauthorized)
+        );
+    }
+
+    #[test]
+    fn github_refresh_sends_the_client_secret_when_there_is_one() {
+        let (base, seen) = mock(vec![(
+            200,
+            r#"{"access_token":"ghu_2","refresh_token":"ghr_2","expires_in":28800,"token_type":"bearer","scope":""}"#,
+        )]);
+        let a = api(Provider::GitHub, &base);
         let old = Token::with_refresh("ghu_1", Some("ghr_1".into()), Some(10));
-        assert_eq!(a.refresh("CID", &old), Err(ApiError::Unauthorized));
+        a.refresh_with_secret("CID", &old, Some("SEC")).unwrap();
+        assert!(seen.lock().unwrap()[0].2.contains("client_secret=SEC"));
+    }
+
+    #[test]
+    fn embedded_secret_is_not_paired_with_a_foreign_client_id() {
+        let own_id = |k: &str| (k == "STAGED_GITHUB_CLIENT_ID").then(|| "Iv1.fremd".to_string());
+        assert_eq!(
+            Provider::GitHub.client_secret_with(&own_id, Some("eingebaut")),
+            None
+        );
+        let both = |k: &str| match k {
+            "STAGED_GITHUB_CLIENT_ID" => Some("Iv1.fremd".to_string()),
+            "STAGED_GITHUB_CLIENT_SECRET" => Some("eigenes".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            Provider::GitHub
+                .client_secret_with(&both, Some("eingebaut"))
+                .as_deref(),
+            Some("eigenes")
+        );
     }
 }
