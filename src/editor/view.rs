@@ -1532,11 +1532,12 @@ fn build_math(
                 };
                 row.error = Some(title_label_in(&msg, st.danger, st, window));
                 // Unterwellung im Quelltext: nur wo sich die Lage sicher zuordnen lässt
-                // (Block mit `$$`-Zeilen darüber und darunter).
+                // (Block mit `$$`-Zeile darüber und darunter).
                 if b.lines.len() >= 3
-                    && math::open_marker(raws[b.lines.start]).is_some()
+                    && raws[b.lines.start].trim_start().starts_with("$$")
                     && math::close_marker(raws[b.lines.end - 1])
                 {
+                    // (`\[` und `\begin{..}` bauen ihre Formel anders zusammen: dort keine Wellen.)
                     // Der Parser sieht die Zeilen ohne Kommentar und Randleerzeichen, mit einem
                     // Leerzeichen verbunden (siehe `find_blocks`): zurück auf die Zeilen abbilden.
                     let mut pieces: Vec<(usize, usize, usize, usize)> = Vec::new();
