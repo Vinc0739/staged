@@ -271,6 +271,15 @@ impl OnboardingView {
             let sub = cx.subscribe(&name_field, |this: &mut Self, _, _: &TextFieldEvent, cx| {
                 this.name_changed(cx)
             });
+            // Wer wieder tippt, hat die Meldung gelesen: sie geht weg.
+            let token_sub = cx.subscribe(
+                &token_field,
+                |this: &mut Self, _, _: &TextFieldEvent, cx| {
+                    if this.error.take().is_some() {
+                        cx.notify();
+                    }
+                },
+            );
             let repo_filter =
                 cx.new(|cx| TextField::new("onboarding-repo-filter", "Repos durchsuchen", cx));
             let filter_sub = cx.subscribe(&repo_filter, |_, _, _: &TextFieldEvent, cx| cx.notify());
@@ -316,7 +325,7 @@ impl OnboardingView {
                 work_task: None,
                 focus: cx.focus_handle(),
                 overlay: weak,
-                _subs: vec![sub, filter_sub],
+                _subs: vec![sub, filter_sub, token_sub],
             }
         });
         overlay.update(cx, |stack, cx| {

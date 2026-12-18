@@ -473,7 +473,8 @@ fn report_flush(path: &Path, result: Result<Option<PathBuf>>, cx: &mut App) {
                     "Ordner öffnen",
                     NoticeActionKind::RevealPath(dir),
                 )],
-            ),
+            )
+            .keep(),
             cx,
         ),
     }
