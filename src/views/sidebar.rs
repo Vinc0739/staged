@@ -836,7 +836,7 @@ impl SidebarView {
     }
 
     /// Klick auf eine Zeile: Ordner klappen nur auf/zu, Notizen öffnen eine
-    /// Seite; ein Doppelklick startet das Umbenennen.
+    /// Seite; ein Doppelklick startet das Umbenennen (Ordner wie Notizen).
     #[cfg(test)]
     pub fn click_row_n(
         &mut self,
@@ -870,12 +870,12 @@ impl SidebarView {
         }
         self.outline.select(id);
         match self.tree.get(id).map(|e| e.kind) {
-            // Der zweite Klick nimmt das Auf- oder Zuklappen zurück und öffnet die Ordnerseite.
+            // Der zweite Klick nimmt das Auf- oder Zuklappen zurück und benennt um,
+            // wie bei Notizen. Die Ordnerseite öffnet „Eigenschaften“ (Menü, Alt+Enter).
             Some(NodeKind::Tree) if clicks <= 2 => {
                 self.outline.toggle(id);
                 if clicks == 2 {
-                    self.open_page(id, cx);
-                    cx.emit(SidebarEvent::Pin(id));
+                    self.begin_rename(window, cx);
                 }
                 return cx.notify();
             }
@@ -1056,7 +1056,7 @@ impl SidebarView {
         cx.notify();
     }
 
-    fn cancel_edit(&mut self, cx: &mut Context<Self>) {
+    pub fn cancel_edit(&mut self, cx: &mut Context<Self>) {
         let Some(Editing { id, creating, edit }) = self.editing.take() else {
             return;
         };
@@ -1645,7 +1645,7 @@ impl SidebarView {
     }
 
     /// Öffnet die Seite des gewählten Eintrags und klappt die Eigenschaften auf.
-    fn show_properties(&mut self, cx: &mut Context<Self>) {
+    pub fn show_properties(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.selected() else { return };
         cx.set_global(crate::views::properties::PropsOpen(true));
         self.open_page(id, cx);
@@ -2082,8 +2082,35 @@ impl SidebarView {
         let bounds = self.row_bounds.clone();
         let this = cx.entity().downgrade();
         let title_for_selector = entry.title.clone();
+        let hover_group: SharedString = format!("tree-row-{}", id.raw()).into();
+        // Ordner: kleiner Knopf „Eigenschaften“, nur beim Darüberfahren sichtbar.
+        let props_button = (row.kind == NodeKind::Tree && editing.is_none()).then(|| {
+            let title = entry.title.clone();
+            div()
+                .id(("folder-props", id.raw()))
+                .flex_none()
+                .size(ICON_MD)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .opacity(0.)
+                .group_hover(hover_group.clone(), |s| s.opacity(1.))
+                .hover(|s| s.bg(theme.bg_active))
+                .child(icon("list-bullets").size(ICON_SM).color(theme.fg_muted))
+                // Der Klick gehört dem Knopf, nicht der Zeile (kein Auf-/Zuklappen).
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.commit_edit(cx);
+                    window.focus(&this.focus, cx);
+                    this.outline.select(id);
+                    this.show_properties(cx);
+                }))
+                .debug_selector(move || format!("folder-props-{title}"))
+        });
         let base = div()
             .relative()
+            .group(hover_group)
             .flex()
             .items_center()
             .gap_1()
@@ -2131,6 +2158,7 @@ impl SidebarView {
             }))
             .children(letter)
             .children(dot)
+            .children(props_button)
             .children((selected && focused && editing.is_none()).then(|| {
                 // Tastaturfokus: dezenter neutraler 1-px-Rand.
                 div()
@@ -2640,6 +2668,55 @@ mod tests {
         let z = vcx.debug_bounds("row-Zeta").expect("Zeile Zeta");
         vcx.simulate_click(z.center(), Default::default());
         assert!(matches!(f.events.borrow()[..], [SidebarEvent::Open(_)]));
+    }
+
+    #[gpui::test]
+    fn double_click_on_a_folder_renames_it_and_alt_enter_opens_its_page(cx: &mut TestAppContext) {
+        let f = fixture(cx, opts(true));
+        let sb = f.sidebar(cx);
+        let alpha = sb.read_with(cx, |s, _| s.tree().children(s.tree().root_id())[0]);
+        f.window
+            .update(cx, |_, window, cx| {
+                sb.update(cx, |s, cx| {
+                    s.click_row_n(alpha, 1, window, cx);
+                    s.click_row_n(alpha, 2, window, cx);
+                })
+            })
+            .unwrap();
+        assert!(
+            f.events.borrow().is_empty(),
+            "Doppelklick öffnet die Ordnerseite nicht"
+        );
+        cx.simulate_keystrokes(f.window.into(), "ctrl-a B e t a enter");
+        assert_eq!(f.titles(cx), ["Beta", "Zeta"]);
+        assert!(f.root.join("Beta/Eins.md").exists());
+        // Der Knopf in der Ordnerzeile öffnet die Seite, ohne den Ordner zu klappen.
+        let before = f.titles(cx);
+        f.events.borrow_mut().clear();
+        let mut vcx = VisualTestContext::from_window(f.window.into(), cx);
+        vcx.run_until_parked();
+        let row = vcx.debug_bounds("row-Beta").expect("Zeile Beta");
+        vcx.simulate_mouse_move(row.center(), None, Default::default());
+        let b = vcx.debug_bounds("folder-props-Beta").expect("Knopf");
+        vcx.simulate_click(b.center(), Default::default());
+        vcx.run_until_parked();
+        assert_eq!(f.titles(&mut vcx), before, "Ordner bleibt wie er ist");
+        assert!(f
+            .events
+            .borrow()
+            .iter()
+            .any(|e| matches!(e, SidebarEvent::Pin(_))));
+        f.events.borrow_mut().clear();
+        // Alt+Enter öffnet die Seite des gewählten Ordners.
+        vcx.simulate_keystrokes("alt-enter");
+        assert!(
+            f.events
+                .borrow()
+                .iter()
+                .any(|e| matches!(e, SidebarEvent::Pin(_))),
+            "{:?}",
+            f.events.borrow().len()
+        );
     }
 
     #[gpui::test]

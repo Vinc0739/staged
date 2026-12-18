@@ -138,7 +138,7 @@ action_table! {
     ("MoveDown", "Eintrag nach unten", NOTE, &["ctrl-down"], Some("Tree"), true, &["reihenfolge", "runter", "verschieben"]),
     ("PickIcon", "Icon wählen…", NOTE, &[], Some("Tree"), true, &["symbol", "emoji", "icon"]),
     ("RevealInFiles", "Im Dateimanager zeigen", NOTE, &[], Some("Tree"), true, &["finder", "explorer", "ordner öffnen"]),
-    ("ShowProperties", "Eigenschaften", NOTE, &[], Some("Tree"), true, &["info", "pfad", "details"]),
+    ("ShowProperties", "Eigenschaften", NOTE, &["alt-enter"], Some("Tree"), true, &["info", "pfad", "details"]),
     ("CloseTab", "Tab schließen", TABS, &["ctrl-w"], None, true, &["schließen","tab","close"]),
     ("ReopenClosedTab", "Geschlossenen Tab wieder öffnen", TABS, &["ctrl-shift-t"], None, true, &["tab","wiederherstellen","reopen","rückgängig"]),
     ("NextTab", "Nächster Tab (zuletzt benutzt)", TABS, per_os!(&["ctrl-alt-right"], &["ctrl-tab"]), None, true, &["tab","wechseln","mru","weiter"]),
@@ -426,6 +426,7 @@ mod tests {
             ("GoForward", per_os!("ctrl-]", "alt-right")),
             ("SyncNow", "ctrl-shift-s"),
             ("Rename", "f2"),
+            ("ShowProperties", "alt-enter"),
             ("Delete", "delete"),
         ];
         assert_eq!(
