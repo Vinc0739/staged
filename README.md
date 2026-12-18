@@ -122,3 +122,4 @@ Mitgelieferte Schriften, alle unter der SIL Open Font License 1.1 (Texte in `ass
 - [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono): Copyright (c) JetBrains s.r.o.
 
 Icons: [Phosphor Icons](https://phosphoricons.com) (MIT).
+Badges oben: [m3-Markdown-Badges](https://github.com/ziadOUA/m3-Markdown-Badges) von ziadOUA (GPL-3.0), nur verlinkt und nicht mitgeliefert.
