@@ -33,18 +33,24 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
+/// Zwei Hex-Ziffern als Byte; `None`, wenn es keine sind (auch bei Nicht-ASCII, ohne zu paniken).
+fn hex_pair(pair: &[u8]) -> Option<u8> {
+    let hex = |c: u8| (c as char).to_digit(16);
+    Some((hex(pair[0])? * 16 + hex(pair[1])?) as u8)
+}
+
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'%' if i + 2 < bytes.len() => match u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                Ok(b) => {
+            b'%' => match bytes.get(i + 1..i + 3).and_then(hex_pair) {
+                Some(b) => {
                     out.push(b);
                     i += 3;
                 }
-                Err(_) => {
+                None => {
                     out.push(b'%');
                     i += 1;
                 }
@@ -206,6 +212,18 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::time::Duration;
+
+    #[test]
+    fn percent_decoding_handles_the_string_end_and_never_panics() {
+        assert_eq!(percent_decode("a%41"), "aA", "Kodierung ganz am Ende");
+        assert_eq!(percent_decode("%4"), "%4", "unvollständig bleibt stehen");
+        assert_eq!(
+            percent_decode("%é1"),
+            "%é1",
+            "Nicht-ASCII nach dem Prozentzeichen"
+        );
+        assert_eq!(percent_decode("a+b%20c"), "a b c");
+    }
 
     #[test]
     fn challenge_matches_the_rfc_7636_example() {
