@@ -704,6 +704,10 @@ struct MathRow {
     tail: Pixels,
     /// Breite des Zeilennummernstreifens links, den die Vorschau mit überdeckt.
     gutter: Pixels,
+    /// Die Formel enthält einen Fehler: sie wird rot gesetzt.
+    failed: bool,
+    /// Meldung zum ersten Fehler, neben der Beschriftung der Vorschau.
+    error: Option<ShapedLine>,
 }
 
 /// Eine Zeile einer gezeigten Tabelle: gesetzte Zellen und die Spaltengrenzen.
@@ -936,6 +940,10 @@ fn paint_math_row(
         if let Some(c) = &m.caption {
             let at = point(origin.x, top + px(4.));
             c.paint(at, st.body, TextAlign::Left, None, window, cx).ok();
+            if let Some(e) = &m.error {
+                let at = point(origin.x + c.width() + px(12.), top + px(4.));
+                e.paint(at, st.body, TextAlign::Left, None, window, cx).ok();
+            }
         }
     }
     if let Some(h) = &m.hint {
@@ -963,7 +971,7 @@ fn paint_math_row(
     for r in &m.rules {
         window.paint_quad(fill(
             Bounds::new(point(x0 + r.origin.x, base + r.origin.y), r.size),
-            st.fg,
+            if m.failed { st.danger } else { st.fg },
         ));
     }
     for (pts, thickness) in &m.lines {
@@ -977,7 +985,7 @@ fn paint_math_row(
             }
         }
         if let Ok(path) = b.build() {
-            window.paint_path(path, st.fg);
+            window.paint_path(path, if m.failed { st.danger } else { st.fg });
         }
     }
     for (shaped, x, y, size) in &m.texts {
@@ -1388,10 +1396,17 @@ struct MathPlan {
     /// (Titelleiste statt `$$`), solange der Cursor nicht darauf steht.
     open: std::collections::HashSet<usize>,
     close: std::collections::HashSet<usize>,
+    /// Fehlerstellen je Quelltextzeile (Byte-Bereiche in der Zeile) bearbeiteter Blöcke.
+    errors: HashMap<usize, Vec<Range<usize>>>,
 }
 
 /// Kleines Schild in Festschrift (Sprache oder „LaTeX“) für die Titelleiste.
 fn title_label(text: &str, st: &FlowStyle, window: &Window) -> ShapedLine {
+    title_label_in(text, st.muted, st, window)
+}
+
+/// Wie `title_label`, in der Farbe `color`.
+fn title_label_in(text: &str, color: Hsla, st: &FlowStyle, window: &Window) -> ShapedLine {
     let text = SharedString::from(text.to_string());
     let run = TextRun {
         len: text.len(),
@@ -1402,7 +1417,7 @@ fn title_label(text: &str, st: &FlowStyle, window: &Window) -> ShapedLine {
             weight: FontWeight::NORMAL,
             style: FontStyle::Normal,
         },
-        color: st.muted,
+        color,
         background_color: None,
         underline: None,
         strikethrough: None,
@@ -1431,7 +1446,10 @@ fn math_row(src: &str, st: &FlowStyle, m: &WinMeasure) -> MathRow {
         full_h: px(l.height()),
         tail: px(0.),
         gutter: px(0.),
+        failed: !math::check(src).is_empty(),
+        error: None,
     };
+    let ink = if row.failed { st.danger } else { st.fg };
     for it in &l.items {
         match it {
             math::Item::Text {
@@ -1441,8 +1459,8 @@ fn math_row(src: &str, st: &FlowStyle, m: &WinMeasure) -> MathRow {
                 size,
                 italic,
             } => {
-                // Die gesetzte Formel bleibt einfarbig (Textfarbe).
-                let color = st.fg;
+                // Die gesetzte Formel bleibt einfarbig (Textfarbe), nur ein Fehler färbt sie rot.
+                let color = ink;
                 row.texts.push((
                     m.shape_in(text, *size, *italic, color),
                     px(*x),
@@ -1504,6 +1522,40 @@ fn build_math(
                 }
             }
             row.caption = Some(title_label("Vorschau", st, window));
+            let errors = math::check(&b.src);
+            if let Some(first) = errors.first() {
+                let more = errors.len() - 1;
+                let msg = if more == 0 {
+                    first.message.clone()
+                } else {
+                    format!("{} (+{more} weitere)", first.message)
+                };
+                row.error = Some(title_label_in(&msg, st.danger, st, window));
+                // Unterwellung im Quelltext: nur wo sich die Lage sicher zuordnen lässt
+                // (Block mit `$$`-Zeilen darüber und darunter).
+                if b.lines.len() >= 3
+                    && math::open_marker(raws[b.lines.start]).is_some()
+                    && math::close_marker(raws[b.lines.end - 1])
+                {
+                    let body = raws[b.lines.start + 1..b.lines.end - 1].join("\n");
+                    let lead = body.len() - body.trim_start().len();
+                    let mut line_at = Vec::new();
+                    let mut pos = 0;
+                    for (k, l) in raws[b.lines.start + 1..b.lines.end - 1].iter().enumerate() {
+                        line_at.push((b.lines.start + 1 + k, pos, pos + l.len()));
+                        pos += l.len() + 1;
+                    }
+                    for e in &errors {
+                        let (a, z) = (e.range.start + lead, e.range.end + lead);
+                        if let Some(&(ix, from, to)) =
+                            line_at.iter().find(|(_, f, t)| a >= *f && a <= *t)
+                        {
+                            let z = z.min(to).max(a);
+                            plan.errors.entry(ix).or_default().push(a - from..z - from);
+                        }
+                    }
+                }
+            }
             // Über der Formel liegt ein eigener Streifen für die Beschriftung; die Fläche ist
             // so hoch wie die ganze Formel, damit nichts über den Rand ragt.
             row.caption_h = st.body * 0.75 + px(8.);
@@ -1721,6 +1773,11 @@ fn build_flow(
                 .unwrap_or_default();
             hl_state = Default::default();
         }
+        let math_errs: Vec<Range<usize>> = if editing_math {
+            maths.errors.get(&line_ix).cloned().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let code_tokens = if editing_math
             && !st.raw
             && math::open_marker(content).is_none()
@@ -1816,6 +1873,9 @@ fn build_flow(
             for (r, _) in &code_tokens {
                 cuts.extend([start + r.start, start + r.end]);
             }
+            for r in &math_errs {
+                cuts.extend([start + r.start, start + r.end]);
+            }
             // Icons werden nie geteilt: Schnitte nur davor und dahinter.
             cuts.retain(|c| {
                 let local = c - start;
@@ -1906,11 +1966,22 @@ fn build_flow(
                         font,
                         color,
                         background_color: background,
-                        underline: (f.link || is_marked).then_some(UnderlineStyle {
-                            thickness: px(1.),
-                            color: Some(color),
-                            wavy: false,
-                        }),
+                        underline: if math_errs
+                            .iter()
+                            .any(|r| start + r.start <= a && b <= start + r.end)
+                        {
+                            Some(UnderlineStyle {
+                                thickness: px(1.),
+                                color: Some(st.danger),
+                                wavy: true,
+                            })
+                        } else {
+                            (f.link || is_marked).then_some(UnderlineStyle {
+                                thickness: px(1.),
+                                color: Some(color),
+                                wavy: false,
+                            })
+                        },
                         // Markdown-Ansicht zeigt den Quelltext unverändert.
                         strikethrough: (f.strike && !f.marker && !st.raw).then_some(
                             StrikethroughStyle {

@@ -6,7 +6,6 @@ festgelegt. Details stehen im [Plan](plan.md).
 ## Editor
 
 - [ ] Formeln im Fließtext (`$…$`), Gleichungsnummern mit `\label` und `\ref`, Theoreme
-- [ ] Fehleranzeige in der Formelvorschau
 - [ ] Ausrichtung pro Tabellenzelle, `Strg A` wählt nur die Zelle
 - [ ] Block-Menü: Typ ändern, verschieben, duplizieren
 - [ ] Werkzeugleiste mit frei wählbaren Knöpfen
@@ -50,6 +49,7 @@ festgelegt. Details stehen im [Plan](plan.md).
 - [x] Ordnerseiten mit Beschreibung
 - [x] Blöcke: Tabellen mit Formeln, LaTeX-Formeln, Code mit Syntaxfarben
 - [x] Werkzeugleiste und Slash-Menü für Blöcke
+- [x] Fehleranzeige in der Formelvorschau
 - [x] Werkzeugleiste fest am Rand (oben, unten, links, rechts), immer, in der Nähe oder nie sichtbar
 - [x] Zwei Seiten nebeneinander, Tab an eine Kante ziehen
 - [x] Themes als Dateien, darunter Night Owl, Catppuccin, Dracula und Nord
