@@ -8905,7 +8905,10 @@ mod tests {
         w.update(cx, |_, window, cx| {
             sb.update(cx, |s, cx| {
                 s.click_row_n(folder, 1, window, cx);
+                // Doppelklick benennt um; die Seite öffnet „Eigenschaften“.
                 s.click_row_n(folder, 2, window, cx);
+                s.cancel_edit(cx);
+                s.open_page(folder, cx);
             })
         })
         .unwrap();
@@ -9089,9 +9092,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn folder_double_click_opens_its_page_and_properties_are_edited_under_the_title(
-        cx: &mut TestAppContext,
-    ) {
+    fn folder_properties_open_its_page_and_are_edited_under_the_title(cx: &mut TestAppContext) {
         use crate::notes::props::PropType;
         use crate::notes::storage::Prop;
         use gpui::{Modifiers, VisualTestContext};
@@ -9115,7 +9116,10 @@ mod tests {
                     )
                 });
                 s.click_row_n(folder, 1, window, cx);
+                // Doppelklick benennt um; die Seite öffnet „Eigenschaften“.
                 s.click_row_n(folder, 2, window, cx);
+                s.cancel_edit(cx);
+                s.open_page(folder, cx);
             })
         })
         .unwrap();

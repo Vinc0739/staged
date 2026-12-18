@@ -44,7 +44,7 @@ Notizen sind Text, und Text gehört in eine Versionsverwaltung. Staged speichert
   - **Code** mit Syntaxfarben, Sprach-Icons, Zeilennummern, Tabbreite, Einrückungslinien und passenden Klammern.
 - **Links und Icons.** `[[Notiz]]`- und `[[../Ordner/]]`-Links mit Rückverweisen und Pfad-Vervollständigung; `:` vervollständigt Phosphor-Icons und Emoji.
 - **Eigenschaften.** Text, Zahl, Datum, Auswahl, Mehrfachauswahl und Checkbox, mit Icon und Farbe. Ordner vererben sie an ihre Notizen (je Notiz abschaltbar, über mehrere Ebenen, mit Herkunft); sie stehen aufklappbar unter dem Titel und bedienen sich per Tastatur wie eine Tabelle.
-- **Ordnerseiten.** Doppelklick auf einen Ordner zeigt seine Eigenschaften und eine Beschreibung in Markdown.
+- **Ordnerseiten.** „Eigenschaften“ im Kontextmenü des Ordners (oder `Alt+Enter`) zeigt seine Eigenschaften und eine Beschreibung in Markdown.
 - **Suche.** Wörter, `OR`, `-wort`, `"Phrase"`, `path:` und Eigenschaften (`raum:204`, `raum:`, `note<3`).
 - **Themes.** Als Dateien importieren und exportieren.
 - **Textfarben.** Farbe und Hintergrund für markierten Text (`<span style="color:#RRGGBB">Text</span>`).
