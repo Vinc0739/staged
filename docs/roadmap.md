@@ -31,7 +31,7 @@ festgelegt. Details stehen im [Plan](plan.md).
 
 ## Git und Anmeldung
 
-- [ ] GitHub-Anmeldung mit Rückkehr in die App
+- [x] GitHub-Anmeldung mit Rückkehr in die App
 - [ ] GitLab-Anmeldung und mehrere Repositories
 - [ ] Branches zusammenführen
 

@@ -1047,11 +1047,10 @@ impl Api {
 
     /// Tauscht den Erneuerungs-Token gegen einen neuen Zugangstoken. Der
     /// Anbieter dreht den Erneuerungs-Token dabei meist weiter (GitHub: jeder
-    /// Erneuerungs-Token gilt genau einmal): den neuen speichern. Ein
-    /// `client_secret` ist nur nötig, wenn der Token nicht aus dem Device Flow
-    /// stammt (GitHub-Doku „Refreshing user access tokens“); Staged nutzt nur
-    /// den Device Flow und sendet nie ein Geheimnis. Tokens aus dem Web-Flow
-    /// (Rückkehr in die App) brauchen es; es wird nur mitgeschickt, wenn eines da ist.
+    /// Erneuerungs-Token gilt genau einmal): den neuen speichern. Tokens aus
+    /// dem Web-Flow (Rückkehr in die App) lassen sich nur mit `client_secret`
+    /// erneuern (GitHub-Doku „Refreshing user access tokens“), solche aus dem
+    /// Device Flow nicht; das Secret wird mitgeschickt, wenn eines eingebettet ist.
     pub fn refresh(&self, client_id: &str, token: &Token) -> Result<Token, ApiError> {
         let Some(rt) = token.refresh_token() else {
             return Err(ApiError::Unauthorized);
