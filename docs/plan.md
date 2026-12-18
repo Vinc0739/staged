@@ -79,8 +79,11 @@ Terminal-Block (```` ```terminal powershell ````):
 
 ## Git und Anmeldung
 
-- GitHub-Anmeldung mit Rückkehr in die App (PKCE ohne Client-Secret, zuerst ein Spike).
-  Heute: Device Flow über die GitHub App „Staged“ oder ein eingefügter Token.
+- GitHub-Anmeldung mit Rückkehr in die App: Redirect auf `127.0.0.1` mit PKCE ist gebaut
+  (`src/git/loopback.rs`). GitHub verlangt dabei auch das Client-Secret, es wird beim Bauen
+  eingebettet (ADR 0002). Offen: an der echten GitHub App prüfen, ob sie den Redirect mit
+  freiem Port annimmt; dann das CI-Secret `STAGED_GITHUB_CLIENT_SECRET` hinterlegen. Ohne
+  Secret bleibt der Device Flow, daneben der eingefügte Token.
 - GitLab-Anmeldung und mehrere Repositories.
 - Branches zusammenführen.
 

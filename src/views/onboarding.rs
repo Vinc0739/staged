@@ -10,6 +10,7 @@ use crate::git::auth::{
     ApiError, DeviceCode, Endpoints, Installation, PollOutcome, Provider, RemoteRepo, Token,
     TokenStore,
 };
+use crate::git::loopback;
 use crate::git::remote::{replace_explanation, RemotePolicy};
 use crate::git::sync::SyncReport;
 use crate::gitsvc::{connect_folder_with, ConnectFailure, GitSettings};
@@ -40,6 +41,35 @@ const REPO_MAX_H: f32 = 224.;
 
 const CHECK_DEBOUNCE: Duration = Duration::from_millis(350);
 pub const SUGGESTED_NAME: &str = "notizen";
+
+/// Wie die Anmeldung im Browser läuft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginRoute {
+    /// Der Anbieter leitet zurück in die App (lokaler Redirect, PKCE).
+    Redirect,
+    /// Gerätecode im Browser eingeben (Device Flow).
+    Device,
+}
+
+/// Redirect nur, wo der Anbieter ihn kennt und ein Client-Secret da ist.
+pub fn login_route(p: Provider, has_secret: bool) -> LoginRoute {
+    if has_secret && p.authorize_url().is_some() {
+        LoginRoute::Redirect
+    } else {
+        LoginRoute::Device
+    }
+}
+
+fn redirect_error(e: &loopback::CallbackError) -> ApiError {
+    match e {
+        loopback::CallbackError::Denied => ApiError::Denied,
+        loopback::CallbackError::Timeout => ApiError::Expired,
+        loopback::CallbackError::Io(m) => ApiError::Offline(m.clone()),
+    }
+}
+
+/// Wie lange der lokale Server auf die Rückkehr aus dem Browser wartet.
+const REDIRECT_WAIT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -185,6 +215,8 @@ pub struct OnboardingView {
     token: Option<Token>,
     user: Option<String>,
     code: Option<DeviceCode>,
+    /// Anmeldeadresse beim Redirect-Login (`None`: Device Flow).
+    login_url: Option<String>,
     waited: u64,
     error: Option<String>,
     token_field: Entity<TextField>,
@@ -219,6 +251,7 @@ pub struct OnboardingView {
     done: Option<(RemoteRepo, SyncReport)>,
     generation: u64,
     flow_task: Option<Task<()>>,
+    tick_task: Option<Task<()>>,
     check_task: Option<Task<()>>,
     work_task: Option<Task<()>>,
     focus: FocusHandle,
@@ -286,6 +319,7 @@ impl OnboardingView {
                 token: None,
                 user: None,
                 code: None,
+                login_url: None,
                 waited: 0,
                 error: None,
                 token_field,
@@ -312,6 +346,7 @@ impl OnboardingView {
                 done: None,
                 generation: 0,
                 flow_task: None,
+                tick_task: None,
                 check_task: None,
                 work_task: None,
                 focus: cx.focus_handle(),
@@ -394,7 +429,115 @@ impl OnboardingView {
 
     // -------------------------------------------------------------- Anmelden
 
+    /// Der Standardweg: mit Rückkehr in die App, sonst der Device Flow.
+    pub fn begin_login(&mut self, p: Provider, cx: &mut Context<Self>) {
+        match login_route(p, p.client_secret().is_some()) {
+            LoginRoute::Redirect => self.begin_redirect_login(p, cx),
+            LoginRoute::Device => self.begin_browser_login(p, cx),
+        }
+    }
+
+    /// Anmeldung mit Redirect auf `127.0.0.1`: der Browser führt nach der
+    /// Freigabe zurück, ein kurzlebiger lokaler Server nimmt den Code an.
+    /// Klappt etwas davon nicht (Port gesperrt), gilt der Device Flow.
+    fn begin_redirect_login(&mut self, p: Provider, cx: &mut Context<Self>) {
+        let (Some(client_id), Some(secret), Some(base)) =
+            (self.client_id(p), p.client_secret(), p.authorize_url())
+        else {
+            return self.begin_browser_login(p, cx);
+        };
+        let Ok(listener) = loopback::Listener::bind() else {
+            return self.begin_browser_login(p, cx);
+        };
+        self.provider = p;
+        self.error = None;
+        let redirect = listener.redirect_uri();
+        let state = loopback::random_token(16);
+        let verifier = loopback::random_token(32);
+        let url = loopback::authorize_url(
+            base,
+            &client_id,
+            &redirect,
+            &state,
+            &loopback::challenge_for(&verifier),
+        );
+        self.generation += 1;
+        let generation = self.generation;
+        self.code = None;
+        self.waited = 0;
+        self.login_url = Some(url.clone());
+        self.step = Step::Wait;
+        self.busy = None;
+        cx.open_url(&url);
+        let api = self.api(p);
+        self.tick_task = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let alive = this
+                .update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return false;
+                    }
+                    this.waited += 1;
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !alive {
+                return;
+            }
+        }));
+        self.flow_task = Some(cx.spawn(async move |this, cx| {
+            let code = cx
+                .background_spawn(async move { listener.wait_for_code(&state, REDIRECT_WAIT) })
+                .await;
+            let code = match code {
+                Ok(c) => c,
+                Err(e) => {
+                    this.update(cx, |this, cx| {
+                        if this.generation == generation {
+                            this.step = Step::Login;
+                            this.login_url = None;
+                            this.fail(redirect_error(&e), cx)
+                        }
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            // Zurück in die App, solange der Code getauscht wird.
+            this.update(cx, |this, cx| {
+                if this.generation == generation {
+                    cx.activate(true);
+                    this.busy = Some("Schließe die Anmeldung ab…".into());
+                    cx.notify();
+                }
+            })
+            .ok();
+            let exchanged = cx
+                .background_spawn(async move {
+                    api.exchange_code(&client_id, &secret, &code, &verifier, &redirect)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                match exchanged {
+                    Ok(token) => this.accept_token(p, token, cx),
+                    Err(e) => {
+                        this.step = Step::Login;
+                        this.login_url = None;
+                        this.fail(e, cx)
+                    }
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
     pub fn begin_browser_login(&mut self, p: Provider, cx: &mut Context<Self>) {
+        self.login_url = None;
         self.provider = p;
         self.error = None;
         let Some(client_id) = self.client_id(p) else {
@@ -440,6 +583,13 @@ impl OnboardingView {
                     this.code = Some(shown);
                     this.waited = 0;
                     this.step = Step::Wait;
+                    // Der Code liegt schon in der Zwischenablage, wenn die Seite aufgeht.
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                        this.code
+                            .as_ref()
+                            .map(|c| c.user_code.clone())
+                            .unwrap_or_default(),
+                    ));
                     cx.open_url(&uri);
                     cx.notify();
                     true
@@ -489,6 +639,8 @@ impl OnboardingView {
                     Ok(PollOutcome::Done(token)) => {
                         this.update(cx, |this, cx| {
                             if this.generation == generation {
+                                // Freigabe im Browser erteilt: zurück in die App.
+                                cx.activate(true);
                                 this.accept_token(p, token, cx)
                             }
                         })
@@ -1090,9 +1242,9 @@ impl Render for OnboardingView {
         match self.step {
             Step::Login => {
                 body = body
-                    .child(heading(crate::views::start::SLOGAN))
+                    .child(heading("Notizen mit Git sichern"))
                     .child(para(
-                        "Melde dich an. Staged legt ein Repository für deine Notizen an und committet jede Version dort. Wie oft das passiert, stellst du ein: automatisch oder von Hand.".into(),
+                        "Git sichert deine Notizen: Jede Version wird als Commit festgehalten und mit einem Repository bei GitHub abgeglichen, so liegen sie auf allen deinen Geräten gleich. Wie oft das passiert, stellst du ein: automatisch oder von Hand. Ohne Git arbeitest du lokal weiter; verbinden kannst du es jederzeit später.".into(),
                     ))
                     .child(
                         div()
@@ -1105,7 +1257,7 @@ impl Render for OnboardingView {
                                     .child(icon("github-logo").size(px(18.)))
                                     .child("Mit GitHub anmelden")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.begin_browser_login(Provider::GitHub, cx)
+                                        this.begin_login(Provider::GitHub, cx)
                                     })),
                             )
                             .child(
@@ -1130,6 +1282,19 @@ impl Render for OnboardingView {
                                             .child("GitLab kommt später"),
                                     ),
                             )
+                            .children(
+                                (login_route(Provider::GitHub, Provider::GitHub.client_secret().is_some())
+                                    == LoginRoute::Redirect)
+                                    .then(|| {
+                                        button("login-device", "", ButtonKind::Ghost, cx)
+                                            .gap_2()
+                                            .child(icon("password").size(ICON_SM))
+                                            .child("Mit Gerätecode anmelden")
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.begin_browser_login(Provider::GitHub, cx)
+                                            }))
+                                    }),
+                            )
                             .child(
                                 button("login-token", "", ButtonKind::Ghost, cx)
                                     .gap_2()
@@ -1149,7 +1314,7 @@ impl Render for OnboardingView {
                             .text_size(small)
                             .text_color(theme.fg_muted)
                             .child(icon("lock-simple").size(px(12.)).color(theme.fg_muted))
-                            .child("Der Zugang liegt nur im Schlüsselbund deines Systems, nie in einer Datei oder im Repo."),
+                            .child(div().flex_1().min_w_0().child("Der Zugang liegt nur im Schlüsselbund deines Systems, nie in einer Datei oder im Repo.")),
                     );
             }
             Step::Token => {
@@ -1211,13 +1376,23 @@ impl Render for OnboardingView {
                     .map(|c| c.user_code.clone())
                     .unwrap_or_default();
                 let copy = user_code.clone();
+                let redirect = self.login_url.clone();
+                let uri = redirect.clone().unwrap_or(uri);
+                let intro = if redirect.is_some() {
+                    format!(
+                        "Ein Fenster von {} hat sich geöffnet. Bestätige dort den Zugriff. Danach kehrt der Browser zu Staged zurück und es geht hier automatisch weiter.",
+                        provider.name()
+                    )
+                } else {
+                    format!(
+                        "Ein Fenster von {} hat sich geöffnet. Gib dort den Code unten ein (er ist schon in der Zwischenablage) und bestätige den Zugriff. Danach holt sich Staged das Fenster zurück und es geht hier automatisch weiter.",
+                        provider.name()
+                    )
+                };
                 body = body
                     .child(heading("Im Browser bestätigen"))
-                    .child(para(format!(
-                        "Ein Fenster von {} hat sich geöffnet. Bestätige dort den Zugriff, danach geht es hier automatisch weiter.",
-                        provider.name()
-                    )))
-                    .child(
+                    .child(para(intro))
+                    .children(redirect.is_none().then(|| {
                         div()
                             .flex()
                             .items_center()
@@ -1226,7 +1401,11 @@ impl Render for OnboardingView {
                             .border_1()
                             .border_color(theme.border_strong)
                             .child(div().text_color(theme.fg_muted).child("Gerätecode"))
-                            .child(div().text_size(display).child(SharedString::from(user_code)))
+                            .child(
+                                div()
+                                    .text_size(display)
+                                    .child(SharedString::from(user_code)),
+                            )
                             .child(
                                 button("code-copy", "", ButtonKind::Ghost, cx)
                                     .child(icon("copy").size(ICON_SM))
@@ -1235,11 +1414,15 @@ impl Render for OnboardingView {
                                             copy.clone(),
                                         ))
                                     })),
-                            ),
-                    )
+                            )
+                    }))
                     .child(crate::ui::spinner::spinner(
                         "onboarding-wait",
-                        SharedString::from(format!("Warte auf {} · {} s", provider.name(), self.waited)),
+                        SharedString::from(format!(
+                            "Warte auf {} · {} s",
+                            provider.name(),
+                            self.waited
+                        )),
                         cx,
                     ))
                     .child(
@@ -1247,9 +1430,9 @@ impl Render for OnboardingView {
                             .gap_2()
                             .child(icon("arrow-square-out").size(ICON_SM))
                             .child("Fenster erneut öffnen")
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                cx.open_url(&uri)
-                            })),
+                            .on_click(
+                                cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&uri)),
+                            ),
                     );
             }
             Step::Repo | Step::Connecting => {
@@ -1893,5 +2076,21 @@ mod tests {
         );
         assert_eq!(check_message(&NameCheck::Unchecked, "x"), None);
         assert_eq!(check_message(&NameCheck::Invalid, "").unwrap().1, Tone::Bad);
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn redirect_login_needs_a_secret_and_a_provider_that_supports_it() {
+        assert_eq!(login_route(Provider::GitHub, true), LoginRoute::Redirect);
+        assert_eq!(
+            login_route(Provider::GitHub, false),
+            LoginRoute::Device,
+            "ohne eingebettetes Secret bleibt der Device Flow"
+        );
+        assert_eq!(login_route(Provider::GitLab, true), LoginRoute::Device);
     }
 }

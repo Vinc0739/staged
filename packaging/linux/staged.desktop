@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Staged
-Comment=Stage your thoughts. Commit your work.
+Comment=Notiz-App für den Desktop mit eingebauter Git-Sicherung
 Exec=staged
 Icon=staged
 Categories=Office;TextEditor;Utility;

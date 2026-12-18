@@ -3365,7 +3365,7 @@ impl SettingsView {
                 div()
                     .text_size(small)
                     .text_color(theme.fg_muted)
-                    .child(crate::views::start::SLOGAN),
+                    .child("Notiz-App für den Desktop mit eingebauter Git-Sicherung"),
             )
             .child(
                 div()

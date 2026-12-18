@@ -1,4 +1,4 @@
-//! Startansicht ohne offene Notiz: Logo und Leitsatz, „Start“ (neue Notiz, neuer
+//! Startansicht ohne offene Notiz: Logo und Name, „Erste Schritte“, „Start“ (neue Notiz, neuer
 //! Ordner, Schnellsuche) und „Zuletzt geöffnet“. Mehr nicht: Git-Stand, Kürzel und
 //! Tipps stehen anderswo (Statusleiste, Menüs, Einstellungen). Alles ist per
 //! Tastatur erreichbar (`↑↓` wählen, `Eingabe` ausführen) und läuft über die
@@ -16,8 +16,8 @@ use gpui::{
 };
 use std::path::{Path, PathBuf};
 
-/// Der Leitsatz unter dem Logo.
-pub const SLOGAN: &str = "Stage your thoughts. Commit your work.";
+/// Der Name unter dem Logo.
+pub const APP_NAME: &str = "Staged";
 /// So viele zuletzt geöffnete Notizen zeigt die Startansicht.
 pub const RECENT_MAX: usize = 6;
 /// Breite der ganzen Seite.
@@ -62,6 +62,95 @@ pub fn recent_list(
         .collect()
 }
 
+// -------------------------------------------------------------- Erste Schritte
+
+/// Die Aufgaben der Karte „Erste Schritte“.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntroStep {
+    Folder,
+    Git,
+    FirstNote,
+    Palette,
+}
+
+impl IntroStep {
+    pub fn label(self) -> &'static str {
+        match self {
+            IntroStep::Folder => "Notizordner gewählt",
+            IntroStep::Git => "Git verbinden",
+            IntroStep::FirstNote => "Erste Notiz schreiben",
+            IntroStep::Palette => "Befehlspalette ausprobieren",
+        }
+    }
+
+    /// Eine Zeile Erklärung.
+    pub fn hint(self) -> &'static str {
+        match self {
+            IntroStep::Folder => "Deine Notizen liegen als Markdown-Dateien in diesem Ordner.",
+            IntroStep::Git => {
+                "Sichert deine Notizen und gleicht sie zwischen Geräten ab. Ohne Git arbeitest du lokal weiter."
+            }
+            IntroStep::FirstNote => "Eine Notiz ist eine Markdown-Datei im Notizordner.",
+            IntroStep::Palette => "Alle Befehle an einem Ort, per Tastatur erreichbar.",
+        }
+    }
+
+    /// Die Action, die ein offener Schritt auslöst (`None`: nichts zu tun).
+    pub fn action(self) -> Option<&'static str> {
+        match self {
+            IntroStep::Folder => None,
+            IntroStep::Git => Some("ConnectGit"),
+            IntroStep::FirstNote => Some("NewNote"),
+            IntroStep::Palette => Some("OpenPalette"),
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            IntroStep::Folder => "folder",
+            IntroStep::Git => "git-branch",
+            IntroStep::FirstNote => "file-plus",
+            IntroStep::Palette => "magnifying-glass",
+        }
+    }
+}
+
+/// Woran sich die Schritte abhaken.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub git_connected: bool,
+    pub has_notes: bool,
+    /// Die Befehlspalette war schon einmal offen (gemerkt in den Nutzerdaten).
+    pub palette_used: bool,
+    /// Die Karte wurde ausgeblendet.
+    pub hidden: bool,
+    /// Die Nutzerin hat sie ausdrücklich angefordert („Erste Schritte anzeigen“):
+    /// sie erscheint auch dann, wenn alles erledigt ist.
+    pub forced: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepRow {
+    pub step: IntroStep,
+    pub done: bool,
+}
+
+/// Die Zeilen der Karte; `None`, wenn sie ausgeblendet ist oder alles erledigt ist
+/// (außer sie wurde ausdrücklich angefordert).
+pub fn first_steps(p: &Progress) -> Option<Vec<StepRow>> {
+    if p.hidden && !p.forced {
+        return None;
+    }
+    let rows = [
+        (IntroStep::Folder, true),
+        (IntroStep::Git, p.git_connected),
+        (IntroStep::FirstNote, p.has_notes),
+        (IntroStep::Palette, p.palette_used),
+    ]
+    .map(|(step, done)| StepRow { step, done });
+    (p.forced || !rows.iter().all(|r| r.done)).then(|| rows.to_vec())
+}
+
 /// Eine Zeile im Schnellzugriff.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutRow {
@@ -99,6 +188,10 @@ pub struct StartData {
     pub recent: Vec<RecentItem>,
     /// Kürzel der „Start“-Aktionen.
     pub start: Vec<ShortcutRow>,
+    /// Die Karte „Erste Schritte“; `None`: nicht zeigen.
+    pub steps: Option<Vec<StepRow>>,
+    /// Kürzel der Aktionen hinter den Schritten.
+    pub step_keys: Vec<ShortcutRow>,
 }
 
 /// Was ein Eintrag der Startansicht auslöst.
@@ -106,14 +199,24 @@ pub struct StartData {
 pub enum StartItem {
     Action(&'static str),
     Note(PathBuf),
+    /// Ein offener Schritt der Karte „Erste Schritte“.
+    Step(IntroStep),
+    /// „Ausblenden“ an der Karte.
+    HideSteps,
 }
 
 /// Die Einträge in der Reihenfolge der Ansicht (für `↑↓`).
 pub fn items(data: &StartData) -> Vec<StartItem> {
-    let mut out: Vec<StartItem> = START_ACTIONS
-        .iter()
-        .map(|(id, _)| StartItem::Action(id))
-        .collect();
+    let mut out: Vec<StartItem> = Vec::new();
+    if let Some(rows) = &data.steps {
+        out.extend(
+            rows.iter()
+                .filter(|r| !r.done && r.step.action().is_some())
+                .map(|r| StartItem::Step(r.step)),
+        );
+        out.push(StartItem::HideSteps);
+    }
+    out.extend(START_ACTIONS.iter().map(|(id, _)| StartItem::Action(id)));
     out.extend(data.recent.iter().map(|r| StartItem::Note(r.path.clone())));
     out
 }
@@ -133,6 +236,8 @@ pub fn step(selected: Option<usize>, len: usize, back: bool) -> Option<usize> {
 
 pub enum StartEvent {
     OpenNote(PathBuf),
+    /// Die Karte „Erste Schritte“ ausblenden.
+    HideFirstSteps,
 }
 
 pub struct StartView {
@@ -158,6 +263,8 @@ impl StartView {
                 root: None,
                 recent: Vec::new(),
                 start: Vec::new(),
+                steps: None,
+                step_keys: Vec::new(),
             },
             items: Vec::new(),
             selected: None,
@@ -193,6 +300,12 @@ impl StartView {
                 }
             }
             StartItem::Note(path) => cx.emit(StartEvent::OpenNote(path.clone())),
+            StartItem::Step(step) => {
+                if let Some(action) = step.action().and_then(action_by_id) {
+                    window.dispatch_action(action, cx);
+                }
+            }
+            StartItem::HideSteps => cx.emit(StartEvent::HideFirstSteps),
         }
     }
 
@@ -227,7 +340,7 @@ impl StartView {
             StartItem::Action(id) => {
                 crate::gitsvc::account_availability(cx, id).and_then(|a| a.disabled)
             }
-            StartItem::Note(_) => None,
+            StartItem::Note(_) | StartItem::Step(_) | StartItem::HideSteps => None,
         };
         let style = row_style(variant, &theme);
         let item_for_click = item.clone();
@@ -286,6 +399,112 @@ impl StartView {
         row.into_any_element()
     }
 
+    /// Die Karte „Erste Schritte“: erledigte Schritte gehakt, offene klickbar.
+    fn steps_card(
+        &self,
+        rows: &[StepRow],
+        next: &mut dyn FnMut() -> Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let theme = cx.theme().clone();
+        let mono = cx.try_global::<Fonts>().map(|f| f.families.mono.clone());
+        let small = cx
+            .try_global::<Fonts>()
+            .map_or(px(12.), |f| f.scale.ui_small);
+        let mut children: Vec<gpui::AnyElement> = Vec::new();
+        for r in rows {
+            let open = !r.done && r.step.action().is_some();
+            let pos = if open { next() } else { None };
+            let focused = pos.is_some() && pos == self.selected;
+            let step = r.step;
+            let keys = step.action().and_then(|a| {
+                self.data
+                    .step_keys
+                    .iter()
+                    .find(|k| k.id == a)
+                    .and_then(|k| k.keys.clone())
+            });
+            let lead = if r.done {
+                icon("check-circle").color(theme.accent)
+            } else {
+                icon(step.icon()).color(theme.fg_muted)
+            };
+            let mut row = div()
+                .id(SharedString::from(format!("step-{step:?}")))
+                .debug_selector(move || format!("step-{step:?}"))
+                .flex()
+                .items_start()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .when(focused, |d| d.bg(theme.bg_active))
+                .child(div().size(ICON_MD).flex_none().mt(px(1.)).child(lead))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .when(r.done, |d| d.text_color(theme.fg_muted))
+                                .child(step.label()),
+                        )
+                        .child(
+                            div()
+                                .text_size(small)
+                                .text_color(theme.fg_muted)
+                                .child(step.hint()),
+                        ),
+                );
+            if let (true, Some(k)) = (open, keys) {
+                let t = div()
+                    .flex_none()
+                    .text_color(theme.fg_muted)
+                    .child(SharedString::from(k));
+                row = row.child(match &mono {
+                    Some(f) => t.font_family(f.clone()),
+                    None => t,
+                });
+            }
+            if open {
+                let hover = theme.bg_hover;
+                row = row
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(hover))
+                    .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+                        if let Some(p) = pos {
+                            if this.selected != Some(p) {
+                                this.selected = Some(p);
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.run(&StartItem::Step(step), window, cx)
+                    }));
+            }
+            children.push(row.into_any_element());
+        }
+        let hide_pos = next();
+        let hide_focused = hide_pos.is_some() && hide_pos == self.selected;
+        let hide = div()
+            .id("steps-hide")
+            .debug_selector(|| "steps-hide".into())
+            .px_3()
+            .py_1()
+            .text_size(small)
+            .text_color(theme.fg_muted)
+            .cursor_pointer()
+            .when(hide_focused, |d| d.bg(theme.bg_active))
+            .child("Ausblenden")
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.run(&StartItem::HideSteps, window, cx)
+            }));
+        self.section("Erste Schritte", children, cx)
+            .child(div().flex().justify_end().child(hide))
+    }
+
     fn section(
         &self,
         title: &'static str,
@@ -339,6 +558,12 @@ impl Render for StartView {
             pos += 1;
             Some(pos - 1)
         };
+
+        let steps = self
+            .data
+            .steps
+            .clone()
+            .map(|rows| self.steps_card(&rows, &mut next, cx));
 
         let mut start_rows = Vec::new();
         for (id, ic) in START_ACTIONS {
@@ -394,7 +619,7 @@ impl Render for StartView {
                     .when_some(display, |d, f| d.font_family(f))
                     .font_weight(weight)
                     .text_size(h1 * 0.8)
-                    .child(SLOGAN),
+                    .child(APP_NAME),
             );
 
         // Der Inhalt füllt mindestens die Höhe des Fensters und steht darin mittig; ist er höher, scrollt es.
@@ -424,6 +649,7 @@ impl Render for StartView {
                             .flex_col()
                             .gap_8()
                             .child(head)
+                            .children(steps)
                             .child(start)
                             .children(recent),
                     ),
@@ -496,6 +722,8 @@ mod tests {
                 detail: String::new(),
             }],
             start: Vec::new(),
+            steps: None,
+            step_keys: Vec::new(),
         };
         let all = items(&data);
         assert_eq!(all[0], StartItem::Action("NewNote"));
@@ -527,6 +755,8 @@ mod tests {
                     root: Some("/n".into()),
                     recent: Vec::new(),
                     start: Vec::new(),
+                    steps: None,
+                    step_keys: Vec::new(),
                 },
                 cx,
             )
@@ -564,5 +794,61 @@ mod tests {
             "senkrecht mittig: {dy:?} view {view:?} content {content:?}"
         );
         assert!(dx < px(2.), "waagerecht mittig: {dx:?}");
+    }
+
+    #[test]
+    fn first_steps_start_with_the_folder_done_and_tick_themselves_off() {
+        let fresh = Progress::default();
+        let rows = first_steps(&fresh).expect("Karte sichtbar");
+        let done: Vec<(IntroStep, bool)> = rows.iter().map(|r| (r.step, r.done)).collect();
+        assert_eq!(
+            done,
+            [
+                (IntroStep::Folder, true),
+                (IntroStep::Git, false),
+                (IntroStep::FirstNote, false),
+                (IntroStep::Palette, false),
+            ]
+        );
+        let some = Progress {
+            git_connected: true,
+            has_notes: true,
+            ..Progress::default()
+        };
+        let done: Vec<bool> = first_steps(&some).unwrap().iter().map(|r| r.done).collect();
+        assert_eq!(done, [true, true, true, false]);
+    }
+
+    #[test]
+    fn first_steps_vanish_when_hidden_or_all_done() {
+        let hidden = Progress {
+            hidden: true,
+            ..Progress::default()
+        };
+        assert_eq!(first_steps(&hidden), None);
+        let all = Progress {
+            git_connected: true,
+            has_notes: true,
+            palette_used: true,
+            ..Progress::default()
+        };
+        assert_eq!(
+            first_steps(&all),
+            None,
+            "alles erledigt: Karte geht von selbst"
+        );
+    }
+
+    #[test]
+    fn first_steps_can_be_asked_for_even_when_hidden_or_all_done() {
+        let all = Progress {
+            git_connected: true,
+            has_notes: true,
+            palette_used: true,
+            hidden: true,
+            forced: true,
+        };
+        let rows = first_steps(&all).expect("ausdrücklich angefordert: sichtbar");
+        assert!(rows.iter().all(|r| r.done), "alles bleibt abgehakt");
     }
 }

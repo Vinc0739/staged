@@ -19,6 +19,8 @@ env:
   RUSTUP_MAX_RETRIES: "10"
   RUST_BACKTRACE: short
   VERSION: ${{ github.event.inputs.version || github.ref_name }}
+  # Wird beim Bauen eingebettet (docs/adr/0002); ohne Secret bleibt der Device Flow.
+  STAGED_GITHUB_CLIENT_SECRET: ${{ secrets.STAGED_GITHUB_CLIENT_SECRET }}
 
 jobs:
   windows:

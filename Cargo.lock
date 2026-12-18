@@ -6748,10 +6748,12 @@ name = "staged"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "cap-fs-ext",
  "cap-std",
  "embed-resource",
  "fuzzy-matcher",
+ "getrandom 0.3.4",
  "gpui-kit",
  "gpui-pre",
  "gpui-pre-platform",
@@ -6765,6 +6767,7 @@ dependencies = [
  "rust-embed",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "toml 1.2.3+spec-1.1.0",
  "toml_edit 0.25.21+spec-1.1.0",
