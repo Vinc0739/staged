@@ -49,12 +49,34 @@ pub fn outline(text: &str) -> Vec<OutlineItem> {
         };
         items.push(OutlineItem {
             level: hashes as u8,
-            title: title.to_string(),
+            title: without_tint_tags(title),
             line,
             offset: start,
         });
     }
     items
+}
+
+/// Der Text ohne Farb-Tags (`<span style="…">`, `</span>`): in der Gliederung
+/// soll nur der Titel stehen, nicht das Markup der Farbe.
+fn without_tint_tags(title: &str) -> String {
+    use crate::editor::tint::{parse_open, CLOSE_TAG};
+    let mut out = String::with_capacity(title.len());
+    let mut rest = title;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        if let Some((len, _)) = parse_open(rest) {
+            rest = &rest[len..];
+        } else if let Some(after) = rest.strip_prefix(CLOSE_TAG) {
+            rest = after;
+        } else {
+            out.push('<');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Die Überschrift, unter der `line` steht: die letzte vor oder auf der Zeile.
@@ -114,6 +136,13 @@ mod tests {
         }
         assert!(outline("").is_empty() && outline("kein # Titel").is_empty());
         assert_eq!(outline("# a\r\n## b\r\n")[1].title, "b", "CRLF");
+    }
+
+    #[test]
+    fn colour_tags_do_not_show_up_in_outline_titles() {
+        let doc = "# <span style=\"color:#FF0000\">Rot</span>\n## a <span style=\"color:#FF0000;background:#00FF00\">b</span> c\n### a < b\n";
+        let titles: Vec<String> = outline(doc).into_iter().map(|i| i.title).collect();
+        assert_eq!(titles, ["Rot", "a b c", "a < b"]);
     }
 
     #[test]
