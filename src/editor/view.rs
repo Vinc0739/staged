@@ -1537,21 +1537,28 @@ fn build_math(
                     && math::open_marker(raws[b.lines.start]).is_some()
                     && math::close_marker(raws[b.lines.end - 1])
                 {
-                    let body = raws[b.lines.start + 1..b.lines.end - 1].join("\n");
-                    let lead = body.len() - body.trim_start().len();
-                    let mut line_at = Vec::new();
-                    let mut pos = 0;
-                    for (k, l) in raws[b.lines.start + 1..b.lines.end - 1].iter().enumerate() {
-                        line_at.push((b.lines.start + 1 + k, pos, pos + l.len()));
-                        pos += l.len() + 1;
+                    // Der Parser sieht die Zeilen ohne Kommentar und Randleerzeichen, mit einem
+                    // Leerzeichen verbunden (siehe `find_blocks`): zurück auf die Zeilen abbilden.
+                    let mut pieces: Vec<(usize, usize, usize, usize)> = Vec::new();
+                    let mut joined_len = 0;
+                    for (k, raw) in raws[b.lines.start + 1..b.lines.end - 1].iter().enumerate() {
+                        let code = math::strip_comment(raw);
+                        let col = code.len() - code.trim_start().len();
+                        let len = code.trim().len();
+                        // (Zeile, Beginn im verbundenen Text, Spalte in der Zeile, Länge)
+                        pieces.push((b.lines.start + 1 + k, joined_len + 1, col, len));
+                        joined_len += 1 + len;
                     }
+                    // Der Parser sieht den Text ohne die führenden Leerzeichen.
+                    let lead = pieces.iter().find(|p| p.3 > 0).map_or(0, |p| p.1);
                     for e in &errors {
                         let (a, z) = (e.range.start + lead, e.range.end + lead);
-                        if let Some(&(ix, from, to)) =
-                            line_at.iter().find(|(_, f, t)| a >= *f && a <= *t)
+                        if let Some(&(ix, at, col, len)) =
+                            pieces.iter().find(|p| a >= p.1 && a < p.1 + p.3.max(1))
                         {
-                            let z = z.min(to).max(a);
-                            plan.errors.entry(ix).or_default().push(a - from..z - from);
+                            let from = a - at + col;
+                            let to = (z.min(at + len) - at + col).max(from);
+                            plan.errors.entry(ix).or_default().push(from..to);
                         }
                     }
                 }
