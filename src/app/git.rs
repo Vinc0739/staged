@@ -421,7 +421,14 @@ impl Workspace {
 
     /// Zeigt eine Meldung nicht zweimal hintereinander.
     fn git_notice(&mut self, text: &str, actions: Vec<NoticeAction>, cx: &mut Context<Self>) {
-        if self.git.last_notice.as_deref() == Some(text) {
+        // Nur solange die Meldung noch steht: nach ihrem Ablauf darf sie wiederkommen.
+        let shown = self
+            .statusbar
+            .read(cx)
+            .notices()
+            .iter()
+            .any(|n| n.text == text);
+        if shown && self.git.last_notice.as_deref() == Some(text) {
             return;
         }
         self.git.last_notice = Some(text.to_string());

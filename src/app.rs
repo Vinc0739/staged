@@ -1621,7 +1621,8 @@ impl Workspace {
                             Notice::new(
                                 format!("Die Kopie konnte nicht gespeichert werden ({e})."),
                                 vec![],
-                            ),
+                            )
+                            .keep(),
                             cx,
                         ),
                     }

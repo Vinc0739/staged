@@ -176,6 +176,9 @@ pub struct Notice {
     pub text: String,
     pub actions: Vec<NoticeAction>,
     pub level: NoticeLevel,
+    /// Die Meldung betrifft ungesicherten Text und bleibt bis zum Schließen,
+    /// auch ohne Handlung.
+    pub keep: bool,
 }
 
 impl Notice {
@@ -185,7 +188,14 @@ impl Notice {
             text: text.into(),
             actions,
             level: NoticeLevel::Error,
+            keep: false,
         }
+    }
+
+    /// Markiert die Meldung als Warnung vor ungesichertem Text: sie läuft nicht ab.
+    pub fn keep(mut self) -> Self {
+        self.keep = true;
+        self
     }
 
     /// Ein Hinweis, der Fehlern weicht, wenn der Platz knapp wird.
@@ -211,12 +221,13 @@ const TOAST_W: f32 = 340.;
 /// Ob die Meldung ungesicherten Text betrifft („Erneut speichern“, „Kopie
 /// speichern“); sie darf nicht von selbst verschwinden.
 fn guards_unsaved_text(notice: &Notice) -> bool {
-    notice.actions.iter().any(|a| {
-        matches!(
-            a.kind,
-            NoticeActionKind::RetrySave(_) | NoticeActionKind::SaveCopy(_)
-        )
-    })
+    notice.keep
+        || notice.actions.iter().any(|a| {
+            matches!(
+                a.kind,
+                NoticeActionKind::RetrySave(_) | NoticeActionKind::SaveCopy(_)
+            )
+        })
 }
 
 /// Anzeigedauer einer Meldung; `None`: bleibt bis zum Schließen.
@@ -1138,6 +1149,11 @@ mod tests {
             )],
         );
         assert_eq!(notice_ttl(&copy), None);
+        assert_eq!(
+            notice_ttl(&Notice::new("x", vec![]).keep()),
+            None,
+            "Warnung vor ungesichertem Text bleibt auch ohne Handlung"
+        );
         assert_eq!(notice_ttl(&Notice::info("x", vec![])), Some(INFO_TTL));
         let with_action = Notice::info(
             "x",
