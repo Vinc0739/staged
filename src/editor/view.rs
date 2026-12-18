@@ -955,12 +955,7 @@ fn paint_math_row(
         h.paint(at, st.body, TextAlign::Left, None, window, cx).ok();
         return;
     }
-    let x0 = origin.x
-        + match m.align {
-            math::MathAlign::Left => px(8.),
-            math::MathAlign::Center => ((width - m.w) / 2.).max(px(0.)),
-            math::MathAlign::Right => (width - m.w - px(8.)).max(px(0.)),
-        };
+    let x0 = origin.x + math_x_offset(m.align, width, m.w);
     // Unter dem Quelltext: die Formel sitzt im unteren Streifen der Zeile.
     let area_top = if m.below {
         line.y + line.height - m.area_h
@@ -969,6 +964,38 @@ fn paint_math_row(
     };
     let top = area_top + m.caption_h;
     let base = origin.y + top + (m.area_h - m.caption_h - m.full_h) / 2. + m.ascent;
+    // Eine Formel, die breiter ist als der Block, wird am Rahmen abgeschnitten
+    // und zeichnet nie außerhalb davon.
+    let clip = Bounds::new(point(origin.x, origin.y + line.y), size(width, line.height));
+    window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+        paint_math_glyphs(m, x0, base, st, window, cx);
+    });
+}
+
+/// Abstand der gesetzten Formel vom linken Rand des Blocks. Passt sie nicht
+/// hinein, beginnt sie links im Rahmen (und wird rechts abgeschnitten), statt
+/// über den Rand zu rutschen.
+fn math_x_offset(align: math::MathAlign, width: Pixels, w: Pixels) -> Pixels {
+    let inset = px(8.);
+    if w + inset * 2. > width {
+        return inset;
+    }
+    match align {
+        math::MathAlign::Left => inset,
+        math::MathAlign::Center => (width - w) / 2.,
+        math::MathAlign::Right => width - w - inset,
+    }
+}
+
+/// Zeichnet Linien, Striche und Text der gesetzten Formel ab `x0`/`base`.
+fn paint_math_glyphs(
+    m: &MathRow,
+    x0: Pixels,
+    base: Pixels,
+    st: &FlowStyle,
+    window: &mut Window,
+    cx: &mut App,
+) {
     for r in &m.rules {
         window.paint_quad(fill(
             Bounds::new(point(x0 + r.origin.x, base + r.origin.y), r.size),
@@ -11404,6 +11431,19 @@ mod tests {
                     assert!(shaped.contains('b'), "{mode:?}");
                 }
             }
+        }
+    }
+    #[test]
+    fn wide_formulas_start_inside_the_frame_instead_of_sliding_out() {
+        use math::MathAlign::{Center, Left, Right};
+        let width = px(300.);
+        // Passt: wie bisher ausgerichtet.
+        assert_eq!(math_x_offset(Left, width, px(100.)), px(8.));
+        assert_eq!(math_x_offset(Center, width, px(100.)), px(100.));
+        assert_eq!(math_x_offset(Right, width, px(100.)), px(192.));
+        // Zu breit: immer links im Rahmen, nie links davor oder rechts davon.
+        for align in [Left, Center, Right] {
+            assert_eq!(math_x_offset(align, width, px(400.)), px(8.), "{align:?}");
         }
     }
 }
