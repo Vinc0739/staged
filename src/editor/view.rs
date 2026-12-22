@@ -8308,6 +8308,32 @@ mod tests {
     }
 
     #[gpui::test]
+    fn picking_an_icon_suggestion_inserts_it(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        setup(cx);
+        for (doc, key) in [("a \n", "enter"), ("a \n", "tab"), ("ä 😀 \n", "enter")] {
+            let (_d, p) = note_file(doc);
+            let w = open_view(cx, &p, EditorOptions::default());
+            let mut vcx = VisualTestContext::from_window(w.into(), cx);
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+            let at = doc.find(" \n").unwrap() + 1;
+            w.update(&mut vcx, |v, window, cx| {
+                v.set_selection(Selection::caret(at), window, cx)
+            })
+            .unwrap();
+            vcx.simulate_input(":star");
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+            vcx.simulate_keystrokes(key);
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(
+                text(&w, &mut vcx).contains(":ph-"),
+                "{:?}",
+                text(&w, &mut vcx)
+            );
+        }
+    }
+
+    #[gpui::test]
     fn picking_a_suggestion_does_not_open_the_list_again_for_a_partial_match(
         cx: &mut TestAppContext,
     ) {

@@ -519,7 +519,7 @@ pub fn icons_in_line(line: &str, exists: &dyn Fn(&str) -> bool) -> Vec<IconRef> 
             i += 1;
             continue;
         }
-        if !in_code && line[i..].starts_with(ICON_OPEN) {
+        if !in_code && b[i..].starts_with(ICON_OPEN.as_bytes()) {
             let name_start = i + ICON_OPEN.len();
             let len = b[name_start..]
                 .iter()
@@ -937,6 +937,13 @@ mod tests {
         assert!(icons_in_line(":ph-:", &known).is_empty());
         assert!(icons_in_line("ph-star", &known).is_empty());
         assert!(icons_in_line(":ph-Star:", &|_| true).is_empty());
+    }
+
+    #[test]
+    fn icons_next_to_multibyte_characters_do_not_panic() {
+        let got = icons_in_line("ä 😀 :ph-star: ü", &|_| true);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].range, 8..17);
     }
 
     #[test]
