@@ -796,6 +796,7 @@ impl SidebarView {
 
     /// Macht `id` sichtbar, wählt es und öffnet Notizen als Seite.
     pub fn reveal_and_open(&mut self, id: EntryId, cx: &mut Context<Self>) {
+        self.flush_toggle();
         self.outline.reveal(&self.tree, id);
         self.outline.select(id);
         self.scroll_to_selected();
@@ -812,6 +813,7 @@ impl SidebarView {
 
     /// Zeigt `id` im Baum und wählt es, ohne eine Seite zu öffnen.
     pub fn reveal(&mut self, id: EntryId, cx: &mut Context<Self>) {
+        self.flush_toggle();
         self.outline.reveal(&self.tree, id);
         self.outline.select(id);
         self.scroll_to_selected();
@@ -832,6 +834,7 @@ impl SidebarView {
     }
 
     pub fn navigate(&mut self, nav: Nav, cx: &mut Context<Self>) {
+        self.flush_toggle();
         if let Some(Effect::Open(id)) = self.outline.handle(&self.tree, nav, Instant::now()) {
             self.open_note(id, cx);
             cx.emit(SidebarEvent::Pin(id));
@@ -923,7 +926,17 @@ impl SidebarView {
     }
 
     /// Klick auf den Pfeil: klappt sofort, auch beim schnellen Mehrfachklick.
-    fn click_caret(&mut self, id: EntryId, window: &mut Window, cx: &mut Context<Self>) {
+    /// Mit Umschalt oder Strg/Cmd wählt er aus wie die Zeile.
+    fn click_caret(
+        &mut self,
+        id: EntryId,
+        mods: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if mods.shift || mods.control || mods.platform {
+            return self.click_row_with(id, 1, mods, window, cx);
+        }
         self.commit_edit(cx);
         window.focus(&self.focus, cx);
         self.flush_toggle();
@@ -982,6 +995,7 @@ impl SidebarView {
     /// Legt eine Notiz oder einen Ordner an und startet sofort das Benennen.
     pub fn new_entry(&mut self, kind: NodeKind, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit(cx);
+        self.flush_toggle();
         let parent = match self.selected().and_then(|s| self.tree.get(s)) {
             Some(e) if e.kind == NodeKind::Tree => e.id,
             Some(e) => self.tree.parent(e.id).unwrap_or(self.tree.root_id()),
@@ -1243,6 +1257,7 @@ impl SidebarView {
         match self.tree.undo_delete(deleted) {
             Ok(id) => {
                 self.last_delete = None;
+                self.flush_toggle();
                 self.outline.reveal(&self.tree, id);
                 self.outline.select(id);
                 self.notice = None;
@@ -1279,6 +1294,7 @@ impl SidebarView {
         let moved = out.undo.len();
         if moved > 0 {
             if parent != self.tree.root_id() {
+                self.flush_toggle();
                 self.outline.set_expanded(parent, true);
             }
             let mut text = match (moved, ids.first().and_then(|id| self.tree.get(*id))) {
@@ -1693,6 +1709,7 @@ impl SidebarView {
 
     /// Öffnet eine Notiz oder die Seite eines Ordners als Tab.
     pub fn open_page(&mut self, id: EntryId, cx: &mut Context<Self>) {
+        self.flush_toggle();
         self.outline.reveal(&self.tree, id);
         self.outline.select(id);
         self.scroll_to_selected();
@@ -1737,6 +1754,7 @@ impl SidebarView {
         let Some(id) = self.selected() else { return };
         match self.tree.duplicate(id) {
             Ok(copy) => {
+                self.flush_toggle();
                 self.outline.reveal(&self.tree, copy);
                 self.outline.select(copy);
                 self.scroll_to_selected();
@@ -2058,8 +2076,8 @@ impl SidebarView {
                     )
                     // Der Klick gehört dem Pfeil, nicht der Zeile (kein Warten, kein Umbenennen).
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.click_caret(id, window, cx)
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        this.click_caret(id, ev.modifiers(), window, cx)
                     }))
                     .debug_selector(move || format!("folder-caret-{title}"))
                     .into_any_element()
@@ -2765,6 +2783,38 @@ mod tests {
         let caret = vcx.debug_bounds("folder-caret-Alpha").expect("Pfeil");
         vcx.simulate_click(caret.center(), Default::default());
         assert_eq!(open(&mut vcx), !start);
+        // Mit Strg wählt der Pfeil nur aus.
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        vcx.simulate_click(caret.center(), ctrl);
+        assert_eq!(open(&mut vcx), !start);
+    }
+
+    #[gpui::test]
+    fn keys_right_after_a_folder_click_are_not_undone_by_the_pending_toggle(
+        cx: &mut TestAppContext,
+    ) {
+        let f = fixture(cx, opts(true));
+        let sb = f.sidebar(cx);
+        let alpha = sb.read_with(cx, |s, _| s.tree().children(s.tree().root_id())[0]);
+        let click_then = |cx: &mut TestAppContext, keys: &str| {
+            f.window
+                .update(cx, |_, window, cx| {
+                    sb.update(cx, |s, cx| s.click_row_n(alpha, 1, window, cx))
+                })
+                .unwrap();
+            cx.simulate_keystrokes(f.window.into(), &crate::test_keys::keys(keys));
+            cx.executor().advance_clock(TOGGLE_DELAY * 2);
+            cx.run_until_parked();
+            sb.read_with(cx, |s, _| s.outline.is_expanded(alpha))
+        };
+        assert!(!sb.read_with(cx, |s, _| s.outline.is_expanded(alpha)));
+        assert!(!click_then(cx, "left"), "klappt auf, dann zu");
+        assert!(click_then(cx, "right"), "bleibt offen");
+        // Der Klick schließt, das Anlegen öffnet wieder: das Namensfeld bleibt sichtbar.
+        assert!(click_then(cx, "ctrl-n"));
     }
 
     #[gpui::test]
