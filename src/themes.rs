@@ -470,12 +470,19 @@ pub fn names(store: &SettingsStore) -> Vec<String> {
         .collect()
 }
 
-/// `want`, wenn der Name frei ist, sonst mit Nummer dahinter.
-pub fn unique_name(store: &SettingsStore, want: &str) -> String {
+/// `want`, wenn der Name frei ist, sonst mit Nummer dahinter. Der Zusatz (`suffix`, Nummer)
+/// bleibt auch bei langen Namen stehen: gekürzt wird davor, sonst läse [`from_toml`] den Namen
+/// anders, als er in den Einstellungen steht.
+pub fn unique_name(store: &SettingsStore, want: &str, suffix: &str) -> String {
     let taken = names(store);
     let free = |n: &str| !taken.iter().any(|t| same_name(t, n));
-    std::iter::once(want.to_string())
-        .chain((2..).map(|i| format!("{want} {i}")))
+    let with = |end: String| {
+        let room = MAX_NAME_CHARS.saturating_sub(end.chars().count());
+        let start: String = clean_name(want).chars().take(room).collect();
+        format!("{}{end}", start.trim_end())
+    };
+    std::iter::once(with(suffix.to_string()))
+        .chain((2..).map(|i| with(format!("{suffix} {i}"))))
         .find(|n| free(n))
         .unwrap_or_default()
 }
@@ -586,7 +593,7 @@ pub fn reconcile(store: &mut SettingsStore) {
         }
         let t = ThemeData {
             name: if name.is_empty() {
-                unique_name(store, "Eigenes Theme")
+                unique_name(store, "Eigenes Theme", "")
             } else {
                 name
             },
@@ -705,7 +712,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = store(d.path(), "");
         assert!(custom(&s).is_empty());
-        assert_eq!(unique_name(&s, "dracula"), "dracula 2");
+        assert_eq!(unique_name(&s, "dracula", ""), "dracula 2");
         let mut t = builtin("Nord", true).unwrap().clone();
         for name in ["A+B", "A B"] {
             t.name = name.into();
@@ -715,7 +722,23 @@ mod tests {
         save(&s, &t).unwrap();
         let names: Vec<_> = custom(&s).into_iter().map(|t| t.name).collect();
         assert_eq!(names, ["A B", "A+B"]);
-        assert_eq!(unique_name(&s, "a b"), "a b 2");
+        assert_eq!(unique_name(&s, "a b", ""), "a b 2");
+        // Lange Namen: der Zusatz passt noch hinein, und die Datei nennt denselben Namen.
+        let long = "x".repeat(MAX_NAME_CHARS);
+        for end in ["x", "x (Kopie)", "x (Kopie) 2"] {
+            t.name = unique_name(&s, &long, if end == "x" { "" } else { " (Kopie)" });
+            assert!(t.name.ends_with(end), "{}", t.name);
+            assert_eq!(clean_name(&t.name), t.name);
+            save(&s, &t).unwrap();
+            save(&s, &t).unwrap();
+            assert!(custom(&s).contains(&t));
+            assert_eq!(custom(&s).iter().filter(|o| o.name == t.name).count(), 1);
+        }
+        for name in custom(&s).into_iter().map(|t| t.name) {
+            if name.starts_with('x') {
+                remove(&s, &name).unwrap();
+            }
+        }
         remove(&s, "A B").unwrap();
         assert_eq!(custom(&s).len(), 1);
     }

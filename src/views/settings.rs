@@ -2323,7 +2323,7 @@ impl SettingsView {
         }
         if !own {
             t.base = Some(t.name.clone());
-            t.name = themes::unique_name(settings(cx), &format!("{} (angepasst)", t.name));
+            t.name = themes::unique_name(settings(cx), &t.name, " (angepasst)");
         }
         t.colors = themes::with_colors(t.colors, &[(tok.name.to_string(), hex)]);
         self.save_theme(&t, cx);
@@ -2370,6 +2370,10 @@ impl SettingsView {
         let Some(overlay) = self.overlay.upgrade() else {
             return;
         };
+        // Der eigene Name ist beim Umbenennen nicht vergeben: „nord“ darf „Nord“ werden.
+        let mut taken = themes::names(settings(cx));
+        taken.retain(|n| *n != initial);
+        let before = initial.clone();
         let dialog = PromptDialog::open(
             &overlay,
             PromptKind::Text {
@@ -2377,14 +2381,18 @@ impl SettingsView {
                 initial,
                 placeholder: "Name des Themes",
             },
-            themes::names(settings(cx)),
+            taken,
             self.focus.clone(),
             window,
             cx,
         );
         cx.subscribe(&dialog, move |this, _, ev: &PromptEvent, cx| {
             let PromptEvent::Submit(name) = ev;
-            let name = themes::clean_name(name);
+            let mut name = themes::clean_name(name);
+            // Der Dialog kennt nur den ungekürzten Namen: gekürzt kann er vergeben sein.
+            if name.to_lowercase() != before.to_lowercase() {
+                name = themes::unique_name(settings(cx), &name, "");
+            }
             if !name.is_empty() {
                 then(this, name, cx);
             }
@@ -2494,7 +2502,7 @@ impl SettingsView {
         let name = self.current_theme(dark, cx).0.name;
         match action {
             ThemeAction::New => {
-                let free = themes::unique_name(settings(cx), &name);
+                let free = themes::unique_name(settings(cx), &name, "");
                 self.ask_theme_name("Neues Theme", free, window, cx, move |this, name, cx| {
                     this.copy_theme(dark, name, cx)
                 });
@@ -2509,7 +2517,7 @@ impl SettingsView {
                 );
             }
             ThemeAction::Duplicate => {
-                let free = themes::unique_name(settings(cx), &format!("{name} (Kopie)"));
+                let free = themes::unique_name(settings(cx), &name, " (Kopie)");
                 self.copy_theme(dark, free, cx);
             }
             ThemeAction::Import => self.pick_theme_import(dark, cx),
@@ -2566,7 +2574,7 @@ impl SettingsView {
                             .gap_3()
                             .p_1()
                             .pr_3()
-                            .w(px(360.))
+                            .w(px(440.))
                             .border_1()
                             .border_color(theme.border_strong)
                             .bg(theme.bg_overlay)
@@ -2666,7 +2674,7 @@ impl SettingsView {
             .and_then(|text| themes::from_toml(&text))
         {
             Ok(mut t) => {
-                t.name = themes::unique_name(settings(cx), &t.name);
+                t.name = themes::unique_name(settings(cx), &t.name, "");
                 self.save_theme(&t, cx);
                 let mode = if t.dark { "dunkles" } else { "helles" };
                 self.theme_note.get_or_insert_with(|| {
@@ -5471,7 +5479,13 @@ mod tests {
         vcx.run_until_parked();
         assert_eq!(names(&mut vcx), ["Nord 2"]);
         assert_eq!(chosen(&mut vcx), "Nord 2");
-        view.update(&mut vcx, |v, cx| v.rename_theme(true, "nord 2".into(), cx));
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.theme_action(ThemeAction::Rename, true, window, cx)
+        });
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a"));
+        vcx.simulate_input("nord 2");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
         assert_eq!(names(&mut vcx), ["nord 2"], "nur Großschreibung geändert");
         view.update(&mut vcx, |v, cx| v.rename_theme(true, "Fjord".into(), cx));
         assert_eq!(names(&mut vcx), ["Fjord"]);
