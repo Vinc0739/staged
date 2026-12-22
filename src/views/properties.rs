@@ -698,21 +698,29 @@ impl PropsPanel {
         cx.refresh_windows();
     }
 
-    /// Stellt den Typ um; geht dabei etwas verloren, erst nach Rückfrage.
+    /// Stellt den Typ von `from` auf `t` um; geht dabei etwas verloren, erst nach Rückfrage.
+    /// `agreed` ist der schon bestätigte Verlust: ist es inzwischen ein anderer, fragt es neu.
     fn request_type(
         &mut self,
-        prop: Prop,
+        name: String,
+        from: PropType,
         t: PropType,
+        agreed: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(loss) = type_loss(&prop, t) else {
-            return self.set_type(prop, t, window, cx);
+        // Auswahl und Rückfrage stehen offen, während sich der Wert ändern kann.
+        let Some(prop) = self.prop(&name, cx).map(|e| e.prop).filter(|p| p.t == from) else {
+            return;
+        };
+        let loss = match type_loss(&prop, t) {
+            Some(loss) if agreed.as_ref() != Some(&loss) => loss,
+            _ => return self.set_type(prop, t, window, cx),
         };
         let dialog = ConfirmDialog::open(
             &self.overlay,
             format!("Typ von „{}“ ändern?", prop.k),
-            loss,
+            loss.clone(),
             "Typ ändern",
             true,
             self.focus.clone(),
@@ -723,11 +731,11 @@ impl PropsPanel {
             &dialog,
             window,
             move |_, _, _: &ConfirmEvent, window, cx| {
-                let prop = prop.clone();
+                let (name, agreed) = (name.clone(), Some(loss.clone()));
                 // Die Rückfrage nimmt sich erst danach vom Stapel, sonst träfe es den Werte-Dialog.
                 cx.defer_in(window, move |_, window, cx| {
                     cx.defer_in(window, move |this, window, cx| {
-                        this.set_type(prop, t, window, cx)
+                        this.request_type(name, from, t, agreed, window, cx)
                     });
                 });
             },
@@ -739,11 +747,6 @@ impl PropsPanel {
     fn set_type(&mut self, prop: Prop, t: PropType, window: &mut Window, cx: &mut Context<Self>) {
         let name = prop.k.clone();
         let prop_type = prop.t;
-        // Das Menü hat eine Kopie aus der Zeit des Öffnens: den aktuellen Stand nehmen.
-        let Some(current) = self.prop(&name, cx).filter(|e| e.prop.t == prop_type) else {
-            return;
-        };
-        let prop = current.prop;
         let v = props::normalize(t, &prop.v).unwrap_or_default();
         let next = Prop { t, v, ..prop };
         if t.has_options() {
@@ -893,7 +896,7 @@ impl PropsPanel {
             move |this, ix, window, cx| {
                 let t = PropType::ALL[ix];
                 if t != e.prop.t {
-                    this.request_type(e.prop, t, window, cx);
+                    this.request_type(e.prop.k, e.prop.t, t, None, window, cx);
                 }
             },
         );

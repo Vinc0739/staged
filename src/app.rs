@@ -9233,6 +9233,23 @@ mod tests {
         keys(&mut vcx, "down enter");
         keys(&mut vcx, "right enter");
         assert!(has(&mut vcx, "Ort=:Zahl"), "{:?}", props(&mut vcx));
+        // Ändert sich der Wert, während Auswahl oder Rückfrage offen sind (Abgleich), gilt der neue.
+        let set = |vcx: &mut VisualTestContext, v: &str| {
+            sb.update(vcx, |s, cx| {
+                s.change_tree(cx, note, |t| t.update_prop(note, "Ort", prop("Ort", v)));
+            });
+            vcx.run_until_parked();
+        };
+        set(&mut vcx, "7");
+        click(&mut vcx, types[row("Ort")]);
+        set(&mut vcx, "Aula");
+        keys(&mut vcx, "down enter");
+        assert!(has(&mut vcx, "Ort=Aula:Text"), "fragt nach dem neuen Wert");
+        set(&mut vcx, "Hof");
+        keys(&mut vcx, "right enter");
+        assert!(has(&mut vcx, "Ort=Hof:Text"), "fragt noch einmal");
+        keys(&mut vcx, "right enter");
+        assert!(has(&mut vcx, "Ort=:Zahl"), "{:?}", props(&mut vcx));
     }
 
     #[gpui::test]
