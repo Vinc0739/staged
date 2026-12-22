@@ -1865,6 +1865,8 @@ fn build_flow(
                 }
             }
         }
+        let task_done =
+            !in_fence && !st.raw && ops::checkbox_parts(content).is_some_and(|(_, _, done)| done);
         let mut slots = if in_fence || st.raw {
             IconSlots::default()
         } else {
@@ -1874,7 +1876,7 @@ fn build_flow(
         if st.hide_syntax && !in_fence && !st.raw {
             if let Some((marker, boxed, done)) = ops::checkbox_parts(content) {
                 slots = slots.with_hidden(&[marker]);
-                slots = slots.with_icon(boxed, if done { "check-square" } else { "square" });
+                slots = slots.with_icon(boxed, if done { BOX_ON } else { BOX_OFF });
             }
         }
         // Farb-Tags (`<span style=…>`) sind nur in der Markdown-Ansicht zu sehen, sonst nie.
@@ -1968,7 +1970,7 @@ fn build_flow(
                         raw_color(&f, blk, h, st)
                     } else if f.link || f.note {
                         st.accent
-                    } else if f.marker || f.muted {
+                    } else if f.marker || f.muted || task_done {
                         st.muted
                     } else if let Some(c) = f.tint.fg {
                         // (nur außerhalb der Markdown-Ansicht: dort gilt `raw_color`)
@@ -2357,7 +2359,7 @@ impl Flow {
         let slot = line
             .slots
             .icons()
-            .find(|s| matches!(s.name.as_str(), "square" | "check-square"))?;
+            .find(|s| matches!(s.name.as_str(), BOX_ON | BOX_OFF))?;
         let w = line.wrapped.as_ref()?;
         let from = w.position_for_index(slot.shaped, line.line_height)?;
         let to = w.position_for_index(slot.shaped + slot.shaped_len(), line.line_height)?;
@@ -2884,7 +2886,8 @@ impl gpui::Element for FlowElement {
                     .ok();
                 w.paint(at, line.line_height, TextAlign::Left, None, window, cx)
                     .ok();
-                paint_icons(line, w, at, window, cx);
+                let box_hover = self.view.read(cx).box_hover == Some(line.start);
+                paint_icons(line, w, at, box_hover, window, cx);
             }
         }
         if show_caret && self.shape != CursorShape::Block {
@@ -3145,6 +3148,8 @@ pub struct EditorView {
     /// Zellen für eine Formel per Maus gewählt (wie in Excel).
     ref_pick: Option<RefPick>,
     table_hover: Option<TableHit>,
+    /// Anfang der Zeile, auf deren Kästchen die Maus steht.
+    box_hover: Option<usize>,
     /// Tabelle unter dem Zeiger (für die `+`-Knöpfe).
     table_over: Option<usize>,
     /// Code-Block (Beginn des Textes), der eben kopiert wurde; verschwindet nach kurzer Zeit.
@@ -3362,6 +3367,7 @@ impl EditorView {
             table_drag: None,
             ref_pick: None,
             table_hover: None,
+            box_hover: None,
             table_over: None,
             drop_at: None,
             autoscroll: None,
@@ -4754,6 +4760,18 @@ impl EditorView {
         self.ref_pick = Some(p);
     }
 
+    /// Anfang der Zeile, deren gezeichnetes Kästchen unter `position` liegt.
+    fn box_under(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> Option<usize> {
+        if !self.mode.hides_syntax() || !self.text_bounds.contains(&position) {
+            return None;
+        }
+        self.flow.as_ref()?;
+        let offset = self.offset_at(position, cx);
+        let flow = self.flow.as_ref()?;
+        flow.checkbox_at(position - self.text_bounds.origin, offset)?
+            .then(|| flow.lines[flow.line_at_offset(offset)].start)
+    }
+
     fn drag_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.ref_pick {
             if ev.pressed_button == Some(MouseButton::Left) {
@@ -4779,6 +4797,11 @@ impl EditorView {
             .and_then(|f| f.table_over(ev.position - self.text_bounds.origin));
         if over != self.table_over {
             self.table_over = over;
+            cx.notify();
+        }
+        let over_box = self.box_under(ev.position, cx);
+        if over_box != self.box_hover {
+            self.box_hover = over_box;
             cx.notify();
         }
         let hover = self.table_hit_at(ev.position);
@@ -6559,12 +6582,38 @@ impl EntityInputHandler for EditorView {
     }
 }
 
+/// Namen der gezeichneten Kästchen; der Doppelpunkt kommt in Icon-Namen nicht vor.
+const BOX_OFF: &str = "box:off";
+const BOX_ON: &str = "box:on";
+
+/// Zeichnet das Kästchen einer Aufgabe, gleich wie `controls::check_box`.
+fn paint_box(area: Bounds<Pixels>, on: bool, hover: bool, window: &mut Window, cx: &mut App) {
+    let theme = cx.theme().clone();
+    let (bg, border) = crate::ui::controls::check_colors(&theme, on, hover);
+    window.paint_quad(fill(area, bg));
+    window.paint_quad(gpui::outline(area, border, gpui::BorderStyle::Solid));
+    if on {
+        let inset = area.size.width / 8.;
+        window
+            .paint_svg(
+                area.inset(inset),
+                "icons/check.svg".into(),
+                None,
+                gpui::TransformationMatrix::unit(),
+                theme.on_accent,
+                cx,
+            )
+            .ok();
+    }
+}
+
 /// Zeichnet die Icons einer Zeile über ihre Platzhalter, in Textgröße und in
 /// der Farbe des umgebenden Textes.
 fn paint_icons(
     line: &FlowLine,
     w: &WrappedLine,
     at: Point<Pixels>,
+    box_hover: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -6583,6 +6632,13 @@ fn paint_icons(
         };
         let x = at.x + pos.x + (slot_w.max(side) - side) / 2.;
         let y = at.y + pos.y + (line.line_height - side) / 2.;
+        if matches!(slot.name.as_str(), BOX_ON | BOX_OFF) {
+            // Ganze Pixel, damit der Rand scharf bleibt.
+            let side = side.round();
+            let area = Bounds::new(point(x.round(), y.round()), size(side, side));
+            paint_box(area, slot.name == BOX_ON, box_hover, window, cx);
+            continue;
+        }
         window
             .paint_svg(
                 Bounds::new(point(x, y), size(side, side)),
@@ -6758,7 +6814,7 @@ impl Render for EditorView {
             .cursor(match self.table_hover {
                 Some(TableHit::Resize { .. }) => CursorStyle::ResizeLeftRight,
                 Some(_) => CursorStyle::PointingHand,
-                None if self.hover_follow => CursorStyle::PointingHand,
+                None if self.hover_follow || self.box_hover.is_some() => CursorStyle::PointingHand,
                 None => CursorStyle::IBeam,
             })
             .on_action(cx.listener(|this, _: &Backspace, w, cx| {
@@ -8783,8 +8839,7 @@ mod tests {
     fn render_mode_draws_real_checkboxes_that_toggle_on_click(cx: &mut TestAppContext) {
         use gpui::VisualTestContext;
         setup(cx);
-        assert!(cx.update(|_| crate::assets::icon_exists("square")));
-        assert!(cx.update(|_| crate::assets::icon_exists("check-square")));
+        assert!(cx.update(|_| crate::assets::icon_exists("check")));
         let (_d, p) = note_file("Text\n\n- [ ] eins\n- [x] zwei\n");
         let w = open_view(cx, &p, EditorOptions::default());
         let names = |w: &WindowHandle<EditorView>, cx: &mut TestAppContext| -> Vec<Vec<String>> {
@@ -8807,8 +8862,8 @@ mod tests {
             .unwrap();
         vcx.update(|window, cx| window.draw(cx).clear(cx));
         let n = names(&w, &mut vcx);
-        assert_eq!(n[2], ["square"]);
-        assert_eq!(n[3], ["check-square"]);
+        assert_eq!(n[2], [BOX_OFF]);
+        assert_eq!(n[3], [BOX_ON]);
         // Ein Klick auf das Kästchen hakt die Aufgabe ab.
         let at = w
             .read_with(&vcx, |v, _| {
@@ -8823,6 +8878,12 @@ mod tests {
                 v.text_bounds.origin + point(x.x + px(6.), l.y + x.y + l.line_height / 2.)
             })
             .unwrap();
+        // Die Maus darüber hebt nur dieses Kästchen hervor.
+        let hovered = |cx: &mut VisualTestContext| w.read_with(cx, |v, _| v.box_hover).unwrap();
+        vcx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+        assert_eq!(hovered(&mut vcx), Some(6));
+        vcx.simulate_mouse_move(at - point(px(12.), px(0.)), None, gpui::Modifiers::none());
+        assert_eq!(hovered(&mut vcx), None);
         // Links neben dem Kästchen passiert nichts.
         vcx.simulate_click(at - point(px(12.), px(0.)), gpui::Modifiers::none());
         assert_eq!(text(&w, &mut vcx), "Text\n\n- [ ] eins\n- [x] zwei\n");
