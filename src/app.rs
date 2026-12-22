@@ -3785,7 +3785,7 @@ impl Workspace {
         }
         let dirty = self.any_dirty(cx);
         self.save_all(cx);
-        if dirty {
+        if dirty && !self.any_dirty(cx) {
             self.say(Notice::info("Alle Notizen gespeichert.", vec![]), cx);
         }
     }
@@ -6826,6 +6826,13 @@ mod tests {
         assert!(notice.text.contains("nicht gespeichert"), "{}", notice.text);
         let labels: Vec<_> = notice.actions.iter().map(|a| a.label.as_str()).collect();
         assert_eq!(labels, ["Erneut versuchen", "Ordner öffnen"]);
+        // Strg S meldet keinen Erfolg, solange das Speichern scheitert.
+        w.update(cx, |s, _, cx| s.save_all_notes(cx)).unwrap();
+        cx.run_until_parked();
+        assert!(!bar.read_with(cx, |b, _| b
+            .notices()
+            .iter()
+            .any(|n| n.text.contains("Alle Notizen gespeichert"))));
         // Problem beheben, „Erneut versuchen“ per Tastatur.
         std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, "Hallo").unwrap();
