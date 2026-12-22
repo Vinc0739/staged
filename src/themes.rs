@@ -407,6 +407,11 @@ fn dirs(store: &SettingsStore) -> Vec<PathBuf> {
     repo.into_iter().chain(user).collect()
 }
 
+/// Der Ordner, in den eigene Themes gerade geschrieben werden.
+pub fn folder(store: &SettingsStore) -> Option<PathBuf> {
+    dirs(store).into_iter().next()
+}
+
 fn themes_dir(settings_file: &Path) -> Option<PathBuf> {
     Some(settings_file.parent()?.join("themes"))
 }
@@ -501,23 +506,23 @@ pub fn file_stem(name: &str) -> String {
     s
 }
 
+/// Freier Platz in `dir` für ein Theme namens `name`.
+fn free_path(dir: &Path, name: &str) -> Option<PathBuf> {
+    let stem = file_stem(name);
+    std::iter::once(dir.join(format!("{stem}.toml")))
+        .chain((2..).map(|i| dir.join(format!("{stem}-{i}.toml"))))
+        .find(|p| !p.exists())
+}
+
 /// Speichert ein eigenes Theme; eines mit gleichem Namen wird ersetzt.
 pub fn save(store: &SettingsStore, t: &ThemeData) -> Result<(), String> {
-    let dir = dirs(store)
-        .into_iter()
-        .next()
-        .ok_or("Es gibt keinen Ordner für Themes.")?;
+    let dir = folder(store).ok_or("Es gibt keinen Ordner für Themes.")?;
     let here = files_in(&dir);
     let path = here
         .iter()
         .find(|(_, o)| same_name(&o.name, &t.name))
         .map(|(p, _)| p.clone())
-        .or_else(|| {
-            let stem = file_stem(&t.name);
-            std::iter::once(dir.join(format!("{stem}.toml")))
-                .chain((2..).map(|i| dir.join(format!("{stem}-{i}.toml"))))
-                .find(|p| !p.exists())
-        })
+        .or_else(|| free_path(&dir, &t.name))
         .ok_or("Es gibt keinen freien Dateinamen.")?;
     crate::settings::store::write_atomic(&path, to_toml(t).as_bytes())
         .map_err(|e| format!("Das Theme ließ sich nicht speichern ({e})."))
@@ -542,11 +547,14 @@ pub fn copy_between(store: &SettingsStore, to_repo: bool) -> std::io::Result<()>
     let (Some(from), Some(to)) = (if to_repo { (user, repo) } else { (repo, user) }) else {
         return Ok(());
     };
-    let there = files_in(&to);
-    for (path, t) in files_in(&from) {
-        let target = to.join(path.file_name().unwrap_or_default());
-        if !target.exists() && !there.iter().any(|(_, o)| same_name(&o.name, &t.name)) {
+    let mut there = files_in(&to);
+    for (_, t) in files_in(&from) {
+        if there.iter().any(|(_, o)| same_name(&o.name, &t.name)) {
+            continue;
+        }
+        if let Some(target) = free_path(&to, &t.name) {
             crate::settings::store::write_atomic(&target, to_toml(&t).as_bytes())?;
+            there.push((target, t));
         }
     }
     Ok(())
@@ -592,10 +600,11 @@ pub fn reconcile(store: &mut SettingsStore) {
             continue;
         }
         let t = ThemeData {
-            name: if name.is_empty() {
-                unique_name(store, "Eigenes Theme", "")
-            } else {
-                name
+            // Nur ein Name, den die Datei genauso wieder liest: sonst fehlte sie beim nächsten Mal.
+            name: match clean_name(&name) {
+                n if n.is_empty() => unique_name(store, "Eigenes Theme", ""),
+                n if n != name || is_builtin_name(&n) => unique_name(store, &n, ""),
+                n => n,
             },
             dark,
             base: Some(STANDARD.into()),
@@ -767,6 +776,18 @@ mod tests {
         s.set("git.settings_in_repo", Value::Boolean(false))
             .unwrap();
         assert_eq!(custom(&s).len(), 2, "die Kopie bleibt");
+        // Gleicher Dateiname, anderes Theme: beide bleiben.
+        t.name = "A+B".into();
+        save(&s, &t).unwrap();
+        s.set("git.settings_in_repo", Value::Boolean(true)).unwrap();
+        t.name = "A B".into();
+        save(&s, &t).unwrap();
+        copy_between(&s, false).unwrap();
+        copy_between(&s, false).unwrap();
+        s.set("git.settings_in_repo", Value::Boolean(false))
+            .unwrap();
+        let names: Vec<_> = custom(&s).into_iter().map(|t| t.name).collect();
+        assert_eq!(names, ["A B", "A+B", "Meins", "Neu"]);
     }
 
     #[test]
@@ -807,5 +828,33 @@ mod tests {
         .unwrap();
         reconcile(&mut s);
         assert_eq!(custom(&s)[0].name, "Von drüben");
+    }
+
+    #[test]
+    fn an_imported_name_the_file_cannot_keep_is_adjusted_once() {
+        let long = "x".repeat(MAX_NAME_CHARS + 1);
+        for (name, want) in [
+            (long.as_str(), &long[1..]),
+            ("Dracula", "Dracula 2"),
+            (" ", "Eigenes Theme"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let mut s = store(d.path(), "");
+            // „Dracula“ gibt es nur dunkel: hell ist es ein eigenes Theme.
+            s.set("appearance.theme_light", Value::String(name.into()))
+                .unwrap();
+            s.set(
+                "appearance.colors.light.accent",
+                Value::String("#123456".into()),
+            )
+            .unwrap();
+            for _ in 0..2 {
+                reconcile(&mut s);
+                assert_eq!(s.get_str("appearance.theme_light"), want);
+                let own = custom(&s);
+                assert_eq!(own.len(), 1);
+                assert_eq!(own[0].name, want);
+            }
+        }
     }
 }

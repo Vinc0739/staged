@@ -97,6 +97,12 @@ pub fn custom_mark(id: impl Into<gpui::ElementId>, cx: &App) -> impl IntoElement
         .child(icon("paint-brush").size(px(14.)).color(cx.theme().fg_muted))
 }
 
+/// Das Theme vor der Vorschau und die Auswahl, die es wiederherstellt. Eine neue Auswahl
+/// übernimmt es von einer, die gerade noch ausblendet.
+struct Previewing(gpui::EntityId, Theme);
+
+impl gpui::Global for Previewing {}
+
 pub struct ThemePicker {
     /// Eigene Themes zuerst; `true` = eigenes.
     items: Vec<(ThemeData, bool)>,
@@ -135,13 +141,20 @@ impl ThemePicker {
         let current = items.iter().position(|(t, _)| t.name == current);
         let view = cx.new(|cx| {
             let search = cx.new(|cx| TextField::new("theme-search-field", "Theme suchen …", cx));
+            let id = cx.entity_id();
+            let before = match cx.try_global::<Previewing>() {
+                Some(p) => p.1.clone(),
+                None => cx.theme().clone(),
+            };
+            cx.set_global(Previewing(id, before.clone()));
             let subs = [
                 cx.subscribe(&search, |this: &mut Self, f, _: &TextFieldEvent, cx| {
                     let query = f.read(cx).text().to_string();
                     this.filter(&query, cx);
                 }),
-                cx.on_release(|this, cx| {
-                    if this.on_pick.is_some() {
+                cx.on_release(move |this, cx| {
+                    if cx.try_global::<Previewing>().is_some_and(|p| p.0 == id) {
+                        cx.remove_global::<Previewing>();
                         set_theme(this.before.clone(), cx);
                     }
                 }),
@@ -151,7 +164,7 @@ impl ThemePicker {
                 items,
                 selected: 0,
                 current: current.unwrap_or(0),
-                before: cx.theme().clone(),
+                before,
                 search,
                 list: UniformListScrollHandle::new(),
                 overlay: overlay.downgrade(),
@@ -211,6 +224,7 @@ impl ThemePicker {
             return;
         };
         let theme = self.items[ix].0.clone();
+        cx.remove_global::<Previewing>();
         set_theme(self.before.clone(), cx);
         self.overlay
             .update(cx, |stack, cx| stack.pop(window, cx))
