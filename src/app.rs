@@ -2274,13 +2274,9 @@ impl Workspace {
         self.tabs_changed(cx);
     }
 
-    /// Aktion „Startseite öffnen“: genau ein Start-Tab, der in der Tab-Folge
-    /// mitläuft; ist er schon offen, wird er nur aktiv.
+    /// Aktion „Startseite öffnen“: zeigt sie statt der Notiz. Offene Tabs
+    /// bleiben, ein Klick auf einen führt zurück.
     pub(crate) fn open_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Nur ohne offene Notiz: sonst bliebe die Startseite als versteckter Tab liegen.
-        if self.tabs.tabs().iter().any(|t| !is_start(&t.path)) {
-            return;
-        }
         self.tabs.open(&start_path(), OpenMode::Preview);
         self.show_start_tab(cx);
         let focus = self.start.read(cx).focus_handle(cx);
@@ -2295,19 +2291,7 @@ impl Workspace {
         if self.root.is_none() {
             return;
         }
-        // Eine offene Vorschau-Notiz weicht der Startseite: erst sichern, dann freigeben.
-        let mut probe = self.tabs.clone();
-        if let Some(old) = probe.open(&start_path(), OpenMode::Preview).replaced {
-            if !self.flush_ok(&old, cx) {
-                self.tabs.make_permanent(&old);
-            }
-        }
-        if let Some(old) = self.tabs.open(&start_path(), OpenMode::Preview).replaced {
-            self.drop_view(&old, cx);
-        }
-        self.show_start_tab(cx);
-        let focus = self.start.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
+        self.open_start(window, cx);
     }
 
     /// Ohne offenen Tab erscheint die Startseite als Tab (Einstellung
@@ -5349,13 +5333,29 @@ mod tests {
         open_note(cx, w, "Eins");
         assert_eq!(start_tabs(cx, w), 0);
         assert!(!start_is_drawn(cx, w));
-        // Mit offener Notiz tut die Aktion nichts: die Startseite ist keine eigene Seite.
+        // Mit offener Notiz springt die Aktion zur Startseite; auch der vorläufige Tab bleibt.
         w.update(cx, |s, window, cx| s.open_start(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(start_active(cx, w) && start_is_drawn(cx, w));
+        assert_eq!(tab_state(cx, w), ["~Eins"], "Notizen bleiben offen");
+        // Strg W schließt nur die Startseite und führt zur Notiz zurück.
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
+        cx.run_until_parked();
+        assert!(note_path(cx, w).ends_with("Eins.md"));
+        // Ein Klick auf den Tab ebenso.
+        w.update(cx, |s, window, cx| s.open_start(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let eins = w
+            .read_with(cx, |s, _| s.tabs.tabs()[0].path.clone())
+            .unwrap();
+        w.update(cx, |s, _, cx| s.open_path(&eins, None, cx))
             .unwrap();
         cx.run_until_parked();
         assert_eq!(start_tabs(cx, w), 0);
         assert!(!start_is_drawn(cx, w));
-        assert_eq!(tab_state(cx, w), ["~Eins"], "Notizen bleiben offen");
+        assert_eq!(tab_state(cx, w), ["~Eins"]);
     }
 
     #[gpui::test]
@@ -5816,21 +5816,20 @@ mod tests {
                     );
                 }
                 "OpenStart" => {
-                    // Mit offener Notiz bleibt die Startseite zu: keine eigene Seite.
+                    // Auch mit offener Notiz; die nächste geöffnete löst sie ab.
                     press(cx, id);
-                    assert_eq!(
-                        w.read_with(cx, |s, _| s.tabs.tabs().iter().filter(|t| is_start(&t.path)).count()).unwrap(),
-                        0
-                    );
+                    assert!(start_active(cx, w));
+                    open_note(cx, w, "Zwei");
+                    assert_eq!(start_tabs(cx, w), 0);
                 }
                 "ShowFirstSteps" => {
-                    // Auch mit offener Notiz kommt die Karte zurück: als Vorschau-Tab der Startseite.
+                    // Auch mit offener Notiz kommt die Karte zurück, auf der Startseite.
                     press(cx, id);
                     assert_eq!(
                         w.read_with(cx, |s, _| s.tabs.tabs().iter().filter(|t| is_start(&t.path)).count()).unwrap(),
                         1
                     );
-                    // Die nächste geöffnete Notiz ersetzt den Vorschau-Tab und gibt den Fokus zurück.
+                    // Die nächste geöffnete Notiz löst sie ab und gibt den Fokus zurück.
                     open_note(cx, w, "Zwei");
                 }
                 "OpenPalette" | "ShowHotkeys" | "ShowLicenses" | "QuickOpen" | "ShowTrash" => {
