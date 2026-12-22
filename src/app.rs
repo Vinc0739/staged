@@ -4894,6 +4894,9 @@ pub fn open_main_window(cx: &mut App) {
             cx,
         ),
     }
+    if let Some(store) = &mut store {
+        crate::themes::reconcile(store);
+    }
     let dark = system_dark(cx);
     init_fonts(cx);
     let mode = store.as_ref().map_or(ThemeMode::System, theme_mode);
@@ -6297,6 +6300,10 @@ mod tests {
             (Kind::Font, _) => Value::String("Fira Code".into()),
             (Kind::Color, _) => Value::String("#123456".into()),
             (Kind::Keybinding(_), _) => Value::String("ctrl-alt-shift-9".into()),
+            _ if def.key == crate::appearance::theme_key(true) => Value::String("Nord".into()),
+            _ if def.key == crate::appearance::theme_key(false) => {
+                Value::String("Light Owl".into())
+            }
             _ => Value::String("x".into()),
         }
     }

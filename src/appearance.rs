@@ -103,6 +103,20 @@ pub fn color_key_theme(key: &str) -> Option<bool> {
     }
 }
 
+/// Einstellung mit dem Namen des dunklen oder hellen Themes.
+pub fn theme_key(dark: bool) -> &'static str {
+    if dark {
+        "appearance.theme_dark"
+    } else {
+        "appearance.theme_light"
+    }
+}
+
+/// Umkehrung von [`theme_key`]: `None` bei anderen Einstellungen.
+pub fn theme_key_mode(key: &str) -> Option<bool> {
+    [true, false].into_iter().find(|d| theme_key(*d) == key)
+}
+
 /// Liest `#rgb`, `#rrggbb` oder `#rrggbbaa` (mit oder ohne `#`).
 pub fn parse_color(input: &str) -> Option<[u8; 4]> {
     let s = input.trim().trim_start_matches('#');

@@ -46,7 +46,7 @@ Notizen sind Text, und Text gehört in eine Versionsverwaltung. Staged speichert
 - **Eigenschaften.** Text, Zahl, Datum, Auswahl, Mehrfachauswahl und Checkbox, mit Icon und Farbe. Ordner vererben sie an ihre Notizen (je Notiz abschaltbar, über mehrere Ebenen, mit Herkunft); sie stehen aufklappbar unter dem Titel und bedienen sich per Tastatur wie eine Tabelle.
 - **Ordnerseiten.** „Eigenschaften“ im Kontextmenü des Ordners (oder `Alt+Enter`) zeigt seine Eigenschaften und eine Beschreibung in Markdown.
 - **Suche.** Wörter, `OR`, `-wort`, `"Phrase"`, `path:` und Eigenschaften (`raum:204`, `raum:`, `note<3`).
-- **Themes.** Als Dateien importieren und exportieren.
+- **Themes.** Über 370 mitgelieferte (Dracula, Nord, Catppuccin, Solarized, Gruvbox …) mit Suche und Live-Vorschau, getrennt für Hell und Dunkel. Eigene Themes mit Namen anlegen, importieren und exportieren.
 - **Textfarben.** Farbe und Hintergrund für markierten Text (`<span style="color:#RRGGBB">Text</span>`).
 - **Befehlspalette.** Jede Aktion ist auffindbar (`Strg K / F1`).
 - **Tastatur zuerst.** Alles ohne Maus erreichbar; Kontextmenü an jedem Objekt.
@@ -122,4 +122,5 @@ Mitgelieferte Schriften, alle unter der SIL Open Font License 1.1 (Texte in `ass
 - [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono): Copyright (c) JetBrains s.r.o.
 
 Icons: [Phosphor Icons](https://phosphoricons.com) (MIT).
+Themes: [Base16-Sammlung von Tinted Theming](https://github.com/tinted-theming/schemes) (MIT).
 Badges oben: [m3-Markdown-Badges](https://github.com/ziadOUA/m3-Markdown-Badges) von ziadOUA (GPL-3.0), nur verlinkt und nicht mitgeliefert.

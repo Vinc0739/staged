@@ -24,5 +24,6 @@ pub mod slash_menu;
 pub mod start;
 pub mod statusbar;
 pub mod tabs;
+pub mod theme_picker;
 pub mod titlebar;
 pub mod trash;

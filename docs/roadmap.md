@@ -21,7 +21,6 @@ festgelegt. Details stehen im [Plan](plan.md).
 - [ ] PDF: Text markieren, kopieren und durchsuchen
 - [ ] PowerPoint-Dateien anzeigen
 - [ ] Rechtschreibprüfung
-- [ ] Themes aus dem Notiz-Repository
 
 ## Plattformen und Verteilung
 
@@ -52,7 +51,7 @@ festgelegt. Details stehen im [Plan](plan.md).
 - [x] Fehleranzeige in der Formelvorschau
 - [x] Werkzeugleiste fest am Rand (oben, unten, links, rechts), immer, in der Nähe oder nie sichtbar
 - [x] Zwei Seiten nebeneinander, Tab an eine Kante ziehen
-- [x] Themes als Dateien, darunter Night Owl, Catppuccin, Dracula und Nord
+- [x] Über 370 Themes mit Suche und Vorschau, eigene Themes mit Namen, auf Wunsch im Notiz-Repository
 - [x] Notizlinks `[[…]]` mit Rückverweisen, Icons und Emoji per `:`
 - [x] PDF-Dokumente mit Zoom
 - [x] Git-Sicherung mit Verlauf, Diff und Branches

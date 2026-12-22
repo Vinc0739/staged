@@ -78,8 +78,15 @@ pub fn check_prompt(kind: &PromptKind, input: &str, existing: &[String]) -> Resu
                 Ok(t.to_string())
             }
         }
-        PromptKind::Text { .. } => match input.trim() {
+        PromptKind::Text { initial, .. } => match input.trim() {
             "" => Err("Bitte gib etwas ein.".to_string()),
+            t if t != initial
+                && existing
+                    .iter()
+                    .any(|e| e.to_lowercase() == t.to_lowercase()) =>
+            {
+                Err("Den Namen gibt es schon.".to_string())
+            }
             t => Ok(t.to_string()),
         },
     }

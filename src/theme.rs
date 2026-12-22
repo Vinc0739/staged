@@ -57,12 +57,22 @@ pub fn hsla_of(c: [u8; 4]) -> Hsla {
     rgba_f(c[0], c[1], c[2], c[3] as f32 / 255.)
 }
 
-/// Die gesetzten Farben aus den Einstellungen als (Token-Name, Hex).
-/// Die Farben des dunklen (`dark`) oder hellen Themes.
+/// Die Farben des gewählten dunklen (`dark`) oder hellen Themes als (Token-Name, Hex): die eines
+/// mitgelieferten Themes, sonst die gespeicherten. Leer heißt Standard.
 pub fn color_overrides(
     store: &crate::settings::SettingsStore,
     dark: bool,
 ) -> Vec<(String, String)> {
+    use crate::themes::{builtin, STANDARD};
+    match builtin(store.get_str(crate::appearance::theme_key(dark)), dark) {
+        Some(t) if t.name == STANDARD => Vec::new(),
+        Some(t) => t.colors.clone(),
+        None => stored_colors(store, dark),
+    }
+}
+
+/// Die Farben eines eigenen Themes, wie sie in den Einstellungen stehen.
+pub fn stored_colors(store: &crate::settings::SettingsStore, dark: bool) -> Vec<(String, String)> {
     crate::appearance::COLOR_TOKENS
         .iter()
         .filter_map(|t| {

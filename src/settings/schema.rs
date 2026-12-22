@@ -231,7 +231,9 @@ fn build_registry() -> Vec<SettingDef> {
     };
     let mut defs = vec![
         // Darstellung
-        def("appearance.theme", DAR, "Farbschema", "Hell, dunkel oder dem System folgen.", Choice(THEME), s("system"), Syncable, &["theme", "hell", "dunkel", "dark", "light", "farben"]),
+        def("appearance.theme", DAR, "Modus", "Hell, dunkel oder dem System folgen.", Choice(THEME), s("system"), Syncable, &["theme", "farbschema", "hell", "dunkel", "dark", "light", "farben"]),
+        def("appearance.theme_dark", DAR, "Dunkles Theme", "Gilt, wenn die App dunkel ist.", Text, s(""), Syncable, &["theme", "farbschema", "farben", "dunkel", "dark", "dracula", "nord", "catppuccin", "vorlage"]),
+        def("appearance.theme_light", DAR, "Helles Theme", "Gilt, wenn die App hell ist.", Text, s(""), Syncable, &["theme", "farbschema", "farben", "hell", "light", "solarized", "catppuccin", "vorlage"]),
         font("appearance.font_ui", "Schrift der Oberfläche", "Schrift für Menüs, Leisten und Dialoge.", "Geist Mono"),
         font("appearance.font_editor", "Schrift im Editor", "Schrift für den Notiztext.", "Geist Mono"),
         font("appearance.font_display", "Schrift für Überschriften", "Schrift für große Titel.", "Geist"),
@@ -319,7 +321,7 @@ fn build_registry() -> Vec<SettingDef> {
     // Pro Theme (Dunkel und Hell) getrennt.
     defs.extend(crate::appearance::COLOR_TOKENS.iter().flat_map(|t| {
         [t.key_dark, t.key_light].map(|key| {
-            def(key, DAR, t.label, "Hex-Farbe, z. B. #1f2328. Leer nimmt die Farbe des Standards dieses Themes.", Color, s(""), Syncable, &["farbe", "color", "theme", "hex", "farben", "aussehen", "akzent", "accent"])
+            def(key, DAR, t.label, "Hex-Farbe, z. B. #1f2328. Eine Änderung an einem mitgelieferten Theme legt ein eigenes an.", Color, s(""), Syncable, &["farbe", "color", "theme", "hex", "farben", "aussehen", "akzent", "accent"])
         })
     }));
     // Pro Action ein Tastenkürzel; Schlüssel und Namen sind statisch (action_table).

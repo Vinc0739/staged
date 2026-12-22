@@ -194,6 +194,14 @@ pub fn plan_import(
 /// Schreibt die geplanten Änderungen; liefert die Schlüssel, die nicht
 /// gesetzt werden konnten.
 pub fn apply_import(store: &mut SettingsStore, plan: &ImportPlan) -> Vec<&'static str> {
+    // Farben ohne Theme (Export von früher) gehören nicht zum gerade gewählten Theme.
+    for dark in [true, false] {
+        let key = crate::appearance::theme_key(dark);
+        let colors = |c: &Change| crate::appearance::color_key_theme(c.key) == Some(dark);
+        if plan.changes.iter().any(colors) && !plan.changes.iter().any(|c| c.key == key) {
+            store.reset(key);
+        }
+    }
     plan.changes
         .iter()
         .filter(|c| store.set(c.key, c.new.clone()).is_err())

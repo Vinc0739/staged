@@ -341,6 +341,44 @@ impl SettingsStore {
         Ok(())
     }
 
+    /// Wählt das dunkle oder helle Theme in einem Schreibvorgang. `colors` sind die Farben eines
+    /// eigenen Themes; bei einem mitgelieferten bleiben sie leer, seine Farben kennt die App.
+    pub fn set_theme(
+        &mut self,
+        dark: bool,
+        name: &str,
+        colors: &[(String, String)],
+    ) -> Result<(), SetError> {
+        let name_key = crate::appearance::theme_key(dark);
+        let layer = self.target(Self::def(name_key));
+        let mut values = vec![(name_key, Some(name))];
+        for tok in crate::appearance::COLOR_TOKENS {
+            let hex = colors.iter().find(|(n, _)| n == tok.name);
+            values.push((tok.key(dark), hex.map(|(_, h)| h.as_str())));
+        }
+        let path = self.path_for(layer).to_path_buf();
+        let bytes = edit_file(&path, |table| {
+            for (key, value) in &values {
+                match value {
+                    Some(v) => table.insert(key, toml_edit::value(*v)),
+                    None => table.remove(key),
+                }
+            }
+        })?;
+        self.written.push((path, bytes));
+        let map = match layer {
+            Source::Repo => &mut self.repo,
+            _ => &mut self.user,
+        };
+        for (key, value) in values {
+            match value {
+                Some(v) => map.insert(key.to_string(), Value::String(v.to_string())),
+                None => map.remove(key),
+            };
+        }
+        Ok(())
+    }
+
     /// Entfernt den Schlüssel aus allen Schichten; es gilt wieder der Standard.
     pub fn reset(&mut self, key: &str) {
         if find(key).is_none() {
@@ -704,7 +742,7 @@ pub(super) fn edit_file_with_header(
     Ok(out.into_bytes())
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
