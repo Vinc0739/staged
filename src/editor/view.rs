@@ -8323,13 +8323,16 @@ mod tests {
             .unwrap();
             vcx.simulate_input(":star");
             vcx.update(|window, cx| window.draw(cx).clear(cx));
+            let insert = w
+                .read_with(&vcx, |v, _| {
+                    v.completion.as_ref().unwrap().offer.items[0].insert.clone()
+                })
+                .unwrap();
+            assert!(insert.starts_with(":ph-") && insert.ends_with(':'));
             vcx.simulate_keystrokes(key);
             vcx.update(|window, cx| window.draw(cx).clear(cx));
-            assert!(
-                text(&w, &mut vcx).contains(":ph-"),
-                "{:?}",
-                text(&w, &mut vcx)
-            );
+            let expected = doc.replacen(" \n", &format!(" {insert}\n"), 1);
+            assert_eq!(text(&w, &mut vcx), expected);
         }
     }
 
