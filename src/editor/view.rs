@@ -2962,6 +2962,12 @@ impl gpui::Element for FlowElement {
             }
             v.flow = Some(flow);
             v.text_bounds = bounds;
+            // Scrollen, neuer Text oder ein anderer Modus schieben etwas anderes unter die Maus.
+            let over = v.box_under(window.mouse_position(), cx);
+            if v.box_hover != over {
+                v.box_hover = over;
+                cx.defer(|cx| cx.refresh_windows());
+            }
             v.focus_changed(focus.is_focused(window), cx);
         });
         self.view.update(cx, |v, _| v.reveal_cursor(p, lh, window));
@@ -8884,6 +8890,18 @@ mod tests {
         assert_eq!(hovered(&mut vcx), Some(6));
         vcx.simulate_mouse_move(at - point(px(12.), px(0.)), None, gpui::Modifiers::none());
         assert_eq!(hovered(&mut vcx), None);
+        // Ohne Mausbewegung: ein anderer Modus ändert, was darunter liegt.
+        let draw = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        };
+        vcx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+        for (mode, want) in [(ViewMode::Preview, None), (ViewMode::Render, Some(6))] {
+            w.update(&mut vcx, |v, _, cx| v.set_view_mode(mode, cx))
+                .unwrap();
+            draw(&mut vcx);
+            assert_eq!(hovered(&mut vcx), want);
+        }
         // Links neben dem Kästchen passiert nichts.
         vcx.simulate_click(at - point(px(12.), px(0.)), gpui::Modifiers::none());
         assert_eq!(text(&w, &mut vcx), "Text\n\n- [ ] eins\n- [x] zwei\n");
