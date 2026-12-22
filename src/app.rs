@@ -2265,6 +2265,9 @@ impl Workspace {
     /// Zeigt den Start-Tab (er ist schon im Modell): keine Notiz, keine Seite.
     fn show_start_tab(&mut self, cx: &mut Context<Self>) {
         self.remember_cursor(cx);
+        // Eine Teilung braucht eine aktive Notiz; ihre Tabs bleiben offen.
+        self.split = None;
+        self.pending_split = false;
         self.editor = None;
         self.page = None;
         self.shown = Some(start_path());
@@ -6148,6 +6151,39 @@ mod tests {
         w.update(cx, |s, window, cx| s.reload_settings(window, cx))
             .unwrap();
         assert_eq!(w.read_with(cx, |s, _| s.sidebar_width()).unwrap(), 400.);
+    }
+
+    #[gpui::test]
+    fn the_start_page_ends_a_split_and_keeps_both_notes_open(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
+        std::fs::write(d.path().join("Zwei.md"), "Welt").unwrap();
+        let w = open_window(cx, d.path());
+        open_note(cx, w, "Eins");
+        w.update(cx, |s, _, _| {
+            let path = s.shown.clone().unwrap();
+            s.tabs.make_permanent(&path);
+        })
+        .unwrap();
+        open_note(cx, w, "Zwei");
+        w.update(cx, |s, window, cx| s.split_pane(false, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let other = w
+            .read_with(cx, |s, _| s.split.as_ref().unwrap().path.clone().unwrap())
+            .unwrap();
+        w.update(cx, |s, window, cx| s.open_start(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(start_active(cx, w) && start_is_drawn(cx, w));
+        assert_eq!(tab_state(cx, w).len(), 2, "beide Notizen bleiben offen");
+        // Zurück zur Notiz der zweiten Seite: sie steht allein da, nicht doppelt.
+        w.update(cx, |s, _, cx| s.open_path(&other, None, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(note_path(cx, w), other);
+        assert!(w.read_with(cx, |s, _| s.split.is_none()).unwrap());
     }
 
     #[gpui::test]
