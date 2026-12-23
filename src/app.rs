@@ -3763,11 +3763,16 @@ impl Workspace {
         }
     }
 
-    /// Alle offenen Notizen schreiben und die Rückmeldung zeigen.
+    /// Alle offenen Notizen schreiben und die Rückmeldung zeigen. Der aktive
+    /// Tab wird dabei fest, auch wenn nichts zu speichern war.
     fn save_all_notes(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.active_note() {
+            self.tabs.make_permanent(&path);
+            self.tabs_changed(cx);
+        }
         let dirty = self.any_dirty(cx);
         self.save_all(cx);
-        if dirty {
+        if dirty && !self.any_dirty(cx) {
             self.say(Notice::info("Alle Notizen gespeichert.", vec![]), cx);
         }
     }
@@ -6856,6 +6861,13 @@ mod tests {
         assert!(notice.text.contains("nicht gespeichert"), "{}", notice.text);
         let labels: Vec<_> = notice.actions.iter().map(|a| a.label.as_str()).collect();
         assert_eq!(labels, ["Erneut versuchen", "Ordner öffnen"]);
+        // Strg S meldet keinen Erfolg, solange das Speichern scheitert.
+        w.update(cx, |s, _, cx| s.save_all_notes(cx)).unwrap();
+        cx.run_until_parked();
+        assert!(!bar.read_with(cx, |b, _| b
+            .notices()
+            .iter()
+            .any(|n| n.text.contains("Alle Notizen gespeichert"))));
         // Problem beheben, „Erneut versuchen“ per Tastatur.
         std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, "Hallo").unwrap();
@@ -7207,6 +7219,39 @@ mod tests {
         cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0 home down enter"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["Zwei", "Drei", "Eins"]);
+    }
+
+    #[gpui::test]
+    fn saving_renaming_or_a_property_makes_the_preview_tab_permanent(cx: &mut TestAppContext) {
+        use crate::notes::storage::Prop;
+        init(cx);
+        let d = notes_fixture(&["A", "B", "C", "D"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "A", 1);
+        assert_eq!(tab_state(cx, w), ["~A"]);
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-s"));
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["A"], "auch ohne Änderung");
+        let sb = sidebar_of(cx, w);
+        click_note(cx, w, "B", 1);
+        let b = entry_of(cx, w, "B");
+        sb.update(cx, |s, cx| s.rename_entry(b, "Neu", cx));
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["A", "Neu"]);
+        click_note(cx, w, "C", 1);
+        let (c, other) = (entry_of(cx, w, "C"), entry_of(cx, w, "D"));
+        let prop = || Prop {
+            k: "Ort".into(),
+            ..Prop::default()
+        };
+        sb.update(cx, |s, cx| {
+            s.change_tree(cx, other, |t| t.add_prop(other, prop()))
+        });
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["A", "Neu", "~C"], "andere Notiz");
+        sb.update(cx, |s, cx| s.change_tree(cx, c, |t| t.add_prop(c, prop())));
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["A", "Neu", "C"]);
     }
 
     #[gpui::test]

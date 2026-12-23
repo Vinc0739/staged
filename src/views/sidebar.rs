@@ -99,7 +99,8 @@ impl SidebarOptions {
 pub enum SidebarEvent {
     /// Eine Notiz soll als Seite geöffnet werden.
     Open(EntryId),
-    /// Die Notiz soll als fester Tab bleiben (Doppelklick, Eingabetaste).
+    /// Die Notiz soll als fester Tab bleiben (Doppelklick, Eingabetaste,
+    /// geänderter Titel, Icon oder Eigenschaft).
     Pin(EntryId),
     /// Die geöffnete Notiz gibt es nicht mehr.
     Closed,
@@ -1084,6 +1085,7 @@ impl SidebarView {
             .get(id)
             .map(|e| e.title.to_string())
             .unwrap_or_default();
+        cx.emit(SidebarEvent::Pin(id));
         self.rename_undo = Some((id, old.clone()));
         self.say_undoable(
             format!("„{old}“ umbenannt in „{new}“."),
@@ -1663,8 +1665,9 @@ impl SidebarView {
                 let this = this.clone();
                 std::rc::Rc::new(move |color, _, cx| {
                     this.update(cx, |this, cx| {
-                        if let Err(e) = this.tree.set_icon_color(id, color.as_deref()) {
-                            this.fail(format!("Farbe nicht änderbar: {e}"), None, cx);
+                        match this.tree.set_icon_color(id, color.as_deref()) {
+                            Ok(_) => cx.emit(SidebarEvent::Pin(id)),
+                            Err(e) => this.fail(format!("Farbe nicht änderbar: {e}"), None, cx),
                         }
                         cx.notify();
                     })
@@ -1688,8 +1691,9 @@ impl SidebarView {
                     IconPick::Emoji(e) => Some(IconChoice::Emoji(e)),
                 };
                 this.update(cx, |this, cx| {
-                    if let Err(e) = this.tree.set_icon(id, icon) {
-                        this.fail(format!("Icon nicht änderbar: {e}"), None, cx);
+                    match this.tree.set_icon(id, icon) {
+                        Ok(_) => cx.emit(SidebarEvent::Pin(id)),
+                        Err(e) => this.fail(format!("Icon nicht änderbar: {e}"), None, cx),
                     }
                     cx.notify();
                 })
@@ -1737,6 +1741,7 @@ impl SidebarView {
                         NodeKind::Node => e.path.clone(),
                     };
                     cx.emit(SidebarEvent::FilesChanged(vec![path]));
+                    cx.emit(SidebarEvent::Pin(id));
                 }
                 true
             }
