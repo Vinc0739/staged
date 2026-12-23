@@ -88,6 +88,8 @@ pub struct ImportPlan {
     pub unchanged: usize,
     /// Nicht übernommene Einträge mit Grund.
     pub skipped: Vec<(String, &'static str)>,
+    /// Theme-Schlüssel, die die Datei nennt, auch mit unverändertem Wert.
+    themes: Vec<&'static str>,
 }
 
 /// Hebt alte Schlüssel einer Importdatei ins neue Schema: `colors.<token>` und
@@ -173,6 +175,12 @@ pub fn plan_import(
             plan.skipped.push((key, "ungültiger Wert"));
             continue;
         };
+        if [true, false]
+            .map(crate::appearance::theme_key)
+            .contains(&def.key)
+        {
+            plan.themes.push(def.key);
+        }
         let old = store.get(def.key).clone();
         if old == value {
             plan.unchanged += 1;
@@ -194,6 +202,14 @@ pub fn plan_import(
 /// Schreibt die geplanten Änderungen; liefert die Schlüssel, die nicht
 /// gesetzt werden konnten.
 pub fn apply_import(store: &mut SettingsStore, plan: &ImportPlan) -> Vec<&'static str> {
+    // Farben ohne Theme (Export von früher) gehören nicht zum gerade gewählten Theme.
+    for dark in [true, false] {
+        let key = crate::appearance::theme_key(dark);
+        let colors = |c: &Change| crate::appearance::color_key_theme(c.key) == Some(dark);
+        if plan.changes.iter().any(colors) && !plan.themes.contains(&key) {
+            store.reset(key);
+        }
+    }
     plan.changes
         .iter()
         .filter(|c| store.set(c.key, c.new.clone()).is_err())
@@ -287,6 +303,20 @@ mod tests {
         let plan = plan_import(&s, text, true).unwrap();
         assert!(apply_import(&mut s, &plan).is_empty());
         assert_eq!(s.get_str("appearance.colors.dark.accent"), "#112233");
+    }
+
+    #[test]
+    fn colors_keep_the_theme_only_if_the_import_names_it() {
+        for (named, want) in [("theme_dark = \"Meins\"\n", "Meins"), ("", "")] {
+            let d = tempfile::tempdir().unwrap();
+            let mut s = store(d.path(), "[appearance]\ntheme_dark = \"Meins\"\n");
+            let text =
+                format!("[appearance]\n{named}[appearance.colors.dark]\naccent = \"#112233\"\n");
+            let plan = plan_import(&s, &text, true).unwrap();
+            assert_eq!(plan.changes.len(), 1);
+            assert!(apply_import(&mut s, &plan).is_empty());
+            assert_eq!(s.get_str("appearance.theme_dark"), want);
+        }
     }
 
     #[test]

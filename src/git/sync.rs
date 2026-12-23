@@ -790,7 +790,7 @@ pub fn first_commit_preview(dir: &Path, include_settings: bool) -> Preview {
                 }
                 stack.push(path);
             } else if ft.is_file() {
-                if is_transient(&path) || (!include_settings && s == super::plan::SETTINGS_FILE) {
+                if is_transient(&path) || (!include_settings && super::plan::is_settings_path(&s)) {
                     continue;
                 }
                 if out.files.len() >= PREVIEW_MAX_FILES {
@@ -1042,7 +1042,7 @@ fn never_auto(git: &Git, rel: &Path, include_settings: bool) -> bool {
     let n = slash(rel);
     is_transient(rel)
         || n.starts_with(".staged/trash/")
-        || (!include_settings && n == super::plan::SETTINGS_FILE)
+        || (!include_settings && super::plan::is_settings_path(&n))
         || std::fs::metadata(git.dir().join(rel))
             .is_ok_and(|m| m.is_file() && m.len() > MAX_AUTO_FILE_BYTES)
 }
@@ -1082,7 +1082,7 @@ fn park(git: &Git, rel: &Path) -> Result<Parked> {
     Ok(Parked {
         rel: rel.to_path_buf(),
         aside,
-        restore: slash(rel) == super::plan::SETTINGS_FILE,
+        restore: super::plan::is_settings_path(&slash(rel)),
     })
 }
 

@@ -2,6 +2,7 @@
 
 const NOTICE: &str = include_str!("../assets/licenses/THIRD_PARTY.txt");
 const PHOSPHOR: &str = include_str!("../assets/icons/phosphor/LICENSE");
+const THEMES: &str = include_str!("../assets/themes/LICENSE");
 const GEIST: &str = include_str!("../assets/fonts/OFL-Geist.txt");
 const JETBRAINS: &str = include_str!("../assets/fonts/OFL-JetBrainsMono.txt");
 
@@ -9,7 +10,7 @@ const JETBRAINS: &str = include_str!("../assets/fonts/OFL-JetBrainsMono.txt");
 pub fn text() -> String {
     let rule = "\n----------------------------------------------------------------\n";
     format!(
-        "{NOTICE}{rule}Phosphor Icons (MIT)\n\n{PHOSPHOR}{rule}Geist Sans, Geist Mono, Geist Pixel (OFL 1.1)\n\n{GEIST}{rule}JetBrains Mono (OFL 1.1)\n\n{JETBRAINS}"
+        "{NOTICE}{rule}Phosphor Icons (MIT)\n\n{PHOSPHOR}{rule}Tinted Theming, Base16-Themes (MIT)\n\n{THEMES}{rule}Geist Sans, Geist Mono, Geist Pixel (OFL 1.1)\n\n{GEIST}{rule}JetBrains Mono (OFL 1.1)\n\n{JETBRAINS}"
     )
 }
 
@@ -26,5 +27,6 @@ mod tests {
         assert!(t.contains("Geist") && t.contains("JetBrains Mono"));
         assert!(t.contains("Geist Sans"), "Geist Sans fehlt im Lizenztext");
         assert!(t.contains("Geist Pixel"));
+        assert!(t.contains("Copyright (c) 2022 Tinted Theming"));
     }
 }

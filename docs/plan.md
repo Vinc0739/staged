@@ -57,7 +57,6 @@ Terminal-Block (```` ```terminal powershell ````):
 - PDF: Seiten beim Scrollen rendern, Text markieren und kopieren, Suche.
 - PowerPoint-Dateien (`.pptx`) anzeigen; heute lassen sie sich nur importieren.
 - Rechtschreibprüfung (die Einstellung `editor.spellcheck` gibt es schon, die Funktion nicht).
-- Themes aus einem Ordner `themes/` im Notiz-Repository laden.
 
 ## Notiz-Graph
 

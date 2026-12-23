@@ -96,6 +96,11 @@ pub enum SyncAction {
 
 pub const SETTINGS_FILE: &str = ".staged/settings.toml";
 
+/// Ob ein Pfad (mit `/`) zu den Einstellungen im Repo gehört: die Datei und die eigenen Themes.
+pub fn is_settings_path(path: &str) -> bool {
+    path == SETTINGS_FILE || path.starts_with(".staged/themes/")
+}
+
 /// Dateien, die das Betriebssystem anlegt und die nie ins Repo gehören.
 pub const OS_JUNK: &[&str] = &[".DS_Store", "Thumbs.db", "desktop.ini"];
 
@@ -127,7 +132,7 @@ pub fn sync_paths(changed: &[PathBuf], include_settings: bool) -> Vec<PathBuf> {
             let n = norm(p);
             !is_transient(p)
                 && !n.starts_with(".staged/trash/")
-                && (include_settings || n != SETTINGS_FILE)
+                && (include_settings || !is_settings_path(&n))
         })
         .cloned()
         .collect()

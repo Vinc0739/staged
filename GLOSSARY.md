@@ -41,6 +41,10 @@ _Vermeiden_: Zeilenzähler
 Ein Bereich des Fensters, der eine Notiz zeigt; das Fenster lässt sich in Seiten teilen.
 _Vermeiden_: Pane, Split, Panel
 
+**Theme**:
+Ein benannter Satz Farben für die ganze App, entweder hell oder dunkel.
+_Vermeiden_: Farbschema, Skin
+
 **Vorläufiger Tab**:
 Ein Tab mit kursivem Titel, den die nächste geöffnete Notiz ersetzt; Bearbeiten oder Speichern macht ihn fest.
 _Vermeiden_: Vorschau-Tab, Preview

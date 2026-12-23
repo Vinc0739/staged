@@ -19,6 +19,7 @@ use toml::Value;
 
 use crate::actions::{menu, OpenSettings};
 use crate::app::{keymap_overrides, AppSettings};
+use crate::appearance::{theme_key, theme_key_mode};
 use crate::keymap::{conflict_with_slot, effective_keys_at};
 use crate::keyspec::{format_keys, keys_from_press};
 use crate::settings::browse::{self, ABOUT, GENERAL, KEYS_TAB};
@@ -27,12 +28,15 @@ use crate::settings::schema::{find, Kind, SettingDef, REGISTRY};
 use crate::settings::transfer::{self, ImportPlan};
 use crate::settings::{SettingsNotice, SettingsStore, Source};
 use crate::theme::{FontFamilies, FontRole, ThemeExt};
+use crate::themes::{self, ThemeData};
 use crate::ui::controls::{
     button, segmented_with_disabled, switch, ButtonKind, OnSelect, CONTROL_H,
 };
+use crate::ui::menu::MenuAnchor;
 use crate::ui::overlay::{OverlayStack, Placement};
 use crate::ui::select_popup::{OnPick as OnPickFn, SelectOption, SelectPopup};
 use crate::ui::text_field::{TextField, TextFieldEvent};
+use crate::views::theme_picker::{self, ThemePicker};
 
 const DIALOG_W: f32 = 960.;
 const NAV_W: f32 = 208.;
@@ -165,7 +169,10 @@ pub struct SettingsView {
     installed: Rc<Vec<SharedString>>,
     note: Option<String>,
     /// Rückmeldung zu Theme-Import und -Export im Reiter „Aussehen“.
-    theme_note: Option<String>,
+    /// Meldung unter der Zeile des dunklen (`true`) oder hellen Themes.
+    theme_note: Option<(bool, String)>,
+    /// Ursprung der gewählten eigenen Themes (hell, dunkel) mit deren Namen.
+    theme_base: [Option<ThemeOrigin>; 2],
     key_filter: Entity<TextField>,
     key_query: String,
     /// Geplanter Import, bis der Nutzer ihn bestätigt oder verwirft.
@@ -199,7 +206,35 @@ fn settings(cx: &App) -> &SettingsStore {
     &cx.global::<AppSettings>().0
 }
 
-/// Ob das gerade wirksame Farbschema ein dunkles ist.
+/// Ob der Wert vom Standard abweicht; das ausdrücklich gewählte Theme „Standard“ tut es nicht.
+fn is_changed(def: &SettingDef, value: &Value) -> bool {
+    let standard = theme_key_mode(def.key).is_some() && value.as_str() == Some(themes::STANDARD);
+    browse::differs_from_default(value, def) && !standard
+}
+
+/// Geänderte Einstellungen einer Kategorie. Die Farben zählen nicht einzeln: sie gehören zum
+/// gewählten Theme und gehen mit ihm zurück.
+fn changed_keys(category: &str, cx: &App) -> Vec<&'static str> {
+    browse::defs_in(category)
+        .into_iter()
+        .filter(|d| crate::appearance::color_key_theme(d.key).is_none())
+        .filter(|d| is_changed(d, settings(cx).get(d.key)))
+        .map(|d| d.key)
+        .collect()
+}
+
+/// Einträge im Menü neben der Theme-Auswahl.
+#[derive(Clone, Copy)]
+enum ThemeAction {
+    New,
+    Rename,
+    Duplicate,
+    Import,
+    Export,
+    Delete,
+}
+
+/// Ob das gerade wirksame Theme ein dunkles ist.
 fn active_dark(cx: &App) -> bool {
     cx.theme().bg_canvas.l < 0.5
 }
@@ -246,6 +281,23 @@ fn display_value(def: &SettingDef, value: &Value) -> String {
     }
 }
 
+/// Ursprung eines eigenen Themes mit dem Namen und dem Ordner, für die er gelesen wurde.
+struct ThemeOrigin {
+    name: String,
+    folder: Option<PathBuf>,
+    base: Option<String>,
+}
+
+/// Farbe der Fläche neben dem Hex-Feld. Ohne eigene Farbe nimmt das Hintergrundmuster die
+/// gedämpfte Textfarbe.
+fn swatch(key: &str, text: &str, theme: &crate::theme::Theme) -> gpui::Hsla {
+    match crate::appearance::parse_color(text) {
+        Some(c) => crate::theme::hsla_of(c),
+        None if crate::appearance::color_token(key).is_none() => theme.fg_muted,
+        None => theme.fg_default,
+    }
+}
+
 impl SettingsView {
     /// Öffnet den Dialog im Overlay-Stack, optional an der Zeile `key`.
     pub fn open(
@@ -255,6 +307,10 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<SettingsView> {
+        // Ein Abgleich oder ein neuer Notizordner kann Farben ohne Theme mitgebracht haben.
+        if cx.has_global::<AppSettings>() {
+            cx.update_global::<AppSettings, _>(|s, _| themes::reconcile(&mut s.0));
+        }
         let vp = window.viewport_size();
         let width = px(DIALOG_W).min(vp.width - px(16.));
         let height = (vp.height - px(96.)).max(px(240.));
@@ -325,6 +381,7 @@ impl SettingsView {
                 installed: Rc::new(installed),
                 note: None,
                 theme_note: None,
+                theme_base: [None, None],
                 key_filter,
                 key_query: String::new(),
                 import: None,
@@ -570,7 +627,23 @@ impl SettingsView {
     }
 
     pub(crate) fn set_value(&mut self, key: &'static str, value: Value, cx: &mut Context<Self>) {
-        let result = self.with_store(cx, |s| s.set(key, value));
+        let result = if crate::appearance::color_key_theme(key).is_some() {
+            // Farben gehören zu einem Theme; leer heißt Farbe des Ursprungs.
+            match find(key).map(|def| crate::settings::schema::validate(def, &value)) {
+                Some(Ok((Value::String(hex), _))) if hex.is_empty() => {
+                    self.reset_key(key, cx);
+                    None
+                }
+                Some(Ok((Value::String(hex), _))) => {
+                    self.set_theme_color(key, hex, cx);
+                    None
+                }
+                Some(Err(e)) => Some(Err(e)),
+                _ => None,
+            }
+        } else {
+            self.with_store(cx, |s| s.set(key, value))
+        };
         match result {
             Some(Err(e)) => {
                 self.field_errors.insert(key, e.to_string());
@@ -580,6 +653,7 @@ impl SettingsView {
             }
         }
         self.sync_field(key, cx);
+        cx.notify();
     }
 
     fn reset_key(&mut self, key: &'static str, cx: &mut Context<Self>) {
@@ -588,18 +662,47 @@ impl SettingsView {
         if key == "git.settings_in_repo" {
             self.plan = None;
         }
-        self.with_store(cx, |s| s.reset(key));
+        if let Some(dark) = theme_key_mode(key) {
+            self.with_store(cx, |s| {
+                s.reset(key);
+                for tok in crate::appearance::COLOR_TOKENS {
+                    s.reset(tok.key(dark));
+                }
+            });
+            self.theme_note = None;
+        } else if let Some(dark) = crate::appearance::color_key_theme(key) {
+            let (t, own) = self.current_theme(dark, cx);
+            let base = themes::base_colors(t.base.as_deref(), dark);
+            let name = crate::appearance::color_token(key).map(|t| t.name);
+            if let Some((_, hex)) = base.into_iter().find(|(n, _)| Some(n.as_str()) == name) {
+                if own {
+                    self.set_theme_color(key, hex, cx);
+                }
+            }
+        } else {
+            self.with_store(cx, |s| s.reset(key));
+        }
         self.sync_field(key, cx);
+    }
+
+    /// Text im Feld einer Einstellung; bei Farben steht immer die geltende da.
+    fn field_text(&mut self, key: &'static str, cx: &App) -> String {
+        let (Some(dark), Some(tok)) = (
+            crate::appearance::color_key_theme(key),
+            crate::appearance::color_token(key),
+        ) else {
+            return browse::value_text(settings(cx).get(key));
+        };
+        let colors = self.current_theme(dark, cx).0.colors;
+        colors
+            .into_iter()
+            .find(|(n, _)| n == tok.name)
+            .map_or_else(String::new, |(_, hex)| hex)
     }
 
     /// Setzt alle Einstellungen einer Kategorie auf den Standard.
     fn reset_category(&mut self, category: &'static str, cx: &mut Context<Self>) {
-        let keys: Vec<&'static str> = browse::defs_in(category)
-            .iter()
-            .filter(|d| browse::differs_from_default(settings(cx).get(d.key), d))
-            .map(|d| d.key)
-            .collect();
-        for key in keys {
+        for key in changed_keys(category, cx) {
             self.reset_key(key, cx);
         }
     }
@@ -756,8 +859,26 @@ impl SettingsView {
             return;
         };
         let failed = self
-            .with_store(cx, |s| transfer::apply_import(s, &plan))
+            .with_store(cx, |s| {
+                let failed = transfer::apply_import(s, &plan);
+                themes::reconcile(s);
+                failed
+            })
             .unwrap_or_default();
+        // Neue Farben für das schon gewählte Theme gehören auch in seine Datei.
+        for dark in [true, false] {
+            let recolored = plan
+                .changes
+                .iter()
+                .any(|c| crate::appearance::color_key_theme(c.key) == Some(dark));
+            let switched = plan.changes.iter().any(|c| c.key == theme_key(dark));
+            let (t, own) = self.current_theme(dark, cx);
+            if recolored && !switched && own {
+                if let Err(e) = themes::save(settings(cx), &t) {
+                    self.theme_note = Some((dark, e));
+                }
+            }
+        }
         self.note = Some(if failed.is_empty() {
             format!("{} Einstellungen importiert.", plan.changes.len())
         } else {
@@ -786,7 +907,7 @@ impl SettingsView {
             return f.clone();
         }
         let key = def.key;
-        let text = browse::value_text(settings(cx).get(key));
+        let text = self.field_text(key, cx);
         let field = cx.new(|cx| {
             let mut f = TextField::new(format!("field-{key}"), "", cx);
             f.set_text(&text, cx);
@@ -828,7 +949,7 @@ impl SettingsView {
         let Some(field) = self.fields.get(key).cloned() else {
             return;
         };
-        let text = browse::value_text(settings(cx).get(key));
+        let text = self.field_text(key, cx);
         if field.read(cx).text() != text {
             field.update(cx, |f, cx| f.set_text(&text, cx));
         }
@@ -839,7 +960,7 @@ impl SettingsView {
             return;
         };
         let text = field.read(cx).text().to_string();
-        if text == browse::value_text(settings(cx).get(key)) {
+        if text == self.field_text(key, cx) {
             self.field_errors.remove(key);
             return;
         }
@@ -878,6 +999,10 @@ impl SettingsView {
     /// aufnehmen oder ins Feld springen.
     fn activate(&mut self, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(def) = find(key) else { return };
+        if let Some(dark) = theme_key_mode(key) {
+            self.open_theme_picker(dark, window, cx);
+            return;
+        }
         match def.kind {
             Kind::Bool | Kind::Choice(_) => self.step(key, 1, window, cx),
             Kind::Keybinding(_) => self.start_recording(key, cx),
@@ -1167,7 +1292,13 @@ impl SettingsView {
     }
 
     fn enable_repo(&mut self, choice: EnableChoice, cx: &mut Context<Self>) {
-        let result = self.with_store(cx, |s| repo_sync::enable(s, choice));
+        let result = self.with_store(cx, |s| {
+            repo_sync::enable(s, choice)?;
+            if choice == EnableChoice::UploadMine {
+                themes::copy_between(s, true)?;
+            }
+            anyhow::Ok(())
+        });
         match result {
             Some(Err(e)) => {
                 if let Some(p) = &mut self.plan {
@@ -1181,7 +1312,18 @@ impl SettingsView {
 
     fn disable_repo(&mut self, keep_copy: bool, cx: &mut Context<Self>) {
         self.confirm = None;
-        self.with_store(cx, |s| repo_sync::disable(s, keep_copy));
+        let copied = self.with_store(cx, |s| {
+            let copied = if keep_copy {
+                themes::copy_between(s, false)
+            } else {
+                Ok(())
+            };
+            repo_sync::disable(s, keep_copy);
+            copied
+        });
+        if let Some(Err(e)) = copied {
+            self.note = Some(format!("Eigene Themes ließen sich nicht kopieren ({e})."));
+        }
         cx.notify();
     }
 
@@ -1493,10 +1635,7 @@ impl SettingsView {
     fn category_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let category = self.category;
-        let changed = browse::defs_in(category)
-            .iter()
-            .filter(|d| browse::differs_from_default(settings(cx).get(d.key), d))
-            .count();
+        let changed = changed_keys(category, cx).len();
         div()
             .flex()
             .items_center()
@@ -1541,7 +1680,11 @@ impl SettingsView {
         let (focus_bg, focus_border) = crate::ui::controls::focus_colors(&theme);
         let deferred = browse::deferred(key);
         let control = self.control(def, &value, window, cx);
-        let reset = browse::differs_from_default(&value, def).then(|| {
+        let resettable = match crate::appearance::color_key_theme(key) {
+            Some(dark) => self.changed_colors(dark, cx).contains(&key),
+            None => is_changed(def, &value),
+        };
+        let reset = resettable.then(|| {
             div()
                 .id(SharedString::from(format!("reset-{key}")))
                 .debug_selector(move || format!("reset-{key}"))
@@ -1693,7 +1836,10 @@ impl SettingsView {
                     .into_any_element()
                 }
             }
-            Kind::Color => self.color_control(def, value, window, cx),
+            Kind::Color => self.color_control(def, window, cx),
+            Kind::Text if theme_key_mode(key).is_some() => {
+                self.theme_control(theme_key_mode(key) == Some(true), cx)
+            }
             Kind::Path if key == "background.image" => self.image_control(def, value, cx),
             Kind::Int { .. } | Kind::Float { .. } => {
                 let theme = cx.theme().clone();
@@ -1892,55 +2038,23 @@ impl SettingsView {
         )
     }
 
-    /// Die Farbe, die gerade wirkt: die eigene oder die des Farbschemas.
-    fn effective_color(&self, key: &str, value: &Value, cx: &App) -> gpui::Hsla {
-        let own = value
-            .as_str()
-            .and_then(crate::appearance::parse_color)
-            .map(crate::theme::hsla_of);
-        own.unwrap_or_else(|| match crate::appearance::color_token(key) {
-            // Der Standard des Themes, zu dem der Schlüssel gehört, auch wenn
-            // es gerade nicht das aktive ist.
-            Some(t) => {
-                let dark = crate::appearance::color_key_theme(key).unwrap_or(true);
-                let base = if dark {
-                    crate::theme::Theme::dark()
-                } else {
-                    crate::theme::Theme::light()
-                };
-                base.color_of(t.name).unwrap_or(cx.theme().fg_default)
-            }
-            None => cx.theme().fg_muted,
-        })
-    }
-
     /// Farbfeld: Farbfläche, Hex-Feld und eine Reihe fester Farben.
     fn color_control(
         &mut self,
         def: &'static SettingDef,
-        value: &Value,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = def.key;
         let theme = cx.theme().clone();
         let field = self.ensure_field(def, window, cx);
-        let shown = self.effective_color(key, value, cx);
+        let initial = crate::appearance::parse_color(&self.field_text(key, cx));
+        let shown = swatch(key, &self.field_text(key, cx), &theme);
         let title = SharedString::from(
             crate::appearance::color_token(key)
                 .map_or("Farbe", |t| t.label)
                 .to_string(),
         );
-        let own = value.as_str().and_then(crate::appearance::parse_color);
-        let initial = own.or_else(|| {
-            let c = shown.to_rgb();
-            Some([
-                (c.r * 255.).round() as u8,
-                (c.g * 255.).round() as u8,
-                (c.b * 255.).round() as u8,
-                (c.a * 255.).round() as u8,
-            ])
-        });
         div()
             .flex()
             .flex_wrap()
@@ -1977,8 +2091,8 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// Öffnet den Farbwähler für eine Farbeinstellung; „Keine“ setzt auf den
-    /// Wert des Farbschemas zurück.
+    /// Öffnet den Farbwähler für eine Farbeinstellung; „Keine“ setzt auf die
+    /// Farbe des Ursprungs zurück.
     fn open_color_popover(
         &mut self,
         key: &'static str,
@@ -2137,89 +2251,433 @@ impl SettingsView {
         }
     }
 
-    /// Wählt einen Eintrag der Theme-Liste: 0 = Standard, sonst ein Beispiel-Theme.
-    fn choose_theme(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix == 0 {
-            for tok in crate::appearance::COLOR_TOKENS {
-                self.reset_key(tok.key(true), cx);
-                self.reset_key(tok.key(false), cx);
-            }
-            self.theme_note = Some("Standardfarben für Hell und Dunkel.".into());
-            cx.notify();
-        } else if let Some(t) = crate::themes::presets().into_iter().nth(ix - 1) {
-            self.apply_theme(t, cx);
+    // ---------------------------------------------------------------- Themes
+
+    /// Das gewählte dunkle oder helle Theme mit allen Farben und ob es ein eigenes ist.
+    fn current_theme(&mut self, dark: bool, cx: &App) -> (ThemeData, bool) {
+        let store = settings(cx);
+        let name = store.get_str(theme_key(dark));
+        let own = crate::theme::stored_colors(store, dark);
+        if let Some(t) = themes::builtin(name, dark) {
+            return (t.clone(), false);
         }
+        if own.is_empty() {
+            let t = ThemeData {
+                name: themes::STANDARD.into(),
+                dark,
+                base: None,
+                colors: themes::base_colors(None, dark),
+            };
+            return (t, false);
+        }
+        // Der Ursprung steht nur in der Datei; er bleibt, solange Name und Ordner gleich bleiben.
+        let folder = themes::folder(store);
+        let slot = &mut self.theme_base[usize::from(dark)];
+        if slot
+            .as_ref()
+            .is_none_or(|o| o.name != name || o.folder != folder)
+        {
+            let base = themes::custom(store)
+                .into_iter()
+                .find(|t| t.name == name)
+                .and_then(|t| t.base);
+            *slot = Some(ThemeOrigin {
+                name: name.to_string(),
+                folder,
+                base,
+            });
+        }
+        let base = slot.as_ref().and_then(|o| o.base.clone());
+        let colors = themes::with_colors(themes::base_colors(base.as_deref(), dark), &own);
+        let t = ThemeData {
+            name: name.to_string(),
+            dark,
+            base,
+            colors,
+        };
+        (t, true)
     }
 
-    /// Übernimmt ein Theme: seine Farben ersetzen die eigenen Farben des Modus, den es meint.
-    pub(crate) fn apply_theme(&mut self, t: crate::themes::ThemeData, cx: &mut Context<Self>) {
-        use crate::appearance::COLOR_TOKENS;
-        let dark = t.dark;
-        for tok in COLOR_TOKENS {
-            self.reset_key(tok.key(dark), cx);
+    /// Farben des dunklen oder hellen Themes, die vom Ursprung eines eigenen Themes abweichen.
+    fn changed_colors(&mut self, dark: bool, cx: &App) -> Vec<&'static str> {
+        let (t, _) = self.current_theme(dark, cx);
+        let base = match &t.base {
+            Some(b) => themes::base_colors(Some(b), dark),
+            // Ein mitgeliefertes Theme weicht nie ab.
+            None if themes::builtin(&t.name, dark).is_some() => return Vec::new(),
+            None => themes::base_colors(None, dark),
+        };
+        crate::appearance::COLOR_TOKENS
+            .iter()
+            .filter(|tok| {
+                let of = |c: &[(String, String)]| {
+                    c.iter()
+                        .find(|(n, _)| n == tok.name)
+                        .map(|(_, h)| h.clone())
+                };
+                of(&t.colors) != of(&base)
+            })
+            .map(|tok| tok.key(dark))
+            .collect()
+    }
+
+    /// Wählt `t` für seinen Modus. Der Modus der App bleibt.
+    pub(crate) fn use_theme(&mut self, t: &ThemeData, cx: &mut Context<Self>) {
+        let own = themes::builtin(&t.name, t.dark).is_none();
+        let colors: &[_] = if own { &t.colors } else { &[] };
+        let result = self.with_store(cx, |s| s.set_theme(t.dark, &t.name, colors));
+        self.theme_note = match result {
+            Some(Err(e)) => Some((t.dark, e.to_string())),
+            _ => None,
+        };
+        self.theme_base[usize::from(t.dark)] = own.then(|| ThemeOrigin {
+            name: t.name.clone(),
+            folder: themes::folder(settings(cx)),
+            base: t.base.clone(),
+        });
+        let keys: Vec<&'static str> = self.fields.keys().copied().collect();
+        for key in keys {
+            self.sync_field(key, cx);
         }
-        for (name, hex) in &t.colors {
-            if let Some(tok) = COLOR_TOKENS.iter().find(|x| x.name == name) {
-                self.set_value(tok.key(dark), Value::String(hex.clone()), cx);
-            }
-        }
-        self.colors_dark = dark;
-        // Das Theme gilt sofort: der Modus folgt seiner Helligkeit.
-        self.set_value(
-            "appearance.theme",
-            Value::String(if dark { "dark" } else { "light" }.into()),
-            cx,
-        );
-        self.theme_note = Some(format!(
-            "Theme „{}“ übernommen; die App läuft jetzt im {}en Modus.",
-            t.name,
-            if dark { "dunkl" } else { "hell" }
-        ));
         cx.notify();
     }
 
-    /// Die Farben, die im Modus `dark` gerade gelten (Standard plus eigene), als Theme.
-    fn current_theme(&self, dark: bool, cx: &mut Context<Self>) -> crate::themes::ThemeData {
-        let t = if dark {
-            crate::theme::Theme::dark()
-        } else {
-            crate::theme::Theme::light()
-        }
-        .with_overrides(&crate::theme::color_overrides(settings(cx), dark));
-        let colors = crate::appearance::COLOR_TOKENS
-            .iter()
-            .filter_map(|tok| {
-                let c = gpui::Rgba::from(t.color_of(tok.name)?);
-                let byte = |v: f32| (v * 255.).round().clamp(0., 255.) as u8;
-                let hex =
-                    crate::appearance::format_color([byte(c.r), byte(c.g), byte(c.b), byte(c.a)]);
-                Some((tok.name.to_string(), hex))
-            })
-            .collect();
-        crate::themes::ThemeData {
-            name: "Eigenes Theme".into(),
-            dark,
-            colors,
+    /// Speichert `t` als eigenes Theme und wählt es.
+    fn save_theme(&mut self, t: &ThemeData, cx: &mut Context<Self>) {
+        let saved = themes::save(settings(cx), t);
+        self.use_theme(t, cx);
+        if let Err(e) = saved {
+            self.theme_note = Some((t.dark, e));
         }
     }
 
-    fn pick_theme_export(&mut self, cx: &mut Context<Self>) {
+    /// Setzt eine Farbe. Ein mitgeliefertes Theme bleibt dabei, wie es ist: die Änderung geht in
+    /// eine eigene Kopie.
+    fn set_theme_color(&mut self, key: &'static str, hex: String, cx: &mut Context<Self>) {
+        let (Some(dark), Some(tok)) = (
+            crate::appearance::color_key_theme(key),
+            crate::appearance::color_token(key),
+        ) else {
+            return;
+        };
+        let (mut t, own) = self.current_theme(dark, cx);
+        if t.colors.iter().any(|(n, h)| n == tok.name && *h == hex) {
+            return;
+        }
+        if !own {
+            t.base = Some(t.name.clone());
+            t.name = themes::unique_name(settings(cx), &t.name, " (angepasst)");
+        }
+        t.colors = themes::with_colors(t.colors, &[(tok.name.to_string(), hex)]);
+        self.save_theme(&t, cx);
+    }
+
+    fn open_theme_picker(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(overlay) = self.overlay.upgrade() else {
+            return;
+        };
+        let key = theme_key(dark);
+        let anchor = self.select_anchors.entry(key).or_default().get();
+        let current = self.current_theme(dark, cx).0.name;
+        let items = themes::custom(settings(cx))
+            .into_iter()
+            .map(|t| (t, true))
+            .chain(themes::builtins().iter().map(|t| (t.clone(), false)))
+            .filter(|(t, _)| t.dark == dark)
+            .collect();
+        let me = cx.weak_entity();
+        ThemePicker::open(
+            &overlay,
+            items,
+            &current,
+            MenuAnchor::Below(anchor),
+            self.focus.clone(),
+            window,
+            cx,
+            move |t, _, cx| {
+                me.update(cx, |this, cx| this.use_theme(&t, cx)).ok();
+            },
+        );
+    }
+
+    /// Fragt nach einem freien Namen; `then` bekommt ihn.
+    fn ask_theme_name(
+        &mut self,
+        title: &str,
+        initial: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl Fn(&mut Self, String, &mut Context<Self>) + 'static,
+    ) {
+        use crate::views::prompt::{PromptDialog, PromptEvent, PromptKind};
+        let Some(overlay) = self.overlay.upgrade() else {
+            return;
+        };
+        // Der eigene Name ist beim Umbenennen nicht vergeben: „nord“ darf „Nord“ werden.
+        let mut taken = themes::names(settings(cx));
+        taken.retain(|n| *n != initial);
+        let before = initial.clone();
+        let dialog = PromptDialog::open(
+            &overlay,
+            PromptKind::Text {
+                title: title.into(),
+                initial,
+                placeholder: "Name des Themes",
+            },
+            taken,
+            self.focus.clone(),
+            window,
+            cx,
+        );
+        cx.subscribe(&dialog, move |this, _, ev: &PromptEvent, cx| {
+            let PromptEvent::Submit(name) = ev;
+            let mut name = themes::clean_name(name);
+            // Der Dialog kennt nur den ungekürzten Namen: gekürzt kann er vergeben sein.
+            if name.to_lowercase() != before.to_lowercase() {
+                name = themes::unique_name(settings(cx), &name, "");
+            }
+            if !name.is_empty() {
+                then(this, name, cx);
+            }
+        })
+        .detach();
+    }
+
+    /// Kopie des gewählten Themes unter `name`; danach gilt die Kopie.
+    fn copy_theme(&mut self, dark: bool, name: String, cx: &mut Context<Self>) {
+        let (mut t, own) = self.current_theme(dark, cx);
+        if !own {
+            t.base = Some(t.name);
+        }
+        t.name = name;
+        self.save_theme(&t, cx);
+    }
+
+    fn rename_theme(&mut self, dark: bool, name: String, cx: &mut Context<Self>) {
+        let (mut t, own) = self.current_theme(dark, cx);
+        if !own || t.name == name {
+            return;
+        }
+        // Erst speichern, dann löschen: so geht bei einem Fehler nichts verloren.
+        let old = std::mem::replace(&mut t.name, name);
+        let store = settings(cx);
+        let result = if old.to_lowercase() == t.name.to_lowercase() {
+            themes::save(store, &t)
+        } else {
+            themes::save(store, &t).and_then(|()| themes::remove(store, &old))
+        };
+        match result {
+            Ok(()) => self.use_theme(&t, cx),
+            Err(e) => self.theme_note = Some((dark, e)),
+        }
+        cx.notify();
+    }
+
+    fn delete_theme(&mut self, dark: bool, cx: &mut Context<Self>) {
+        let (t, own) = self.current_theme(dark, cx);
+        if !own {
+            return;
+        }
+        match themes::remove(settings(cx), &t.name) {
+            Ok(()) => {
+                if let Some(standard) = themes::builtin(themes::STANDARD, dark) {
+                    self.use_theme(standard, cx);
+                }
+            }
+            Err(e) => self.theme_note = Some((dark, e)),
+        }
+        cx.notify();
+    }
+
+    /// Menü hinter „…“ neben der Auswahl.
+    fn open_theme_menu(
+        &mut self,
+        dark: bool,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::picker::{ListPicker, PickItem};
+        let Some(overlay) = self.overlay.upgrade() else {
+            return;
+        };
+        let own = self.current_theme(dark, cx).1;
+        let entries: Vec<(ThemeAction, &'static str, &'static str)> = [
+            (ThemeAction::New, "Neues Theme …", "plus"),
+            (ThemeAction::Rename, "Umbenennen …", "pencil-simple"),
+            (ThemeAction::Duplicate, "Duplizieren", "copy"),
+            (ThemeAction::Import, "Importieren …", "download-simple"),
+            (ThemeAction::Export, "Exportieren …", "export"),
+            (ThemeAction::Delete, "Löschen …", "trash"),
+        ]
+        .into_iter()
+        .filter(|(a, ..)| own || !matches!(a, ThemeAction::Rename | ThemeAction::Delete))
+        .collect();
+        let items = entries
+            .iter()
+            .map(|(_, label, icon)| PickItem::new(*label).icon(icon))
+            .collect();
+        let me = cx.weak_entity();
+        ListPicker::open(
+            &overlay,
+            items,
+            0,
+            MenuAnchor::AtPoint(at),
+            self.focus.clone(),
+            window,
+            cx,
+            move |ix, window, cx| {
+                me.update(cx, |this, cx| {
+                    this.theme_action(entries[ix].0, dark, window, cx)
+                })
+                .ok();
+            },
+        );
+    }
+
+    fn theme_action(
+        &mut self,
+        action: ThemeAction,
+        dark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.current_theme(dark, cx).0.name;
+        match action {
+            ThemeAction::New => {
+                let free = themes::unique_name(settings(cx), &name, "");
+                self.ask_theme_name("Neues Theme", free, window, cx, move |this, name, cx| {
+                    this.copy_theme(dark, name, cx)
+                });
+            }
+            ThemeAction::Rename => {
+                self.ask_theme_name(
+                    "Theme umbenennen",
+                    name,
+                    window,
+                    cx,
+                    move |this, name, cx| this.rename_theme(dark, name, cx),
+                );
+            }
+            ThemeAction::Duplicate => {
+                let free = themes::unique_name(settings(cx), &name, " (Kopie)");
+                self.copy_theme(dark, free, cx);
+            }
+            ThemeAction::Import => self.pick_theme_import(dark, cx),
+            ThemeAction::Export => self.pick_theme_export(dark, cx),
+            ThemeAction::Delete => {
+                use crate::ui::confirm::{ConfirmDialog, ConfirmEvent};
+                let Some(overlay) = self.overlay.upgrade() else {
+                    return;
+                };
+                let dialog = ConfirmDialog::open(
+                    &overlay,
+                    format!("Theme „{name}“ löschen?"),
+                    "Danach gilt wieder das Theme „Standard“.",
+                    "Löschen",
+                    true,
+                    self.focus.clone(),
+                    window,
+                    cx,
+                );
+                cx.subscribe(&dialog, move |this, _, _: &ConfirmEvent, cx| {
+                    this.delete_theme(dark, cx)
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Zeile „Dunkles Theme“ oder „Helles Theme“: Vorschau und Name öffnen die Auswahl.
+    fn theme_control(&mut self, dark: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let small = cx
+            .try_global::<crate::theme::Fonts>()
+            .map_or(px(12.), |f| f.scale.ui_small);
+        let key = theme_key(dark);
+        let (current, own) = self.current_theme(dark, cx);
+        let cell = self.select_anchors.entry(key).or_default().clone();
+        let note = self.theme_note.clone().filter(|(d, _)| *d == dark);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("select-{key}")))
+                            .debug_selector(move || format!("select-{key}"))
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .p_1()
+                            .pr_3()
+                            .w(px(440.))
+                            .border_1()
+                            .border_color(theme.border_strong)
+                            .bg(theme.bg_overlay)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .child(
+                                canvas(move |b, _, _| cell.set(b), |_, _, _, _| {})
+                                    .absolute()
+                                    .size_full(),
+                            )
+                            .child(theme_picker::preview(&theme_picker::theme_of(&current)))
+                            .child(div().flex_1().min_w_0().truncate().child(current.name))
+                            .when(own, |d| {
+                                d.child(theme_picker::custom_mark(
+                                    SharedString::from(format!("custom-{key}")),
+                                    cx,
+                                ))
+                            })
+                            .child(crate::icons::icon("caret-down").color(theme.fg_muted))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.open_theme_picker(dark, window, cx)
+                            })),
+                    )
+                    .child(crate::ui::controls::tipped(
+                        "Neu, duplizieren, importieren …",
+                        crate::ui::controls::icon_button(
+                            SharedString::from(format!("menu-{key}")),
+                            "dots-three",
+                            false,
+                            cx,
+                        )
+                        .debug_selector(move || format!("menu-{key}"))
+                        .on_click(cx.listener(
+                            move |this, ev: &ClickEvent, window, cx| {
+                                this.open_theme_menu(dark, ev.position(), window, cx)
+                            },
+                        )),
+                    )),
+            )
+            .children(note.map(|(_, n)| div().text_size(small).text_color(theme.fg_muted).child(n)))
+            .into_any_element()
+    }
+
+    fn pick_theme_export(&mut self, dark: bool, cx: &mut Context<Self>) {
         let dir = settings(cx)
             .user_path()
             .parent()
             .map(std::path::Path::to_path_buf)
             .unwrap_or_default();
-        let dark = self.colors_dark;
-        let theme = self.current_theme(dark, cx);
-        let rx = cx.prompt_for_new_path(&dir, Some("staged-theme.toml"));
+        let theme = self.current_theme(dark, cx).0;
+        let file = format!("{}.toml", themes::file_stem(&theme.name));
+        let rx = cx.prompt_for_new_path(&dir, Some(&file));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = rx.await {
-                let note = match std::fs::write(&path, crate::themes::to_toml(&theme)) {
+                let note = match std::fs::write(&path, themes::to_toml(&theme)) {
                     Ok(()) => format!("Theme exportiert nach {}.", path.display()),
                     Err(e) => format!("Der Export ist fehlgeschlagen ({e})."),
                 };
                 this.update(cx, |this, cx| {
-                    this.theme_note = Some(note);
+                    this.theme_note = Some((dark, note));
                     cx.notify();
                 })
                 .ok();
@@ -2228,7 +2686,7 @@ impl SettingsView {
         .detach();
     }
 
-    fn pick_theme_import(&mut self, cx: &mut Context<Self>) {
+    fn pick_theme_import(&mut self, dark: bool, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -2238,7 +2696,7 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(path) = paths.first().cloned() {
-                    this.update(cx, |this, cx| this.import_theme_file(&path, cx))
+                    this.update(cx, |this, cx| this.import_theme_file(&path, dark, cx))
                         .ok();
                 }
             }
@@ -2246,29 +2704,38 @@ impl SettingsView {
         .detach();
     }
 
-    pub(crate) fn import_theme_file(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+    /// Eine Theme-Datei wird zum eigenen Theme und gilt für den Modus, den sie nennt. Fehler
+    /// stehen unter der Zeile, von der der Import ausging (`from_dark`).
+    pub(crate) fn import_theme_file(
+        &mut self,
+        path: &std::path::Path,
+        from_dark: bool,
+        cx: &mut Context<Self>,
+    ) {
         match std::fs::read_to_string(path)
             .map_err(|e| format!("Die Datei ließ sich nicht lesen ({e})."))
-            .and_then(|text| crate::themes::from_toml(&text))
+            .and_then(|text| themes::from_toml(&text))
         {
-            Ok(theme) => self.apply_theme(theme, cx),
-            Err(message) => {
-                self.theme_note = Some(message);
-                cx.notify();
+            Ok(mut t) => {
+                t.name = themes::unique_name(settings(cx), &t.name, "");
+                self.save_theme(&t, cx);
+                let mode = if t.dark { "dunkles" } else { "helles" };
+                self.theme_note.get_or_insert_with(|| {
+                    let note = format!("„{}“ importiert und als {mode} Theme gewählt.", t.name);
+                    (from_dark, note)
+                });
             }
+            Err(message) => self.theme_note = Some((from_dark, message)),
         }
+        cx.notify();
     }
 
-    /// Setzt alle eigenen Farben zurück.
+    /// Setzt alle Farben des eigenen Themes auf die seines Ursprungs.
     fn reset_colors(&mut self, cx: &mut Context<Self>) {
-        let dark = self.colors_dark;
-        let keys: Vec<&'static str> = crate::appearance::COLOR_TOKENS
-            .iter()
-            .map(|t| t.key(dark))
-            .filter(|k| settings(cx).source(k) != Source::Default)
-            .collect();
-        for key in keys {
-            self.reset_key(key, cx);
+        let (mut t, own) = self.current_theme(self.colors_dark, cx);
+        if own {
+            t.colors = themes::base_colors(t.base.as_deref(), t.dark);
+            self.save_theme(&t, cx);
         }
     }
 
@@ -2281,21 +2748,8 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
-        // Ein Beispiel-Theme gibt es nur in einer Variante: der andere Reiter ist ausgegraut und
-        // der Dialog zeigt die Farben dieser Variante.
-        let only = self
-            .detect_theme(cx)
-            .checked_sub(1)
-            .and_then(|i| crate::themes::presets().into_iter().nth(i))
-            .map(|p| p.dark);
-        if let Some(d) = only {
-            self.colors_dark = d;
-        }
         let dark = self.colors_dark;
-        let changed = crate::appearance::COLOR_TOKENS
-            .iter()
-            .filter(|t| settings(cx).source(t.key(dark)) != Source::Default)
-            .count();
+        let changed = self.changed_colors(dark, cx).len();
         let on_select: OnSelect = {
             let me = cx.weak_entity();
             Rc::new(move |ix, _, cx| {
@@ -2321,7 +2775,7 @@ impl SettingsView {
                                 "colors-theme",
                                 &["Dunkel", "Hell"],
                                 usize::from(!dark),
-                                &only.map_or(Vec::new(), |d| vec![usize::from(d)]),
+                                &[],
                                 Some(on_select),
                                 cx,
                             ),
@@ -2343,7 +2797,6 @@ impl SettingsView {
                             )
                         }),
                 )
-                .child(self.theme_row(cx))
             })
             .child(
                 div()
@@ -2355,76 +2808,6 @@ impl SettingsView {
                     .border_color(theme.border_default)
                     .text_color(theme.fg_muted)
                     .child(title),
-            )
-            .into_any_element()
-    }
-
-    /// Beispiel-Themes, Import und Export.
-    fn theme_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
-        let small = cx.global::<crate::theme::Fonts>().scale.ui_small;
-        // Standard und die Beispiele als Auswahlliste; Standard setzt die Farben beider Modi zurück.
-        let mut labels: Vec<&'static str> = vec!["Standard"];
-        labels.extend(crate::themes::PRESET_NAMES);
-        if self.detect_theme(cx) > crate::themes::PRESET_NAMES.len() {
-            labels.push("Eigene Farben");
-        }
-        let me = cx.weak_entity();
-        let on_select: OnSelect = Rc::new(move |ix, _, cx| {
-            me.update(cx, |this, cx| this.choose_theme(ix, cx)).ok();
-        });
-        let presets = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(div().child("Theme"))
-            .child(self.select_control_ro(&labels, on_select, cx));
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .px_3()
-            .pb_2()
-            .child(
-                div()
-                    .text_size(small)
-                    .text_color(theme.fg_muted)
-                    .child("Themes: Beispiele übernehmen oder eigene Dateien tauschen."),
-            )
-            .child(presets)
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        button(
-                            "theme-import",
-                            "Theme importieren …",
-                            ButtonKind::Secondary,
-                            cx,
-                        )
-                        .debug_selector(|| "theme-import".into())
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.pick_theme_import(cx)),
-                        ),
-                    )
-                    .child(
-                        button(
-                            "theme-export",
-                            "Theme exportieren …",
-                            ButtonKind::Secondary,
-                            cx,
-                        )
-                        .debug_selector(|| "theme-export".into())
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.pick_theme_export(cx)),
-                        ),
-                    ),
-            )
-            .children(
-                self.theme_note
-                    .clone()
-                    .map(|n| div().text_size(small).text_color(theme.fg_muted).child(n)),
             )
             .into_any_element()
     }
@@ -2502,45 +2885,6 @@ impl SettingsView {
                 .ok();
             })
             .into_any_element()
-    }
-
-    /// Welcher Listeneintrag zu den geltenden Farben passt: 0 = Standard (keine eigenen Farben),
-    /// 1 bis n = Beispiel-Theme, n + 1 = eigene Farben (passen zu keinem Beispiel).
-    fn detect_theme(&self, cx: &App) -> usize {
-        use crate::appearance::COLOR_TOKENS;
-        let store = settings(cx);
-        let any = COLOR_TOKENS.iter().any(|t| {
-            store.source(t.key(true)) != Source::Default
-                || store.source(t.key(false)) != Source::Default
-        });
-        if !any {
-            return 0;
-        }
-        let presets = crate::themes::presets();
-        let matching = presets.iter().position(|p| {
-            p.dark == active_dark(cx)
-                && p.colors.iter().all(|(name, hex)| {
-                    COLOR_TOKENS
-                        .iter()
-                        .find(|t| t.name == name)
-                        .is_some_and(|t| {
-                            crate::appearance::normalize_color(store.get_str(t.key(p.dark)))
-                                .is_some_and(|v| v == *hex)
-                        })
-                })
-        });
-        matching.map_or(presets.len() + 1, |i| i + 1)
-    }
-
-    /// Auswahlliste der Themes (zeigt das Theme, das gerade gilt).
-    fn select_control_ro(
-        &mut self,
-        labels: &[&'static str],
-        on_select: OnSelect,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let selected = self.detect_theme(cx).min(labels.len().saturating_sub(1));
-        self.select_control("theme-select", labels, selected, &[], on_select, cx)
     }
 
     fn font_control(
@@ -4926,14 +5270,15 @@ mod tests {
         let before = store(&mut vcx, |s| {
             s.get_str("appearance.colors.dark.accent").to_string()
         });
-        // „Keine“ stellt die Farbe des Farbschemas wieder her.
+        // „Keine“ stellt die Farbe des Ursprungs wieder her.
         click(&mut vcx, "color-appearance.colors.dark.accent");
         click(&mut vcx, "color-none");
         assert_eq!(
             store(&mut vcx, |s| s
                 .get_str("appearance.colors.dark.accent")
                 .to_string()),
-            ""
+            "#4493f8",
+            "Farbe des Ursprungs"
         );
         view.update(&mut vcx, |v, cx| {
             v.set_value(
@@ -4967,7 +5312,8 @@ mod tests {
             store(&mut vcx, |s| s
                 .get_str("appearance.colors.dark.accent")
                 .to_string()),
-            ""
+            "#4493f8",
+            "Farbe des Ursprungs"
         );
         // Zurücksetzen aller Farben, nicht der anderen Einstellungen.
         view.update(&mut vcx, |v, cx| {
@@ -4990,13 +5336,13 @@ mod tests {
             store(&mut vcx, |s| s
                 .get_str("appearance.colors.dark.bg_canvas")
                 .to_string()),
-            ""
+            "#121212"
         );
         assert_eq!(
             store(&mut vcx, |s| s
                 .get_str("appearance.colors.dark.danger")
                 .to_string()),
-            ""
+            "#f85149"
         );
         assert_eq!(
             store(&mut vcx, |s| s.get_str("background.pattern").to_string()),
@@ -5062,7 +5408,7 @@ mod tests {
             store(&mut vcx, |s| s
                 .get_str("appearance.colors.light.accent")
                 .to_string()),
-            ""
+            "#0969da"
         );
         assert_eq!(
             store(&mut vcx, |s| s
@@ -5075,6 +5421,222 @@ mod tests {
             v.go_to("appearance.colors.dark.danger", window, cx)
         });
         assert!(view.read_with(&vcx, |v, _| v.colors_dark()));
+    }
+
+    #[gpui::test]
+    fn picking_a_theme_previews_it_and_only_enter_keeps_it(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "[appearance]\ntheme = \"light\"\n");
+        let view = open(&fx, cx, Some("appearance.theme_dark"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        let canvas = |vcx: &mut VisualTestContext| vcx.update(|_, cx| cx.theme().bg_canvas);
+        let before = canvas(&mut vcx);
+        click(&mut vcx, "select-appearance.theme_dark");
+        assert!(vcx.debug_bounds("theme-picker").is_some());
+        vcx.simulate_input("drac");
+        vcx.run_until_parked();
+        let dracula = crate::theme::hsla_of([0x28, 0x2a, 0x36, 255]);
+        assert_eq!(canvas(&mut vcx), dracula, "Vorschau in der ganzen App");
+        assert_eq!(
+            store(&mut vcx, |s| s.get_str("appearance.theme_dark").to_string()),
+            "",
+            "noch nichts gespeichert"
+        );
+        vcx.simulate_keystrokes("escape");
+        vcx.executor().advance_clock(Duration::from_secs(1));
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("theme-picker").is_none());
+        assert_eq!(canvas(&mut vcx), before, "Esc stellt zurück");
+
+        click(&mut vcx, "select-appearance.theme_dark");
+        vcx.simulate_input("drac");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        store(&mut vcx, |s| {
+            assert_eq!(s.get_str("appearance.theme_dark"), "Dracula");
+            assert_eq!(s.get_str("appearance.theme"), "light", "der Modus bleibt");
+            assert!(crate::theme::color_overrides(s, true)
+                .contains(&("bg_canvas".into(), "#282a36".into())));
+        });
+        // Zurücksetzen der Zeile führt zum Standard.
+        click(&mut vcx, "reset-appearance.theme_dark");
+        store(&mut vcx, |s| {
+            assert!(crate::theme::color_overrides(s, true).is_empty())
+        });
+        let _ = view;
+    }
+
+    #[gpui::test]
+    fn reopening_the_theme_picker_while_it_fades_out_keeps_no_preview(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "");
+        let view = open(&fx, cx, Some("appearance.theme_dark"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        vcx.update(|_, cx| crate::ui::motion::Motion::animated().install(cx));
+        let before = vcx.update(|_, cx| cx.theme().bg_canvas);
+        let pick = |vcx: &mut VisualTestContext| {
+            view.update_in(vcx, |v, window, cx| v.open_theme_picker(true, window, cx));
+            vcx.run_until_parked();
+        };
+        pick(&mut vcx);
+        vcx.simulate_input("drac");
+        assert_ne!(vcx.update(|_, cx| cx.theme().bg_canvas), before);
+        vcx.simulate_keystrokes("escape");
+        pick(&mut vcx);
+        fx.stack.read_with(&vcx, |s, _| {
+            assert_eq!(
+                (s.len(), s.closing_len()),
+                (2, 1),
+                "die alte blendet noch aus"
+            )
+        });
+        vcx.executor().advance_clock(Duration::from_secs(1));
+        vcx.simulate_keystrokes("escape");
+        vcx.executor().advance_clock(Duration::from_secs(1));
+        vcx.run_until_parked();
+        assert_eq!(fx.stack.read_with(&vcx, |s, _| s.len()), 1);
+        assert_eq!(vcx.update(|_, cx| cx.theme().bg_canvas), before);
+    }
+
+    #[gpui::test]
+    fn changing_a_colour_of_a_builtin_theme_makes_a_custom_copy(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "[appearance]\ntheme_dark = \"Dracula\"\n");
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        let accent = "appearance.colors.dark.accent";
+        view.update(&mut vcx, |v, cx| {
+            v.set_value(accent, Value::String("#112233".into()), cx)
+        });
+        let own = store(&mut vcx, |s| {
+            assert_eq!(s.get_str("appearance.theme_dark"), "Dracula (angepasst)");
+            assert_eq!(s.get_str("appearance.colors.dark.bg_canvas"), "#282a36");
+            themes::custom(s)
+        });
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].base.as_deref(), Some("Dracula"));
+        // Weitere Änderungen landen im selben Theme, Zurücksetzen kennt den Ursprung.
+        view.update(&mut vcx, |v, cx| {
+            v.set_value(
+                "appearance.colors.dark.danger",
+                Value::String("#445566".into()),
+                cx,
+            );
+            assert_eq!(v.changed_colors(true, cx).len(), 2);
+            v.reset_key(accent, cx);
+            assert_eq!(
+                v.changed_colors(true, cx),
+                ["appearance.colors.dark.danger"]
+            );
+        });
+        store(&mut vcx, |s| {
+            assert_eq!(s.get_str(accent), "#bd93f9");
+            assert_eq!(themes::custom(s).len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn an_import_recolours_the_chosen_theme_and_its_origin_follows_the_folder(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = fixture(cx, "[appearance]\ntheme_dark = \"Nord\"\n");
+        let view = open(&fx, cx, None);
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        view.update(&mut vcx, |v, cx| v.copy_theme(true, "Meins".into(), cx));
+        let file = fx.dir.path().join("import.toml");
+        std::fs::write(
+            &file,
+            "[appearance]\ntheme_dark = \"Meins\"\n[appearance.colors.dark]\naccent = \"#112233\"\n",
+        )
+        .unwrap();
+        view.update(&mut vcx, |v, cx| {
+            v.begin_import(&file, cx);
+            v.apply_import(cx);
+        });
+        let own = store(&mut vcx, |s| {
+            assert_eq!(s.get_str("appearance.theme_dark"), "Meins");
+            themes::custom(s)
+        });
+        assert_eq!(own.len(), 1);
+        assert!(own[0].colors.contains(&("accent".into(), "#112233".into())));
+        // Im Repo liegt ein gleichnamiges Theme mit anderem Ursprung.
+        let text = themes::to_toml(&ThemeData {
+            base: Some("Dracula".into()),
+            ..own[0].clone()
+        });
+        let dir = fx.repo_file().with_file_name("themes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("theme-meins.toml"), text).unwrap();
+        let base = |vcx: &mut VisualTestContext| {
+            view.update(vcx, |v, cx| v.current_theme(true, cx).0.base)
+        };
+        assert_eq!(base(&mut vcx).as_deref(), Some("Nord"));
+        vcx.update(|_, cx| {
+            cx.update_global::<AppSettings, _>(|s, _| {
+                s.0.set("git.settings_in_repo", Value::Boolean(true))
+                    .unwrap()
+            })
+        });
+        assert_eq!(base(&mut vcx).as_deref(), Some("Dracula"));
+    }
+
+    #[test]
+    fn an_empty_pattern_colour_shows_the_muted_text_colour() {
+        let t = crate::theme::Theme::dark();
+        let key = "background.pattern_color";
+        assert_eq!(swatch(key, "", &t), t.fg_muted);
+        let red = crate::theme::hsla_of([255, 0, 0, 255]);
+        assert_eq!(swatch(key, "#ff0000", &t), red);
+    }
+
+    #[gpui::test]
+    fn custom_themes_are_named_renamed_copied_imported_and_deleted(cx: &mut TestAppContext) {
+        let fx = fixture(cx, "[appearance]\ntheme_dark = \"Nord\"\n");
+        let view = open(&fx, cx, Some("appearance.theme_dark"));
+        let mut vcx = VisualTestContext::from_window(fx.window.into(), cx);
+        let names = |vcx: &mut VisualTestContext| -> Vec<String> {
+            store(vcx, |s| {
+                themes::custom(s).into_iter().map(|t| t.name).collect()
+            })
+        };
+        let chosen = |vcx: &mut VisualTestContext| {
+            store(vcx, |s| s.get_str("appearance.theme_dark").to_string())
+        };
+        // Über das Menü: „Neues Theme …“ schlägt einen freien Namen vor.
+        click(&mut vcx, "menu-appearance.theme_dark");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(names(&mut vcx), ["Nord 2"]);
+        assert_eq!(chosen(&mut vcx), "Nord 2");
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.theme_action(ThemeAction::Rename, true, window, cx)
+        });
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a"));
+        vcx.simulate_input("nord 2");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(names(&mut vcx), ["nord 2"], "nur Großschreibung geändert");
+        view.update(&mut vcx, |v, cx| v.rename_theme(true, "Fjord".into(), cx));
+        assert_eq!(names(&mut vcx), ["Fjord"]);
+        view.update_in(&mut vcx, |v, window, cx| {
+            v.theme_action(ThemeAction::Duplicate, true, window, cx)
+        });
+        assert_eq!(names(&mut vcx), ["Fjord", "Fjord (Kopie)"]);
+        // Import: eigenes Theme mit freiem Namen, im Modus der Datei; der andere bleibt.
+        let file = fx.dir.path().join("x.toml");
+        std::fs::write(
+            &file,
+            "name = \"Fjord\"\nmode = \"light\"\n[colors]\naccent = \"#123456\"\n",
+        )
+        .unwrap();
+        view.update(&mut vcx, |v, cx| v.import_theme_file(&file, true, cx));
+        store(&mut vcx, |s| {
+            assert_eq!(s.get_str("appearance.theme_light"), "Fjord 2");
+            assert_eq!(s.get_str("appearance.colors.light.accent"), "#123456");
+        });
+        assert_eq!(chosen(&mut vcx), "Fjord (Kopie)");
+        view.update(&mut vcx, |v, cx| v.delete_theme(true, cx));
+        assert_eq!(chosen(&mut vcx), themes::STANDARD);
+        assert_eq!(names(&mut vcx), ["Fjord", "Fjord 2"]);
     }
 
     #[gpui::test]

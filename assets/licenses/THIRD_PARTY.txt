@@ -4,6 +4,14 @@ Phosphor Icons (Gewicht "Regular"), Version 2.1.1, Paket @phosphor-icons/core
   Copyright (c) 2023 Phosphor Icons, Lizenz: MIT
   https://phosphoricons.com
 
+Base16-Themes aus tinted-theming/schemes (Farben der meisten Themes)
+  Copyright (c) 2022 Tinted Theming, Lizenz: MIT
+  https://github.com/tinted-theming/schemes
+
+Night Owl und Light Owl (Farbwerte aus sdras/night-owl-vscode-theme)
+  Copyright (c) 2018 Sarah Drasner, Lizenz: MIT
+  https://github.com/sdras/night-owl-vscode-theme
+
 Geist Sans, Geist Mono und Geist Pixel (Square, Grid, Circle, Triangle, Line)
   Copyright (c) 2023 Vercel, in collaboration with basement.studio, Lizenz: SIL Open Font License 1.1
 
