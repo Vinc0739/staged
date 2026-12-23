@@ -991,13 +991,9 @@ impl PropsPanel {
                     .into_any_element(),
                 None => div().into_any_element(),
             },
-            None if e.prop.t == PropType::Checkbox => icon(if e.prop.v == "true" {
-                "check-square"
-            } else {
-                "square"
-            })
-            .size(ICON_SM)
-            .into_any_element(),
+            None if e.prop.t == PropType::Checkbox => {
+                crate::ui::controls::check_box(e.prop.v == "true", &theme).into_any_element()
+            }
             None if e.prop.v.is_empty() => div()
                 .text_color(theme.fg_muted)
                 .child("Leer")
@@ -1129,6 +1125,7 @@ impl PropsPanel {
                 cell(1)
                     .when(picking, |d| d.bg(focus_bg).border_color(focus_border))
                     .debug_selector(move || format!("prop-value-{ix}"))
+                    .group(crate::ui::controls::CHECK_GROUP)
                     .flex_1()
                     .min_w_0()
                     .cursor_pointer()

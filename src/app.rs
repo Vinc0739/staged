@@ -2265,6 +2265,9 @@ impl Workspace {
     /// Zeigt den Start-Tab (er ist schon im Modell): keine Notiz, keine Seite.
     fn show_start_tab(&mut self, cx: &mut Context<Self>) {
         self.remember_cursor(cx);
+        // Eine Teilung braucht eine aktive Notiz; ihre Tabs bleiben offen.
+        self.split = None;
+        self.pending_split = false;
         self.editor = None;
         self.page = None;
         self.shown = Some(start_path());
@@ -2274,13 +2277,9 @@ impl Workspace {
         self.tabs_changed(cx);
     }
 
-    /// Aktion „Startseite öffnen“: genau ein Start-Tab, der in der Tab-Folge
-    /// mitläuft; ist er schon offen, wird er nur aktiv.
+    /// Aktion „Startseite öffnen“: zeigt sie statt der Notiz. Offene Tabs
+    /// bleiben, ein Klick auf einen führt zurück.
     pub(crate) fn open_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Nur ohne offene Notiz: sonst bliebe die Startseite als versteckter Tab liegen.
-        if self.tabs.tabs().iter().any(|t| !is_start(&t.path)) {
-            return;
-        }
         self.tabs.open(&start_path(), OpenMode::Preview);
         self.show_start_tab(cx);
         let focus = self.start.read(cx).focus_handle(cx);
@@ -2295,19 +2294,7 @@ impl Workspace {
         if self.root.is_none() {
             return;
         }
-        // Eine offene Vorschau-Notiz weicht der Startseite: erst sichern, dann freigeben.
-        let mut probe = self.tabs.clone();
-        if let Some(old) = probe.open(&start_path(), OpenMode::Preview).replaced {
-            if !self.flush_ok(&old, cx) {
-                self.tabs.make_permanent(&old);
-            }
-        }
-        if let Some(old) = self.tabs.open(&start_path(), OpenMode::Preview).replaced {
-            self.drop_view(&old, cx);
-        }
-        self.show_start_tab(cx);
-        let focus = self.start.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
+        self.open_start(window, cx);
     }
 
     /// Ohne offenen Tab erscheint die Startseite als Tab (Einstellung
@@ -3776,11 +3763,16 @@ impl Workspace {
         }
     }
 
-    /// Alle offenen Notizen schreiben und die Rückmeldung zeigen.
+    /// Alle offenen Notizen schreiben und die Rückmeldung zeigen. Der aktive
+    /// Tab wird dabei fest, auch wenn nichts zu speichern war.
     fn save_all_notes(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.active_note() {
+            self.tabs.make_permanent(&path);
+            self.tabs_changed(cx);
+        }
         let dirty = self.any_dirty(cx);
         self.save_all(cx);
-        if dirty {
+        if dirty && !self.any_dirty(cx) {
             self.say(Notice::info("Alle Notizen gespeichert.", vec![]), cx);
         }
     }
@@ -5352,13 +5344,29 @@ mod tests {
         open_note(cx, w, "Eins");
         assert_eq!(start_tabs(cx, w), 0);
         assert!(!start_is_drawn(cx, w));
-        // Mit offener Notiz tut die Aktion nichts: die Startseite ist keine eigene Seite.
+        // Mit offener Notiz springt die Aktion zur Startseite; auch der vorläufige Tab bleibt.
         w.update(cx, |s, window, cx| s.open_start(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(start_active(cx, w) && start_is_drawn(cx, w));
+        assert_eq!(tab_state(cx, w), ["~Eins"], "Notizen bleiben offen");
+        // Strg W schließt nur die Startseite und führt zur Notiz zurück.
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-w"));
+        cx.run_until_parked();
+        assert!(note_path(cx, w).ends_with("Eins.md"));
+        // Ein Klick auf den Tab ebenso.
+        w.update(cx, |s, window, cx| s.open_start(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let eins = w
+            .read_with(cx, |s, _| s.tabs.tabs()[0].path.clone())
+            .unwrap();
+        w.update(cx, |s, _, cx| s.open_path(&eins, None, cx))
             .unwrap();
         cx.run_until_parked();
         assert_eq!(start_tabs(cx, w), 0);
         assert!(!start_is_drawn(cx, w));
-        assert_eq!(tab_state(cx, w), ["~Eins"], "Notizen bleiben offen");
+        assert_eq!(tab_state(cx, w), ["~Eins"]);
     }
 
     #[gpui::test]
@@ -5819,21 +5827,20 @@ mod tests {
                     );
                 }
                 "OpenStart" => {
-                    // Mit offener Notiz bleibt die Startseite zu: keine eigene Seite.
+                    // Auch mit offener Notiz; die nächste geöffnete löst sie ab.
                     press(cx, id);
-                    assert_eq!(
-                        w.read_with(cx, |s, _| s.tabs.tabs().iter().filter(|t| is_start(&t.path)).count()).unwrap(),
-                        0
-                    );
+                    assert!(start_active(cx, w));
+                    open_note(cx, w, "Zwei");
+                    assert_eq!(start_tabs(cx, w), 0);
                 }
                 "ShowFirstSteps" => {
-                    // Auch mit offener Notiz kommt die Karte zurück: als Vorschau-Tab der Startseite.
+                    // Auch mit offener Notiz kommt die Karte zurück, auf der Startseite.
                     press(cx, id);
                     assert_eq!(
                         w.read_with(cx, |s, _| s.tabs.tabs().iter().filter(|t| is_start(&t.path)).count()).unwrap(),
                         1
                     );
-                    // Die nächste geöffnete Notiz ersetzt den Vorschau-Tab und gibt den Fokus zurück.
+                    // Die nächste geöffnete Notiz löst sie ab und gibt den Fokus zurück.
                     open_note(cx, w, "Zwei");
                 }
                 "OpenPalette" | "ShowHotkeys" | "ShowLicenses" | "QuickOpen" | "ShowTrash" => {
@@ -6152,6 +6159,39 @@ mod tests {
         w.update(cx, |s, window, cx| s.reload_settings(window, cx))
             .unwrap();
         assert_eq!(w.read_with(cx, |s, _| s.sidebar_width()).unwrap(), 400.);
+    }
+
+    #[gpui::test]
+    fn the_start_page_ends_a_split_and_keeps_both_notes_open(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
+        std::fs::write(d.path().join("Zwei.md"), "Welt").unwrap();
+        let w = open_window(cx, d.path());
+        open_note(cx, w, "Eins");
+        w.update(cx, |s, _, _| {
+            let path = s.shown.clone().unwrap();
+            s.tabs.make_permanent(&path);
+        })
+        .unwrap();
+        open_note(cx, w, "Zwei");
+        w.update(cx, |s, window, cx| s.split_pane(false, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let other = w
+            .read_with(cx, |s, _| s.split.as_ref().unwrap().path.clone().unwrap())
+            .unwrap();
+        w.update(cx, |s, window, cx| s.open_start(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(start_active(cx, w) && start_is_drawn(cx, w));
+        assert_eq!(tab_state(cx, w).len(), 2, "beide Notizen bleiben offen");
+        // Zurück zur Notiz der zweiten Seite: sie steht allein da, nicht doppelt.
+        w.update(cx, |s, _, cx| s.open_path(&other, None, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(note_path(cx, w), other);
+        assert!(w.read_with(cx, |s, _| s.split.is_none()).unwrap());
     }
 
     #[gpui::test]
@@ -6828,6 +6868,13 @@ mod tests {
         assert!(notice.text.contains("nicht gespeichert"), "{}", notice.text);
         let labels: Vec<_> = notice.actions.iter().map(|a| a.label.as_str()).collect();
         assert_eq!(labels, ["Erneut versuchen", "Ordner öffnen"]);
+        // Strg S meldet keinen Erfolg, solange das Speichern scheitert.
+        w.update(cx, |s, _, cx| s.save_all_notes(cx)).unwrap();
+        cx.run_until_parked();
+        assert!(!bar.read_with(cx, |b, _| b
+            .notices()
+            .iter()
+            .any(|n| n.text.contains("Alle Notizen gespeichert"))));
         // Problem beheben, „Erneut versuchen“ per Tastatur.
         std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, "Hallo").unwrap();
@@ -7179,6 +7226,39 @@ mod tests {
         cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-0 home down enter"));
         cx.run_until_parked();
         assert_eq!(tab_state(cx, w), ["Zwei", "Drei", "Eins"]);
+    }
+
+    #[gpui::test]
+    fn saving_renaming_or_a_property_makes_the_preview_tab_permanent(cx: &mut TestAppContext) {
+        use crate::notes::storage::Prop;
+        init(cx);
+        let d = notes_fixture(&["A", "B", "C", "D"]);
+        let w = open_window(cx, d.path());
+        click_note(cx, w, "A", 1);
+        assert_eq!(tab_state(cx, w), ["~A"]);
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-s"));
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["A"], "auch ohne Änderung");
+        let sb = sidebar_of(cx, w);
+        click_note(cx, w, "B", 1);
+        let b = entry_of(cx, w, "B");
+        sb.update(cx, |s, cx| s.rename_entry(b, "Neu", cx));
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["A", "Neu"]);
+        click_note(cx, w, "C", 1);
+        let (c, other) = (entry_of(cx, w, "C"), entry_of(cx, w, "D"));
+        let prop = || Prop {
+            k: "Ort".into(),
+            ..Prop::default()
+        };
+        sb.update(cx, |s, cx| {
+            s.change_tree(cx, other, |t| t.add_prop(other, prop()))
+        });
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["A", "Neu", "~C"], "andere Notiz");
+        sb.update(cx, |s, cx| s.change_tree(cx, c, |t| t.add_prop(c, prop())));
+        cx.run_until_parked();
+        assert_eq!(tab_state(cx, w), ["A", "Neu", "C"]);
     }
 
     #[gpui::test]

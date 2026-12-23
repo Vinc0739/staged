@@ -288,7 +288,7 @@ fn build_registry() -> Vec<SettingDef> {
         def("keys.vim_motions", TAS, "Vim-Bewegungen", "Bewegen mit h, j, k, l im Editor.", Bool, Value::Boolean(false), Syncable, &["vim", "bewegung", "motions"]),
         // Baum und Dateien
         def("tree.sort", BAU, "Sortierung", "Reihenfolge der Einträge im Baum.", Choice(TREE_SORT), s("name"), Syncable, &["sortieren", "sort", "reihenfolge"]),
-        def("tree.show_counts", BAU, "Anzahl anzeigen", "Zahl der enthaltenen Notizen bei Ordnern zeigen.", Bool, Value::Boolean(true), Syncable, &["zähler", "count", "anzahl"]),
+        def("tree.show_counts", BAU, "Anzahl anzeigen", "Zahl der enthaltenen Notizen bei Ordnern zeigen.", Bool, Value::Boolean(false), Syncable, &["zähler", "count", "anzahl"]),
         def("files.root", BAU, "Notizordner", "Ordner auf diesem Gerät, in dem die Notizen liegen.", Path, s(""), DeviceOnly, &["ordner", "pfad", "path", "root", "verzeichnis"]),
         def("files.delete_mode", BAU, "Löschen", "Intern: gelöschte Einträge liegen im Papierkorb von Staged im Notizordner (unter .staged/trash), gleich auf allen Systemen. System: der Papierkorb des Betriebssystems.", Choice(DELETE_MODE), s("internal"), DeviceOnly, &["papierkorb", "trash", "löschen", "delete"]),
         def("files.trash_retention_days", BAU, "Papierkorb behalten", "Tage, nach denen Einträge im internen Papierkorb endgültig gelöscht werden. 0 behält sie für immer.", Int { min: 0, max: 3650 }, Value::Integer(30), DeviceOnly, &["papierkorb", "trash", "aufbewahren", "tage", "leeren"]),

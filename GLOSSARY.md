@@ -45,6 +45,10 @@ _Vermeiden_: Pane, Split, Panel
 Ein benannter Satz Farben für die ganze App, entweder hell oder dunkel.
 _Vermeiden_: Farbschema, Skin
 
+**Vorläufiger Tab**:
+Ein Tab mit kursivem Titel, den die nächste geöffnete Notiz ersetzt; Bearbeiten oder Speichern macht ihn fest.
+_Vermeiden_: Vorschau-Tab, Preview
+
 ## Eigenschaften
 
 **Eigenschaft**:

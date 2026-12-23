@@ -94,6 +94,43 @@ pub fn field(id: impl Into<ElementId>, focus: &FocusHandle, cx: &App) -> Statefu
         .focus(move |s| s.bg(focus_bg).border_color(focus_border))
 }
 
+/// Gruppe, deren Zeile das Kästchen darin mit hervorhebt (siehe [`check_box`]).
+pub const CHECK_GROUP: &str = "check";
+
+/// Fläche und Rand eines Kästchens; Dialoge, Eigenschaften und Notizen teilen sie.
+pub fn check_colors(theme: &Theme, on: bool, hover: bool) -> (gpui::Hsla, gpui::Hsla) {
+    match (on, hover) {
+        (true, false) => (theme.accent, theme.accent),
+        (true, true) => (theme.accent.opacity(0.8), theme.accent),
+        (false, false) => (gpui::transparent_black(), theme.border_strong),
+        (false, true) => (theme.bg_hover, theme.accent),
+    }
+}
+
+/// Eckiges Kästchen mit Haken. Den Klick bekommt die ganze Zeile: sie trägt
+/// `.group(CHECK_GROUP)`, dann hebt die Maus darüber das Kästchen hervor.
+pub fn check_box(on: bool, theme: &Theme) -> Div {
+    let (bg, border) = check_colors(theme, on, false);
+    let (hover_bg, hover_border) = check_colors(theme, on, true);
+    div()
+        .size(px(16.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .bg(bg)
+        .border_color(border)
+        .group_hover(CHECK_GROUP, move |s| {
+            s.bg(hover_bg).border_color(hover_border)
+        })
+        .children(on.then(|| {
+            crate::icons::icon("check")
+                .size(px(12.))
+                .color(theme.on_accent)
+        }))
+}
+
 /// Schalter an/aus (Kit-Baustein). Der Aufrufer schreibt den neuen Wert selbst zurück.
 pub fn switch(id: impl Into<ElementId>, on: bool, _cx: &App) -> Switch {
     Switch::new(id).checked(on)

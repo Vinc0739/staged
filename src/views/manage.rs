@@ -397,21 +397,12 @@ fn checkbox(
         .items_center()
         .gap_2()
         .cursor_pointer()
+        .group(crate::ui::controls::CHECK_GROUP)
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             toggle(this);
             cx.notify();
         }))
-        .child(
-            div()
-                .size(px(16.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .border_1()
-                .border_color(theme.border_strong)
-                .when(on, |d| d.bg(theme.accent).border_color(theme.accent))
-                .children(on.then(|| icon("check").size(px(12.)).color(theme.on_accent))),
-        )
+        .child(crate::ui::controls::check_box(on, &theme))
         .child(label)
         .into_any_element()
 }
