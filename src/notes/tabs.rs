@@ -114,6 +114,11 @@ impl TabModel {
     }
 
     fn touch(&mut self, path: &Path) {
+        // Die Startseite ist nur im Modell, solange sie zu sehen ist.
+        if !is_start(path) {
+            self.tabs.retain(|t| !is_start(&t.path));
+            self.mru.retain(|p| !is_start(p));
+        }
         self.mru.retain(|p| p != path);
         self.mru.insert(0, path.to_path_buf());
         self.active = Some(path.to_path_buf());
@@ -134,7 +139,16 @@ impl TabModel {
             preview: mode == OpenMode::Preview,
             pinned: false,
         };
-        let slot = self.tabs.iter().position(|t| t.preview && !t.pinned);
+        if is_start(path) {
+            // Ohne eigenen Platz: sie verdrängt keine vorläufige Notiz und steht hinten.
+            self.tabs.push(tab);
+            self.touch(path);
+            return OpenResult { replaced: None };
+        }
+        let slot = self
+            .tabs
+            .iter()
+            .position(|t| t.preview && !t.pinned && !is_start(&t.path));
         let replaced = match (mode, slot) {
             (OpenMode::Preview, Some(i)) => {
                 let old = std::mem::replace(&mut self.tabs[i], tab).path;
@@ -308,11 +322,13 @@ impl TabModel {
 
     /// Tab Nummer `n` (1 bis 8); 9 ist der letzte.
     pub fn nth(&self, n: usize) -> Option<PathBuf> {
+        let mut notes = self.tabs.iter().filter(|t| !is_start(&t.path));
         match n {
             0 => None,
-            9.. => self.tabs.last().map(|t| t.path.clone()),
-            n => self.tabs.get(n - 1).map(|t| t.path.clone()),
+            9.. => notes.next_back(),
+            n => notes.nth(n - 1),
         }
+        .map(|t| t.path.clone())
     }
 
     /// Nachbar des aktiven Tabs in Tab-Reihenfolge, umlaufend.
@@ -1027,18 +1043,25 @@ mod tests {
     // ---------------------------------------------------- Start als Tab
 
     #[test]
-    fn the_start_tab_is_a_single_instance_that_takes_part_in_mru_and_cycling() {
+    fn the_start_page_keeps_every_note_tab_and_leaves_when_a_note_becomes_active() {
         let mut m = TabModel::default();
         open_all(&mut m, &["a", "b"]);
-        m.open(&start_path(), OpenMode::Permanent);
-        m.open(&start_path(), OpenMode::Permanent);
-        assert_eq!(m.tabs().len(), 3, "genau eine Startseite");
+        m.open(&p("v"), OpenMode::Preview);
+        for _ in 0..2 {
+            let r = m.open(&start_path(), OpenMode::Preview);
+            assert_eq!(r.replaced, None, "verdrängt keine vorläufige Notiz");
+        }
+        assert_eq!(m.tabs().len(), 4, "genau eine Startseite");
         assert_eq!(m.active_path(), Some(start_path()));
-        m.open(&p("a"), OpenMode::Permanent);
-        // MRU: a, Start, b.
-        assert_eq!(m.cycle_step(false), Some(start_path()));
-        assert_eq!(m.cycle_commit(), Some(start_path()));
-        assert_eq!(m.adjacent(true), Some(p("b")));
+        assert_eq!(m.nth(4), None, "zählt nicht als Tab");
+        assert_eq!(m.nth(9), Some(p("v")));
+        assert_eq!(m.adjacent(false), Some(p("a")));
+        assert_eq!(m.adjacent(true), Some(p("v")));
+        // Strg Tab führt zur zuletzt benutzten Notiz zurück.
+        assert_eq!(m.cycle_step(false), Some(p("v")));
+        assert_eq!(m.cycle_commit(), Some(p("v")));
+        assert_eq!(names(&m), ["a", "b", "v"]);
+        assert_eq!(m.cycle_step(false), Some(p("b")));
     }
 
     #[test]
