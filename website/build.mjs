@@ -22,9 +22,15 @@ let first = true;
 const shot = (name, alt) => {
   const eager = first;
   first = false;
-  return `<div class="shot ${name}">${['light', 'dark'].map(mode => {
+  // Die Tagesabschnitte tragen immer dasselbe Theme, also gibt es dort nur ein Bild.
+  if (name.startsWith('tag_')) {
+    const [w, h] = size(name);
+    return `<div class="shot ${name}"><img src="@/img/${name}.webp" width="${w}" height="${h}" alt="${esc(alt)}" loading="lazy"></div>`;
+  }
+  const full = name === 'editor' || name.startsWith('role_');
+  return `<div class="shot ${full ? 'app' : name}">${['light', 'dark'].map(mode => {
     const [w, h] = size(`${name}-${mode}`);
-    const set = name === 'editor' ? ` srcset="@/img/${name}-${mode}-small.webp 960w, @/img/${name}-${mode}.webp ${w}w" sizes="(min-width:1500px) 1280px, (max-width:640px) 210vw, 88vw"` : '';
+    const set = full ? ` srcset="@/img/${name}-${mode}-small.webp 960w, @/img/${name}-${mode}.webp ${w}w" sizes="(min-width:1500px) 1280px, (max-width:640px) 210vw, 88vw"` : '';
     return `<img class="only-${mode}" src="@/img/${name}-${mode}.webp"${set} width="${w}" height="${h}" alt="${esc(alt)}"${eager ? '' : ' loading="lazy"'}>`;
   }).join('')}</div>`;
 };

@@ -14,6 +14,18 @@
       : `Version ${r.tag_name.replace(/^v/, '')}, ${mb} MB, für Windows 10 und 11. Kostenlos und Open Source.`;
   }).catch(() => {});
 
+  // Startbereich: eine Rolle wählen. patterns.js hört auf „role“ und formt die Punkte dazu.
+  const roles = [...document.querySelectorAll('.roles button')];
+  const pick = i => {
+    roles.forEach((b, k) => b.setAttribute('aria-pressed', k === i));
+    document.querySelectorAll('.caps p').forEach((p, k) => { p.hidden = k !== i; });
+    document.querySelectorAll('.role').forEach((d, k) => { d.hidden = k !== i; });
+  };
+  roles.forEach((b, i) => {
+    b.addEventListener('click', () => document.dispatchEvent(new CustomEvent('role', { detail: { i, by: 'hand' } })));
+  });
+  document.addEventListener('role', e => pick(e.detail.i));
+
   // Theme-Auswahl: färbt die Seite um und zeigt die App im selben Theme.
   const root = document.documentElement, shot = document.getElementById('theme-shot');
   const start = shot.innerHTML, before = root.dataset.theme;

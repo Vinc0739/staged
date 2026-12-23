@@ -9,7 +9,7 @@ node website/build.mjs   # baut nach website/dist/
 - `src/page.html`: der Text, beide Sprachen nebeneinander als `{{Deutsch|English}}`.
 - `src/style.css`: Farben wie in `src/theme.rs`.
 - `src/themes.json`: Farben der Theme-Auswahl, abgeleitet aus `assets/themes/base16.txt`.
-- `src/patterns.js`: die bewegten Hintergründe. `data-pattern` am Abschnitt wählt das Muster.
+- `src/patterns.js`: die bewegten Hintergründe. `data-pattern` am Abschnitt wählt das Muster, `data-time` an `.clock` die Uhrzeit, die es schreibt.
 - `src/vendor/`: anime.js 4.5.0 (MIT), selbst ausgeliefert.
 - `src/img/`: Screenshots der echten App mit Beispielnotizen.
 
