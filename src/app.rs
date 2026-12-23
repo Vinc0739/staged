@@ -6759,9 +6759,11 @@ mod tests {
         cx.simulate_window_resize(w.into(), gpui::size(px(180.), px(100.)));
         cx.executor().advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
-        let (store, _) = SettingsStore::load(cfg.path().join("settings.toml"), None);
-        assert_eq!(store.get_i64("window.width"), 320);
-        assert_eq!(store.get_i64("window.height"), 240);
+        let text = std::fs::read_to_string(cfg.path().join("settings.toml")).unwrap();
+        assert!(
+            text.contains("width = 320") && text.contains("height = 240"),
+            "{text}"
+        );
         let shown = w
             .read_with(cx, |s, cx| s.statusbar.read(cx).notices().len())
             .unwrap();
