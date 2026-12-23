@@ -1,6 +1,6 @@
 # Website
 
-Produktseite für Staged, auf Deutsch (`/`) und Englisch (`/en/`). Kein Framework, keine Abhängigkeiten.
+Produktseite für Staged, auf Deutsch (`/`) und Englisch (`/en/`). Kein Framework; anime.js liegt bei.
 
 ```sh
 node website/build.mjs   # baut nach website/dist/
@@ -9,6 +9,8 @@ node website/build.mjs   # baut nach website/dist/
 - `src/page.html`: der Text, beide Sprachen nebeneinander als `{{Deutsch|English}}`.
 - `src/style.css`: Farben wie in `src/theme.rs`.
 - `src/themes.json`: Farben der Theme-Auswahl, abgeleitet aus `assets/themes/base16.txt`.
+- `src/patterns.js`: die bewegten Hintergründe. `data-pattern` am Abschnitt wählt das Muster.
+- `src/vendor/`: anime.js 4.5.0 (MIT), selbst ausgeliefert.
 - `src/img/`: Screenshots der echten App mit Beispielnotizen.
 
 ## Download

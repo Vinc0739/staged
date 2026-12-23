@@ -34,7 +34,7 @@ const button = (t, label, colors, pressed) =>
 
 rmSync(dist, { recursive: true, force: true });
 mkdirSync(new URL('en/', dist), { recursive: true });
-for (const p of ['img', 'fonts', 'style.css', 'site.js']) cpSync(src(p), new URL(p, dist), { recursive: true });
+for (const p of ['img', 'fonts', 'vendor', 'style.css', 'site.js', 'patterns.js']) cpSync(src(p), new URL(p, dist), { recursive: true });
 
 const page = readFileSync(src('page.html'), 'utf8');
 for (const [i, lang] of ['de', 'en'].entries()) {

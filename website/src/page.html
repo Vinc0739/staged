@@ -17,11 +17,11 @@
   <a class="nav" href="#editor">Editor</a>
   <a class="nav" href="#{{eigenschaften|properties}}">{{Eigenschaften|Properties}}</a>
   <a class="nav" href="#themes">Themes</a>
-  <div class="end"><a href="{{en/index.html|../index.html}}" lang="{{en|de}}" hreflang="{{en|de}}">{{English|Deutsch}}</a><a href="#download">Download</a></div>
+  <div class="end"><button type="button" id="motion" hidden aria-label="{{Bewegung anhalten|Pause motion}}" title="{{Bewegung anhalten|Pause motion}}"><i></i></button><a href="{{en/index.html|../index.html}}" lang="{{en|de}}" hreflang="{{en|de}}">{{English|Deutsch}}</a><a href="#download">Download</a></div>
 </header>
 
 <main id="top">
-<section class="first"><div class="in">
+<section class="first" data-pattern="logo"><div class="in">
   <h1>{{Notizen als Dateien, gesichert mit Git|Notes as files, versioned with Git}}</h1>
   <p class="lead">{{Staged ist eine schnelle Notiz-App für Windows. Jede Notiz liegt als Markdown in deinem eigenen Ordner, und jede frühere Fassung lässt sich zurückholen.|Staged is a fast note-taking app for Windows. Every note is a Markdown file in your own folder, and you can bring back any earlier version.}}</p>
   <div class="acts"><a class="btn main" data-download href="https://github.com/Vinc0739/staged/releases/latest">{{Für Windows herunterladen|Download for Windows}}</a><a class="btn" href="https://github.com/Vinc0739/staged">{{Quellcode auf GitHub|Source on GitHub}}</a></div>
@@ -29,7 +29,7 @@
   [[editor|Staged mit geöffneter Notiz: links der Notizbaum mit Git-Status, rechts Text, Formel und Rust-Code|Staged with a note open: note tree with Git status on the left, text, a formula and Rust code on the right]]
 </div></section>
 
-<section id="git"><div class="in">
+<section id="git" data-pattern="branches"><div class="in">
   <div class="head">
     <h2>{{Sieh nach, was sich wann geändert hat|See what changed, and when}}</h2>
     <p>{{Staged sichert deine Notizen als Commits, automatisch im Hintergrund oder von Hand. Der Verlauf zeigt jede Änderung Zeile für Zeile, und ein Klick holt die alte Fassung zurück.|Staged saves your notes as commits, automatically in the background or by hand. The history shows every change line by line, and one click brings an old version back.}}</p>
@@ -42,7 +42,7 @@
   </dl>
 </div></section>
 
-<section id="editor"><div class="in">
+<section id="editor" data-pattern="cells"><div class="in">
   <div class="head">
     <h2>{{Tabellen rechnen, Formeln stehen fertig gesetzt da|Tables calculate, formulas are typeset}}</h2>
     <p>{{Alles steht in einem durchgehenden Text. Tabellen, LaTeX und Code sind Blöcke mit eigenen Werkzeugen, gespeichert als gewöhnliches Markdown.|Everything lives in one continuous text. Tables, LaTeX and code are blocks with their own tools, stored as ordinary Markdown.}}</p>
@@ -56,7 +56,7 @@
   </div>
 </div></section>
 
-<section id="{{eigenschaften|properties}}"><div class="in stack">
+<section id="{{eigenschaften|properties}}" data-pattern="crosses"><div class="in stack">
   <div class="pair wide-r">
     <div>
       <h2>{{Einmal am Ordner eintragen, in jeder Notiz haben|Set it on the folder, have it in every note}}</h2>
@@ -70,11 +70,12 @@
   </div>
 </div></section>
 
-<section id="{{tastatur|keyboard}}"><div class="in">
+<section id="{{tastatur|keyboard}}" data-pattern="keys"><div class="in">
   <div class="pair">
     <div>
       <h2>{{Alles geht ohne Maus|Everything works without a mouse}}</h2>
       <p>{{Die Befehlspalette findet jede Aktion und zeigt gleich ihr Kürzel. Alle Kürzel lassen sich ändern.|The command palette finds every action and shows its shortcut. You can change any of them.}}</p>
+      <p class="soft hint">{{Drück eine Taste: Der Hintergrund antwortet.|Press any key: the background answers.}}</p>
       <dl>
         <div><dt>{{Befehlspalette|Command palette}}</dt><dd><kbd>{{Strg|Ctrl}} K</kbd></dd></div>
         <div><dt>{{Notiz schnell öffnen|Quick open}}</dt><dd><kbd>{{Strg|Ctrl}} P</kbd></dd></div>
@@ -88,7 +89,7 @@
   </div>
 </div></section>
 
-<section id="themes"><div class="in">
+<section id="themes" data-pattern="morph"><div class="in">
   <div class="head">
     <h2>{{Über 370 Themes, und diese Seite trägt sie mit|Over 370 themes, and this page wears them too}}</h2>
     <p>{{Wähle eines aus. In der App stellst du Hell und Dunkel getrennt ein und baust dir auf Wunsch ein eigenes.|Pick one. In the app you set light and dark separately, and you can build your own.}}</p>
@@ -96,7 +97,7 @@
   <div class="picker"><div class="list" role="group" aria-label="Themes"><!--themes--></div><div id="theme-shot">[[editor|Staged im gewählten Theme|Staged in the selected theme]]</div></div>
 </div></section>
 
-<section id="{{dateien|files}}"><div class="in">
+<section id="{{dateien|files}}" data-pattern="text"><div class="in">
   <div class="pair">
     <div>
       <h2>{{Lesbar, auch ohne Staged|Readable without Staged}}</h2>
@@ -122,7 +123,7 @@ Mehr dazu in <span class="a">[​[Sortieralgorithmen]]</span>.</pre>
   </div>
 </div></section>
 
-<section class="last" id="download"><div class="in">
+<section class="last" id="download" data-pattern="arrive"><div class="in">
   <h2>{{Staged installieren|Install Staged}}</h2>
   <div class="acts"><a class="btn main" data-download href="https://github.com/Vinc0739/staged/releases/latest">{{Für Windows herunterladen|Download for Windows}}</a><a class="btn" href="https://github.com/Vinc0739/staged/releases">{{Alle Versionen|All versions}}</a></div>
   <p data-version>{{Neueste Version von GitHub, für Windows 10 und 11. Kostenlos und Open Source.|Latest version from GitHub, for Windows 10 and 11. Free and open source.}}</p>
@@ -142,5 +143,7 @@ Mehr dazu in <span class="a">[​[Sortieralgorithmen]]</span>.</pre>
   <span>{{Apache-Lizenz 2.0|Apache License 2.0}}</span>
 </footer>
 <script src="@/site.js"></script>
+<script src="@/vendor/anime-4.5.0.umd.min.js"></script>
+<script src="@/patterns.js"></script>
 </body>
 </html>

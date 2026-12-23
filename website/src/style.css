@@ -43,7 +43,7 @@ code{white-space:nowrap;color:var(--fg)}
 .bar .home{gap:10px;font-weight:500}
 .bar svg{width:26px;height:26px}
 .bar .end{margin-left:auto;display:flex;gap:22px}
-.bar .end a:first-child{color:var(--muted)}
+.bar .end a[lang]{color:var(--muted)}
 
 /* Knöpfe: eckig, wie in der App */
 .btn{display:inline-flex;align-items:center;min-height:48px;padding:0 20px;border:1px solid var(--strong);color:var(--fg);text-decoration:none;font-weight:500}
@@ -72,6 +72,21 @@ section:nth-of-type(even){border-right-width:var(--w)}
 .first .shot{margin-top:clamp(44px,6vw,80px)}
 figure{margin:0}
 figcaption{margin-top:12px;font-size:14px;color:var(--muted);max-width:62ch}
+
+/* Bewegte Muster (patterns.js) */
+.pattern{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+section>.in{position:relative}
+.rail{position:absolute;left:0;top:0;pointer-events:none;overflow:visible}
+main{position:relative}
+.rail path{stroke:var(--accent);stroke-width:3}
+.rail circle{fill:var(--accent);stroke:var(--canvas);stroke-width:2}
+#motion{width:44px;height:44px;margin:0 -8px;padding:0;border:0;background:none;color:var(--muted);cursor:pointer;display:grid;place-items:center}
+#motion[hidden]{display:none}
+#motion:hover{color:var(--link)}
+#motion i{width:13px;height:15px;border:solid currentColor;border-width:0 4px}
+#motion[aria-pressed=true] i{width:0;border-width:8px 0 8px 14px;border-color:transparent transparent transparent currentColor}
+.hint{display:none}
+@media(hover:hover) and (pointer:fine){[data-motion=on] .hint{display:block;margin-top:14px}}
 
 /* Bilder je Modus */
 .only-dark{display:none}
@@ -126,6 +141,7 @@ footer a:hover{color:var(--link)}
 footer span{margin-left:auto}
 
 @media(max-width:900px){
+  .first{padding-top:262px}
   .bar .nav{display:none}
   .head,.pair,.pair.wide-r,.pair.wide-l,.picker{grid-template-columns:minmax(0,1fr)}
   .pair .shot-first{order:2}
