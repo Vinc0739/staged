@@ -7,6 +7,8 @@ use crate::notes::props::{self, Effective, PropType};
 use crate::notes::storage::Prop;
 use crate::notes::tree::{EntryId, IconChoice, NodeKind, NoteTree};
 use crate::theme::ThemeExt;
+use crate::ui::confirm::{ConfirmDialog, ConfirmEvent};
+use crate::ui::controls::text_tooltip;
 use crate::ui::menu::{MenuAnchor, ROW_H};
 use crate::ui::overlay::OverlayStack;
 use crate::ui::picker::{ListPicker, PickItem};
@@ -16,7 +18,8 @@ use crate::views::prompt::{PromptDialog, PromptEvent, PromptKind};
 use crate::views::sidebar::SidebarView;
 use gpui::{
     actions, div, prelude::*, px, App, ClickEvent, Context, Entity, FocusHandle, Focusable, Global,
-    KeyBinding, KeyDownEvent, Render, SharedString, Subscription, Window,
+    KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, Render, SharedString, Subscription,
+    Window,
 };
 use gpui_kit::base::actions::{Cancel, Confirm};
 use gpui_kit::component::calendar::Date;
@@ -25,9 +28,13 @@ use gpui_kit::component::{Sizable as _, Size};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// Linke Spalte: Dropdown (Icon) und Name.
-const NAME_W: f32 = 220.;
+/// Linke Spalte: Icon, Name und Typauswahl.
+const NAME_W: f32 = 180.;
 const PANEL_W: f32 = 660.;
+/// Steht für eine Eigenschaft ohne eigenes Icon.
+const NO_ICON: &str = "tag";
+/// Gruppe, unter deren Zeile „…“ erscheint.
+const ROW_GROUP: &str = "prop-row";
 
 actions!(
     props,
@@ -130,6 +137,38 @@ pub struct PropsPanel {
 impl Focusable for PropsPanel {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+/// Was beim Wechsel auf `t` verloren ginge, als Text der Rückfrage.
+fn type_loss(prop: &Prop, t: PropType) -> Option<String> {
+    let value = props::normalize(t, &prop.v).is_err();
+    let options = !prop.o.is_empty() && !t.has_options();
+    let shown = props::display(prop.t, &prop.v);
+    match (value, options) {
+        (false, false) => None,
+        (true, false) => Some(format!(
+            "Der Wert „{shown}“ passt nicht zu „{}“ und wird gelöscht.",
+            t.label()
+        )),
+        (false, true) => Some(format!(
+            "Die Liste der Werte wird gelöscht: {}.",
+            prop.o.join(", ")
+        )),
+        (true, true) => Some(format!(
+            "Der Wert „{shown}“ passt nicht zu „{}“. Er und die Liste der Werte werden gelöscht.",
+            t.label()
+        )),
+    }
+}
+
+/// Ob nach `name` sortiert wird: `Some(true)` absteigend, `Some(false)` aufsteigend.
+fn sort_direction(current: Option<&str>, name: &str) -> Option<bool> {
+    let current = current?;
+    if current == name {
+        Some(false)
+    } else {
+        (current.strip_prefix('-') == Some(name)).then_some(true)
     }
 }
 
@@ -659,15 +698,55 @@ impl PropsPanel {
         cx.refresh_windows();
     }
 
+    /// Stellt den Typ von `from` auf `t` um; geht dabei etwas verloren, erst nach Rückfrage.
+    /// `agreed` ist der schon bestätigte Verlust: ist es inzwischen ein anderer, fragt es neu.
+    fn request_type(
+        &mut self,
+        name: String,
+        from: PropType,
+        t: PropType,
+        agreed: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Auswahl und Rückfrage stehen offen, während sich der Wert ändern kann.
+        let Some(prop) = self.prop(&name, cx).map(|e| e.prop).filter(|p| p.t == from) else {
+            return;
+        };
+        let loss = match type_loss(&prop, t) {
+            Some(loss) if agreed.as_ref() != Some(&loss) => loss,
+            _ => return self.set_type(prop, t, window, cx),
+        };
+        let dialog = ConfirmDialog::open(
+            &self.overlay,
+            format!("Typ von „{}“ ändern?", prop.k),
+            loss.clone(),
+            "Typ ändern",
+            true,
+            self.focus.clone(),
+            window,
+            cx,
+        );
+        cx.subscribe_in(
+            &dialog,
+            window,
+            move |_, _, _: &ConfirmEvent, window, cx| {
+                let (name, agreed) = (name.clone(), Some(loss.clone()));
+                // Die Rückfrage nimmt sich erst danach vom Stapel, sonst träfe es den Werte-Dialog.
+                cx.defer_in(window, move |_, window, cx| {
+                    cx.defer_in(window, move |this, window, cx| {
+                        this.request_type(name, from, t, agreed, window, cx)
+                    });
+                });
+            },
+        )
+        .detach();
+    }
+
     /// Stellt den Typ um; der alte Wert bleibt, wenn er sich im neuen lesen lässt.
     fn set_type(&mut self, prop: Prop, t: PropType, window: &mut Window, cx: &mut Context<Self>) {
         let name = prop.k.clone();
         let prop_type = prop.t;
-        // Das Menü hat eine Kopie aus der Zeit des Öffnens: den aktuellen Stand nehmen.
-        let Some(current) = self.prop(&name, cx).filter(|e| e.prop.t == prop_type) else {
-            return;
-        };
-        let prop = current.prop;
         let v = props::normalize(t, &prop.v).unwrap_or_default();
         let next = Prop { t, v, ..prop };
         if t.has_options() {
@@ -791,8 +870,41 @@ impl PropsPanel {
         self.change(cx, |t, id| t.update_prop(id, &name, prop))
     }
 
-    /// Das Dropdown einer Zeile: Typ, Aussehen, Reihenfolge, Entfernen.
-    fn menu(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Die Typauswahl am Namen; nur, wer die Eigenschaft definiert, ändert den Typ.
+    fn pick_type(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit(cx);
+        let Some(e) = self.prop(name, cx).filter(|e| !e.inherited) else {
+            return;
+        };
+        let at = PropType::ALL.iter().position(|t| *t == e.prop.t);
+        let items = PropType::ALL
+            .iter()
+            .map(|t| {
+                let item = PickItem::new(t.label()).icon(t.icon());
+                if *t == e.prop.t {
+                    item.detail("✓")
+                } else {
+                    item
+                }
+            })
+            .collect();
+        self.pick(
+            items,
+            at.unwrap_or(0),
+            window,
+            cx,
+            move |this, ix, window, cx| {
+                let t = PropType::ALL[ix];
+                if t != e.prop.t {
+                    this.request_type(e.prop.k, e.prop.t, t, None, window, cx);
+                }
+            },
+        );
+    }
+
+    /// Das Menü einer Zeile: Werte, Reihenfolge, Entfernen. Über die Tastatur
+    /// (`keyboard`) stehen auch Typ, Icon und Name darin, die sonst die Maus braucht.
+    fn menu(&mut self, name: &str, keyboard: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.commit(cx);
         let all = self.props(cx);
         let Some(at) = all.iter().position(|e| e.prop.k == name) else {
@@ -801,7 +913,7 @@ impl PropsPanel {
         let e = all[at].clone();
         #[derive(Clone, Copy)]
         enum Do {
-            Type(PropType),
+            Type,
             Look,
             Options,
             Rename,
@@ -811,32 +923,22 @@ impl PropsPanel {
         }
         let mut actions = Vec::new();
         let mut items = Vec::new();
-        let mut selected = 0;
         let mut add = |d: Do, item: PickItem| {
             actions.push(d);
             items.push(item);
         };
-        // Typ, Name und Aussehen ändert nur, wer die Eigenschaft definiert.
-        if !e.inherited {
-            for (ix, t) in PropType::ALL.into_iter().enumerate() {
-                let item = PickItem::new(t.label()).icon(t.icon());
-                if t == e.prop.t {
-                    selected = ix;
-                    add(Do::Type(t), item.detail("✓"));
-                } else {
-                    add(Do::Type(t), item);
-                }
-            }
+        if !e.inherited && keyboard {
+            add(Do::Type, PickItem::new("Typ …").icon(e.prop.t.icon()));
             add(Do::Look, PickItem::new("Icon und Farbe …").icon("palette"));
-            if e.prop.t.has_options() {
-                add(Do::Options, PickItem::new("Werte …").icon("list-bullets"));
-            }
             add(
                 Do::Rename,
                 PickItem::new("Umbenennen")
                     .icon("pencil-simple")
                     .detail("F2"),
             );
+        }
+        if !e.inherited && e.prop.t.has_options() {
+            add(Do::Options, PickItem::new("Werte …").icon("list-bullets"));
         }
         if at > 0 {
             add(
@@ -864,15 +966,17 @@ impl PropsPanel {
             return;
         }
         let name = name.to_string();
-        self.pick(items, selected, window, cx, move |this, ix, window, cx| {
-            let prop = e.prop.clone();
-            match actions[ix] {
-                Do::Type(t) if t == prop.t => {}
-                Do::Type(t) => this.set_type(prop, t, window, cx),
+        self.pick(
+            items,
+            0,
+            window,
+            cx,
+            move |this, ix, window, cx| match actions[ix] {
+                Do::Type => this.pick_type(&name, window, cx),
                 Do::Look => this.choose_icon(&name, window, cx),
                 Do::Options => {
                     let key = name.clone();
-                    this.ask_options(&prop, window, cx, move |this, o, cx| {
+                    this.ask_options(&e.prop, window, cx, move |this, o, cx| {
                         let Some(cur) = this.prop(&key, cx) else {
                             return true;
                         };
@@ -885,24 +989,36 @@ impl PropsPanel {
                 Do::Remove => {
                     this.change(cx, |t, id| t.remove_prop(id, &name));
                 }
-            }
-        });
+            },
+        );
     }
 
-    fn pick_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Jede Eigenschaft steht einmal da; die schon gewählte dreht die Richtung.
+    fn pick_sort(&mut self, current: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let names: Vec<String> = self.sort_names(cx);
         let mut items = vec![PickItem::new("Standard").icon("x")];
-        for n in &names {
-            items.push(PickItem::new(format!("{n} aufsteigend")).icon("sort-ascending"));
-            items.push(PickItem::new(format!("{n} absteigend")).icon("sort-descending"));
+        let mut at = 0;
+        for (ix, n) in names.iter().enumerate() {
+            let item = PickItem::new(n.clone());
+            items.push(match sort_direction(current.as_deref(), n) {
+                None => item.icon("arrows-down-up"),
+                Some(down) => {
+                    at = ix + 1;
+                    let (glyph, arrow) = if down {
+                        ("sort-descending", "↓")
+                    } else {
+                        ("sort-ascending", "↑")
+                    };
+                    item.icon(glyph).detail(arrow)
+                }
+            });
         }
-        self.pick(items, 0, window, cx, move |this, ix, _, cx| {
+        self.pick(items, at, window, cx, move |this, ix, _, cx| {
             let by = ix.checked_sub(1).map(|i| {
-                let name = &names[i / 2];
-                if i % 2 == 0 {
-                    name.clone()
-                } else {
-                    format!("-{name}")
+                let name = &names[i];
+                match sort_direction(current.as_deref(), name) {
+                    Some(false) => format!("-{name}"),
+                    _ => name.clone(),
                 }
             });
             this.change(cx, |t, id| t.set_sort_by(id, by));
@@ -952,15 +1068,12 @@ impl PropsPanel {
             Some(IconChoice::Emoji(e)) => div().child(e).into_any_element(),
             Some(IconChoice::Phosphor(n)) => {
                 let n = crate::icon_index::index().get(&n).map(|e| e.name);
-                icon(n.unwrap_or(e.prop.t.icon()))
+                icon(n.unwrap_or(NO_ICON))
                     .size(ICON_SM)
                     .color(color)
                     .into_any_element()
             }
-            None => icon(e.prop.t.icon())
-                .size(ICON_SM)
-                .color(color)
-                .into_any_element(),
+            None => icon(NO_ICON).size(ICON_SM).color(color).into_any_element(),
         };
         let editing = self.edit.as_ref().filter(|ed| ed.name == name);
         let renaming = editing.is_some_and(|ed| ed.rename);
@@ -980,14 +1093,42 @@ impl PropsPanel {
             .and_then(|(t, id)| t.origin(id, e));
         let dimmed = !own && !e.own;
         let value: gpui::AnyElement = match editing {
-            Some(ed) => ed.field.clone().into_any_element(),
+            // Unsichtbarer Text gibt dem Feld die Breite des Inhalts: es wächst beim Tippen.
+            Some(ed) => div()
+                .relative()
+                .min_w(px(48.))
+                .max_w_full()
+                .h_full()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .invisible()
+                        .whitespace_nowrap()
+                        .pr_2()
+                        .child(SharedString::from(ed.last.clone())),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .child(ed.field.clone()),
+                )
+                .into_any_element(),
             None if e.prop.t == PropType::Date => match self.dates.get(&name) {
-                Some((state, _)) => DatePicker::new(state)
-                    .appearance(false)
-                    // Das Kit setzt 87,5 % der Größe: so steht der Text wie in den anderen Zellen.
-                    .with_size(Size::Size(window.rem_size() / 0.875))
-                    .cleanable(true)
-                    .placeholder("Leer")
+                Some((state, _)) => div()
+                    .flex_none()
+                    // Datum samt Knopf des Kits; ohne feste Breite kürzt es den Text.
+                    .w(gpui::rems(9.5))
+                    .child(
+                        DatePicker::new(state)
+                            .appearance(false)
+                            // Das Kit setzt 87,5 % der Größe: so steht der Text wie in den anderen Zellen.
+                            .with_size(Size::Size(window.rem_size() / 0.875))
+                            .cleanable(true)
+                            .placeholder("Leer"),
+                    )
                     .into_any_element(),
                 None => div().into_any_element(),
             },
@@ -999,15 +1140,17 @@ impl PropsPanel {
                 .child("Leer")
                 .into_any_element(),
             None => div()
-                .truncate()
+                .min_w_0()
                 .child(SharedString::from(props::display(e.prop.t, &e.prop.v)))
                 .into_any_element(),
         };
-        let (n_click, n_menu, n_drop) = (name.clone(), name.clone(), name.clone());
+        let (n_click, n_menu, n_more, n_drop) =
+            (name.clone(), name.clone(), name.clone(), name.clone());
+        let (n_icon, n_type) = (name.clone(), name.clone());
         let n_name = name.clone();
         let drag_label = SharedString::from(name.clone());
         let (focus_bg, focus_border) = crate::ui::controls::focus_colors(&theme);
-        // Gitterlinien rechts und unten; links und oben zieht die Tabelle.
+        // Kein Gitter: der Rand zeigt nur Fokus und ungültige Eingaben.
         // Der Datepicker bringt links seinen eigenen Abstand mit.
         let cell = |col: usize| {
             let date = col == 1 && e.prop.t == PropType::Date;
@@ -1023,14 +1166,12 @@ impl PropsPanel {
                 .gap_1()
                 .map(|d| if date { d.pr_2() } else { d.px_2() })
                 .min_h(px(ROW_H))
-                .border_r_1()
-                .border_b_1()
+                .border_1()
                 .border_color(if bad {
                     theme.danger
                 } else {
-                    theme.border_default
+                    gpui::transparent_black()
                 })
-                .when(bad, |d| d.border_1())
                 .when_some(handle, |d, h| {
                     d.track_focus(&h)
                         .focus(move |s| s.bg(focus_bg).border_color(focus_border))
@@ -1045,6 +1186,15 @@ impl PropsPanel {
             .id(SharedString::from(format!("prop-{name}")))
             .debug_selector(move || format!("prop-row-{ix}"))
             .flex()
+            .items_start()
+            .group(ROW_GROUP)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.menu(&n_menu, false, window, cx)
+                }),
+            )
             .on_drag(DraggedProp { name: name.clone() }, move |_, _, _, cx| {
                 cx.new(|_| DragLabel(drag_label.clone()))
             })
@@ -1072,21 +1222,31 @@ impl PropsPanel {
                             .flex()
                             .flex_none()
                             .items_center()
-                            .gap_1()
-                            .px_1()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.bg_hover))
-                            .child(glyph)
-                            .child(icon("caret-down").size(px(10.)).color(theme.fg_muted))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.menu(&n_menu, window, cx)
-                            })),
+                            .p_1()
+                            .when(own, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.bg(theme.bg_hover))
+                                    .tooltip(text_tooltip("Icon und Farbe"))
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            this.commit(cx);
+                                            this.choose_icon(&n_icon, window, cx)
+                                        },
+                                    ))
+                            })
+                            .child(glyph),
                     )
                     .child(
                         div()
                             .id(("prop-name", ix))
                             .debug_selector(move || format!("prop-name-{ix}"))
-                            .flex_1()
+                            .map(|d| {
+                                if renaming {
+                                    d.flex_1()
+                                } else {
+                                    d.flex_initial()
+                                }
+                            })
                             .min_w_0()
                             .text_color(theme.fg_muted)
                             .when(own && !renaming, |d| {
@@ -1098,6 +1258,24 @@ impl PropsPanel {
                             })
                             .child(label),
                     )
+                    .when(own && !renaming, |d| {
+                        d.child(
+                            div()
+                                .id(("prop-type", ix))
+                                .debug_selector(move || format!("prop-type-{ix}"))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .p_1()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .tooltip(text_tooltip(format!("Typ: {}", e.prop.t.label())))
+                                .child(icon("caret-down").size(px(10.)).color(theme.fg_muted))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.pick_type(&n_type, window, cx)
+                                })),
+                        )
+                    })
                     .when_some(origin.filter(|_| !renaming), |d, folder| {
                         let tip = if e.own {
                             format!("Eigenschaft aus „{folder}“, Wert hier überschrieben")
@@ -1126,10 +1304,21 @@ impl PropsPanel {
                     .when(picking, |d| d.bg(focus_bg).border_color(focus_border))
                     .debug_selector(move || format!("prop-value-{ix}"))
                     .group(crate::ui::controls::CHECK_GROUP)
-                    .flex_1()
+                    .map(|d| {
+                        if e.prop.t == PropType::Date {
+                            d.flex_none()
+                        } else {
+                            d.flex_initial()
+                        }
+                    })
                     .min_w_0()
                     .cursor_pointer()
-                    .when(dimmed, |d| d.text_color(theme.fg_muted))
+                    .hover(|s| s.bg(theme.bg_hover))
+                    .text_color(if dimmed {
+                        theme.fg_muted
+                    } else {
+                        theme.fg_default
+                    })
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if this.edit.as_ref().is_none_or(|ed| ed.name != n_click) {
                             this.commit(cx);
@@ -1140,6 +1329,25 @@ impl PropsPanel {
                         }
                     }))
                     .child(value),
+            )
+            .child(
+                div()
+                    .id(("prop-more", ix))
+                    .debug_selector(move || format!("prop-more-{ix}"))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(ROW_H))
+                    .opacity(0.)
+                    .group_hover(ROW_GROUP, |s| s.opacity(1.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.bg_hover))
+                    .tooltip(text_tooltip("Weitere Aktionen"))
+                    .child(icon("dots-three").size(ICON_SM).color(theme.fg_muted))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.menu(&n_more, false, window, cx)
+                    })),
             )
             .into_any_element()
     }
@@ -1227,33 +1435,51 @@ impl Render for PropsPanel {
                     }),
                 ));
             }
-            if entry.kind == NodeKind::Tree {
-                let label = match entry.layout.sort_by.as_deref() {
-                    None => "Sortieren: Standard".to_string(),
+            let sort = entry.layout.sort_by.clone();
+            // Auch ohne passende Eigenschaft, solange eine Sortierung gilt: sonst bliebe sie hängen.
+            if entry.kind == NodeKind::Tree && (sort.is_some() || !self.sort_names(cx).is_empty()) {
+                let (glyph, tip, color) = match sort.as_deref() {
+                    None => ("sort-ascending", "Sortieren".to_string(), theme.fg_muted),
                     Some(s) => match s.strip_prefix('-') {
-                        Some(n) => format!("Sortieren: {n} ↓"),
-                        None => format!("Sortieren: {s} ↑"),
+                        Some(n) => (
+                            "sort-descending",
+                            format!("Sortiert nach „{n}“, absteigend"),
+                            theme.accent,
+                        ),
+                        None => (
+                            "sort-ascending",
+                            format!("Sortiert nach „{s}“, aufsteigend"),
+                            theme.accent,
+                        ),
                     },
                 };
-                bar = bar.child(link("props-sort", "sort-ascending", label).on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.pick_sort(window, cx)),
-                ));
+                bar = bar.child(
+                    div()
+                        .id("props-sort")
+                        .debug_selector(|| "props-sort".into())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(ROW_H))
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.bg_hover))
+                        .tooltip(text_tooltip(tip))
+                        .child(icon(glyph).size(ICON_SM).color(color))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.pick_sort(sort.clone(), window, cx)
+                        })),
+                );
             }
         }
         let table = (open && !all.is_empty()).then(|| {
             self.sync_dates(&all, window, cx);
             self.active.0 = self.active.0.min(all.len() - 1);
-            div()
-                .flex()
-                .flex_col()
-                .border_t_1()
-                .border_l_1()
-                .border_color(theme.border_default)
-                .children(
-                    all.iter()
-                        .enumerate()
-                        .map(|(ix, e)| self.row(ix, e, window, cx)),
-                )
+            div().flex().flex_col().children(
+                all.iter()
+                    .enumerate()
+                    .map(|(ix, e)| self.row(ix, e, window, cx)),
+            )
         });
         div()
             .id("note-props")
@@ -1274,7 +1500,7 @@ impl Render for PropsPanel {
                 t.on_row(w, cx, |t, name, w, cx| t.rename(name, w, cx))
             }))
             .on_action(cx.listener(|t, _: &CellMenu, w, cx| {
-                t.on_row(w, cx, |t, name, w, cx| t.menu(name, w, cx))
+                t.on_row(w, cx, |t, name, w, cx| t.menu(name, true, w, cx))
             }))
             .on_action(cx.listener(|t, _: &RowUp, w, cx| t.move_row(-1, w, cx)))
             .on_action(cx.listener(|t, _: &RowDown, w, cx| t.move_row(1, w, cx)))
@@ -1282,21 +1508,17 @@ impl Render for PropsPanel {
             .children(table)
             .when(open || all.is_empty(), |d| {
                 d.child(
-                    div()
-                        .id("props-add")
-                        .debug_selector(|| "props-add".into())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(ROW_H))
-                        .h(px(ROW_H))
-                        .tab_stop(true)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.bg_hover))
-                        .child(icon("plus").size(ICON_SM).color(theme.fg_muted))
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, window, cx| this.add(window, cx)),
-                        ),
+                    div().flex().child(
+                        link("props-add", "plus", "Eigenschaft".to_string())
+                            // Bündig mit den Icons der Zeilen darüber.
+                            .px_3()
+                            .gap_2()
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.add(window, cx)
+                                }),
+                            ),
+                    ),
                 )
             })
             .into_any_element()

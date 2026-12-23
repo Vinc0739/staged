@@ -9245,6 +9245,141 @@ mod tests {
     }
 
     #[gpui::test]
+    fn changing_a_type_asks_before_it_loses_a_value_and_inherited_types_are_locked(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::notes::storage::Prop;
+        use gpui::{Modifiers, VisualTestContext};
+        init(cx);
+        let d = notes_fixture(&[]);
+        let dir = d.path().join("Mathe");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("Woche.md"), "Text").unwrap();
+        let w = open_window(cx, d.path());
+        let sb = sidebar_of(cx, w);
+        let folder = entry_of(cx, w, "Mathe");
+        let note = sb.read_with(cx, |s, _| s.tree().children(folder)[0]);
+        let prop = |k: &str, v: &str| Prop {
+            k: k.into(),
+            v: v.into(),
+            ..Prop::default()
+        };
+        sb.update(cx, |s, cx| {
+            s.change_tree(cx, note, |t| t.add_prop(note, prop("Ort", "Aula")));
+            s.change_tree(cx, note, |t| t.add_prop(note, prop("Zahl", "7")));
+            s.change_tree(cx, folder, |t| t.add_prop(folder, prop("Fach", "")));
+            s.open_page(note, cx);
+        });
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        let click = |vcx: &mut VisualTestContext, id: &'static str| {
+            vcx.run_until_parked();
+            let at = vcx.debug_bounds(id).expect(id);
+            vcx.simulate_click(at.center(), Modifiers::none());
+            vcx.run_until_parked();
+        };
+        let keys = |vcx: &mut VisualTestContext, k: &str| {
+            vcx.simulate_keystrokes(k);
+            vcx.run_until_parked();
+        };
+        let props = |vcx: &mut VisualTestContext| {
+            sb.read_with(vcx, |s, _| {
+                s.tree()
+                    .effective_props(note)
+                    .into_iter()
+                    .map(|e| format!("{}={}:{}", e.prop.k, e.prop.v, e.prop.t.label()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        click(&mut vcx, "props-toggle");
+        let before = props(&mut vcx);
+        let row = |n: &str| before.iter().position(|p| p.starts_with(n)).unwrap();
+        let types = ["prop-type-0", "prop-type-1", "prop-type-2"];
+        assert!(
+            vcx.debug_bounds(types[row("Fach")]).is_none(),
+            "geerbt: gesperrt"
+        );
+        let has = |vcx: &mut VisualTestContext, p: &str| props(vcx).iter().any(|x| x == p);
+        // Passt der Wert, wechselt der Typ ohne Rückfrage.
+        click(&mut vcx, types[row("Zahl")]);
+        keys(&mut vcx, "down enter");
+        assert!(has(&mut vcx, "Zahl=7:Zahl"), "{:?}", props(&mut vcx));
+        // Sonst fragt die App; Eingabe steht auf „Abbrechen“.
+        click(&mut vcx, types[row("Ort")]);
+        keys(&mut vcx, "down enter");
+        assert!(has(&mut vcx, "Ort=Aula:Text"), "noch nichts geändert");
+        keys(&mut vcx, "enter");
+        assert!(has(&mut vcx, "Ort=Aula:Text"), "abgebrochen");
+        click(&mut vcx, types[row("Ort")]);
+        keys(&mut vcx, "down enter");
+        keys(&mut vcx, "right enter");
+        assert!(has(&mut vcx, "Ort=:Zahl"), "{:?}", props(&mut vcx));
+        // Ändert sich der Wert, während Auswahl oder Rückfrage offen sind (Abgleich), gilt der neue.
+        let set = |vcx: &mut VisualTestContext, v: &str| {
+            sb.update(vcx, |s, cx| {
+                s.change_tree(cx, note, |t| t.update_prop(note, "Ort", prop("Ort", v)));
+            });
+            vcx.run_until_parked();
+        };
+        set(&mut vcx, "7");
+        click(&mut vcx, types[row("Ort")]);
+        set(&mut vcx, "Aula");
+        keys(&mut vcx, "down enter");
+        assert!(has(&mut vcx, "Ort=Aula:Text"), "fragt nach dem neuen Wert");
+        set(&mut vcx, "Hof");
+        keys(&mut vcx, "right enter");
+        assert!(has(&mut vcx, "Ort=Hof:Text"), "fragt noch einmal");
+        keys(&mut vcx, "right enter");
+        assert!(has(&mut vcx, "Ort=:Zahl"), "{:?}", props(&mut vcx));
+    }
+
+    #[gpui::test]
+    fn sorting_appears_only_with_properties_and_a_second_pick_turns_the_direction(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::notes::storage::Prop;
+        use gpui::{Modifiers, VisualTestContext};
+        init(cx);
+        let d = notes_fixture(&[]);
+        let dir = d.path().join("Mathe");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("Woche.md"), "Text").unwrap();
+        let w = open_window(cx, d.path());
+        let sb = sidebar_of(cx, w);
+        let folder = entry_of(cx, w, "Mathe");
+        let note = sb.read_with(cx, |s, _| s.tree().children(folder)[0]);
+        sb.update(cx, |s, cx| s.open_page(folder, cx));
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("props-sort").is_none(),
+            "nichts zu sortieren"
+        );
+        sb.update(&mut vcx, |s, cx| {
+            let prop = Prop {
+                k: "Ort".into(),
+                ..Prop::default()
+            };
+            s.change_tree(cx, note, |t| t.add_prop(note, prop));
+        });
+        let mut pick = |keys: &str| {
+            vcx.run_until_parked();
+            let at = vcx.debug_bounds("props-sort").expect("Sortieren");
+            vcx.simulate_click(at.center(), Modifiers::none());
+            vcx.run_until_parked();
+            vcx.simulate_keystrokes(keys);
+            vcx.run_until_parked();
+            sb.read_with(&vcx, |s, _| {
+                s.tree().get(folder).unwrap().layout.sort_by.clone()
+            })
+        };
+        assert_eq!(pick("down enter").as_deref(), Some("Ort"));
+        // Die gewählte Zeile ist schon markiert: Eingabe dreht nur die Richtung.
+        assert_eq!(pick("enter").as_deref(), Some("-Ort"));
+        assert_eq!(pick("enter").as_deref(), Some("Ort"));
+        assert_eq!(pick("up enter"), None, "Standard steht oben");
+    }
+
+    #[gpui::test]
     fn view_mode_is_per_note_shown_in_the_status_bar_and_survives_the_session(
         cx: &mut TestAppContext,
     ) {
