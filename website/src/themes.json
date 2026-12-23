@@ -1,0 +1,10 @@
+[
+  {"id": "dracula", "name": "Dracula", "dark": true, "canvas": "#282a36", "side": "#21222c", "active": "#44475a", "line": "#44475a", "strong": "#6272a4", "fg": "#f8f8f2", "muted": "#9ea8c7", "accent": "#bd93f9", "link": "#bd93f9", "on": "#282a36"},
+  {"id": "nord", "name": "Nord", "dark": true, "canvas": "#2e3440", "side": "#3b4252", "active": "#434c5e", "line": "#434c5e", "strong": "#4c566a", "fg": "#e5e9f0", "muted": "#d8dee9", "accent": "#81a1c1", "link": "#81a1c1", "on": "#2e3440"},
+  {"id": "mocha", "name": "Catppuccin Mocha", "dark": true, "canvas": "#1e1e2e", "side": "#181825", "active": "#313244", "line": "#313244", "strong": "#45475a", "fg": "#cdd6f4", "muted": "#878ca5", "accent": "#89b4fa", "link": "#89b4fa", "on": "#1e1e2e"},
+  {"id": "gruvbox", "name": "Gruvbox dark, medium", "dark": true, "canvas": "#282828", "side": "#3c3836", "active": "#504945", "line": "#504945", "strong": "#665c54", "fg": "#d5c4a1", "muted": "#bdae93", "accent": "#83a598", "link": "#83a598", "on": "#282828"},
+  {"id": "rosepine", "name": "Rosé Pine", "dark": true, "canvas": "#191724", "side": "#1f1d2e", "active": "#26233a", "line": "#26233a", "strong": "#6e6a86", "fg": "#e0def4", "muted": "#908caa", "accent": "#c4a7e7", "link": "#c4a7e7", "on": "#191724"},
+  {"id": "tokyo", "name": "Tokyo Night Storm", "dark": true, "canvas": "#24283b", "side": "#16161e", "active": "#343a52", "line": "#343a52", "strong": "#444b6a", "fg": "#a9b1d6", "muted": "#8c91b1", "accent": "#2ac3de", "link": "#2ac3de", "on": "#24283b"},
+  {"id": "solarized", "name": "Solarized Light", "dark": false, "canvas": "#fdf6e3", "side": "#eee8d5", "active": "#dddccf", "line": "#dddccf", "strong": "#839496", "fg": "#586e75", "muted": "#586e75", "accent": "#268bd2", "link": "#4c758c", "on": "#000000"},
+  {"id": "latte", "name": "Catppuccin Latte", "dark": false, "canvas": "#eff1f5", "side": "#e6e9ef", "active": "#ccd0da", "line": "#ccd0da", "strong": "#bcc0cc", "fg": "#4c4f69", "muted": "#5f627a", "accent": "#1e66f5", "link": "#2364e7", "on": "#ffffff"}
+]

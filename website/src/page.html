@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="{{de|en}}">
+<head>
+<meta charset="utf-8">
+<title>{{Staged: Notizen mit Git|Staged: notes with Git}}</title>
+<meta name="claude:search" content="{{Produktseite für Staged, eine Notiz-App für Windows: Markdown-Dateien, eingebaute Git-Sicherung, Tabellen, Formeln, Themes. Mit echten Screenshots und Theme-Auswahl zum Ausprobieren.|Product page for Staged, a note-taking app for Windows: Markdown files, built-in Git, tables, formulas, themes. With real screenshots and a theme picker to try.}}">
+<meta name="description" content="{{Schnelle Notiz-App für Windows. Jede Notiz ist eine Markdown-Datei, jede Änderung wird mit Git gesichert. Kostenlos und Open Source.|Fast note-taking app for Windows. Every note is a Markdown file, every change is saved with Git. Free and open source.}}">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<!--head-->
+<link rel="icon" href="@/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="@/style.css">
+</head>
+<body>
+<header class="bar">
+  <a class="home" href="#top"><svg viewBox="0 0 40 40" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M30 10H14V20H26V30H10"/><circle cx="30" cy="10" r="3.5" fill="var(--side)"/><circle cx="10" cy="30" r="3.5" fill="currentColor"/></svg>Staged</a>
+  <a class="nav" href="#git">Git</a>
+  <a class="nav" href="#editor">Editor</a>
+  <a class="nav" href="#{{eigenschaften|properties}}">{{Eigenschaften|Properties}}</a>
+  <a class="nav" href="#themes">Themes</a>
+  <div class="end"><a href="{{en/index.html|../index.html}}" lang="{{en|de}}" hreflang="{{en|de}}">{{English|Deutsch}}</a><a href="#download">Download</a></div>
+</header>
+
+<main id="top">
+<section class="first"><div class="in">
+  <h1>{{Notizen als Dateien, gesichert mit Git|Notes as files, versioned with Git}}</h1>
+  <p class="lead">{{Staged ist eine schnelle Notiz-App für Windows. Jede Notiz liegt als Markdown in deinem eigenen Ordner, und jede frühere Fassung lässt sich zurückholen.|Staged is a fast note-taking app for Windows. Every note is a Markdown file in your own folder, and you can bring back any earlier version.}}</p>
+  <div class="acts"><a class="btn main" data-download href="https://github.com/Vinc0739/staged/releases/latest">{{Für Windows herunterladen|Download for Windows}}</a><a class="btn" href="https://github.com/Vinc0739/staged">{{Quellcode auf GitHub|Source on GitHub}}</a></div>
+  <p data-version>{{Neueste Version von GitHub, für Windows 10 und 11. Kostenlos und Open Source.|Latest version from GitHub, for Windows 10 and 11. Free and open source.}}</p>
+  [[editor|Staged mit geöffneter Notiz: links der Notizbaum mit Git-Status, rechts Text, Formel und Rust-Code|Staged with a note open: note tree with Git status on the left, text, a formula and Rust code on the right]]
+</div></section>
+
+<section id="git"><div class="in">
+  <div class="head">
+    <h2>{{Sieh nach, was sich wann geändert hat|See what changed, and when}}</h2>
+    <p>{{Staged sichert deine Notizen als Commits, automatisch im Hintergrund oder von Hand. Der Verlauf zeigt jede Änderung Zeile für Zeile, und ein Klick holt die alte Fassung zurück.|Staged saves your notes as commits, automatically in the background or by hand. The history shows every change line by line, and one click brings an old version back.}}</p>
+  </div>
+  [[git|Verlauf mit fünf Commits und dem Diff einer Notiz: die alte Zeile rot, die neue grün|History with five commits and the diff of one note: old line in red, new line in green]]
+  <dl class="facts trio">
+    <div><dt>{{Dein eigenes Repository|Your own repository}}</dt><dd>{{Mit GitHub anmelden, Namen wählen, fertig. Ohne Konto bleibt alles auf deinem Rechner.|Sign in with GitHub, pick a name, done. Without an account, everything stays on your computer.}}</dd></div>
+    <div><dt>Branches</dt><dd>{{Branches anlegen und wechseln, ohne die Notizen zu verlassen.|Create and switch branches without leaving your notes.}}</dd></div>
+    <div><dt>{{Konflikte ohne Textverlust|Conflicts without lost text}}</dt><dd>{{Widersprechen sich zwei Fassungen, kannst du beide behalten. Staged macht nie einen Force-Push.|When two versions disagree, you can keep both. Staged never force-pushes.}}</dd></div>
+  </dl>
+</div></section>
+
+<section id="editor"><div class="in">
+  <div class="head">
+    <h2>{{Tabellen rechnen, Formeln stehen fertig gesetzt da|Tables calculate, formulas are typeset}}</h2>
+    <p>{{Alles steht in einem durchgehenden Text. Tabellen, LaTeX und Code sind Blöcke mit eigenen Werkzeugen, gespeichert als gewöhnliches Markdown.|Everything lives in one continuous text. Tables, LaTeX and code are blocks with their own tools, stored as ordinary Markdown.}}</p>
+  </div>
+  <div class="blocks">
+    <figure>[[table|Einkaufstabelle, deren Summenspalte berechnet wird, darunter eine Aufgabenliste|Shopping table with a calculated total column, and a task list below]]<figcaption>{{Tabellen verstehen Formeln wie <code>=SUMME(D2:D4)</code>. Hier werden die Summen aus Anzahl und Preis berechnet.|Tables understand formulas such as <code>=SUM(D2:D4)</code>. Here the totals come from quantity and price.}}</figcaption></figure>
+    <div class="stack">
+      <figure>[[formula|Gesetzte Formeln: Schwingungsgleichung und Matrixform|Typeset formulas: oscillator equation and matrix form]]<figcaption>{{LaTeX mit Brüchen, Wurzeln und Matrizen, mit Vorschau beim Schreiben.|LaTeX with fractions, roots and matrices, previewed as you type.}}</figcaption></figure>
+      <figure>[[code|Rust-Code mit Syntaxfarben|Rust code with syntax colours]]<figcaption>{{Code mit Syntaxfarben, Zeilennummern und passenden Klammern.|Code with syntax colours, line numbers and matching brackets.}}</figcaption></figure>
+    </div>
+  </div>
+</div></section>
+
+<section id="{{eigenschaften|properties}}"><div class="in stack">
+  <div class="pair wide-r">
+    <div>
+      <h2>{{Einmal am Ordner eintragen, in jeder Notiz haben|Set it on the folder, have it in every note}}</h2>
+      <p>{{Raum, Dozent und Klausurtermin gehören zum Fach, also stehen sie am Ordner. Die Notizen darin übernehmen sie und können eigene Werte ergänzen.|Room, lecturer and exam date belong to the subject, so they sit on the folder. The notes inside inherit them and can add values of their own.}}</p>
+    </div>
+    [[props|Eigenschaften einer Notiz: Raum, Dozent und Klausur kommen vom Ordner Physik|Properties of a note: room, lecturer and exam come from the Physics folder]]
+  </div>
+  <div class="pair wide-l gap">
+    [[search|Suche nach raum:204 mit drei Treffern im Ordner Physik|Search for raum:204 with three results in the Physics folder]]
+    <div><h3>{{Danach suchen|Search by it}}</h3><p class="soft">{{<code>raum:204</code> findet alle Notizen aus diesem Raum. Auch <code>note&lt;3</code>, <code>"genaue Phrase"</code>, <code>OR</code> und <code>-wort</code> funktionieren.|<code>raum:204</code> finds every note for that room (“Raum” is German for room). <code>note&lt;3</code>, <code>"exact phrase"</code>, <code>OR</code> and <code>-word</code> work too.}}</p><h3 class="more">{{Notizen verlinken|Link your notes}}</h3><p class="soft">{{<code>[​[Laufzeiten]]</code> verweist auf eine andere Notiz. Die zeigt dann, von wo sie verlinkt ist.|<code>[​[Laufzeiten]]</code> points to another note, which then shows where it is linked from.}}</p></div>
+  </div>
+</div></section>
+
+<section id="{{tastatur|keyboard}}"><div class="in">
+  <div class="pair">
+    <div>
+      <h2>{{Alles geht ohne Maus|Everything works without a mouse}}</h2>
+      <p>{{Die Befehlspalette findet jede Aktion und zeigt gleich ihr Kürzel. Alle Kürzel lassen sich ändern.|The command palette finds every action and shows its shortcut. You can change any of them.}}</p>
+      <dl>
+        <div><dt>{{Befehlspalette|Command palette}}</dt><dd><kbd>{{Strg|Ctrl}} K</kbd></dd></div>
+        <div><dt>{{Notiz schnell öffnen|Quick open}}</dt><dd><kbd>{{Strg|Ctrl}} P</kbd></dd></div>
+        <div><dt>{{In allen Notizen suchen|Search all notes}}</dt><dd><kbd>{{Strg Umschalt|Ctrl Shift}} F</kbd></dd></div>
+        <div><dt>{{Verlauf anzeigen|Show history}}</dt><dd><kbd>{{Strg Umschalt|Ctrl Shift}} H</kbd></dd></div>
+        <div><dt>{{Zwei Seiten nebeneinander|Two notes side by side}}</dt><dd><kbd>{{Strg|Ctrl}} \</kbd></dd></div>
+        <div><dt>{{Zen-Modus|Zen mode}}</dt><dd><kbd>{{Umschalt|Shift}} F11</kbd></dd></div>
+      </dl>
+    </div>
+    [[palette|Befehlspalette mit Treffern für „seite“ und den Kürzeln dazu|Command palette with matches for “seite” and their shortcuts]]
+  </div>
+</div></section>
+
+<section id="themes"><div class="in">
+  <div class="head">
+    <h2>{{Über 370 Themes, und diese Seite trägt sie mit|Over 370 themes, and this page wears them too}}</h2>
+    <p>{{Wähle eines aus. In der App stellst du Hell und Dunkel getrennt ein und baust dir auf Wunsch ein eigenes.|Pick one. In the app you set light and dark separately, and you can build your own.}}</p>
+  </div>
+  <div class="picker"><div class="list" role="group" aria-label="Themes"><!--themes--></div><div id="theme-shot">[[editor|Staged im gewählten Theme|Staged in the selected theme]]</div></div>
+</div></section>
+
+<section id="{{dateien|files}}"><div class="in">
+  <div class="pair">
+    <div>
+      <h2>{{Lesbar, auch ohne Staged|Readable without Staged}}</h2>
+      <p>{{Ein normaler Ordner mit normalen Markdown-Dateien. Du kannst jederzeit mit einem anderen Editor weiterschreiben.|An ordinary folder of ordinary Markdown files. You can carry on in another editor whenever you like.}}</p>
+      <dl class="facts">
+        <div><dt>{{Keine Telemetrie, kein Staged-Konto|No telemetry, no Staged account}}</dt><dd>{{Notizen verlassen den Rechner nur über dein eigenes Git-Repository.|Notes only leave your computer through your own Git repository.}}</dd></div>
+        <div><dt>{{Eine Anfrage am Tag|One request a day}}</dt><dd>{{Staged fragt bei GitHub nach einer neuen Version. Das lässt sich abschalten.|Staged asks GitHub whether there is a new version. You can turn that off.}}</dd></div>
+      </dl>
+    </div>
+<pre tabindex="0" aria-label="{{Inhalt einer Notizdatei|Contents of a note file}}"><span class="m">Notizen/Informatik/Laufzeiten.md</span>
+
+<span class="m">---
+icon: "timer"
+---</span>
+<span class="a">##</span> Vergleich
+
+| Verfahren  | Mittel  | Schlecht |
+| ---------- | ------- | -------- |
+| Quicksort  | n log n | n^2      |
+| Merge Sort | n log n | n log n  |
+
+Mehr dazu in <span class="a">[​[Sortieralgorithmen]]</span>.</pre>
+  </div>
+</div></section>
+
+<section class="last" id="download"><div class="in">
+  <h2>{{Staged installieren|Install Staged}}</h2>
+  <div class="acts"><a class="btn main" data-download href="https://github.com/Vinc0739/staged/releases/latest">{{Für Windows herunterladen|Download for Windows}}</a><a class="btn" href="https://github.com/Vinc0739/staged/releases">{{Alle Versionen|All versions}}</a></div>
+  <p data-version>{{Neueste Version von GitHub, für Windows 10 und 11. Kostenlos und Open Source.|Latest version from GitHub, for Windows 10 and 11. Free and open source.}}</p>
+  <ol>
+    <li><h3>{{Git installieren|Install Git}}</h3><p>{{Staged nutzt das Git auf deinem Rechner, ab Version 2.25. Falls es fehlt: <a href="https://git-scm.com/download/win">Git für Windows</a>.|Staged uses the Git on your computer, version 2.25 or newer. If you don’t have it: <a href="https://git-scm.com/download/win">Git for Windows</a>.}}</p></li>
+    <li><h3>{{Installer starten|Run the installer}}</h3><p>{{Er braucht keine Administratorrechte. Noch ist er nicht signiert, deshalb warnt Windows: „Weitere Informationen“, dann „Trotzdem ausführen“.|It needs no administrator rights. It isn’t signed yet, so Windows will warn you: choose “More info”, then “Run anyway”.}}</p></li>
+    <li><h3>{{Ordner wählen|Choose a folder}}</h3><p>{{Ein leerer Ordner oder einer mit vorhandenen Markdown-Dateien. Sie bleiben, wie sie sind.|An empty folder, or one that already holds Markdown files. They stay as they are.}}</p></li>
+  </ol>
+  <p class="soft note">{{Staged steht vor Version 1.0. macOS und Linux sind geplant, ebenso eine englische Oberfläche.|Staged is not at version 1.0 yet, and its interface is German only for now. English, macOS and Linux are planned.}}</p>
+</div></section>
+</main>
+
+<footer>
+  <a href="https://github.com/Vinc0739/staged">GitHub</a>
+  <a href="https://github.com/Vinc0739/staged/blob/main/docs/roadmap.md">Roadmap</a>
+  <a href="https://github.com/Vinc0739/staged/issues">{{Fehler melden|Report a bug}}</a>
+  <span>{{Apache-Lizenz 2.0|Apache License 2.0}}</span>
+</footer>
+<script src="@/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,148 @@
+@font-face{font-family:Geist;src:url(fonts/Geist-Regular.woff2) format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:Geist;src:url(fonts/Geist-Medium.woff2) format("woff2");font-weight:500;font-display:swap}
+@font-face{font-family:"Geist Mono";src:url(fonts/GeistMono-Regular.woff2) format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"Geist Mono";src:url(fonts/GeistMono-Medium.woff2) format("woff2");font-weight:500;font-display:swap}
+@font-face{font-family:"Geist Mono";src:url(fonts/GeistMono-Bold.woff2) format("woff2");font-weight:700;font-display:swap}
+
+/* Farben wie in src/theme.rs; ein gewähltes Theme überschreibt sie am <html>. */
+:root{
+  color-scheme:light;
+  --canvas:#fff;--side:#f6f8fa;--active:#dde4eb;--line:#d1d9e0;--strong:#818b98;
+  --fg:#1f2328;--muted:#59636e;--accent:#0969da;--link:#0969da;--on:#fff;
+  --mono:"Geist Mono",ui-monospace,Consolas,monospace;--sans:Geist,system-ui,sans-serif;
+  --rail:clamp(16px,4vw,56px);--pad:clamp(18px,5vw,80px)
+}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){
+  color-scheme:dark;
+  --canvas:#121212;--side:#181818;--active:#2e2e2e;--line:#333;--strong:#808080;
+  --fg:#e6e6e6;--muted:#9a9a9a;--accent:#4493f8;--link:#4493f8;--on:#121212}}
+:root[data-theme=dark]{
+  color-scheme:dark;
+  --canvas:#121212;--side:#181818;--active:#2e2e2e;--line:#333;--strong:#808080;
+  --fg:#e6e6e6;--muted:#9a9a9a;--accent:#4493f8;--link:#4493f8;--on:#121212}
+
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth;scroll-padding-top:72px}
+body{margin:0;background:var(--canvas);color:var(--fg);font:400 16px/1.6 var(--mono);overflow-x:clip}
+a{color:var(--link);text-underline-offset:.25em}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+h1,h2{font-family:var(--sans);font-weight:400;letter-spacing:-.025em;text-wrap:balance;margin:0}
+h1{font-size:clamp(38px,6.2vw,80px);line-height:1.02;max-width:15ch}
+h2{font-size:clamp(30px,3.8vw,50px);line-height:1.08;max-width:18ch}
+h3{font-size:16px;font-weight:700;margin:0 0 4px}
+p{margin:0;max-width:62ch;text-wrap:pretty}
+.soft{color:var(--muted)}
+img{display:block;max-width:100%;height:auto}
+code,kbd{font-family:var(--mono)}
+code{white-space:nowrap;color:var(--fg)}
+
+/* Titelleiste */
+.bar{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:26px;height:56px;padding:0 var(--rail);background:var(--side);border-bottom:1px solid var(--line);font-size:15px}
+.bar a{color:var(--fg);text-decoration:none;display:flex;align-items:center;min-height:44px}
+.bar a:hover{color:var(--link)}
+.bar .home{gap:10px;font-weight:500}
+.bar svg{width:26px;height:26px}
+.bar .end{margin-left:auto;display:flex;gap:22px}
+.bar .end a:first-child{color:var(--muted)}
+
+/* Knöpfe: eckig, wie in der App */
+.btn{display:inline-flex;align-items:center;min-height:48px;padding:0 20px;border:1px solid var(--strong);color:var(--fg);text-decoration:none;font-weight:500}
+.btn:hover{background:var(--active)}
+.btn.main{background:var(--accent);border-color:var(--accent);color:var(--on)}
+.btn.main:hover{filter:brightness(1.1)}
+.acts{display:flex;flex-wrap:wrap;gap:12px;margin-top:32px}
+.acts+p{margin-top:14px;font-size:14px;color:var(--muted)}
+
+/* Der S-Pfad aus dem Logo: Die Linie wechselt an jeder Abschnittsgrenze die Seite. */
+main{padding:0 var(--rail)}
+section{--w:3px;position:relative;padding:clamp(64px,9vw,136px) var(--pad);border:0 solid var(--fg);border-bottom-width:var(--w)}
+section:nth-of-type(odd){border-left-width:var(--w)}
+section:nth-of-type(even){border-right-width:var(--w)}
+.first{padding-top:clamp(56px,7vw,104px);margin-top:44px}
+.first::before,.last::after{content:"";position:absolute;width:22px;height:22px;border:var(--w) solid var(--fg);border-radius:50%;background:var(--canvas)}
+.first::before{top:-20px;left:-12.5px}
+.last::after{bottom:-11px;background:var(--fg)}
+.last{border-bottom:0;margin-bottom:64px}
+.last:nth-of-type(odd)::after{left:-12.5px}
+.last:nth-of-type(even)::after{right:-12.5px}
+.in{max-width:1280px;margin:auto}
+
+.first .lead{margin-top:26px;font-size:clamp(17px,1.5vw,20px);max-width:54ch}
+.shot{border:1px solid var(--line);background:var(--side)}
+.first .shot{margin-top:clamp(44px,6vw,80px)}
+figure{margin:0}
+figcaption{margin-top:12px;font-size:14px;color:var(--muted);max-width:62ch}
+
+/* Bilder je Modus */
+.only-dark{display:none}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]) .only-dark{display:block}:root:not([data-theme=light]) .only-light{display:none}}
+:root[data-theme=dark] .only-dark{display:block}
+:root[data-theme=dark] .only-light{display:none}
+
+.head{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px clamp(28px,5vw,80px);align-items:end;margin-bottom:clamp(32px,4.5vw,60px)}
+.pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(28px,5vw,80px);align-items:center}
+.pair.wide-r{grid-template-columns:minmax(0,5fr) minmax(0,7fr)}
+.pair.wide-l{grid-template-columns:minmax(0,7fr) minmax(0,5fr)}
+.pair h2+p,.stack>*+*{margin-top:22px}
+.blocks{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(28px,3.4vw,48px)}
+.blocks .full{grid-column:1/-1}
+
+dl{margin:32px 0 0;border-top:1px solid var(--line)}
+dl div{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:11px 0;border-bottom:1px solid var(--line)}
+dt{color:var(--muted)}
+dd{margin:0;white-space:nowrap;font-weight:500}
+.facts div{display:block;padding:16px 0}
+.facts dt{color:var(--fg);font-weight:700}
+.facts dd{white-space:normal;font-weight:400;color:var(--muted)}
+
+.trio{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 clamp(20px,3vw,44px);border:0}
+.trio div{border:0;border-top:1px solid var(--line)}
+.gap{margin-top:clamp(40px,6vw,88px)!important}
+.more{margin-top:28px}
+.note{margin-top:44px;font-size:15px}
+.shot{overflow:hidden}
+.shot img{width:100%}
+
+/* Theme-Auswahl */
+.picker{display:grid;grid-template-columns:minmax(0,300px) minmax(0,1fr);gap:clamp(24px,3vw,44px);align-items:start}
+.list{border:1px solid var(--line);background:var(--side)}
+.list button{display:flex;align-items:center;gap:12px;width:100%;min-height:46px;padding:0 14px;border:0;background:none;color:var(--fg);font:inherit;font-size:15px;text-align:left;cursor:pointer}
+.list button:hover{background:var(--active)}
+.list button[aria-pressed=true]{background:var(--active);font-weight:500;box-shadow:inset 3px 0 var(--accent)}
+.list i{flex:none;display:flex;margin-left:auto;border:1px solid var(--strong)}
+.list b{width:14px;height:18px}
+
+pre{margin:0;padding:22px;overflow-x:auto;background:var(--side);border:1px solid var(--line);font:400 15px/1.65 var(--mono)}
+pre .m{color:var(--muted)}pre .a{color:var(--link)}
+
+ol{margin:36px 0 0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(20px,3vw,44px)}
+li{border-top:1px solid var(--strong);padding-top:16px}
+li p{font-size:15px;color:var(--muted)}
+
+/* Statusleiste */
+footer{display:flex;flex-wrap:wrap;align-items:center;gap:4px 26px;padding:8px var(--rail);background:var(--side);border-top:1px solid var(--line);font-size:14px;color:var(--muted)}
+footer a{color:var(--fg);text-decoration:none;display:flex;align-items:center;min-height:44px}
+footer a:hover{color:var(--link)}
+footer span{margin-left:auto}
+
+@media(max-width:900px){
+  .bar .nav{display:none}
+  .head,.pair,.pair.wide-r,.pair.wide-l,.picker{grid-template-columns:minmax(0,1fr)}
+  .pair .shot-first{order:2}
+  .list{display:flex;overflow-x:auto}
+  .list button{width:auto;flex:none;white-space:nowrap}
+  .list button[aria-pressed=true]{box-shadow:inset 0 -3px var(--accent)}
+}
+@media(max-width:640px){
+  .blocks,.trio,ol{grid-template-columns:minmax(0,1fr)}
+  .bar{gap:14px}.bar .end{gap:16px}
+  /* Ganze Fenster wären hier unlesbar klein: näher an den Text heran. */
+  .editor img,.app img{max-width:none;width:240%;margin-left:-80%}
+  .git img{max-width:none;width:220%}
+  .search img{max-width:none;width:150%}
+  dd{white-space:normal;text-align:right}
+  .facts dd{text-align:left}
+  .btn{flex:1 1 100%;justify-content:center}
+  footer span{margin-left:0;flex-basis:100%}
+}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}

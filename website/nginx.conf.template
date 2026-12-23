@@ -1,0 +1,44 @@
+# Antwort von GitHub zehn Minuten merken: Besucher fragen nie selbst bei GitHub an,
+# und das Limit von 60 Anfragen pro Stunde wird nicht erreicht.
+proxy_cache_path /var/cache/nginx/release keys_zone=release:1m max_size=5m inactive=7d;
+
+server {
+    listen 80;
+    root /usr/share/nginx/html;
+    resolver ${NGINX_LOCAL_RESOLVERS} valid=5m;
+    absolute_redirect off;
+
+    gzip on;
+    gzip_types text/css application/javascript application/json image/svg+xml;
+
+    add_header X-Content-Type-Options nosniff;
+    add_header Referrer-Policy strict-origin-when-cross-origin;
+
+    location = /release.json {
+        set $github api.github.com;
+        proxy_pass https://$github/repos/Vinc0739/staged/releases/latest;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_ssl_server_name on;
+        proxy_ssl_name $github;
+        proxy_set_header Host $github;
+        proxy_set_header User-Agent staged-website;
+        proxy_set_header Accept application/vnd.github+json;
+        proxy_set_header Accept-Encoding "";
+        # Nichts vom Besucher weitergeben.
+        proxy_set_header Cookie "";
+        proxy_set_header Authorization "";
+        proxy_set_header Referer "";
+        proxy_hide_header Set-Cookie;
+        proxy_ignore_headers Cache-Control Expires Vary Set-Cookie;
+        proxy_cache release;
+        proxy_cache_key release;
+        proxy_cache_lock on;
+        proxy_cache_valid 200 10m;
+        proxy_cache_valid any 1m;
+        proxy_cache_use_stale error timeout updating http_403 http_429 http_500 http_502 http_503 http_504;
+    }
+
+    location ~ ^/(img|fonts)/ { expires 7d; }
+    location / { expires 5m; try_files $uri $uri/ =404; }
+}
