@@ -2060,6 +2060,14 @@ impl Workspace {
 
     fn save_window_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (w, h, maximized) = window_state_of(&window.window_bounds());
+        // Fenstermanager machen das Fenster beliebig klein: still begrenzen statt zu melden.
+        let fit = |key, v| {
+            let def = crate::settings::schema::find(key);
+            def.and_then(|d| crate::settings::schema::validate(d, &Value::Integer(v)).ok())
+                .and_then(|(v, _)| v.as_integer())
+                .unwrap_or(v)
+        };
+        let (w, h) = (fit("window.width", w), fit("window.height", h));
         let same = cx.try_global::<AppSettings>().is_none_or(|s| {
             s.0.get_i64("window.width") == w
                 && s.0.get_i64("window.height") == h
@@ -6747,6 +6755,17 @@ mod tests {
         );
         let (store, _) = SettingsStore::load(cfg.path().join("settings.toml"), None);
         assert_eq!(store.get_i64("window.width"), 901);
+        // Ein Fenstermanager darf das Fenster kleiner machen, als Staged es sich merkt: kein Fehler.
+        cx.simulate_window_resize(w.into(), gpui::size(px(180.), px(100.)));
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        let (store, _) = SettingsStore::load(cfg.path().join("settings.toml"), None);
+        assert_eq!(store.get_i64("window.width"), 320);
+        assert_eq!(store.get_i64("window.height"), 240);
+        let shown = w
+            .read_with(cx, |s, cx| s.statusbar.read(cx).notices().len())
+            .unwrap();
+        assert_eq!(shown, 0);
     }
 
     #[gpui::test]
