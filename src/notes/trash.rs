@@ -8,7 +8,8 @@
 //! Git-Sicherung.
 
 use crate::notes::storage::{
-    numbered_free_name_with, parse_front_matter, read_meta, sanitize_file_name, DeletedEntry, Trash,
+    is_hidden_name, numbered_free_name_with, parse_front_matter, read_meta, sanitize_file_name,
+    DeletedEntry, Trash,
 };
 use anyhow::{anyhow, bail, Context, Result};
 #[cfg(not(windows))]
@@ -84,7 +85,9 @@ pub fn relative_to(root: &str, path: &str) -> Option<String> {
 
 /// Setzt `rel` (mit `/` oder `\`) unter `root` zusammen. Absolute Angaben,
 /// Laufwerke und `..` sind verboten: der Papierkorb darf nie aus dem
-/// Notizordner hinausschreiben.
+/// Notizordner hinausschreiben. Auch versteckte Ordner sind tabu: die Angabe
+/// kommt aus einer Datei, die mit der Sammlung mitgeliefert sein kann, und
+/// eine Notiz lag nie dort. `git~1` ist der Windows-Kurzname von `.git`.
 pub fn join_relative(root: &Path, rel: &str) -> Result<PathBuf> {
     if rel.starts_with(['/', '\\']) {
         bail!("ungültiger Pfad im Papierkorb: {rel}");
@@ -94,7 +97,9 @@ pub fn join_relative(root: &Path, rel: &str) -> Result<PathBuf> {
     for part in rel.split(['/', '\\']) {
         match part {
             "" | "." => continue,
-            ".." => bail!("ungültiger Pfad im Papierkorb: {rel}"),
+            p if is_hidden_name(p) || p.to_lowercase().starts_with("git~") => {
+                bail!("ungültiger Pfad im Papierkorb: {rel}")
+            }
             p if has_drive(p) || (cfg!(windows) && p.contains(':')) => {
                 bail!("ungültiger Pfad im Papierkorb: {rel}")
             }
@@ -633,6 +638,10 @@ mod tests {
         assert!(join_relative(root, r"a\..\..\x").is_err());
         assert!(join_relative(root, "C:").is_err());
         assert!(join_relative(root, "").is_err());
+        for hidden in [".git/x", r"a\.git\x", ".GIT/x", "GIT~1/x", ".staged/x"] {
+            assert!(join_relative(root, hidden).is_err(), "{hidden}");
+        }
+        assert!(join_relative(root, "a/v1.2 git.md").is_ok());
         assert_eq!(
             relative_original(
                 Path::new(r"C:\Users\a\Notizen"),
