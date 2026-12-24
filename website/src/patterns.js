@@ -17,7 +17,6 @@
     return { mark: v('strong'), line: v('line'), fg: v('fg'), accent: v('accent'), side: v('side'), canvas: v('canvas'), label: v('muted') };
   };
   const rand = utils.random;
-  const lerp = (a, b, t) => a + (b - a) * t;
   const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 
   // ------------------------------------------------------------------ Muster
@@ -60,26 +59,6 @@
     };
   };
 
-  // Phosphor-Icons (MIT), wie in der App: Doktorhut, Topf, Flugzeug, Schraubenschlüssel, Buch.
-  // Flugzeug und Schraubenschlüssel nur als Umriss: gefüllt sind sie in Punkten besser zu erkennen.
-  const ICONS = [
-    'M251.76,88.94l-120-64a8,8,0,0,0-7.52,0l-120,64a8,8,0,0,0,0,14.12L32,117.87v48.42a15.91,15.91,0,0,0,4.06,10.65C49.16,191.53,78.51,216,128,216a130,130,0,0,0,48-8.76V240a8,8,0,0,0,16,0V199.51a115.63,115.63,0,0,0,27.94-22.57A15.91,15.91,0,0,0,224,166.29V117.87l27.76-14.81a8,8,0,0,0,0-14.12ZM128,200c-43.27,0-68.72-21.14-80-33.71V126.4l76.24,40.66a8,8,0,0,0,7.52,0L176,143.47v46.34C163.4,195.69,147.52,200,128,200Zm80-33.75a97.83,97.83,0,0,1-16,14.25V134.93l16-8.53ZM188,118.94l-.22-.13-56-29.87a8,8,0,0,0-7.52,14.12L171,128l-43,22.93L25,96,128,41.07,231,96Z',
-    'M88,48V16a8,8,0,0,1,16,0V48a8,8,0,0,1-16,0Zm40,8a8,8,0,0,0,8-8V16a8,8,0,0,0-16,0V48A8,8,0,0,0,128,56Zm32,0a8,8,0,0,0,8-8V16a8,8,0,0,0-16,0V48A8,8,0,0,0,160,56Zm92.8,46.4L224,124v60a32,32,0,0,1-32,32H64a32,32,0,0,1-32-32V124L3.2,102.4a8,8,0,0,1,9.6-12.8L32,104V80a8,8,0,0,1,8-8H216a8,8,0,0,1,8,8v24l19.2-14.4a8,8,0,0,1,9.6,12.8ZM208,88H48v96a16,16,0,0,0,16,16H192a16,16,0,0,0,16-16Z',
-    'M235.58,128.84,160,91.06V48a32,32,0,0,0-64,0V91.06L20.42,128.84A8,8,0,0,0,16,136v32a8,8,0,0,0,9.57,7.84L96,161.76v18.93L82.34,194.34A8,8,0,0,0,80,200v32a8,8,0,0,0,11,7.43l37-14.81,37,14.81A8,8,0,0,0,176,232V200a8,8,0,0,0-2.34-5.66L160,180.69V161.76l70.43,14.08A8,8,0,0,0,240,168V136A8,8,0,0,0,235.58,128.84Z',
-    'M226.76,69a8,8,0,0,0-12.84-2.88l-40.3,37.19-17.23-3.7-3.7-17.23,37.19-40.3A8,8,0,0,0,187,29.24,72,72,0,0,0,88,96,72.34,72.34,0,0,0,94,124.94L33.79,177c-.15.12-.29.26-.43.39a32,32,0,0,0,45.26,45.26c.13-.13.27-.28.39-.42L131.06,162A72,72,0,0,0,232,96,71.56,71.56,0,0,0,226.76,69Z',
-    'M232,48H160a40,40,0,0,0-32,16A40,40,0,0,0,96,48H24a8,8,0,0,0-8,8V200a8,8,0,0,0,8,8H96a24,24,0,0,1,24,24,8,8,0,0,0,16,0,24,24,0,0,1,24-24h72a8,8,0,0,0,8-8V56A8,8,0,0,0,232,48ZM96,192H32V64H96a24,24,0,0,1,24,24V200A39.81,39.81,0,0,0,96,192Zm128,0H160a39.81,39.81,0,0,0-24,8V88a24,24,0,0,1,24-24h64Z',
-  ];
-  /** Deckung eines Icons je Rasterpunkt: einmal klein zeichnen und die Pixel lesen. */
-  const inked = ICONS.map(d => {
-    const n = 64, c = document.createElement('canvas'); c.width = c.height = n;
-    const g = c.getContext('2d', { willReadFrequently: true });
-    g.scale(n / 256, n / 256);
-    const path = new Path2D(d);
-    g.lineWidth = 5; g.fill(path); g.stroke(path);
-    const px = g.getImageData(0, 0, n, n).data;
-    return (x, y) => x < 0 || y < 0 || x >= 1 || y >= 1 ? 0 : px[((y * n | 0) * n + (x * n | 0)) * 4 + 3] / 255;
-  });
-
   // Ziffern als 5 mal 7 Punkte, eine Zeile je Zahl.
   const GLYPH = { 0: [14, 17, 17, 17, 17, 17, 14], 1: [4, 12, 4, 4, 4, 4, 14], 2: [14, 17, 1, 2, 4, 8, 31], 3: [31, 2, 4, 2, 1, 17, 14], 4: [2, 6, 10, 18, 31, 2, 2], 5: [31, 16, 30, 1, 1, 17, 14], 6: [6, 8, 16, 30, 17, 17, 14], 7: [31, 1, 2, 4, 8, 8, 8], 8: [14, 17, 17, 14, 17, 17, 14], 9: [14, 17, 17, 15, 1, 2, 12] };
   const mins = s => { const [h, m] = s.split(':'); return h * 60 + +m; };
@@ -106,15 +85,15 @@
   };
 
   const kinds = {
-    // Punkte: Das Logo als Rasterbild, dann das, wofür man Staged gerade nutzt.
-    shapes: {
+    // Punkte: Das Logo als Rasterbild, ein Commit läuft hindurch.
+    logo: {
       init(f) {
         waves(f);
         const wide = f.w > 900, shot = f.el.querySelector('.window').getBoundingClientRect().top - f.top;
         const size = wide ? Math.min(f.w * .4, shot * .84) : Math.min(250, f.w * .7);
         const ox = wide ? f.w - size - f.w * .05 : f.w * .5 - size / 2, oy = wide ? (shot - size) / 2 : 36;
         f.gap = wide ? 14 : 9;
-        f.cx = ox + size / 2; f.cy = oy + size / 2; f.size = size;
+        f.cx = ox + size / 2; f.cy = oy + size / 2;
         f.marks = f.lattice(f.gap).map(m => {
           const u = (m.x - ox) / size, v = (m.y - oy) / size, a = .16, x = (u - a) / (1 - 2 * a), y = (v - a) / (1 - 2 * a);
           const [d, at] = nearS(x, y);
@@ -122,19 +101,9 @@
           let k = 1 - smooth(.035, .13, d);
           k = Math.max(k, 1 - smooth(.03, .09, Math.abs(open - .13)), 1 - smooth(.12, .2, full));
           if (open < .07) k = 0;
-          return { ...m, ks: [k, ...inked.map(i => i(u, v))], at, turn: (Math.atan2(v - .5, u - .5) / TAU + 1.25) % 1, d: Math.hypot(m.x - f.cx, m.y - f.cy), s: moving ? 0 : 1 };
+          return { ...m, k, at, s: moving ? 0 : 1 };
         });
-        f.a = f.b = moving ? (f.field.shape ?? 0) : (f.field.shape || 1);
-        f.front = { r: 1e4 };
         f.pulse = { t: moving ? -.2 : .5 };
-        f.show = i => {
-          f.field.shape = i;
-          if (i === f.b) return;
-          f.a = f.b; f.b = i;
-          utils.remove(f.front);
-          f.front.r = 0;
-          if (moving) animate(f.front, { r: f.size * 1.1, duration: 1300, ease: 'inOut(2)', onComplete: () => { f.a = f.b; } }); else { f.a = f.b; paint(f.field); }
-        };
       },
       start(f) {
         const cols = f.cols, n = f.marks.length;
@@ -142,26 +111,19 @@
         animate(f.pulse, { t: 1.2, duration: 4200, ease: 'inOut(2)', loop: true, loopDelay: 300, delay: 900 });
       },
       draw(f, g) {
-        const near = f.mouse, base = f.gap * .075 + .15, big = f.gap * .5, swap = f.a !== f.b;
+        const near = f.mouse, base = f.gap * .075 + .15, big = f.gap * .5;
         for (const pass of [0, 1]) {
           g.beginPath();
           for (const m of f.marks) {
-            let k = m.ks[f.b], edge = 0, x = m.x, y = m.y;
-            if (swap) {
-              const past = f.front.r - m.d;
-              k = lerp(m.ks[f.a], k, smooth(-20, 40, past));
-              edge = Math.max(0, 1 - Math.abs(past) / 54) * Math.max(0, 1 - m.d / f.size);
-              if (edge && m.d) { x += (x - f.cx) / m.d * edge * 20; y += (y - f.cy) / m.d * edge * 20; }
-            }
-            const at = f.b ? m.turn : m.at;
-            const hot = k > .05 ? k * Math.max(0, 1 - Math.abs(at - f.pulse.t) / .13) : 0;
-            const lift = (f.waves.length ? f.lift(m.x, m.y) : 0) + edge;
+            let x = m.x, y = m.y;
+            const hot = m.k > .05 ? m.k * Math.max(0, 1 - Math.abs(m.at - f.pulse.t) / .13) : 0;
+            const lift = f.waves.length ? f.lift(x, y) : 0;
             if ((hot > .12 || lift > .3) !== !!pass) continue;
             if (near) {
               const dx = x - near.x, dy = y - near.y, d = Math.hypot(dx, dy) || 1, push = 26 * Math.max(0, 1 - d / 150) ** 2;
               x += dx / d * push; y += dy / d * push;
             }
-            const r = m.s * m.q * (base + big * (.68 + .32 * hot) * k + lift * 3);
+            const r = m.s * m.q * (base + big * (.68 + .32 * hot) * m.k + lift * 3);
             if (r > .15) dot(g, x, y, r);
           }
           g.fillStyle = pass ? C.accent : C.mark;
@@ -598,16 +560,6 @@
   hero.el.addEventListener('pointermove', e => { if (e.pointerType === 'mouse' && moving) hero.live.mouse = { x: e.clientX - hero.canvas.getBoundingClientRect().left, y: e.clientY - hero.canvas.getBoundingClientRect().top }; });
   hero.el.addEventListener('pointerleave', () => { hero.live.mouse = null; });
   hero.el.addEventListener('click', e => { if (moving) { const r = hero.canvas.getBoundingClientRect(); hero.live.wave(e.clientX - r.left, e.clientY - r.top, 760, 1500); } });
-
-  // Rollen im Startbereich: laufen von selbst durch, bis jemand eine wählt.
-  const roles = hero.el.querySelectorAll('.roles button').length;
-  let role = 0, mine = false;
-  document.addEventListener('role', e => { role = e.detail.i; if (e.detail.by) mine = true; hero.live.show(role + 1); });
-  const parade = () => {
-    if (moving && !mine && hero.seen && !document.hidden) document.dispatchEvent(new CustomEvent('role', { detail: { i: hero.live.b ? (role + 1) % roles : 0 } }));
-    createTimer({ duration: 4600, onComplete: parade });
-  };
-  createTimer({ duration: 2600, onComplete: parade });
 
   // Jahr: Der nächste farbige Tag zum Zeiger erzählt.
   const year = fields.find(f => f.el.dataset.pattern === 'year'), days = year.el.querySelector('.year');
