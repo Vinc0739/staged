@@ -19,15 +19,13 @@ env:
   RUSTUP_MAX_RETRIES: "10"
   RUST_BACKTRACE: short
   VERSION: ${{ github.event.inputs.version || github.ref_name }}
-  # Wird beim Bauen eingebettet (docs/adr/0002); ohne Secret bleibt der Device Flow.
-  STAGED_GITHUB_CLIENT_SECRET: ${{ secrets.STAGED_GITHUB_CLIENT_SECRET }}
 
 jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 90
     env:
-      WIN_CERT_B64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+      HAS_CERT: ${{ secrets.WINDOWS_CERT_PFX_BASE64 != '' }}
     defaults:
       run:
         shell: bash
@@ -55,16 +53,21 @@ jobs:
         run: |
           cargo_v="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
           [ "$cargo_v" = "$V" ] || { echo "Tag $V passt nicht zu Cargo.toml ($cargo_v)"; exit 1; }
+      # Wird beim Bauen eingebettet (docs/adr/0002); ohne Secret bleibt der Device Flow.
+      # Secrets stehen nur an den Schritten, die sie brauchen.
       - run: cargo build --release --locked
+        env:
+          STAGED_GITHUB_CLIENT_SECRET: ${{ secrets.STAGED_GITHUB_CLIENT_SECRET }}
       - name: Icons
         run: |
-          npm i --no-save @resvg/resvg-js png-to-ico
+          npm i --no-save --ignore-scripts @resvg/resvg-js@2.6.2 png-to-ico@3.0.2
           node packaging/make-icons.mjs dist/icons
       # Authenticode-Signatur nur, wenn das Zertifikat als Secret hinterlegt ist. Das Programm
       # wird vor Zip und Installer signiert, damit beide die signierte staged.exe enthalten.
       - name: Programm signieren (optional)
-        if: ${{ env.WIN_CERT_B64 != '' }}
+        if: ${{ env.HAS_CERT == 'true' }}
         env:
+          WIN_CERT_B64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
           WIN_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         shell: pwsh
         run: |
@@ -83,8 +86,9 @@ jobs:
           ISCC="$(command -v iscc || echo '/c/Program Files (x86)/Inno Setup 6/ISCC.exe')"
           MSYS2_ARG_CONV_EXCL="*" "$ISCC" "/DAppVersion=${V}" "/DAppNumVersion=${VN}" packaging/windows/staged.iss
       - name: Installer signieren (optional)
-        if: ${{ env.WIN_CERT_B64 != '' }}
+        if: ${{ env.HAS_CERT == 'true' }}
         env:
+          WIN_CERT_B64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
           WIN_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         shell: pwsh
         run: |
@@ -106,7 +110,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 120
     env:
-      MAC_CERT_B64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+      HAS_CERT: ${{ secrets.APPLE_CERT_P12_BASE64 != '' }}
     steps:
       - uses: actions/checkout@v7
       - name: Festgelegte Toolchain und Targets installieren
@@ -124,14 +128,17 @@ jobs:
       - run: |
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
+        env:
+          STAGED_GITHUB_CLIENT_SECRET: ${{ secrets.STAGED_GITHUB_CLIENT_SECRET }}
       - name: Icons
         run: |
-          npm i --no-save @resvg/resvg-js png-to-ico
+          npm i --no-save --ignore-scripts @resvg/resvg-js@2.6.2 png-to-ico@3.0.2
           node packaging/make-icons.mjs dist/icons
       # Signieren und Notarisieren nur, wenn die Secrets hinterlegt sind.
       - name: Signaturzertifikat importieren (optional)
-        if: ${{ env.MAC_CERT_B64 != '' }}
+        if: ${{ env.HAS_CERT == 'true' }}
         env:
+          MAC_CERT_B64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
           MAC_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
         run: |
           echo "$MAC_CERT_B64" | base64 --decode > cert.p12
@@ -180,10 +187,14 @@ jobs:
           node-version: 22
       - name: Version ohne führendes v
         run: echo "V=${VERSION#v}" >> "$GITHUB_ENV"
+      # Wird beim Bauen eingebettet (docs/adr/0002); ohne Secret bleibt der Device Flow.
+      # Secrets stehen nur an den Schritten, die sie brauchen.
       - run: cargo build --release --locked
+        env:
+          STAGED_GITHUB_CLIENT_SECRET: ${{ secrets.STAGED_GITHUB_CLIENT_SECRET }}
       - name: Icons
         run: |
-          npm i --no-save @resvg/resvg-js png-to-ico
+          npm i --no-save --ignore-scripts @resvg/resvg-js@2.6.2 png-to-ico@3.0.2
           node packaging/make-icons.mjs dist/icons
       - run: packaging/linux/build-appimage.sh "$V"
       - uses: actions/upload-artifact@v7
