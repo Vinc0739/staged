@@ -86,10 +86,10 @@ pub fn availability(id: &str, state: &Connection) -> Option<Availability> {
     use Connection::*;
     Some(match (id, state) {
         // Verbinden: nur ohne Konto; danach „Repo auswählen“ bzw. „Verbindung verwalten…“.
-        ("ConnectGit", NoAccount) => Availability::on_as("GitHub/GitLab verbinden…"),
+        ("ConnectGit", NoAccount) => Availability::on_as("GitHub verbinden…"),
         ("ConnectGit", AccountOnly { .. }) => Availability::on_as("Repo auswählen…"),
         ("ConnectGit", Connected { .. }) => Availability::off(
-            Some("GitHub/GitLab verbinden…"),
+            Some("GitHub verbinden…"),
             format!(
                 "Bereits mit {} verbunden",
                 state.account_name().unwrap_or_default()
@@ -263,7 +263,7 @@ mod tests {
         let a = availability("ConnectGit", &none).unwrap();
         assert_eq!(
             (a.label.as_deref(), a.disabled),
-            (Some("GitHub/GitLab verbinden…"), None)
+            (Some("GitHub verbinden…"), None)
         );
         let a = availability("ConnectGit", &account).unwrap();
         assert_eq!(

@@ -210,6 +210,8 @@ impl Render for NoteHeader {
             .debug_selector(|| "note-header-icon".into())
             .relative()
             .flex_none()
+            // Das Symbol steht bündig mit dem Text darunter, nicht die Klickfläche.
+            .ml(px(-ICON_PAD - 2.))
             .p(px(ICON_PAD))
             .border_2()
             .border_color(gpui::transparent_black())

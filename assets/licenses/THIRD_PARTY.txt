@@ -15,6 +15,10 @@ Night Owl und Light Owl (Farbwerte aus sdras/night-owl-vscode-theme)
 Geist Sans, Geist Mono und Geist Pixel (Square, Grid, Circle, Triangle, Line)
   Copyright (c) 2023 Vercel, in collaboration with basement.studio, Lizenz: SIL Open Font License 1.1
 
+gemoji (Kurznamen der Emojis, wie :smile:), Version 8.1.0
+  Copyright (c) 2014 Titus Wormer, Lizenz: MIT
+  https://github.com/wooorm/gemoji
+
 JetBrains Mono
   Copyright (c) JetBrains s.r.o., Lizenz: SIL Open Font License 1.1
 

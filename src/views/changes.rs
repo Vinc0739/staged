@@ -417,7 +417,7 @@ impl Render for ChangesPanel {
                     .flex_none()
                     .px_1()
                     .gap_1()
-                    .tooltip("History")
+                    .tooltip("Verlauf")
                     .child(icon("clock-counter-clockwise").size(ICON_SM))
                     .on_click(
                         cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ChangesEvent::ShowHistory)),

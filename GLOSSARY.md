@@ -77,6 +77,10 @@ _Vermeiden_: Backup, Speichern
 Pull und Push mit dem verbundenen Remote.
 _Vermeiden_: Sync, Synchronisation
 
+**Verlauf**:
+Die Commits des Repos oder einer einzelnen Notiz.
+_Vermeiden_: History
+
 ## Einstieg
 
 **Erste Schritte**:

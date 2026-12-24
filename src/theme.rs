@@ -896,6 +896,20 @@ mod tests {
         }
     }
 
+    /// Ohne eigene Dateien stünde kursiver Text je nach System gerade da.
+    #[test]
+    fn text_families_ship_real_italics() {
+        for f in ["Geist", "GeistMono", "JetBrainsMono"] {
+            for style in ["Italic", "BoldItalic"] {
+                let p = format!("fonts/{f}-{style}.ttf");
+                let data = Assets::get(&p).unwrap_or_else(|| panic!("{p}")).data;
+                let face = ttf_parser::Face::parse(&data, 0).unwrap();
+                assert!(face.is_italic(), "{p}");
+                assert_eq!(face.is_bold(), style == "BoldItalic", "{p}");
+            }
+        }
+    }
+
     /// Jede Pixel-Familie hat Gewicht 400, Geist Sans gibt es in vier Gewichten.
     #[test]
     fn geist_sans_weights_and_pixel_styles_are_embedded() {

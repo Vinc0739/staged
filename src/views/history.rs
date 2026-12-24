@@ -527,7 +527,7 @@ impl Render for HistoryView {
             .border_b_1()
             .border_color(theme.border_default)
             .child(icon("git-commit").size(px(16.)).color(theme.fg_muted))
-            .child(div().child("History"))
+            .child(div().child("Verlauf"))
             .child(
                 div()
                     .flex()

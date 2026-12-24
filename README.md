@@ -75,7 +75,7 @@ Ohne Installation: das Zip derselben Release entpacken und `staged.exe` starten.
 
 ## Git verbinden
 
-Menü **Git > Mit GitHub oder GitLab verbinden…** (auch in der Palette). Zwei Wege:
+Menü **Git > Mit GitHub verbinden…** (auch in der Palette). Zwei Wege:
 
 1. **Im Browser.** Anmeldung über die GitHub App „Staged“. Sie bekommt nur Zugriff auf die Repositories, die du bei der Installation auswählst.
 2. **Token einfügen.** Ein Token mit Zugriff auf das Notiz-Repository.

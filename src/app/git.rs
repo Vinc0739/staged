@@ -394,9 +394,9 @@ impl Workspace {
             } => {
                 if current.is_none() {
                     let text = if remote.is_some() {
-                        "Der Ordner ist ein Git-Repo bei einem unbekannten Anbieter. Verbinde ihn mit GitHub oder GitLab, um abzugleichen."
+                        "Der Ordner ist ein Git-Repo bei einem unbekannten Anbieter. Verbinde ihn mit GitHub, um abzugleichen."
                     } else {
-                        "Der Ordner ist ein lokales Git-Repo ohne Remote. Verbinde ihn mit GitHub oder GitLab, um abzugleichen."
+                        "Der Ordner ist ein lokales Git-Repo ohne Remote. Verbinde ihn mit GitHub, um abzugleichen."
                     };
                     self.git_notice(
                         text,
@@ -413,7 +413,7 @@ impl Workspace {
 
     fn git_not_connected(&mut self, cx: &mut Context<Self>) {
         self.git_notice(
-            "Git ist noch nicht verbunden. Melde dich bei GitHub oder GitLab an, damit Staged deine Notizen committen und pushen kann.",
+            "Git ist noch nicht verbunden. Melde dich bei GitHub an, damit Staged deine Notizen committen und pushen kann.",
             vec![NoticeAction::new("Verbinden", NoticeActionKind::ConnectGit)],
             cx,
         );
@@ -479,7 +479,7 @@ impl Workspace {
             self.statusbar.update(cx, |b, cx| b.set_branch(None, cx));
             if user {
                 self.git_notice(
-                    "Der Notizordner ist noch kein Git-Repository. Verbinde ihn mit GitHub oder GitLab.",
+                    "Der Notizordner ist noch kein Git-Repository. Verbinde ihn mit GitHub.",
                     vec![NoticeAction::new("Verbinden", NoticeActionKind::ConnectGit)],
                     cx,
                 );
@@ -689,7 +689,7 @@ impl Workspace {
         if matches!(op, Op::Fetch) && !rep.offline && !rep.needs_login && rep.blocked.is_none() {
             self.say(
                 Notice::info(
-                    format!("Fetch: Der Stand bei {provider} ist abgerufen. Neue Branches stehen unter „Branch wechseln“."),
+                    format!("Der Stand bei {provider} ist abgerufen. Neue Branches stehen unter „Branch wechseln“."),
                     vec![],
                 ),
                 cx,
@@ -1687,9 +1687,9 @@ impl Workspace {
                 self.say(
                     Notice::info(
                         if restore {
-                            "Wähle in der History den Commit und die Datei, dann „Datei wiederherstellen“."
+                            "Wähle im Verlauf den Commit und die Datei, dann „Datei wiederherstellen“."
                         } else {
-                            "Wähle in der History den Commit, dann „Commit rückgängig“."
+                            "Wähle im Verlauf den Commit, dann „Commit rückgängig“."
                         },
                         vec![],
                     ),

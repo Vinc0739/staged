@@ -1422,6 +1422,8 @@ impl Render for PropsPanel {
                     caret,
                     format!("Eigenschaften ({})", all.len()),
                 )
+                // Bündig mit dem Text der Notiz, wie die Zeilen darunter.
+                .ml_neg_1()
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_open(cx))),
             );
         }
@@ -1475,7 +1477,7 @@ impl Render for PropsPanel {
         let table = (open && !all.is_empty()).then(|| {
             self.sync_dates(&all, window, cx);
             self.active.0 = self.active.0.min(all.len() - 1);
-            div().flex().flex_col().children(
+            div().flex().flex_col().mx_neg_3().children(
                 all.iter()
                     .enumerate()
                     .map(|(ix, e)| self.row(ix, e, window, cx)),
@@ -1512,6 +1514,7 @@ impl Render for PropsPanel {
                         link("props-add", "plus", "Eigenschaft".to_string())
                             // Bündig mit den Icons der Zeilen darüber.
                             .px_3()
+                            .ml_neg_3()
                             .gap_2()
                             .on_click(
                                 cx.listener(|this, _: &ClickEvent, window, cx| {

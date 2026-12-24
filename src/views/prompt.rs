@@ -179,7 +179,7 @@ impl PromptDialog {
             PromptKind::RenameBranch { old } => format!("Branch „{old}“ umbenennen"),
             PromptKind::Text { title, .. } => title.clone(),
             PromptKind::Commit { files } => format!(
-                "Commit: {} sichern",
+                "{} sichern (Commit)",
                 if *files == 1 {
                     "1 Datei".to_string()
                 } else {

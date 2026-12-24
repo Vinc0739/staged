@@ -377,13 +377,13 @@ fn menu_items(
     ]
     .into_iter()
     .chain(
-        // Nur Notizen haben eine eigene History.
+        // Nur Notizen haben einen eigenen Verlauf.
         tree.get(target)
             .is_some_and(|e| e.kind == NodeKind::Node)
             .then(|| {
                 action(
                     "ShowNoteHistory",
-                    "History dieser Notiz",
+                    "Verlauf dieser Notiz",
                     "clock-counter-clockwise",
                 )
             }),
@@ -1884,6 +1884,8 @@ pub fn breadcrumb(sidebar: &Entity<SidebarView>, id: EntryId, cx: &App) -> impl 
         .gap_1()
         .min_w_0()
         .h(px(ROW_H))
+        // Rand und Innenabstand des ersten Teils: sein Text steht bündig mit der Notiz.
+        .ml(px(-7.))
         .text_color(theme.fg_muted);
     for (ix, (pid, title)) in parts.into_iter().enumerate() {
         if ix > 0 {
@@ -3113,7 +3115,7 @@ mod tests {
                 "Duplizieren",
                 "Im Dateimanager zeigen",
                 "Eigenschaften",
-                "History dieser Notiz",
+                "Verlauf dieser Notiz",
                 "Löschen",
                 "Papierkorb"
             ]

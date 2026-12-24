@@ -8,7 +8,7 @@ repository = "https://github.com/Vinc0739/staged"
 
 [dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.16" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["x11"] }
 jiff = "1.0"
 gpui-kit = { version = "0.13", default-features = false, features = [
     "gpui-pre",

@@ -1,6 +1,8 @@
 //! Markdown → gestylte Spans (rein, ohne GPUI).
 
+use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpanKind {
@@ -260,6 +262,11 @@ struct ListItem {
 }
 
 /// Beginn von `[ ]` und ob erledigt, falls die Zeile ein Aufgabenpunkt ist.
+/// Anfang des Textes hinter Listenmarke und Kästchen, wenn `line` ein Listenpunkt ist.
+pub(crate) fn list_text_start(line: &str) -> Option<usize> {
+    Some(parse_list(line)?.text_start)
+}
+
 pub(crate) fn task_box(line: &str) -> Option<(usize, bool)> {
     let item = parse_list(line)?;
     Some((item.content_start, item.task?))
@@ -555,6 +562,38 @@ pub fn icon_syntax(name: &str) -> String {
     format!("{ICON_OPEN}{name}:")
 }
 
+/// Kurzname und Emoji je Zeile, durch Tab getrennt (Paket gemoji 8.1.0, die Namen von GitHub).
+const EMOJI: &str = include_str!("emoji.tsv");
+
+/// Emoji-Kurznamen (`:smile:`) in einer Zeile, außerhalb von Inline-Code. Vor dem
+/// Doppelpunkt steht kein Wort, damit Uhrzeiten wie `12:100:30` Text bleiben.
+pub fn emojis_in_line(line: &str) -> Vec<(Range<usize>, &'static str)> {
+    static NAMES: LazyLock<HashMap<&str, &str>> =
+        LazyLock::new(|| EMOJI.lines().filter_map(|l| l.split_once('\t')).collect());
+    let b = line.as_bytes();
+    let (mut out, mut i, mut in_code) = (Vec::new(), 0, false);
+    while i < b.len() {
+        if b[i] == b'`' {
+            in_code = !in_code;
+        } else if b[i] == b':' && !in_code && !line[..i].ends_with(char::is_alphanumeric) {
+            let name = b[i + 1..]
+                .iter()
+                .take_while(|c| is_icon_name_char(**c) || matches!(c, b'_' | b'+'))
+                .count();
+            let end = i + 1 + name;
+            if b.get(end) == Some(&b':') {
+                if let Some(emoji) = NAMES.get(&line[i + 1..end]) {
+                    out.push((i..end + 1, *emoji));
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Platzhalter, der beim Setzen anstelle eines Icons steht (EM SPACE): ein
 /// Zeichen von etwa Schriftbreite, das die View mit dem Icon überzeichnet.
 pub const ICON_SLOT: &str = "\u{2003}";
@@ -566,6 +605,7 @@ pub struct IconSlot {
     /// Anfang des Platzhalters im gesetzten Text.
     pub shaped: usize,
     /// Icon-Name; leer bei einem ausgeblendeten Bereich (kein Platzhalter).
+    /// Ein Emoji steht als Zeichen darin und wird als Text gesetzt.
     pub name: String,
 }
 
@@ -575,13 +615,23 @@ impl IconSlot {
         self.name.is_empty()
     }
 
+    /// Ein gezeichnetes Icon (Icon-Namen sind ASCII, Emojis nie).
+    pub fn is_icon(&self) -> bool {
+        !self.is_hidden() && self.name.is_ascii()
+    }
+
+    /// Was im gesetzten Text dafür steht.
+    fn shown(&self) -> &str {
+        if self.is_icon() {
+            ICON_SLOT
+        } else {
+            &self.name
+        }
+    }
+
     /// Länge im gesetzten Text.
     pub(crate) fn shaped_len(&self) -> usize {
-        if self.is_hidden() {
-            0
-        } else {
-            ICON_SLOT.len()
-        }
+        self.shown().len()
     }
 
     /// Um wie viel der Quelltext länger ist als der gesetzte Text.
@@ -635,7 +685,7 @@ impl IconSlots {
         self
     }
 
-    /// Ersetzt `src` durch das Icon `name` (ein Kästchen). Ein Bereich, der ein
+    /// Ersetzt `src` durch das Icon `name` (ein Kästchen) oder ein Emoji. Ein Bereich, der ein
     /// anderes Icon berührt, bleibt unverändert.
     pub fn with_icon(mut self, src: Range<usize>, name: &str) -> IconSlots {
         if src.is_empty()
@@ -665,9 +715,9 @@ impl IconSlots {
         }
     }
 
-    /// Nur die Icons (ohne ausgeblendete Bereiche).
+    /// Nur die gezeichneten Icons (ohne ausgeblendete Bereiche und Emojis).
     pub fn icons(&self) -> impl Iterator<Item = &IconSlot> {
-        self.slots.iter().filter(|s| !s.is_hidden())
+        self.slots.iter().filter(|s| s.is_icon())
     }
 
     /// Der Zeilentext mit Platzhaltern anstelle der Icons.
@@ -676,9 +726,7 @@ impl IconSlots {
         let mut at = 0;
         for s in &self.slots {
             out.push_str(&line[at..s.src.start]);
-            if !s.is_hidden() {
-                out.push_str(ICON_SLOT);
-            }
+            out.push_str(s.shown());
             at = s.src.end;
         }
         out.push_str(&line[at..]);
@@ -730,6 +778,29 @@ mod tests {
             assert_eq!(slots.to_source(slots.to_shaped(at)), at);
         }
         assert_eq!(slots.to_shaped(line.len()), shaped.len());
+    }
+
+    #[test]
+    fn emoji_names_need_a_known_name_outside_words_and_code() {
+        let found = |l: &str| -> Vec<&str> { emojis_in_line(l).iter().map(|e| e.1).collect() };
+        assert_eq!(found(":smile::+1: ä:heart: (:heart:)"), ["😄", "👍", "❤️"]);
+        assert_eq!(emojis_in_line("ä :smile:")[0].0, 3..10);
+        for no in [
+            "12:100:30",
+            "`:smile:`",
+            ":nix:",
+            "::",
+            ":smile",
+            ":ph-star:",
+        ] {
+            assert!(found(no).is_empty(), "{no}");
+        }
+        // Länger oder kürzer als der Name: die Stellen dahinter stimmen weiter.
+        let line = "a :smile: b";
+        let slots = IconSlots::default().with_icon(2..9, "😄");
+        assert_eq!(slots.shaped_text(line), "a 😄 b");
+        assert_eq!(slots.icons().count(), 0, "Text, kein gezeichnetes Icon");
+        assert_eq!(slots.to_source(slots.to_shaped(10)), 10);
     }
 
     #[test]

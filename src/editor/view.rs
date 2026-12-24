@@ -30,8 +30,8 @@ use crate::editor::complete;
 use crate::editor::fences;
 use crate::editor::gutter::{self, GutterBase, GutterOptions, LineBox, Shape};
 use crate::editor::markdown::{
-    continue_list, empty_list_marker_len, is_divider, style_spans, IconSlots, SpanKind, StyledSpan,
-    ICON_SLOT,
+    continue_list, emojis_in_line, empty_list_marker_len, is_divider, list_text_start, style_spans,
+    IconSlots, SpanKind, StyledSpan, ICON_SLOT,
 };
 use crate::editor::math;
 use crate::editor::ops::{self, Edit, Outcome};
@@ -615,6 +615,8 @@ struct FlowStyle {
     caret: Range<usize>,
     /// Tabellen mit Spaltenbuchstaben und Zeilennummern.
     table_refs: bool,
+    /// Seitlicher Scrollstand breiter Tabellen, nach ihrer Reihenfolge in der Notiz.
+    table_scroll: HashMap<usize, Pixels>,
     /// Einrückbreite für die Führungslinien in Code-Blöcken.
     tab_width: usize,
     line_numbers: crate::editor::linenums::LineNumbers,
@@ -662,6 +664,8 @@ struct FlowLine {
     height: Pixels,
     block: Block,
     wrapped: Option<WrappedLine>,
+    /// Einzug ab der zweiten sichtbaren Zeile: umbrochene Listenpunkte stehen unter ihrem Text.
+    hang: Pixels,
     /// Icons der Zeile (`:ph-name:`), im gesetzten Text je ein Platzhalter.
     slots: IconSlots,
     /// Farbe des Textes, in dem das jeweilige Icon steht.
@@ -712,13 +716,34 @@ struct MathRow {
     error: Option<ShapedLine>,
 }
 
+/// Seitliches Scrollen einer Tabelle, die breiter ist als der Text.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct TableScroll {
+    /// Die wievielte Tabelle der Notiz.
+    table: usize,
+    /// Wie weit sie nach links geschoben ist, höchstens `max` (0: sie passt).
+    at: Pixels,
+    max: Pixels,
+    /// Sichtbarer Bereich.
+    left: Pixels,
+    right: Pixels,
+}
+
+impl TableScroll {
+    /// Sichtbarer Bereich einer Tabelle, die nicht passt.
+    fn visible(&self) -> Option<Range<Pixels>> {
+        (self.max > px(0.)).then_some(self.left..self.right)
+    }
+}
+
 /// Eine Zeile einer gezeigten Tabelle: gesetzte Zellen und die Spaltengrenzen.
 struct GridRow {
     /// Gesetzter Text und x-Lage je Zelle. Die Zelle mit dem Cursor zeigt ihren Quelltext
     /// (bei einer Formel die Formel), die anderen das Ergebnis.
     cells: Vec<(ShapedLine, Pixels)>,
-    /// Spaltengrenzen von links, `cols + 1` Werte.
+    /// Spaltengrenzen von links, `cols + 1` Werte (schon um `scroll.at` verschoben).
     edges: Rc<Vec<Pixels>>,
+    scroll: TableScroll,
     header: bool,
     /// Trennzeile: kein Inhalt, Höhe 0.
     separator: bool,
@@ -742,10 +767,11 @@ struct GridRow {
     plus: Option<ShapedLine>,
 }
 
+/// So weit ragen Code, Formeln und Tabellen links und rechts über den Text hinaus; der
+/// Inhalt steht dadurch bündig mit ihm.
+const BLOCK_OUT: f32 = 8.;
 /// Höhe des Knopfstreifens unter der Tabelle und Breite des Knopfs rechts davon.
 const TABLE_ADD: f32 = 20.;
-/// Abstand der Zeilennummern links von der Tabelle.
-const TABLE_NUM_W: f32 = 26.;
 /// Pixel je Strich der Trennzeile bei festen Spaltenbreiten (`---` ist automatisch).
 const TABLE_DASH_PX: f32 = 24.;
 
@@ -917,8 +943,8 @@ fn paint_math_row(
 ) {
     // Gesetzte Formel (Cursor nicht darin): immer ein Rahmen, damit man den Block als Block sieht.
     let frame = Bounds::new(
-        point(origin.x - px(4.), origin.y + line.y + px(3.)),
-        size(width + px(8.), line.height - px(6.)),
+        point(origin.x - px(BLOCK_OUT), origin.y + line.y + px(3.)),
+        size(width + px(2. * BLOCK_OUT), line.height - px(6.)),
     );
     if !m.below {
         window.paint_quad(gpui::outline(
@@ -930,8 +956,8 @@ fn paint_math_row(
         // Vorschau im Kasten: eigene Fläche, durch eine Linie vom Quelltext getrennt.
         let top = origin.y + line.y + line.height - m.area_h;
         let area = Bounds::new(
-            point(origin.x - px(8.) - m.gutter, top),
-            size(width + px(16.) + m.gutter, m.area_h + m.tail),
+            point(origin.x - px(BLOCK_OUT) - m.gutter, top),
+            size(width + px(2. * BLOCK_OUT) + m.gutter, m.area_h + m.tail),
         );
         window.paint_quad(fill(area, st.math_bg));
         window.paint_quad(gpui::outline(
@@ -1039,6 +1065,46 @@ fn paint_grid_row(
     if g.separator {
         return;
     }
+    // Zeilennummer links neben der Tabelle; sie scrollt nicht mit.
+    if let Some(n) = &g.row_label {
+        let row_h = g.row_h(line);
+        let at = point(
+            origin.x + g.edges[0] + g.scroll.at - px(6.) - n.width(),
+            origin.y + line.y + g.top + (row_h - st.body * 0.72 * 1.2) / 2.,
+        );
+        n.paint(at, st.body * 0.72 * 1.2, TextAlign::Left, None, window, cx)
+            .ok();
+    }
+    let Some(v) = g.scroll.visible() else {
+        return paint_grid_cells(g, line, origin, st, window, cx);
+    };
+    // Zu breit für den Text: nur der sichtbare Teil, darunter zeigt ein Balken die Lage.
+    let shown = v.end - v.start;
+    let clip = Bounds::new(
+        point(origin.x + v.start, origin.y + line.y),
+        size(shown, line.height),
+    );
+    window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+        paint_grid_cells(g, line, origin, st, window, cx)
+    });
+    if g.last {
+        let part = shown / (shown + g.scroll.max);
+        let bar = Bounds::new(
+            clip.origin + point(g.scroll.at * part, line.height - px(3.)),
+            size(shown * part, px(3.)),
+        );
+        window.paint_quad(fill(bar, st.muted.opacity(0.5)));
+    }
+}
+
+fn paint_grid_cells(
+    g: &GridRow,
+    line: &FlowLine,
+    origin: Point<Pixels>,
+    st: &FlowStyle,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let (left, right) = (g.edges[0], *g.edges.last().unwrap_or(&px(0.)));
     let width = right - left;
     let rule = st.muted.opacity(0.4);
@@ -1060,15 +1126,6 @@ fn paint_grid_row(
                 .paint(at, st.body * 0.72 * 1.2, TextAlign::Left, None, window, cx)
                 .ok();
         }
-    }
-    // Zeilennummer links neben der Tabelle.
-    if let Some(n) = &g.row_label {
-        let at = point(
-            origin.x - px(TABLE_NUM_W) + (px(TABLE_NUM_W) - px(6.) - n.width()),
-            top + (row_h - st.body * 0.72 * 1.2) / 2.,
-        );
-        n.paint(at, st.body * 0.72 * 1.2, TextAlign::Left, None, window, cx)
-            .ok();
     }
     // Kopfzeilenfläche und Außenlinien.
     if g.header {
@@ -1154,12 +1211,13 @@ fn build_grids(
     raws: &[&str],
     starts: &[usize],
     st: &FlowStyle,
+    width: Option<Pixels>,
     window: &Window,
 ) -> HashMap<usize, GridRow> {
     let mut out = HashMap::new();
     let mut fence = crate::editor::markdown::FenceTracker::default();
     let fenced: Vec<bool> = raws.iter().map(|l| fence.feed(l)).collect();
-    let pad = px(10.);
+    let pad = px(BLOCK_OUT);
     let text_h = st.body * st.line_spacing;
     let small = st.body * 0.72;
     let font = |bold: bool, mono: bool| Font {
@@ -1189,7 +1247,7 @@ fn build_grids(
         };
         window.text_system().shape_line(text, size, &[run], None)
     };
-    for t in table::find_tables(raws, &fenced) {
+    for (nth, t) in table::find_tables(raws, &fenced).into_iter().enumerate() {
         let shown = table::display(&t);
         let cols = t.aligns.len();
         let line_of = |r: usize| {
@@ -1257,7 +1315,8 @@ fn build_grids(
                     .collect()
             })
             .collect();
-        let mut edges = vec![px(0.)];
+        // Mit Zeilennummern bleibt links Platz für sie.
+        let mut edges = vec![px(if st.table_refs { 0. } else { -BLOCK_OUT })];
         for c in 0..cols {
             let auto = shaped
                 .iter()
@@ -1269,6 +1328,22 @@ fn build_grids(
                 (auto + pad * 2.).max(px(56.))
             };
             edges.push(edges[c] + w);
+        }
+        // Mit Umbruch scrollt der Text nicht seitlich, also scrollt die breite Tabelle selbst.
+        let mut scroll = TableScroll {
+            table: nth,
+            left: edges[0],
+            ..Default::default()
+        };
+        if let Some(w) = width.filter(|w| edges[cols] > *w + px(BLOCK_OUT)) {
+            scroll.right = w + px(BLOCK_OUT);
+            // Am Ende ist auch der Knopf für eine neue Spalte zu sehen.
+            scroll.max = edges[cols] + px(6. + TABLE_ADD) - scroll.right;
+            scroll.at = st
+                .table_scroll
+                .get(&nth)
+                .map_or(px(0.), |at| (*at).clamp(px(0.), scroll.max));
+            edges.iter_mut().for_each(|e| *e -= scroll.at);
         }
         let edges = Rc::new(edges);
         let letters: Vec<(ShapedLine, Pixels)> = if st.table_refs {
@@ -1312,6 +1387,7 @@ fn build_grids(
                 GridRow {
                     cells,
                     edges: edges.clone(),
+                    scroll,
                     header: r == 0,
                     separator: false,
                     last,
@@ -1342,6 +1418,7 @@ fn build_grids(
             GridRow {
                 cells: Vec::new(),
                 edges,
+                scroll,
                 header: false,
                 separator: true,
                 last: false,
@@ -1670,7 +1747,7 @@ fn build_flow(
                 s
             })
             .collect();
-        build_grids(&raws, &starts, st, window)
+        build_grids(&raws, &starts, st, width, window)
     };
     for (line_ix, raw) in text.split('\n').enumerate() {
         // Alter Text steht über der Zeile; die Zeile rückt entsprechend nach unten.
@@ -1710,6 +1787,7 @@ fn build_flow(
                 height,
                 block: Block::Plain,
                 wrapped: None,
+                hang: px(0.),
                 slots: IconSlots::default(),
                 icon_colors: Vec::new(),
                 font_size: st.body,
@@ -1740,6 +1818,7 @@ fn build_flow(
                 height,
                 block: Block::Plain,
                 wrapped: None,
+                hang: px(0.),
                 slots: IconSlots::default(),
                 icon_colors: Vec::new(),
                 font_size: st.body,
@@ -1773,6 +1852,7 @@ fn build_flow(
                 height: title_h,
                 block: Block::Code,
                 wrapped: None,
+                hang: px(0.),
                 slots: IconSlots::default(),
                 icon_colors: Vec::new(),
                 font_size: st.body,
@@ -1852,6 +1932,7 @@ fn build_flow(
                         height: title_h,
                         block: Block::Code,
                         wrapped: None,
+                        hang: px(0.),
                         slots: IconSlots::default(),
                         icon_colors: Vec::new(),
                         font_size: size,
@@ -1906,8 +1987,14 @@ fn build_flow(
             if !hidden.is_empty() {
                 slots = slots.with_hidden(&hidden);
             }
+            if hide_all {
+                for (r, emoji) in emojis_in_line(content) {
+                    slots = slots.with_icon(r, emoji);
+                }
+            }
         }
         let mut icon_colors: Vec<Hsla> = Vec::new();
+        let mut hang = px(0.);
         let wrapped = if content.is_empty() {
             None
         } else {
@@ -2006,14 +2093,15 @@ fn build_flow(
                         .or_else(|| (f.code && blk != Block::Code).then_some(st.code_bg));
                     let is_marked =
                         marked.is_some_and(|m| m.start <= a && m.end >= b && !m.is_empty());
-                    let in_icon = slots.slots.iter().any(|s| {
-                        !s.is_hidden() && start + s.src.start == a && start + s.src.end == b
-                    });
-                    if in_icon {
+                    let slot = slots
+                        .slots
+                        .iter()
+                        .find(|s| start + s.src.start == a && start + s.src.end == b);
+                    if slot.is_some_and(|s| s.is_icon()) {
                         icon_colors.push(color);
                     }
                     Some(TextRun {
-                        len: if in_icon { ICON_SLOT.len() } else { b - a },
+                        len: slot.map_or(b - a, |s| s.shaped_len()),
                         font,
                         color,
                         background_color: background,
@@ -2051,17 +2139,29 @@ fn build_flow(
                     px(0.)
                 };
             let wrap = width.map(|w| (w - tools).max(px(24.)));
-            window
-                .text_system()
-                .shape_text(
-                    SharedString::from(slots.shaped_text(content)),
-                    size,
-                    &runs,
-                    wrap,
-                    None,
-                )
-                .ok()
-                .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)))
+            let shaped_text = SharedString::from(slots.shaped_text(content));
+            let shape = |wrap| {
+                window
+                    .text_system()
+                    .shape_text(shaped_text.clone(), size, &runs, wrap, None)
+                    .ok()
+                    .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)))
+            };
+            let text_at = (!in_fence && !st.raw)
+                .then(|| list_text_start(content))
+                .flatten();
+            match (shape(wrap), text_at, wrap) {
+                // shortcut: GPUI bricht alle Zeilen gleich breit um, darum endet die erste um den
+                // Einzug früher; eigener Umbruch erst, wenn das bei tiefen Listen stört.
+                (Some(w), Some(at), Some(wrap)) if !w.wrap_boundaries().is_empty() => {
+                    hang = w
+                        .unwrapped_layout
+                        .x_for_index(slots.to_shaped(at))
+                        .min(wrap / 3.);
+                    shape(Some(wrap - hang))
+                }
+                (w, ..) => w,
+            }
         };
         // Formelblock in Bearbeitung: Quelltext in Festschrift im Kasten, Vorschau darunter.
         let block = if editing_math { Block::Code } else { block };
@@ -2084,7 +2184,7 @@ fn build_flow(
                         }
                     })
                     .collect();
-                widest = widest.max(w.width());
+                widest = widest.max(w.width() + hang);
                 (rows, line_height * n)
             }
             None => (vec![0], line_height),
@@ -2102,6 +2202,7 @@ fn build_flow(
             height,
             block,
             wrapped,
+            hang,
             slots,
             icon_colors,
             font_size: size,
@@ -2223,6 +2324,15 @@ impl FlowLine {
     fn x_at(&self, w: &WrappedLine, local: usize) -> Pixels {
         w.unwrapped_layout.x_for_index(self.slots.to_shaped(local))
     }
+
+    /// Einzug der sichtbaren Zeile `row`.
+    fn row_x(&self, row: usize) -> Pixels {
+        if row == 0 {
+            px(0.)
+        } else {
+            self.hang
+        }
+    }
 }
 
 impl Flow {
@@ -2232,7 +2342,7 @@ impl Flow {
         let line = self.lines.get(ix)?;
         let g = line.grid.as_ref()?;
         let right = *g.edges.last()?;
-        (p.x >= px(-4.) && p.x <= right + px(6. + TABLE_ADD + 6.)).then_some(line.start)
+        (p.x >= g.edges[0] - px(4.) && p.x <= right + px(6. + TABLE_ADD + 6.)).then_some(line.start)
     }
 
     /// Knopf oder Griff einer Tabelle an Flussposition `p`.
@@ -2240,11 +2350,14 @@ impl Flow {
         let ix = self.lines.partition_point(|l| l.y + l.height <= p.y);
         let line = self.lines.get(ix)?;
         let g = line.grid.as_ref().filter(|g| !g.separator)?;
+        if g.scroll.visible().is_some_and(|v| !v.contains(&p.x)) {
+            return None;
+        }
         let right = *g.edges.last()?;
         let top = line.y + g.top;
         let row_h = g.row_h(line);
         let in_row = p.y >= top && p.y < top + row_h;
-        if g.last && p.y >= top + row_h && p.x >= px(0.) && p.x <= right {
+        if g.last && p.y >= top + row_h && p.x >= g.edges[0] && p.x <= right {
             return Some(TableHit::AddRow { offset: line.start });
         }
         if g.header && in_row && p.x >= right + px(6.) && p.x <= right + px(6. + TABLE_ADD) {
@@ -2262,6 +2375,23 @@ impl Flow {
             }
         }
         None
+    }
+
+    /// Scrollstand der Tabelle unter `p`, wenn sie nicht in die Breite passt.
+    fn table_scroll_at(&self, p: Point<Pixels>) -> Option<TableScroll> {
+        let ix = self.lines.partition_point(|l| l.y + l.height <= p.y);
+        let scroll = self.lines.get(ix)?.grid.as_ref()?.scroll;
+        scroll.visible()?.contains(&p.x).then_some(scroll)
+    }
+
+    /// Scrollstand und Lage des Cursors, wenn er in einer Tabelle steht, die nicht passt.
+    fn caret_in_wide_table(&self, offset: usize) -> Option<(TableScroll, Pixels)> {
+        let scroll = self.lines[self.line_at_offset(offset)]
+            .grid
+            .as_ref()?
+            .scroll;
+        scroll.visible()?;
+        Some((scroll, self.point_for_offset(offset).0.x))
     }
 
     /// Obere und untere Kante der Tabelle, zu der die Zeile mit `offset` gehört.
@@ -2315,7 +2445,7 @@ impl Flow {
             return (point(px(0.), line.y), line.line_height);
         };
         let row = Self::row_of(line, local);
-        let x = line.x_at(w, local) - line.x_at(w, line.rows[row]);
+        let x = line.row_x(row) + line.x_at(w, local) - line.x_at(w, line.rows[row]);
         (point(x, line.y + line.line_height * row), line.line_height)
     }
 
@@ -2348,7 +2478,7 @@ impl Flow {
         } else {
             line.rows[row + 1]
         };
-        let x = p.x + line.x_at(w, rs);
+        let x = p.x - line.row_x(row) + line.x_at(w, rs);
         let mut local = line
             .slots
             .to_source(w.unwrapped_layout.closest_index_for_x(x))
@@ -2430,18 +2560,20 @@ impl Flow {
                     continue;
                 }
                 let (ca, cb) = (g.cell_for(a), g.cell_for(b));
-                if ca == cb && g.caret_cell == Some(ca) && !past_end {
+                let (mut x0, mut x1, y, h) = if ca == cb && g.caret_cell == Some(ca) && !past_end {
                     let (x0, x1) = (g.x_for(ca, a), g.x_for(ca, b));
-                    out.push(Bounds::new(
-                        point(x0, line.y + g.top + (g.row_h(line) - g.text_h) / 2.),
-                        size((x1 - x0).max(px(1.)), g.text_h),
-                    ));
+                    let y = line.y + g.top + (g.row_h(line) - g.text_h) / 2.;
+                    (x0, x1.max(x0 + px(1.)), y, g.text_h)
                 } else {
                     let last = if past_end { g.spans.len() - 1 } else { cb };
-                    out.push(Bounds::new(
-                        point(g.edges[ca], line.y + g.top),
-                        size(g.edges[last + 1] - g.edges[ca], g.row_h(line)),
-                    ));
+                    let (x0, x1) = (g.edges[ca], g.edges[last + 1]);
+                    (x0, x1, line.y + g.top, g.row_h(line))
+                };
+                if let Some(v) = g.scroll.visible() {
+                    (x0, x1) = (x0.max(v.start), x1.min(v.end));
+                }
+                if x1 > x0 {
+                    out.push(Bounds::new(point(x0, y), size(x1 - x0, h)));
                 }
                 continue;
             }
@@ -2465,7 +2597,7 @@ impl Flow {
                 if from > to || (from == to && !(past_end && last)) {
                     continue;
                 }
-                let base = line.x_at(w, *rs);
+                let base = line.x_at(w, *rs) - line.row_x(r);
                 let x0 = line.x_at(w, from) - base;
                 let mut x1 = line.x_at(w, to) - base;
                 if past_end && last {
@@ -2760,10 +2892,10 @@ impl gpui::Element for FlowElement {
                     } else {
                         px(0.)
                     };
-                    let width = bounds.size.width + px(16.) + gutter;
+                    let width = bounds.size.width + px(2. * BLOCK_OUT) + gutter;
                     window.paint_quad(fill(
                         Bounds::new(
-                            point(origin.x - px(8.) - gutter, origin.y + top),
+                            point(origin.x - px(BLOCK_OUT) - gutter, origin.y + top),
                             size(width, bottom - top),
                         ),
                         self.style.code_bg,
@@ -2826,8 +2958,11 @@ impl gpui::Element for FlowElement {
         for l in &flow.lines {
             if let Some(m) = l.math.as_ref().filter(|m| !m.below) {
                 let frame = Bounds::new(
-                    point(origin.x - px(4.), origin.y + l.y + px(3.)),
-                    size(bounds.size.width + px(8.), m.area_h.max(l.height) - px(6.)),
+                    point(origin.x - px(BLOCK_OUT), origin.y + l.y + px(3.)),
+                    size(
+                        bounds.size.width + px(2. * BLOCK_OUT),
+                        m.area_h.max(l.height) - px(6.),
+                    ),
                 );
                 window.paint_quad(fill(frame, self.style.math_bg));
             }
@@ -2855,8 +2990,11 @@ impl gpui::Element for FlowElement {
                     .map_or(l.end, |n| n.end);
                 if sel.start <= end && sel.end > l.start {
                     let frame = Bounds::new(
-                        point(origin.x - px(4.), origin.y + l.y + px(3.)),
-                        size(bounds.size.width + px(8.), m.area_h.max(l.height) - px(6.)),
+                        point(origin.x - px(BLOCK_OUT), origin.y + l.y + px(3.)),
+                        size(
+                            bounds.size.width + px(2. * BLOCK_OUT),
+                            m.area_h.max(l.height) - px(6.),
+                        ),
                     );
                     window.paint_quad(fill(frame, self.selection_color));
                 }
@@ -2887,7 +3025,13 @@ impl gpui::Element for FlowElement {
             }
         }
         let caret = flow.caret_rect(self.selection.head, self.caret_end, self.shape);
-        let show_caret = self.cursor_on && focus.is_focused(window) && window.is_window_active();
+        let scrolled_away = flow
+            .caret_in_wide_table(self.selection.head)
+            .is_some_and(|(s, x)| s.visible().is_some_and(|v| !v.contains(&x)));
+        let show_caret = self.cursor_on
+            && !scrolled_away
+            && focus.is_focused(window)
+            && window.is_window_active();
         if show_caret && self.shape == CursorShape::Block {
             // Der Block liegt unter dem Text, damit der Buchstabe lesbar bleibt.
             window.paint_quad(fill(
@@ -2904,10 +3048,31 @@ impl gpui::Element for FlowElement {
             }
             if let Some(w) = &line.wrapped {
                 let at = point(origin.x, origin.y + line.y);
-                w.paint_background(at, line.line_height, TextAlign::Left, None, window, cx)
-                    .ok();
-                w.paint(at, line.line_height, TextAlign::Left, None, window, cx)
-                    .ok();
+                let mut paint = |at, window: &mut Window| {
+                    w.paint_background(at, line.line_height, TextAlign::Left, None, window, cx)
+                        .ok();
+                    w.paint(at, line.line_height, TextAlign::Left, None, window, cx)
+                        .ok();
+                };
+                if line.hang > px(0.) {
+                    // Eine Zeile lässt sich nur als Ganzes zeichnen: einmal für die erste
+                    // sichtbare Zeile, einmal eingerückt für den Rest.
+                    let first = at.y + line.line_height;
+                    for (x, top, bottom) in [
+                        (px(0.), visible.top().min(first), first),
+                        (line.hang, first, visible.bottom().max(first)),
+                    ] {
+                        let part = Bounds::new(
+                            point(visible.left(), top),
+                            size(visible.size.width, bottom - top),
+                        );
+                        let mask = Some(gpui::ContentMask { bounds: part });
+                        window
+                            .with_content_mask(mask, |window| paint(at + point(x, px(0.)), window));
+                    }
+                } else {
+                    paint(at, window);
+                }
                 let box_hover = self.view.read(cx).box_hover == Some(line.start);
                 paint_icons(line, w, at, box_hover, window, cx);
             }
@@ -2969,6 +3134,7 @@ impl gpui::Element for FlowElement {
         });
         let flow = flow.clone();
         let (hp, lh) = flow.point_for_offset(self.selection.head);
+        let wide = flow.caret_in_wide_table(self.selection.head);
         let p = origin + hp;
         self.view.update(cx, |v, cx| {
             // Das Debug-Feld entsteht vor dem Zeichnen: nach neuem Text noch einmal.
@@ -2992,7 +3158,12 @@ impl gpui::Element for FlowElement {
             }
             v.focus_changed(focus.is_focused(window), cx);
         });
-        self.view.update(cx, |v, _| v.reveal_cursor(p, lh, window));
+        self.view.update(cx, |v, cx| {
+            if let Some((scroll, x)) = wide.filter(|_| v.reveal) {
+                v.reveal_in_table(scroll, x, cx);
+            }
+            v.reveal_cursor(p, lh, window)
+        });
     }
 }
 
@@ -3180,6 +3351,7 @@ pub struct EditorView {
     box_hover: Option<usize>,
     /// Tabelle unter dem Zeiger (für die `+`-Knöpfe).
     table_over: Option<usize>,
+    table_scroll: HashMap<usize, Pixels>,
     /// Code-Block (Beginn des Textes), der eben kopiert wurde; verschwindet nach kurzer Zeit.
     drop_at: Option<usize>,
     autoscroll: Option<Task<()>>,
@@ -3397,6 +3569,7 @@ impl EditorView {
             table_hover: None,
             box_hover: None,
             table_over: None,
+            table_scroll: HashMap::new(),
             drop_at: None,
             autoscroll: None,
             find: None,
@@ -4973,8 +5146,50 @@ impl EditorView {
         true
     }
 
+    /// Schiebt eine breite Tabelle so, dass der Cursor bei `x` zu sehen ist.
+    fn reveal_in_table(&mut self, scroll: TableScroll, x: Pixels, cx: &mut Context<Self>) {
+        let pad = px(24.);
+        let by = if x - pad < px(0.) {
+            x - pad
+        } else if x + pad > scroll.right {
+            x + pad - scroll.right
+        } else {
+            return;
+        };
+        let at = (scroll.at + by).clamp(px(0.), scroll.max);
+        if at != scroll.at {
+            self.table_scroll.insert(scroll.table, at);
+            // Beim Zeichnen gemessen: das nächste Bild muss ausdrücklich folgen.
+            cx.defer(|cx| cx.refresh_windows());
+        }
+    }
+
+    /// Seitliches Scrollen über einer breiten Tabelle. `false`: das Rad gilt dem Text.
+    fn table_wheel(&mut self, ev: &gpui::ScrollEvent, cx: &mut Context<Self>) -> bool {
+        let delta = ev.delta.pixel_delta(px(20.));
+        let by = if ev.modifiers.shift {
+            delta.x + delta.y
+        } else if delta.x.abs() > delta.y.abs() {
+            delta.x
+        } else {
+            return false;
+        };
+        let p = ev.position - self.text_bounds.origin;
+        let Some(scroll) = self.flow.as_ref().and_then(|f| f.table_scroll_at(p)) else {
+            return false;
+        };
+        let at = (scroll.at - by).clamp(px(0.), scroll.max);
+        self.table_scroll.insert(scroll.table, at);
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
     /// Umschalt+Mausrad scrollt ohne Umbruch seitwärts statt senkrecht.
     fn shift_wheel(&mut self, ev: &gpui::ScrollEvent, cx: &mut Context<Self>) {
+        if self.scroll.bounds().contains(&ev.position) && self.table_wheel(ev, cx) {
+            return;
+        }
         if !ev.modifiers.shift || self.options.wrap || !self.scroll.bounds().contains(&ev.position)
         {
             return;
@@ -6654,7 +6869,8 @@ fn paint_icons(
         } else {
             line.font_size
         };
-        let x = at.x + pos.x + (slot_w.max(side) - side) / 2.;
+        let hang = line.row_x(usize::from(pos.y > px(0.)));
+        let x = at.x + hang + pos.x + (slot_w.max(side) - side) / 2.;
         let y = at.y + pos.y + (line.line_height - side) / 2.;
         if matches!(slot.name.as_str(), BOX_ON | BOX_OFF) {
             // Ganze Pixel, damit der Rand scharf bleibt.
@@ -6711,6 +6927,7 @@ fn style_for(
         reveal,
         caret: 0..0,
         table_refs: options.table_refs,
+        table_scroll: HashMap::new(),
         tab_width: options.tab_width,
         line_numbers: options.line_numbers,
         emphasis: theme.git_modified,
@@ -6743,6 +6960,7 @@ impl Render for EditorView {
         );
         style.caret = selection.range();
         style.hover_table = self.table_over;
+        style.table_scroll = self.table_scroll.clone();
         if self.gutter_active() && self.options.gutter.inline != gutter::InlineDiff::Off {
             let (mode, hover) = (self.options.gutter.inline, self.gutter.hover);
             style.ghosts = gutter::visible_blocks(&self.gutter.ghosts, mode, hover);
@@ -7904,6 +8122,7 @@ mod tests {
             reveal: None,
             caret: 0..0,
             table_refs: false,
+            table_scroll: HashMap::new(),
             tab_width: 4,
             line_numbers: Default::default(),
             emphasis: gpui::hsla(0.1, 1., 0.5, 1.),
@@ -9087,6 +9306,106 @@ mod tests {
         assert!(selection(&w, cx).head < rows[2], "Ende bleibt in der Zeile");
         cx.simulate_keystrokes(w.into(), "up");
         assert!(selection(&w, cx).head < rows[1]);
+    }
+
+    #[gpui::test]
+    fn wrapped_list_items_hang_under_their_text(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("- aaa bbb ccc ddd eee fff\naaa bbb ccc ddd eee fff ggg\n- a");
+        let narrow = EditorOptions {
+            page_width: 120.,
+            ..EditorOptions::default()
+        };
+        let w = open_view(cx, &p, narrow);
+        draw(&w, cx);
+        w.read_with(cx, |v, _| {
+            let f = v.flow.as_ref().unwrap();
+            let second = f.lines[0].rows[1];
+            let (at, lh) = f.point_for_offset(second);
+            assert!(at.x > px(0.) && at.y > px(0.), "{at:?}");
+            assert_eq!(at.x, f.point_for_offset(2).0.x, "unter dem Text");
+            // Klick, Auswahl und Cursor kennen den Einzug.
+            assert_eq!(
+                f.offset_for_point(at + point(px(1.), lh / 2.)),
+                second,
+                "Klick trifft das Zeichen"
+            );
+            assert_eq!(f.selection_rects(second..second + 1)[0].origin.x, at.x);
+            assert_eq!(f.lines[1].hang, px(0.), "Absätze bleiben am Rand");
+            assert_eq!(f.lines[2].hang, px(0.), "einzeilig braucht es keinen");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_wide_table_scrolls_sideways_and_follows_the_caret(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file(&format!(
+            "{}|\n{}|\n{}|",
+            "| A ".repeat(20),
+            "| --- ".repeat(20),
+            "| eins ".repeat(20)
+        ));
+        let w = open_view(
+            cx,
+            &p,
+            EditorOptions {
+                page_width: 400.,
+                ..EditorOptions::default()
+            },
+        );
+        let scroll = |cx: &mut TestAppContext| {
+            draw(&w, cx);
+            draw(&w, cx);
+            let head = selection(&w, cx).head;
+            w.read_with(cx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                let g = f.lines[2].grid.as_ref().unwrap();
+                assert_eq!(g.edges[0], px(-BLOCK_OUT) - g.scroll.at);
+                (g.scroll, f.point_for_offset(head).0.x)
+            })
+            .unwrap()
+        };
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("ctrl-home"));
+        let (s, _) = scroll(cx);
+        assert!(s.max > px(0.) && s.at == px(0.), "{s:?}");
+        // Der Cursor in der letzten Spalte holt sie ins Bild.
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::editor_keys("ctrl-end"));
+        let (s, x) = scroll(cx);
+        assert!(
+            s.at > px(0.) && s.visible().unwrap().contains(&x),
+            "{s:?} {x:?}"
+        );
+        // Umschalt+Rad schiebt die Tabelle, höchstens bis zum Anfang.
+        let at = w
+            .read_with(cx, |v, _| v.text_bounds.origin + point(px(20.), px(8.)))
+            .unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(5000.))),
+            modifiers: gpui::Modifiers::shift(),
+            ..Default::default()
+        });
+        assert_eq!(scroll(&mut vcx).0.at, px(0.));
+    }
+
+    #[gpui::test]
+    fn render_mode_shows_emoji_names_as_emojis(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("a :smile: b `:smile:`");
+        let w = open_view(cx, &p, EditorOptions::default());
+        let shown = |mode, cx: &mut TestAppContext| {
+            w.update(cx, |v, _, cx| v.set_view_mode(mode, cx)).unwrap();
+            draw(&w, cx);
+            w.read_with(cx, |v, _| {
+                let f = v.flow.as_ref().unwrap();
+                f.lines[0].wrapped.as_ref().unwrap().text.to_string()
+            })
+            .unwrap()
+        };
+        assert_eq!(shown(ViewMode::Preview, cx), "a :smile: b `:smile:`");
+        assert_eq!(shown(ViewMode::Render, cx), "a 😄 b :smile:");
     }
 
     #[gpui::test]
