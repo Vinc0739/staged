@@ -76,6 +76,9 @@ pub fn fit_panel(chrome: f32, content: f32, window_h: f32) -> f32 {
 pub struct HeightAnimator {
     shown: Option<f32>,
     target: Option<f32>,
+    /// Platzierung am Ziel: ändert sie sich ohne neue Höhe (Fenster in der
+    /// Größe geändert), springt das Feld sofort dorthin.
+    goal: Option<Placement>,
     task: Option<Task<()>>,
 }
 
@@ -90,16 +93,21 @@ impl HeightAnimator {
         window: &mut Window,
         cx: &mut Context<V>,
     ) {
-        if self.target == Some(target) {
+        let goal = place(target);
+        let moved = self
+            .goal
+            .replace(goal)
+            .is_some_and(|old| (old.origin, old.size.width) != (goal.origin, goal.size.width));
+        if self.target == Some(target) && !moved {
             return;
         }
         let from = self.shown.unwrap_or(target);
         self.target = Some(target);
         self.task = None;
         let motion = Motion::of(cx);
-        if motion.reduced || (from - target).abs() < 0.5 {
+        if moved || motion.reduced || (from - target).abs() < 0.5 {
             self.shown = Some(target);
-            set(&overlay, view, place(target), window, cx);
+            set(&overlay, view, goal, window, cx);
             return;
         }
         let steps = (ANIMATION.as_millis() / 16).max(1) as u32;

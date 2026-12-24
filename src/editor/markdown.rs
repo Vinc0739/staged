@@ -237,6 +237,16 @@ fn style_line(line: &str, base: usize, out: &mut Vec<StyledSpan>) {
     inline_from(0, out);
 }
 
+/// Trennlinie: mindestens drei gleiche Zeichen aus `-`, `*`, `_`, dazwischen nur Leerzeichen.
+pub fn is_divider(line: &str) -> bool {
+    let line = line.trim();
+    let Some(first) = line.chars().next().filter(|c| "-*_".contains(*c)) else {
+        return false;
+    };
+    line.chars().filter(|c| *c == first).count() >= 3
+        && line.chars().all(|c| c == first || c == ' ' || c == '\t')
+}
+
 struct ListItem {
     /// Das Zeichen oder die Zahl samt Punkt.
     marker: Range<usize>,
@@ -573,6 +583,11 @@ impl IconSlot {
             ICON_SLOT.len()
         }
     }
+
+    /// Um wie viel der Quelltext länger ist als der gesetzte Text.
+    fn delta(&self) -> isize {
+        self.src.len() as isize - self.shaped_len() as isize
+    }
 }
 
 /// Abbildung zwischen Zeilentext und gesetztem Text, in dem jedes Icon ein
@@ -642,10 +657,11 @@ impl IconSlots {
     }
 
     fn renumber(&mut self) {
+        // Vorzeichenbehaftet: der Platzhalter ist länger als ein `-`.
         let mut delta = 0;
         for s in &mut self.slots {
-            s.shaped = s.src.start - delta;
-            delta += s.src.len() - s.shaped_len();
+            s.shaped = s.src.start.wrapping_add_signed(-delta);
+            delta += s.delta();
         }
     }
 
@@ -675,14 +691,14 @@ impl IconSlots {
         let mut delta = 0;
         for s in &self.slots {
             if local >= s.src.end {
-                delta += s.src.len() - s.shaped_len();
+                delta += s.delta();
             } else if local > s.src.start {
                 return s.shaped;
             } else {
                 break;
             }
         }
-        local - delta
+        local.wrapping_add_signed(-delta)
     }
 
     /// Versatz im gesetzten Text → Versatz im Zeilentext (hinter ausgeblendeter
@@ -691,19 +707,41 @@ impl IconSlots {
         let mut delta = 0;
         for s in &self.slots {
             if shaped >= s.shaped + s.shaped_len() {
-                delta += s.src.len() - s.shaped_len();
+                delta += s.delta();
             } else if shaped > s.shaped {
                 return s.src.start;
             } else {
                 break;
             }
         }
-        shaped + delta
+        shaped.wrapping_add_signed(delta)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_slot_longer_than_its_source_keeps_the_offsets_right() {
+        let line = "- eins";
+        let slots = IconSlots::default().with_icon(0..1, "dot-outline");
+        let shaped = slots.shaped_text(line);
+        assert!(shaped.ends_with(" eins"));
+        for at in [0, 1, 2, line.len()] {
+            assert_eq!(slots.to_source(slots.to_shaped(at)), at);
+        }
+        assert_eq!(slots.to_shaped(line.len()), shaped.len());
+    }
+
+    #[test]
+    fn dividers_are_three_equal_signs_and_nothing_else() {
+        for yes in ["---", "***", "___", " - - - ", "----------"] {
+            assert!(is_divider(yes), "{yes}");
+        }
+        for no in ["", "--", "- -", "--*", "--- x", "- a", "|---|"] {
+            assert!(!is_divider(no), "{no}");
+        }
+    }
+
     #[test]
     fn double_tilde_strikes_through_and_hides_its_markers() {
         let t = "a ~~weg **fett**~~ b ~einzeln~ ~~ offen";

@@ -22,15 +22,16 @@ impl LicenseSheet {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<LicenseSheet> {
-        let vp = window.viewport_size();
-        let width = px(SHEET_W).min(vp.width - px(16.));
-        let height = (vp.height - px(96.)).max(px(160.));
-        let placement = Placement {
-            origin: point((vp.width - width) / 2., px(48.).min(vp.height / 8.)),
-            size: size(width, height),
-            flipped_x: false,
-            flipped_y: false,
-            scrolls: false,
+        let place = |vp: gpui::Size<gpui::Pixels>| {
+            let width = px(SHEET_W).min(vp.width - px(16.));
+            let height = (vp.height - px(96.)).max(px(160.));
+            Placement {
+                origin: point((vp.width - width) / 2., px(48.).min(vp.height / 8.)),
+                size: size(width, height),
+                flipped_x: false,
+                flipped_y: false,
+                scrolls: false,
+            }
         };
         let view = cx.new(|cx| LicenseSheet {
             lines: crate::licenses::text()
@@ -41,7 +42,7 @@ impl LicenseSheet {
             scroll: ScrollHandle::new(),
         });
         overlay.update(cx, |stack, cx| {
-            stack.push_placed(view.clone(), placement, restore_focus, window, cx)
+            stack.push_sized(view.clone(), place, restore_focus, window, cx)
         });
         let focus = view.read(cx).focus.clone();
         window.focus(&focus, cx);

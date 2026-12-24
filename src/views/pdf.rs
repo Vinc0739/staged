@@ -3,8 +3,8 @@
 
 use crate::theme::{Theme, ThemeExt};
 use gpui::{
-    div, img, prelude::*, px, Context, Image, ImageFormat, IntoElement, Render, SharedString,
-    Window,
+    div, img, prelude::*, px, App, Context, FocusHandle, Focusable, Image, ImageFormat,
+    IntoElement, Render, SharedString, Window,
 };
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
@@ -20,6 +20,13 @@ const MAX_PAGES: usize = 300;
 /// Renderfaktor (Punkte → Pixel) und Anzeigefaktor (96 dpi gegenüber 72 pt).
 const RENDER_SCALE: f32 = 2.0;
 const SHOW_SCALE: f32 = 96. / 72.;
+/// Mehr Pixel bekommt eine Seite nicht (etwa A3 mit Faktor 2 hat 8 Mio.);
+/// größere Seiten werden gröber gerendert statt den Speicher zu füllen.
+const MAX_PAGE_PIXELS: f32 = 16_000_000.;
+/// Längste Kante einer gerenderten Seite; mehr fasst eine GPU-Textur nicht.
+const MAX_PAGE_SIDE: f32 = 8_192.;
+/// Rand um die Seiten.
+const PAGE_PAD: f32 = 16.;
 
 struct Page {
     image: Arc<Image>,
@@ -38,6 +45,15 @@ pub struct PdfView {
     state: State,
     /// Vergrößerung (Strg + Mausrad), 1.0 = 96 dpi.
     zoom: f32,
+    focus: FocusHandle,
+    /// Breite der Ansicht vom letzten Bild.
+    width: crate::ui::measure::WidthProbe,
+}
+
+impl Focusable for PdfView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
 }
 
 /// Grenzen der Vergrößerung; darüber würden die Seiten unscharf (Renderfaktor 2).
@@ -62,6 +78,8 @@ impl PdfView {
         PdfView {
             state: State::Loading,
             zoom: 1.0,
+            focus: cx.focus_handle(),
+            width: Default::default(),
         }
     }
 
@@ -94,6 +112,16 @@ impl PdfView {
     }
 }
 
+/// Renderfaktor einer Seite von `w` × `h` Punkten: `RENDER_SCALE`, bei
+/// übergroßen Seiten weniger. `None` für unbrauchbare Maße.
+fn render_scale(w: f32, h: f32) -> Option<f32> {
+    if !(w.is_finite() && h.is_finite() && w > 0. && h > 0.) {
+        return None;
+    }
+    let by_area = (MAX_PAGE_PIXELS / w / h).sqrt();
+    Some(RENDER_SCALE.min(by_area).min(MAX_PAGE_SIDE / w.max(h)))
+}
+
 fn render_all(path: &Path) -> Result<(Vec<Page>, usize), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("PDF lässt sich nicht lesen: {e}"))?;
     let pdf = Pdf::new(bytes).map_err(|_| "PDF lässt sich nicht öffnen".to_string())?;
@@ -101,14 +129,16 @@ fn render_all(path: &Path) -> Result<(Vec<Page>, usize), String> {
     let total = all.len();
     let cache = RenderCache::new();
     let (interp, settings) = (InterpreterSettings::default(), RenderSettings::default());
-    let px_settings = PixmapSettings {
-        x_scale: RENDER_SCALE,
-        y_scale: RENDER_SCALE,
-        bg_color: WHITE,
-    };
     let mut pages = Vec::new();
     for page in all.iter().take(MAX_PAGES) {
         let (w, h) = page.render_dimensions();
+        let scale =
+            render_scale(w, h).ok_or_else(|| "Seite lässt sich nicht darstellen".to_string())?;
+        let px_settings = PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: WHITE,
+        };
         let pixmap = render(page, &cache, &interp, &settings, &px_settings);
         let png = pixmap
             .into_png()
@@ -134,10 +164,16 @@ impl Render for PdfView {
                 .text_color(theme.fg_muted)
                 .child(SharedString::from(text))
         };
+        // Bei 100 % passt jede Seite in die Breite; größer gezoomt wird seitlich gescrollt.
+        let room = f32::from(self.width.get()) - 2. * PAGE_PAD - 2.;
         let zoom = self.zoom;
+        let shown = move |p: &Page| {
+            let fit = if room > 0. { (room / p.w).min(1.) } else { 1. };
+            (p.w * fit * zoom, p.h * fit * zoom)
+        };
         let body = match &self.state {
-            State::Loading => return note("PDF wird geladen …".into()).into_any_element(),
-            State::Failed(e) => return note(e.clone()).into_any_element(),
+            State::Loading => note("PDF wird geladen …".into()),
+            State::Failed(e) => note(e.clone()),
             State::Ready { pages, total } => {
                 let cut = (*total > pages.len()).then(|| {
                     div()
@@ -154,22 +190,27 @@ impl Render for PdfView {
                     .flex_col()
                     .items_center()
                     .gap(px(12.))
-                    .p(px(16.))
+                    .p(px(PAGE_PAD))
+                    .min_w_full()
+                    .flex_none()
                     .children(pages.iter().map(|p| {
+                        let (w, h) = shown(p);
                         div()
                             .flex_none()
-                            .max_w_full()
                             .border_1()
                             .border_color(theme.border_default)
-                            .child(img(p.image.clone()).w(px(p.w * zoom)).h(px(p.h * zoom)))
+                            .child(img(p.image.clone()).w(px(w)).h(px(h)))
                     }))
                     .children(cut)
             }
         };
-        div()
+        let pages = div()
             .id("pdf-pages")
             .size_full()
-            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_start()
+            .overflow_scroll()
             .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
                 if ev.modifiers.control || ev.modifiers.platform {
                     let dy = f32::from(ev.delta.pixel_delta(px(16.)).y);
@@ -178,7 +219,34 @@ impl Render for PdfView {
                 }
             }))
             .bg(theme.bg_sidebar)
-            .child(body)
+            .child(body);
+        div()
+            .size_full()
+            .relative()
+            .track_focus(&self.focus)
+            .child(self.width.element())
+            .child(pages)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_pages_are_rendered_coarser_instead_of_filling_the_memory() {
+        assert_eq!(
+            render_scale(595., 842.),
+            Some(RENDER_SCALE),
+            "A4 bleibt scharf"
+        );
+        for (w, h) in [(14_400., 14_400.), (1e7, 10.), (3., 1e9)] {
+            let s = render_scale(w, h).unwrap();
+            assert!(w * s * h * s <= MAX_PAGE_PIXELS * 1.01, "{w}x{h}");
+            assert!(w.max(h) * s <= MAX_PAGE_SIDE * 1.01, "{w}x{h}");
+        }
+        assert_eq!(render_scale(0., 10.), None);
+        assert_eq!(render_scale(f32::NAN, 10.), None);
     }
 }

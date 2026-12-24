@@ -1158,7 +1158,12 @@ impl Workspace {
             return;
         }
         if crate::notes::storage::is_pdf_name(&path.to_string_lossy()) {
+            let had_focus = self.page_focused(window, cx);
             self.open_pdf(id, path, mode, cx);
+            // Ohne Editor bliebe der Fokus auf der verdeckten Notiz und kein Kürzel wirkte.
+            if let Some(pdf) = self.shown_pdf().filter(|_| had_focus) {
+                window.focus(&pdf.focus_handle(cx), cx);
+            }
             return;
         }
         // Eine Notiz, die schon in der zweiten Seite steht, holt diese Seite nach vorn.
@@ -1181,15 +1186,7 @@ impl Workspace {
         self.recent.truncate(MAX_RECENT);
         self.links_recent_changed(cx);
         // Auch von der Startseite aus wandert der Fokus in die Notiz.
-        let had_focus = self
-            .editor
-            .as_ref()
-            .is_some_and(|e| e.focus_handle(cx).contains_focused(window, cx))
-            || self
-                .start
-                .read(cx)
-                .focus_handle(cx)
-                .contains_focused(window, cx);
+        let had_focus = self.page_focused(window, cx);
         let mut probe = self.tabs.clone();
         if let Some(old) = probe.open(path, mode).replaced {
             if !self.flush_ok(&old, cx) {
@@ -1236,6 +1233,16 @@ impl Workspace {
         }
     }
 
+    /// Ob der Fokus in der gezeigten Seite liegt: Notiz, PDF oder Startseite.
+    fn page_focused(&self, window: &Window, cx: &App) -> bool {
+        let within = |f: FocusHandle| f.contains_focused(window, cx);
+        self.editor
+            .as_ref()
+            .is_some_and(|e| within(e.focus_handle(cx)))
+            || self.shown_pdf().is_some_and(|p| within(p.focus_handle(cx)))
+            || within(self.start.read(cx).focus_handle(cx))
+    }
+
     /// Zeigt ein PDF als Tab; es gibt keinen Editor dafür.
     fn open_pdf(&mut self, id: EntryId, path: &Path, mode: OpenMode, cx: &mut Context<Self>) {
         self.remember_cursor(cx);
@@ -1253,6 +1260,7 @@ impl Workspace {
         self.tabs_changed(cx);
         self.refresh_status(cx);
         self.refresh_outline(cx);
+        self.refresh_backlinks(cx);
     }
 
     /// Die PDF-Ansicht des gezeigten Tabs.
@@ -2160,6 +2168,7 @@ impl Workspace {
                 .editor
                 .as_ref()
                 .map(|e| e.focus_handle(cx))
+                .or_else(|| self.shown_pdf().map(|p| p.focus_handle(cx)))
                 .or_else(|| {
                     self.start_visible(cx)
                         .then(|| self.start.read(cx).focus_handle(cx))
@@ -2282,6 +2291,7 @@ impl Workspace {
         self.focus_start = true;
         self.refresh_status(cx);
         self.refresh_outline(cx);
+        self.refresh_backlinks(cx);
         self.tabs_changed(cx);
     }
 
@@ -2455,8 +2465,10 @@ impl Workspace {
             .iter()
             .position(|i| i.kind == PaletteKind::Setting)
             .unwrap_or(items.len());
-        items.splice(at..at, recent.into_iter().take(5));
-        items.extend(rest);
+        // Fünf stehen vorn, die übrigen bei den anderen Notizen: gefunden wird jede.
+        let (front, later) = recent.split_at(recent.len().min(5));
+        items.splice(at..at, front.iter().cloned());
+        items.extend(later.iter().cloned().chain(rest));
         items.extend(self.heading_items(cx));
         let palette = Palette::open(&self.overlay, items, &prefill, restore, window, cx);
         cx.subscribe_in(
@@ -2966,6 +2978,7 @@ impl Workspace {
                     self.page = None;
                     self.refresh_status(cx);
                     self.refresh_outline(cx);
+                    self.refresh_backlinks(cx);
                     break;
                 }
             }
@@ -3113,11 +3126,14 @@ impl Workspace {
         // einzeln und hört beim ersten Tab auf, dessen Text nicht gesichert
         // werden kann.
         let mut probe = self.tabs.clone();
-        let gone = match which {
+        let mut gone = match which {
             CloseWhich::Others => probe.close_others(&active),
             CloseWhich::Right => probe.close_right(&active),
             CloseWhich::All => probe.close_all(),
         };
+        // Den aktiven zuletzt: sonst öffnet er den nächsten Tab, der gleich
+        // danach zugeht und mit dem verspäteten Öffnen wieder auftaucht.
+        gone.sort_by_key(|p| *p == active);
         for path in gone {
             if !self.close_tab(&path, cx) {
                 break;
@@ -5234,6 +5250,85 @@ mod tests {
 
     /// Kleinstes gültiges PDF: eine leere A6-Seite.
     const TINY_PDF: &str = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 105 148]>>endobj\ntrailer<</Root 1 0 R/Size 4>>\n%%EOF\n";
+
+    #[gpui::test]
+    fn quick_open_finds_every_recent_note(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        let names: Vec<String> = (0..8).map(|i| format!("Notiz{i}")).collect();
+        for n in &names {
+            std::fs::write(d.path().join(format!("{n}.md")), "x").unwrap();
+        }
+        let w = open_window(cx, d.path());
+        cx.run_until_parked();
+        for n in &names {
+            open_note(cx, w, n);
+        }
+        // `Notiz0` liegt an achter Stelle der zuletzt geöffneten.
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-p"));
+        cx.simulate_input(w.into(), "notiz0");
+        cx.simulate_keystrokes(w.into(), "enter");
+        cx.run_until_parked();
+        let shown = w.read_with(cx, |s, _| s.shown.clone()).unwrap().unwrap();
+        assert!(shown.ends_with("Notiz0.md"), "{}", shown.display());
+    }
+
+    #[gpui::test]
+    fn shortcuts_still_work_after_switching_from_a_note_to_a_pdf(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
+        std::fs::write(d.path().join("Skript.pdf"), TINY_PDF).unwrap();
+        let w = open_window(cx, d.path());
+        cx.run_until_parked();
+        open_note(cx, w, "Eins");
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-1"));
+        open_note(cx, w, "Skript");
+        w.update(cx, |s, window, cx| {
+            let pdf = s.shown_pdf().expect("PDF-Ansicht");
+            assert!(pdf.focus_handle(cx).is_focused(window));
+        })
+        .unwrap();
+        cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-p"));
+        cx.run_until_parked();
+        let overlay = w.read_with(cx, |s, _| s.overlay.clone()).unwrap();
+        assert_eq!(overlay.read_with(cx, |o, _| o.len()), 1);
+    }
+
+    #[gpui::test]
+    fn close_all_leaves_no_tab_even_if_the_active_one_is_not_the_last(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        for n in ["A", "B", "C"] {
+            std::fs::write(d.path().join(format!("{n}.md")), "x").unwrap();
+        }
+        let w = open_window(cx, d.path());
+        cx.run_until_parked();
+        for n in ["A", "B", "C"] {
+            w.update(cx, |s, _, cx| {
+                let p = s.root.clone().unwrap().join(format!("{n}.md"));
+                s.open_path_as(&p, None, OpenMode::Permanent, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        w.update(cx, |s, _, cx| {
+            let p = s.root.clone().unwrap().join("B.md");
+            s.open_path(&p, None, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |s, _, cx| s.close_tabs(CloseWhich::All, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let left: Vec<PathBuf> = w
+            .read_with(cx, |s, _| {
+                s.tabs.tabs().iter().map(|t| t.path.clone()).collect()
+            })
+            .unwrap();
+        assert!(left.iter().all(|p| is_start(p)), "{left:?}");
+    }
 
     #[gpui::test]
     fn a_pdf_opens_as_a_tab_without_an_editor_and_renders_its_page(cx: &mut TestAppContext) {

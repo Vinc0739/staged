@@ -1882,6 +1882,7 @@ pub fn breadcrumb(sidebar: &Entity<SidebarView>, id: EntryId, cx: &App) -> impl 
         .flex()
         .items_center()
         .gap_1()
+        .min_w_0()
         .h(px(ROW_H))
         .text_color(theme.fg_muted);
     for (ix, (pid, title)) in parts.into_iter().enumerate() {
@@ -1897,6 +1898,7 @@ pub fn breadcrumb(sidebar: &Entity<SidebarView>, id: EntryId, cx: &App) -> impl 
             div()
                 .id(("crumb", pid.raw()))
                 .relative()
+                .min_w(px(24.))
                 // Fokus: Hintergrundton und neutraler Rand; der Rand ist immer da
                 // (durchsichtig), damit nichts springt.
                 .tab_stop(true)
@@ -1910,7 +1912,7 @@ pub fn breadcrumb(sidebar: &Entity<SidebarView>, id: EntryId, cx: &App) -> impl 
                 .hover(move |s| s.bg(hover))
                 .focus_visible(move |s| s.bg(focus_bg).border_color(focus_border))
                 .when(ix == last, |d| d.text_color(theme.fg_default))
-                .child(div().px_1().child(title))
+                .child(div().px_1().min_w_0().truncate().child(title))
                 .child(
                     canvas(move |b, _, _| measure.set(b), |_, _, _, _| {})
                         .absolute()

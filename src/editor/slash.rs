@@ -65,7 +65,7 @@ pub static SLASH_COMMANDS: &[SlashCommand] = &[
         "h3",
         "Überschrift 3",
         &["h3", "heading", "ueberschrift"],
-        "text-h-two",
+        "text-h-three",
         Block::Heading(3),
         "editor::Heading3"
     ),
@@ -81,7 +81,7 @@ pub static SLASH_COMMANDS: &[SlashCommand] = &[
         "numbered",
         "Nummerierung",
         &["liste", "zahlen", "numbered", "ol"],
-        "list-bullets",
+        "list-numbers",
         Block::Numbered,
         "editor::InsertNumberedList"
     ),
@@ -341,6 +341,16 @@ pub fn trigger_start(before: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heading_and_list_commands_have_their_own_icon() {
+        let icon = |id: &str| SLASH_COMMANDS.iter().find(|c| c.id == id).unwrap().icon;
+        assert_ne!(icon("h2"), icon("h3"));
+        assert_ne!(icon("bullet"), icon("numbered"));
+        for id in ["h3", "numbered"] {
+            assert!(crate::assets::icon_exists(icon(id)), "{id}");
+        }
+    }
 
     fn labels(q: &str) -> Vec<&'static str> {
         let all = all_commands();

@@ -695,6 +695,7 @@ impl Render for StatusBar {
         let ring = |control: Control| {
             let on = focused && selected == Some(control);
             div()
+                .flex_none()
                 .p(px(1.))
                 .border_1()
                 .border_color(if on {
@@ -745,7 +746,12 @@ impl Render for StatusBar {
                     .debug_selector(|| "status-dot".into())
                     .size(px(8.))
                     .flex_none()
-                    .bg(crate::views::git_popover::tint_color(health.tint(), &theme)),
+                    // Grün heißt „gesichert“; ohne Repo ist nichts gesichert.
+                    .bg(if sync == SyncState::Saved && self.branch.is_none() {
+                        theme.fg_muted
+                    } else {
+                        crate::views::git_popover::tint_color(health.tint(), &theme)
+                    }),
             )
             .child(sync_label);
 
@@ -762,8 +768,10 @@ impl Render for StatusBar {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .on_click(cx.listener(|this, _, _, cx| this.activate(Control::Branch, cx)))
+                .min_w_0()
+                .tooltip(crate::ui::controls::text_tooltip(name.clone()))
                 .child(icon("git-branch").size(px(12.)).color(theme.fg_muted))
-                .child(SharedString::from(name))
+                .child(div().min_w_0().truncate().child(SharedString::from(name)))
         });
 
         let hint = self.repo_hint.clone().map(|h| {
@@ -773,9 +781,13 @@ impl Render for StatusBar {
                 .flex()
                 .items_center()
                 .h(px(STATUS_H - 8.))
+                // Wird bei wenig Platz als Erstes kürzer.
+                .flex_shrink(8.)
+                .min_w_0()
                 .px_2()
                 .text_color(theme.fg_muted)
-                .child(SharedString::from(h))
+                .tooltip(crate::ui::controls::text_tooltip(h.clone()))
+                .child(div().min_w_0().truncate().child(SharedString::from(h)))
         });
 
         let account_chip = self.account.clone().map(|(icon_name, short, tip)| {
@@ -871,6 +883,7 @@ impl Render for StatusBar {
         });
 
         let motion = Motion::of(cx);
+        let toast_w = px(TOAST_W).min(window.viewport_size().width - px(24.));
         let serials = self.serials.clone();
         let toast_rows = self.notices.iter().enumerate().map(|(n, notice)| {
             let serial = serials[n];
@@ -909,7 +922,7 @@ impl Render for StatusBar {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .w(px(TOAST_W))
+                .w(toast_w)
                 .pl_4()
                 .pr_2()
                 .pt_2()
@@ -977,7 +990,7 @@ impl Render for StatusBar {
             let row = div()
                 .id(("notice-leaving", l.serial))
                 .flex()
-                .w(px(TOAST_W))
+                .w(toast_w)
                 .px_3()
                 .py_2()
                 .border_1()
@@ -1029,7 +1042,14 @@ impl Render for StatusBar {
                     .border_color(theme.border_default)
                     .bg(theme.bg_sidebar)
                     .child(ring(Control::Sync).child(sync_button))
-                    .children(branch_button.map(|b| ring(Control::Branch).child(b)))
+                    .children(branch_button.map(|b| {
+                        // Nur der Name darf kürzer werden; die Knöpfe daneben bleiben ganz.
+                        ring(Control::Branch)
+                            .flex()
+                            .flex_shrink(1.)
+                            .min_w(px(40.))
+                            .child(b)
+                    }))
                     .children(hint)
                     .children(account_chip)
                     .child(div().flex_1())
@@ -1042,7 +1062,14 @@ impl Render for StatusBar {
                             .text_color(theme.git_modified)
                             .child("Debug")
                     }))
-                    .child(div().px_2().text_color(theme.fg_muted).child(words)),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .px_2()
+                            .truncate()
+                            .text_color(theme.fg_muted)
+                            .child(words),
+                    ),
             )
             .children(crate::debug::frame("Statusleiste", false, cx))
     }
@@ -1109,6 +1136,24 @@ mod tests {
                 NoticeAction::new("Ordner öffnen", NoticeActionKind::RevealPath("/".into())),
             ],
         )
+    }
+
+    #[gpui::test]
+    fn view_switch_stays_whole_when_the_window_is_narrow(cx: &mut gpui::TestAppContext) {
+        let w = setup(cx);
+        w.update(cx, |b, _, cx| {
+            b.branch = Some("ein-sehr-langer-branchname-der-nirgends-hinpasst".repeat(2));
+            b.view_mode = Some(ViewMode::Render);
+            b.set_repo_hint(Some("kein Git-Repo: keine Änderungsmarken".into()), cx);
+        })
+        .unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        for width in [480., 700., 1200.] {
+            vcx.simulate_resize(gpui::size(px(width), px(300.)));
+            vcx.run_until_parked();
+            let last = vcx.debug_bounds("status-mode-render").expect("Umschalter");
+            assert!(last.right() <= px(width), "{width}: {last:?}");
+        }
     }
 
     #[gpui::test]

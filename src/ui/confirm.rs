@@ -88,19 +88,22 @@ impl ConfirmDialog {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<ConfirmDialog> {
-        let vp = window.viewport_size();
-        let width = px(CONFIRM_MAX_W).min(vp.width - px(16.));
         let text: String = text.into();
         let small = cx
             .try_global::<Fonts>()
             .map_or(12., |f| f32::from(f.scale.ui_small));
-        let height = confirm_height(f32::from(width), &text, small).min(f32::from(vp.height) - 16.);
-        let placement = Placement {
-            origin: point((vp.width - width) / 2., px(72.).min(vp.height / 8.)),
-            size: size(width, px(height)),
-            flipped_x: false,
-            flipped_y: false,
-            scrolls: false,
+        let body = text.clone();
+        let place = move |vp: gpui::Size<gpui::Pixels>| {
+            let width = px(CONFIRM_MAX_W).min(vp.width - px(16.));
+            let height =
+                confirm_height(f32::from(width), &body, small).min(f32::from(vp.height) - 16.);
+            Placement {
+                origin: point((vp.width - width) / 2., px(72.).min(vp.height / 8.)),
+                size: size(width, px(height)),
+                flipped_x: false,
+                flipped_y: false,
+                scrolls: false,
+            }
         };
         let view = cx.new(|cx| ConfirmDialog {
             title: title.into(),
@@ -112,7 +115,7 @@ impl ConfirmDialog {
             focus: cx.focus_handle(),
         });
         overlay.update(cx, |stack, cx| {
-            stack.push_placed(view.clone(), placement, restore_focus, window, cx)
+            stack.push_sized(view.clone(), place, restore_focus, window, cx)
         });
         let focus = view.read(cx).focus.clone();
         window.focus(&focus, cx);

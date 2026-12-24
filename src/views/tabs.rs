@@ -132,6 +132,8 @@ pub struct TabBar {
     active: Option<usize>,
     root: Option<PathBuf>,
     scroll: ScrollHandle,
+    /// Fensterbreite vom letzten Bild: ändert sie sich, kommt der aktive Tab wieder ins Bild.
+    window_width: gpui::Pixels,
     bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     drag: Option<Drag>,
     /// Neu geöffnete Tabs, die gerade einblenden (Pfad → Nummer).
@@ -156,6 +158,7 @@ impl TabBar {
             active: None,
             root: None,
             scroll: ScrollHandle::new(),
+            window_width: px(0.),
             bounds: Rc::default(),
             drag: None,
             entering: Default::default(),
@@ -431,7 +434,14 @@ fn edge_bar(edge: Edge, color: gpui::Hsla) -> gpui::Div {
 }
 
 impl Render for TabBar {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let window_width = window.viewport_size().width;
+        if self.window_width != window_width {
+            self.window_width = window_width;
+            if let Some(a) = self.active {
+                self.scroll.scroll_to_item(a);
+            }
+        }
         let theme = cx.theme().clone();
         let ui = cx.try_global::<Fonts>().map_or(px(13.), |f| f.scale.ui);
         let me = cx.entity().downgrade();

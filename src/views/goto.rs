@@ -44,14 +44,15 @@ impl GotoLine {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<GotoLine> {
-        let vp = window.viewport_size();
-        let width = px(WIDTH).min(vp.width - px(16.));
-        let placement = Placement {
-            origin: point((vp.width - width) / 2., px(72.).min(vp.height / 8.)),
-            size: size(width, px(88.)),
-            flipped_x: false,
-            flipped_y: false,
-            scrolls: false,
+        let place = |vp: gpui::Size<gpui::Pixels>| {
+            let width = px(WIDTH).min(vp.width - px(16.));
+            Placement {
+                origin: point((vp.width - width) / 2., px(72.).min(vp.height / 8.)),
+                size: size(width, px(88.)),
+                flipped_x: false,
+                flipped_y: false,
+                scrolls: false,
+            }
         };
         let view = cx.new(|cx| {
             let field = cx.new(|cx| {
@@ -76,7 +77,7 @@ impl GotoLine {
             }
         });
         overlay.update(cx, |stack, cx| {
-            stack.push_placed(view.clone(), placement, restore_focus, window, cx)
+            stack.push_sized(view.clone(), place, restore_focus, window, cx)
         });
         let focus = view.read(cx).field.read(cx).focus_handle(cx);
         window.focus(&focus, cx);

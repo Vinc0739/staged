@@ -213,11 +213,16 @@ fn is_changed(def: &SettingDef, value: &Value) -> bool {
 }
 
 /// Geänderte Einstellungen einer Kategorie. Die Farben zählen nicht einzeln: sie gehören zum
-/// gewählten Theme und gehen mit ihm zurück.
+/// gewählten Theme und gehen mit ihm zurück. Was die App sich nur merkt (Fenstergröße, Notizordner),
+/// zählt auch nicht: „Zurücksetzen“ verlöre sonst den Notizordner.
 fn changed_keys(category: &str, cx: &App) -> Vec<&'static str> {
     browse::defs_in(category)
         .into_iter()
         .filter(|d| crate::appearance::color_key_theme(d.key).is_none())
+        .filter(|d| {
+            !d.key.starts_with("window.")
+                && !["files.root", "general.palette_used"].contains(&d.key)
+        })
         .filter(|d| is_changed(d, settings(cx).get(d.key)))
         .map(|d| d.key)
         .collect()
@@ -311,15 +316,16 @@ impl SettingsView {
         if cx.has_global::<AppSettings>() {
             cx.update_global::<AppSettings, _>(|s, _| themes::reconcile(&mut s.0));
         }
-        let vp = window.viewport_size();
-        let width = px(DIALOG_W).min(vp.width - px(16.));
-        let height = (vp.height - px(96.)).max(px(240.));
-        let placement = Placement {
-            origin: point((vp.width - width) / 2., px(48.).min(vp.height / 8.)),
-            size: size(width, height),
-            flipped_x: false,
-            flipped_y: false,
-            scrolls: false,
+        let place = |vp: gpui::Size<gpui::Pixels>| {
+            let width = px(DIALOG_W).min(vp.width - px(16.));
+            let height = (vp.height - px(96.)).max(px(240.));
+            Placement {
+                origin: point((vp.width - width) / 2., px(48.).min(vp.height / 8.)),
+                size: size(width, height),
+                flipped_x: false,
+                flipped_y: false,
+                scrolls: false,
+            }
         };
         let installed: Vec<SharedString> = cx
             .text_system()
@@ -400,7 +406,7 @@ impl SettingsView {
             }
         });
         overlay.update(cx, |stack, cx| {
-            stack.push_placed(view.clone(), placement, restore_focus, window, cx)
+            stack.push_sized(view.clone(), place, restore_focus, window, cx)
         });
         // Beim Schließen merken, wo man war.
         let weak = view.downgrade();
@@ -4676,6 +4682,18 @@ mod tests {
         vcx.simulate_input("keine ahnung wonach");
         vcx.run_until_parked();
         assert!(view.read_with(&vcx, |v, _| v.visible().is_empty()));
+    }
+
+    #[gpui::test]
+    fn values_the_app_only_remembers_do_not_count_as_changed(cx: &mut TestAppContext) {
+        let _fx = fixture(
+            cx,
+            "[files]\nroot = \"/n\"\n[window]\nwidth = 900\nheight = 700\n[general]\npalette_used = true\n",
+        );
+        cx.update(|cx| {
+            assert_eq!(settings(cx).get("files.root").as_str(), Some("/n"));
+            assert!(changed_keys("Allgemein", cx).is_empty());
+        });
     }
 
     #[gpui::test]

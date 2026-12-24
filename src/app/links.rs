@@ -589,14 +589,10 @@ impl Workspace {
         let Some(dir) = from.parent() else {
             return;
         };
-        let clean: String = name
-            .chars()
-            .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-            .collect();
-        let clean = clean.trim();
-        if clean.is_empty() {
+        if name.trim().is_empty() {
             return;
         }
+        let clean = crate::notes::storage::sanitize_file_name(name);
         let path = dir.join(format!("{clean}.md"));
         if path.exists() {
             return;

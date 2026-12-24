@@ -30,7 +30,8 @@ use crate::editor::complete;
 use crate::editor::fences;
 use crate::editor::gutter::{self, GutterBase, GutterOptions, LineBox, Shape};
 use crate::editor::markdown::{
-    continue_list, empty_list_marker_len, style_spans, IconSlots, SpanKind, StyledSpan, ICON_SLOT,
+    continue_list, empty_list_marker_len, is_divider, style_spans, IconSlots, SpanKind, StyledSpan,
+    ICON_SLOT,
 };
 use crate::editor::math;
 use crate::editor::ops::{self, Edit, Outcome};
@@ -1302,7 +1303,8 @@ fn build_grids(
                         (_, true) => edges[c + 1] - pad - line.width(),
                         _ => edges[c] + pad,
                     };
-                    (line, x)
+                    // Zu lang für die Zelle: der Anfang bleibt lesbar.
+                    (line, x.max(edges[c] + pad))
                 })
                 .collect();
             out.insert(
@@ -1877,6 +1879,16 @@ fn build_flow(
             if let Some((marker, boxed, done)) = ops::checkbox_parts(content) {
                 slots = slots.with_hidden(&[marker]);
                 slots = slots.with_icon(boxed, if done { BOX_ON } else { BOX_OFF });
+            } else if is_divider(content) {
+                // Die Linie entsteht beim Zeichnen.
+                slots = slots.with_hidden(std::slice::from_ref(&(0..content.len())));
+            } else if let Some(s) = covering.iter().find(|s| s.kind == SpanKind::ListMarker) {
+                // Aufzählung: Punkt statt `-`; Nummern bleiben, wie sie sind.
+                let r =
+                    s.range.start.clamp(start, end) - start..s.range.end.clamp(start, end) - start;
+                if matches!(content.get(r.clone()), Some("-" | "*" | "+")) {
+                    slots = slots.with_icon(r, "dot-outline");
+                }
             }
         }
         // Farb-Tags (`<span style=…>`) sind nur in der Markdown-Ansicht zu sehen, sonst nie.
@@ -2687,8 +2699,7 @@ impl gpui::Element for FlowElement {
             });
             let width = if wrap { width } else { None };
             let flow = probe.flow_for(width, window);
-            // Platz unter dem letzten Block für das „+“ zum Hinzufügen.
-            size(width.unwrap_or(flow.width), flow.height + px(48.))
+            size(width.unwrap_or(flow.width), flow.height)
         });
         (id, ())
     }
@@ -2775,6 +2786,17 @@ impl gpui::Element for FlowElement {
                     ),
                     self.bar_color,
                 )),
+                Block::Plain
+                    if self.style.hide_syntax && is_divider(&self.text[line.start..line.end]) =>
+                {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(origin.x, origin.y + line.y + (line.height / 2.).floor()),
+                            size(bounds.size.width, px(1.)),
+                        ),
+                        self.bar_color,
+                    ))
+                }
                 Block::Quote | Block::Plain => {}
             }
             i += 1;
@@ -3961,35 +3983,31 @@ impl EditorView {
             .into_any_element()]
     }
 
-    /// „+“ unter dem letzten Block, rechtsbündig: öffnet die Blockauswahl (Slash-Menü) in einer neuen Zeile am Ende.
+    /// „+“ unter dem letzten Block, rechtsbündig: öffnet die Blockauswahl (Slash-Menü) in einer
+    /// neuen Zeile am Ende. Steht im Textfluss, damit es mitscrollt und nichts überdeckt.
     fn add_block_element(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        if self.mode.is_raw() || self.text_bounds.size.width <= px(0.) {
+        if self.mode.is_raw() {
             return None;
         }
-        let flow = self.flow.as_ref()?;
-        let size = px(crate::ui::controls::CONTROL_H);
-        let at = self.text_bounds.origin
-            + point(self.text_bounds.size.width - size, flow.height + px(8.));
         let button = crate::ui::controls::tipped(
             "Block hinzufügen",
             crate::ui::controls::icon_button("add-block", "plus", false, cx)
                 .on_click(cx.listener(|this, _, window, cx| this.add_block(window, cx))),
         );
         Some(
-            gpui::deferred(
-                gpui::anchored()
-                    .position(at)
-                    .snap_to_window_with_margin(px(8.))
-                    .child(
-                        div()
-                            .id("add-block-wrap")
-                            .debug_selector(|| "add-block".into())
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(button),
-                    ),
-            )
-            .with_priority(1)
-            .into_any_element(),
+            div()
+                .flex()
+                // Ohne Umbruch läge der rechte Rand hinter der längsten Zeile.
+                .when(self.options.wrap, |d| d.justify_end())
+                .pt(px(8.))
+                .child(
+                    div()
+                        .id("add-block-wrap")
+                        .debug_selector(|| "add-block".into())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(button),
+                )
+                .into_any_element(),
         )
     }
 
@@ -7287,6 +7305,7 @@ impl Render for EditorView {
                                                 })
                                                 .relative()
                                                 .child(flow)
+                                                .children(add_block)
                                                 .children(code_headers),
                                         ),
                                 ),
@@ -7306,7 +7325,6 @@ impl Render for EditorView {
             .flex_col()
             .children(banner)
             .children(find_bar)
-            .children(add_block)
             .child(toolbar::editor_box(editor))
             .children(slash)
             .children(completion)
@@ -7345,6 +7363,46 @@ mod tests {
         let p = d.path().join("n.md");
         std::fs::write(&p, text).unwrap();
         (d, p)
+    }
+
+    #[gpui::test]
+    fn the_add_block_button_scrolls_with_the_text(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("Zeile\n".repeat(200).as_str());
+        let w = open_view(cx, &p, EditorOptions::default());
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.simulate_resize(size(px(900.), px(500.)));
+        vcx.run_until_parked();
+        // Am Anfang eines langen Textes liegt der Knopf unter dem sichtbaren Teil, statt über
+        // Statusleiste und Dialogen zu schweben.
+        let at = vcx.debug_bounds("add-block");
+        assert!(at.is_none_or(|b| b.top() > px(500.)), "{at:?}");
+    }
+
+    #[gpui::test]
+    fn render_mode_shows_bullets_and_hides_divider_signs(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_d, p) = note_file("- eins\n\n---\n\n1. zwei\nx --- y");
+        let w = open_view(cx, &p, EditorOptions::default());
+        w.update(cx, |v, _, cx| {
+            v.mode = ViewMode::Render;
+            cx.notify();
+        })
+        .unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let slots: Vec<Vec<String>> = w
+            .read_with(&vcx, |v, _| {
+                let flow = v.flow.as_ref().unwrap();
+                flow.lines
+                    .iter()
+                    .map(|l| l.slots.slots.iter().map(|s| s.name.clone()).collect())
+                    .collect()
+            })
+            .unwrap();
+        assert_eq!(slots[0], ["dot-outline"]);
+        assert_eq!(slots[2], [""], "Trennzeichen ausgeblendet");
+        assert!(slots[4].is_empty() && slots[5].is_empty());
     }
 
     fn open_view(

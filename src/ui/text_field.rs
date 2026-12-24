@@ -755,7 +755,33 @@ impl Render for TextField {
                 .absolute()
                 .size_full(),
             );
-        if text.is_empty() && !focused {
+        let caret_color = if self.caret_on {
+            theme.accent
+        } else {
+            gpui::transparent_black()
+        };
+        // So hoch wie die Textzeile daneben, nicht wie die Fensterschrift.
+        let caret_bar = || {
+            div()
+                .w(px(2.))
+                .self_stretch()
+                .min_h(px(12.))
+                .bg(caret_color)
+        };
+        if text.is_empty() {
+            // Der Hinweis bleibt auch mit Fokus stehen, bis getippt wird; der Cursor steht
+            // davor, ohne ihn zu verschieben.
+            if caret_visible {
+                row = row.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .h_full()
+                        .flex()
+                        .child(caret_bar()),
+                );
+            }
             // Der Hinweis wird abgeschnitten, statt über Nachbarn (Knöpfe) zu ragen.
             row = row.child(
                 div()
@@ -768,19 +794,6 @@ impl Render for TextField {
                     .child(self.placeholder.clone()),
             );
         } else {
-            let caret_color = if self.caret_on {
-                theme.accent
-            } else {
-                gpui::transparent_black()
-            };
-            // So hoch wie die Textzeile daneben, nicht wie die Fensterschrift.
-            let caret_bar = || {
-                div()
-                    .w(px(2.))
-                    .self_stretch()
-                    .min_h(px(12.))
-                    .bg(caret_color)
-            };
             let (a, b) = (&text[..sel.start], &text[sel.end..]);
             row = row.child(underlined(piece(a), in_mark(0, sel.start)));
             if sel.is_empty() {

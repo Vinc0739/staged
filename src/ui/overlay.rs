@@ -205,6 +205,9 @@ struct Entry {
     serial: u64,
     view: AnyView,
     placement: Option<Placement>,
+    /// Rechnet Lage und Größe aus der Fenstergröße neu, damit ein Dialog beim
+    /// Vergrößern mitwächst und mittig bleibt.
+    place: Option<Place>,
     /// Schwach: gibt der Besitzer den Handle frei, greift der Fallback.
     restore_focus: WeakFocusHandle,
     /// Fokussierbarer Rahmen, damit `Esc` immer beim Stack ankommt.
@@ -219,6 +222,9 @@ struct Entry {
     grow: Size<Pixels>,
     drag: Option<Drag>,
 }
+
+/// Lage und Größe eines Dialogs in einem Fenster der angegebenen Größe.
+type Place = Box<dyn Fn(Size<Pixels>) -> Placement>;
 
 /// Was beim Ziehen eines Panels geschieht.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -323,6 +329,23 @@ impl OverlayStack {
         );
     }
 
+    /// Wie `push_placed`, aber `place` gilt bei jeder Fenstergröße neu: für
+    /// Dialoge, deren Lage nur vom Fenster abhängt.
+    pub fn push_sized(
+        &mut self,
+        view: impl Into<AnyView>,
+        place: impl Fn(Size<Pixels>) -> Placement + 'static,
+        restore_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placement = place(window.viewport_size());
+        self.push_placed(view, placement, restore_focus, window, cx);
+        if let Some(e) = self.entries.last_mut() {
+            e.place = Some(Box::new(place));
+        }
+    }
+
     /// Wie `push_placed`; Auswahlflächen wie die Icon-Auswahl sehen aus wie jedes andere Menü.
     pub fn push_placed_surface(
         &mut self,
@@ -396,6 +419,7 @@ impl OverlayStack {
             serial: self.next_serial,
             view,
             placement,
+            place: None,
             restore_focus: restore_focus.downgrade(),
             panel_focus,
             areas,
@@ -526,6 +550,7 @@ impl OverlayStack {
         cx: &mut Context<Self>,
     ) {
         if let Some(e) = self.entries.iter_mut().find(|e| e.view.entity_id() == view) {
+            e.place = None;
             e.placement = Some(placement);
             cx.notify();
         }
@@ -725,6 +750,11 @@ impl Render for OverlayStack {
         let theme = cx.theme().clone();
         let motion = Motion::of(cx);
         let viewport = window.viewport_size();
+        for e in &mut self.entries {
+            if let Some(place) = &e.place {
+                e.placement = Some(place(viewport));
+            }
+        }
         let fit = |p: Option<Placement>| p.map(|p| fit_placement(p, viewport, px(FIT_MARGIN)));
         let top = self.entries.len().saturating_sub(1);
         let (ui_size, ui_family) = ui_text_base(cx);
@@ -1277,6 +1307,34 @@ mod tests {
 
         cx.dispatch_action(window.into(), menu::Close);
         assert!(focused_in(window, cx, &base));
+    }
+
+    #[gpui::test]
+    fn a_sized_dialog_follows_the_window_size(cx: &mut gpui::TestAppContext) {
+        let (window, base, stack) = setup(cx);
+        window
+            .update(cx, |_, window, cx| {
+                let (view, _) = content(cx);
+                let place = |vp: Size<Pixels>| Placement {
+                    origin: point(vp.width / 4., px(20.)),
+                    size: size(vp.width / 2., vp.height / 2.),
+                    flipped_x: false,
+                    flipped_y: false,
+                    scrolls: false,
+                };
+                stack.update(cx, |s, cx| {
+                    s.push_sized(view, place, base.clone(), window, cx)
+                });
+            })
+            .unwrap();
+        let vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        for (w, h) in [(1200., 800.), (600., 400.), (1000., 700.)] {
+            vcx.simulate_resize(size(px(w), px(h)));
+            vcx.run_until_parked();
+            let p = stack.read_with(&vcx, |s, _| s.entries[0].placement.unwrap());
+            assert_eq!(p.size, size(px(w / 2.), px(h / 2.)));
+            assert_eq!(p.origin.x, px(w / 4.));
+        }
     }
 
     #[gpui::test]

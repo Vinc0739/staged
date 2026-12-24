@@ -14,7 +14,8 @@ use gpui::{
 
 /// Kompakt wie die anderen Eingaben (Gehe zu Zeile, Suchen).
 const WIDTH: f32 = 360.;
-const PROMPT_H: f32 = 112.;
+/// Titel, Feld und bis zu zwei Zeilen Hinweis.
+const PROMPT_H: f32 = 132.;
 
 // ------------------------------------------------------------------ Eingabe
 
@@ -101,14 +102,15 @@ impl PromptDialog {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<PromptDialog> {
-        let vp = window.viewport_size();
-        let width = px(WIDTH).min(vp.width - px(16.));
-        let placement = Placement {
-            origin: point((vp.width - width) / 2., px(72.).min(vp.height / 8.)),
-            size: size(width, px(PROMPT_H)),
-            flipped_x: false,
-            flipped_y: false,
-            scrolls: false,
+        let place = |vp: gpui::Size<gpui::Pixels>| {
+            let width = px(WIDTH).min(vp.width - px(16.));
+            Placement {
+                origin: point((vp.width - width) / 2., px(72.).min(vp.height / 8.)),
+                size: size(width, px(PROMPT_H)),
+                flipped_x: false,
+                flipped_y: false,
+                scrolls: false,
+            }
         };
         let (placeholder, initial): (&'static str, String) = match &kind {
             PromptKind::NewBranch { .. } => {
@@ -140,7 +142,7 @@ impl PromptDialog {
             }
         });
         overlay.update(cx, |stack, cx| {
-            stack.push_placed(view.clone(), placement, restore_focus, window, cx)
+            stack.push_sized(view.clone(), place, restore_focus, window, cx)
         });
         let focus = view.read(cx).field.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -229,7 +231,13 @@ impl Render for PromptDialog {
                     .child(SharedString::from(self.title())),
             )
             .child(self.field.clone())
-            .child(div().text_size(small).text_color(color).child(text))
+            .child(
+                div()
+                    .text_size(small)
+                    .text_color(color)
+                    .line_clamp(2)
+                    .child(text),
+            )
     }
 }
 

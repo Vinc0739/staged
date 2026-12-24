@@ -93,11 +93,17 @@ enum MMode {
 
 // ------------------------------------------------------------------ Parser
 
+/// So tief dürfen Gruppen und Argumente ineinander stecken. Tiefer würde das
+/// Lesen und Setzen den Stapel sprengen und die App beenden.
+const MAX_DEPTH: usize = 100;
+
 struct P<'a> {
     c: Vec<char>,
     i: usize,
     /// Tiefe verschachtelter Umgebungen: `&` und `\\` beenden dann eine Zelle.
     env: usize,
+    /// Aktuelle Verschachtelung, höchstens `MAX_DEPTH`.
+    depth: usize,
     _src: &'a str,
     /// Gefundene Fehler: Zeichenbereich und Meldung.
     errs: Vec<(usize, usize, String)>,
@@ -609,6 +615,10 @@ impl P<'_> {
 
     /// Ein Argument: Gruppe `{..}` oder ein einzelnes Zeichen/Befehl.
     fn arg(&mut self) -> Node {
+        self.nested(Self::arg_inner)
+    }
+
+    fn arg_inner(&mut self) -> Node {
         self.skip_ws();
         if self.peek() == Some('{') {
             let open = self.i;
@@ -627,6 +637,27 @@ impl P<'_> {
     }
 
     fn atom(&mut self) -> Node {
+        self.nested(Self::atom_inner)
+    }
+
+    /// Geht eine Ebene tiefer; jede Verschachtelung läuft durch `atom` oder `arg` und damit hier.
+    fn nested(&mut self, read: fn(&mut Self) -> Node) -> Node {
+        if self.depth >= MAX_DEPTH {
+            // Der Rest wird übersprungen, sonst meldete jede Ebene noch Fehler.
+            if self.i < self.c.len() {
+                self.errs
+                    .push((self.i, self.i + 1, "Zu tief verschachtelt".into()));
+                self.i = self.c.len();
+            }
+            return Node::Row(Vec::new());
+        }
+        self.depth += 1;
+        let n = read(self);
+        self.depth -= 1;
+        n
+    }
+
+    fn atom_inner(&mut self) -> Node {
         self.skip_ws();
         let Some(ch) = self.peek() else {
             let end = self.c.len();
@@ -1162,6 +1193,7 @@ fn parse_checked(src: &str) -> (Node, Vec<(usize, usize, String)>) {
         c: src.chars().collect(),
         i: 0,
         env: 0,
+        depth: 0,
         _src: src,
         errs: Vec::new(),
     };
@@ -2179,6 +2211,29 @@ pub fn find_blocks(lines: &[&str], fenced: &[bool]) -> Vec<MathBlock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_nesting_is_an_error_and_not_a_stack_overflow() {
+        for src in [
+            "{".repeat(100_000) + "x" + &"}".repeat(100_000),
+            "\\frac{".repeat(50_000),
+            "\\sqrt".repeat(50_000),
+            "\\left(".repeat(50_000),
+            "\\begin{matrix}".repeat(20_000),
+            "x^{".repeat(50_000),
+        ] {
+            layout(&src, 16., &Fake);
+            assert!(
+                check(&src)
+                    .iter()
+                    .any(|e| e.message == "Zu tief verschachtelt"),
+                "{}",
+                &src[..12]
+            );
+        }
+        let fine = "{".repeat(30) + "x" + &"}".repeat(30);
+        assert!(check(&fine).is_empty());
+    }
 
     #[test]
     fn the_ln_word_turns_on_line_numbers_without_changing_the_formula() {

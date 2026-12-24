@@ -143,8 +143,6 @@ pub struct SearchView {
     debounce: Option<Task<()>>,
     scroll: ScrollHandle,
     overlay: WeakEntity<OverlayStack>,
-    /// Lage und Breite; die Höhe folgt den Treffern (`ui::adaptive`).
-    base: Placement,
     anim: crate::ui::adaptive::HeightAnimator,
     _subs: Vec<Subscription>,
 }
@@ -163,6 +161,19 @@ const CHROME_H: f32 = 156.;
 const FILE_ROW_H: f32 = 28.;
 const HIT_ROW_H: f32 = 28.;
 const CONTEXT_LINE_H: f32 = 18.;
+
+/// Lage und Breite des Feldes; die Höhe folgt der Trefferzahl.
+fn base_placement(vp: gpui::Size<gpui::Pixels>) -> Placement {
+    let width = px(VIEW_W).min(vp.width - px(16.));
+    let height = (vp.height - px(96.)).max(px(240.)).min(px(600.));
+    Placement {
+        origin: point((vp.width - width) / 2., px(48.).min(vp.height / 10.)),
+        size: size(width, height),
+        flipped_x: false,
+        flipped_y: false,
+        scrolls: false,
+    }
+}
 
 impl SearchView {
     /// Summe der Zeilenhöhen der Trefferliste in Pixeln (geschätzt).
@@ -195,16 +206,7 @@ impl SearchView {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<SearchView> {
-        let vp = window.viewport_size();
-        let width = px(VIEW_W).min(vp.width - px(16.));
-        let height = (vp.height - px(96.)).max(px(240.)).min(px(600.));
-        let placement = Placement {
-            origin: point((vp.width - width) / 2., px(48.).min(vp.height / 10.)),
-            size: size(width, height),
-            flipped_x: false,
-            flipped_y: false,
-            scrolls: false,
-        };
+        let placement = base_placement(window.viewport_size());
         let view = cx.new(|cx| {
             let query = cx.new(|cx| {
                 let mut f = TextField::new("search-query", "In allen Notizen suchen", cx);
@@ -260,7 +262,6 @@ impl SearchView {
                 debounce: None,
                 scroll: ScrollHandle::new(),
                 overlay: overlay.downgrade(),
-                base: placement,
                 anim: Default::default(),
                 _subs: subs,
             }
@@ -608,7 +609,8 @@ impl Render for SearchView {
             self.content_height(),
             f32::from(window.viewport_size().height),
         );
-        let (base, overlay, me) = (self.base, self.overlay.clone(), cx.entity_id());
+        let base = base_placement(window.viewport_size());
+        let (overlay, me) = (self.overlay.clone(), cx.entity_id());
         self.anim.retarget(
             want,
             overlay,

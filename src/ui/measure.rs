@@ -46,10 +46,23 @@ impl WidthProbe {
     pub fn element(&self) -> gpui::AnyElement {
         use gpui::{canvas, prelude::*};
         let cell = self.0.clone();
-        canvas(move |b, _, _| cell.set(b.size.width), |_, _, _, _| {})
-            .absolute()
-            .size_full()
-            .into_any_element()
+        canvas(
+            move |b, window, _| {
+                if cell.replace(b.size.width) != b.size.width {
+                    // Der Aufbau hängt an der Breite: mit der neuen noch einmal zeichnen.
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+        .into_any_element()
+    }
+
+    /// Breite vom letzten Bild (vor dem ersten: 0).
+    pub fn get(&self) -> gpui::Pixels {
+        self.0.get()
     }
 
     /// Ob mindestens `min` Platz war (vor dem ersten Bild: ja).

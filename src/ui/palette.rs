@@ -254,10 +254,20 @@ pub struct Palette {
     field: Entity<TextField>,
     /// Höchstens so viele Zeilen sind auf einmal zu sehen (60 % der Fensterhöhe).
     max_rows: usize,
-    /// Lage und Breite des Feldes; die Höhe folgt der Trefferzahl.
-    base: Placement,
     anim: HeightAnimator,
     _sub: gpui::Subscription,
+}
+
+/// Lage und Breite des Feldes; die Höhe folgt der Trefferzahl.
+fn base_placement(vp: gpui::Size<gpui::Pixels>) -> Placement {
+    let width = px(PALETTE_W).min(vp.width - px(16.));
+    Placement {
+        origin: point((vp.width - width) / 2., px(TOP_MARGIN).min(vp.height / 8.)),
+        size: size(width, px(CHROME_H + adaptive::EMPTY_H)),
+        flipped_x: false,
+        flipped_y: false,
+        scrolls: false,
+    }
 }
 
 impl EventEmitter<PaletteEvent> for Palette {}
@@ -278,14 +288,7 @@ impl Palette {
             .map(|r| r.0.clone())
             .unwrap_or_default();
         let vp = window.viewport_size();
-        let width = px(PALETTE_W).min(vp.width - px(16.));
-        let base = Placement {
-            origin: point((vp.width - width) / 2., px(TOP_MARGIN).min(vp.height / 8.)),
-            size: size(width, px(CHROME_H + adaptive::EMPTY_H)),
-            flipped_x: false,
-            flipped_y: false,
-            scrolls: false,
-        };
+        let base = base_placement(vp);
         let max_rows = adaptive::max_rows(f32::from(vp.height), CHROME_H, ROW_H);
         let view = cx.new(|cx| {
             let field = cx.new(|cx| {
@@ -315,7 +318,6 @@ impl Palette {
                 overlay: overlay.downgrade(),
                 field,
                 max_rows,
-                base,
                 anim: HeightAnimator::default(),
                 _sub: sub,
             };
@@ -559,7 +561,7 @@ impl Render for Palette {
         let shown = self.shown_rows();
         let want = adaptive::panel_height(CHROME_H, self.results.len(), ROW_H, self.max_rows)
             .min(f32::from(vp.height) - 16.);
-        let base = self.base;
+        let base = base_placement(vp);
         let overlay = self.overlay.clone();
         let me = cx.entity_id();
         self.anim.retarget(

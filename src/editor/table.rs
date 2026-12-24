@@ -604,10 +604,14 @@ enum Val {
 /// Der angezeigte Text je Zelle: Formeln durch ihr Ergebnis ersetzt, sonst der Zelltext.
 pub fn display(table: &Table) -> Vec<Vec<String>> {
     let mut out = table.rows.clone();
+    let mut calc = Calc::default();
     for (r, row) in table.rows.iter().enumerate() {
         for (c, cell) in row.iter().enumerate() {
-            if let Some(f) = cell.strip_prefix('=') {
-                out[r][c] = match eval_cell(table, f, &mut vec![(r, c)]) {
+            if cell.starts_with('=') {
+                let Some(v) = cell_value(table, (r, c), &mut calc) else {
+                    continue;
+                };
+                out[r][c] = match v {
                     Val::Num(n) => format_number(n),
                     Val::Err(e) => e.to_string(),
                 };
@@ -658,26 +662,44 @@ fn parse_ref(s: &str) -> Option<(usize, usize)> {
     (row >= 1).then_some((row - 1, col))
 }
 
-fn cell_value(t: &Table, (r, c): (usize, usize), stack: &mut Vec<(usize, usize)>) -> Option<Val> {
+/// So tief dürfen Klammern, Vorzeichen und Bezüge auf andere Formeln zusammen
+/// ineinander stecken, sonst sprengte die Rechnung den Stapel.
+const MAX_DEPTH: usize = 128;
+
+/// Zustand einer Rechnung über die ganze Tabelle.
+#[derive(Default)]
+struct Calc {
+    /// Formelzellen, die gerade gerechnet werden (erkennt Zirkelbezüge).
+    stack: Vec<(usize, usize)>,
+    /// Fertige Formelzellen: jede wird nur einmal gerechnet.
+    done: std::collections::HashMap<(usize, usize), Val>,
+    depth: usize,
+}
+
+fn cell_value(t: &Table, (r, c): (usize, usize), calc: &mut Calc) -> Option<Val> {
     let text = t.rows.get(r)?.get(c)?;
     if let Some(f) = text.strip_prefix('=') {
-        if stack.contains(&(r, c)) {
+        if let Some(v) = calc.done.get(&(r, c)) {
+            return Some(v.clone());
+        }
+        if calc.stack.contains(&(r, c)) {
             return Some(Val::Err("#ZIRKEL"));
         }
-        stack.push((r, c));
-        let v = eval_cell(t, f, stack);
-        stack.pop();
+        calc.stack.push((r, c));
+        let v = eval_cell(t, f, calc);
+        calc.stack.pop();
+        calc.done.insert((r, c), v.clone());
         return Some(v);
     }
     parse_number(text).map(Val::Num)
 }
 
-fn eval_cell(t: &Table, formula: &str, stack: &mut Vec<(usize, usize)>) -> Val {
+fn eval_cell(t: &Table, formula: &str, calc: &mut Calc) -> Val {
     let mut p = Parser {
         s: formula.as_bytes(),
         i: 0,
         t,
-        stack,
+        calc,
     };
     match p.expr() {
         Ok(v) if p.peek().is_none() => Val::Num(v),
@@ -690,7 +712,7 @@ struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     t: &'a Table,
-    stack: &'a mut Vec<(usize, usize)>,
+    calc: &'a mut Calc,
 }
 
 type R<T> = Result<T, &'static str>;
@@ -726,8 +748,19 @@ impl Parser<'_> {
         Ok(v)
     }
 
-    /// Potenz bindet stärker als das Vorzeichen: `-2^2` = -4.
+    /// Potenz bindet stärker als das Vorzeichen: `-2^2` = -4. Jede
+    /// Verschachtelung läuft hier durch.
     fn unary(&mut self) -> R<f64> {
+        if self.calc.depth >= MAX_DEPTH {
+            return Err("#FEHLER");
+        }
+        self.calc.depth += 1;
+        let v = self.unary_inner();
+        self.calc.depth -= 1;
+        v
+    }
+
+    fn unary_inner(&mut self) -> R<f64> {
         match self.peek() {
             Some(b'-') => {
                 self.i += 1;
@@ -818,7 +851,7 @@ impl Parser<'_> {
     }
 
     fn single(&mut self, at: (usize, usize)) -> R<f64> {
-        match cell_value(self.t, at, self.stack) {
+        match cell_value(self.t, at, self.calc) {
             Some(Val::Num(n)) => Ok(n),
             Some(Val::Err(e)) => Err(e),
             None => Ok(0.), // leere oder Text-Zelle zählt als 0
@@ -834,9 +867,12 @@ impl Parser<'_> {
                 self.i += 1;
                 let b = self.word();
                 let (from, to) = (parse_ref(&a).ok_or("#NAME")?, parse_ref(&b).ok_or("#NAME")?);
-                for r in from.0.min(to.0)..=from.0.max(to.0) {
-                    for c in from.1.min(to.1)..=from.1.max(to.1) {
-                        match cell_value(self.t, (r, c), self.stack) {
+                // Nur Zellen, die es gibt: `A1:A9999999999` ist schnell vertippt.
+                let last_row = from.0.max(to.0).min(self.t.rows.len().saturating_sub(1));
+                for r in from.0.min(to.0)..=last_row {
+                    let last_col = from.1.max(to.1).min(self.t.rows[r].len().saturating_sub(1));
+                    for c in from.1.min(to.1)..=last_col {
+                        match cell_value(self.t, (r, c), self.calc) {
                             Some(Val::Num(n)) => out.push(n),
                             Some(Val::Err(e)) => return Err(e),
                             None => {}
@@ -873,6 +909,31 @@ fn apply(name: &str, v: &[f64]) -> R<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huge_ranges_long_chains_and_deep_nesting_end_quickly() {
+        let d = display(&table(
+            "| a | b |\n| - | - |\n| 2 | =SUMME(A1:ZZZZ99999999999) |\n| 3 | =SUMME(A1:A99999999999) |",
+        ));
+        assert_eq!(d[2][1], "5");
+        // Jede Zelle nennt die nächste zweimal: ohne Merken 2^60 Rechnungen.
+        let mut md = String::from("| a |\n| - |\n");
+        for i in 2..62 {
+            md += &format!("| =A{0}+A{0} |\n", i + 1);
+        }
+        md += "| 1 |";
+        assert_eq!(display(&table(&md))[61][0], "1");
+        assert_eq!(display(&table(&md))[60][0], "2");
+        assert_ne!(display(&table(&md))[1][0], "#FEHLER");
+        for f in [
+            "(".repeat(50_000),
+            "-".repeat(50_000),
+            "SUMME(".repeat(50_000),
+        ] {
+            let d = display(&table(&format!("| a |\n| - |\n| ={f}1 |")));
+            assert_eq!(d[1][0], "#FEHLER");
+        }
+    }
 
     #[test]
     fn power_binds_tighter_than_minus_and_huge_columns_do_not_overflow() {

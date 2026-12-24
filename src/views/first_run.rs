@@ -73,18 +73,19 @@ impl FirstRunView {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<FirstRunView> {
-        let vp = window.viewport_size();
-        let width = px(VIEW_W).min(vp.width - px(16.));
-        let height = px(VIEW_H).min(vp.height - px(32.)).max(px(280.));
-        let placement = Placement {
-            origin: point(
-                (vp.width - width) / 2.,
-                ((vp.height - height) / 2.).max(px(8.)),
-            ),
-            size: size(width, height),
-            flipped_x: false,
-            flipped_y: false,
-            scrolls: false,
+        let place = |vp: gpui::Size<gpui::Pixels>| {
+            let width = px(VIEW_W).min(vp.width - px(16.));
+            let height = px(VIEW_H).min(vp.height - px(32.)).max(px(280.));
+            Placement {
+                origin: point(
+                    (vp.width - width) / 2.,
+                    ((vp.height - height) / 2.).max(px(8.)),
+                ),
+                size: size(width, height),
+                flipped_x: false,
+                flipped_y: false,
+                scrolls: false,
+            }
         };
         let weak = overlay.downgrade();
         let view = cx.new(|cx| FirstRunView {
@@ -97,7 +98,7 @@ impl FirstRunView {
             overlay: weak,
         });
         overlay.update(cx, |stack, cx| {
-            stack.push_placed(view.clone(), placement, restore_focus, window, cx)
+            stack.push_sized(view.clone(), place, restore_focus, window, cx)
         });
         let focus = view.read(cx).focus.clone();
         window.focus(&focus, cx);

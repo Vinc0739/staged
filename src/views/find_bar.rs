@@ -342,6 +342,15 @@ impl Render for FindBar {
         let toggle = |id: &'static str, icon: &'static str, on: bool, cx: &App| {
             icon_button(id, icon, on, cx)
         };
+        // In einer schmalen Seite rutschen Zähler und Knöpfe in die nächste Zeile.
+        let field = |f: &Entity<TextField>| {
+            div()
+                .flex()
+                .flex_grow(1.)
+                .flex_basis(px(180.))
+                .min_w_0()
+                .child(f.clone())
+        };
         let counter: SharedString = match &self.error {
             Some(e) => e.clone().into(),
             None => self.counter_label(cx).into(),
@@ -367,12 +376,13 @@ impl Render for FindBar {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(self.query_field.clone())
+                    .child(field(&self.query_field))
                     .child(
                         div()
-                            .min_w(px(96.))
+                            .when(!counter.is_empty(), |d| d.min_w(px(96.)))
                             .text_color(counter_color)
                             .child(counter),
                     )
@@ -423,9 +433,10 @@ impl Render for FindBar {
             col = col.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(self.replace_field.clone())
+                    .child(field(&self.replace_field))
                     .child(
                         button("find-replace-one", "Ersetzen", ButtonKind::Secondary, cx)
                             .on_click(cx.listener(|this, _, _, cx| this.replace_current(cx))),
