@@ -5,10 +5,10 @@
 use crate::theme::ThemeExt;
 use crate::ui::controls::field;
 use gpui::{
-    canvas, div, prelude::*, px, App, Bounds, ClipboardItem, Context, ElementId,
+    canvas, div, point, prelude::*, px, App, Bounds, ClipboardItem, Context, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ShapedLine, SharedString, Task, TextRun, UTF16Selection, Window,
+    ShapedLine, SharedString, Task, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 use std::time::Duration;
 
@@ -373,6 +373,11 @@ pub struct TextField {
     /// Zuletzt gesetzter Text für Treffertests mit der Maus (aus dem letzten Bild).
     line: Option<ShapedLine>,
     text_bounds: Bounds<Pixels>,
+    /// So weit ist langer Text nach links geschoben, damit der Cursor sichtbar bleibt.
+    scroll: Pixels,
+    /// Klick, der das Feld erst geöffnet hat: der Cursor kommt dorthin, sobald
+    /// der Text gemessen ist.
+    pending_x: Option<Pixels>,
     dragging: bool,
     /// Cursor sichtbar (Blinkphase) und der Takt dahinter.
     caret_on: bool,
@@ -380,6 +385,17 @@ pub struct TextField {
     blinking_focus: bool,
     /// Ohne Rahmen und Hintergrund: Größe, Schrift und Farbe kommen vom Umfeld.
     bare: bool,
+}
+
+/// Breite des Cursors; er liegt über dem Text und braucht keinen Platz.
+const CARET_W: f32 = 2.;
+
+/// Was ein Bild des Feldes zeichnet, in Fensterkoordinaten.
+struct FieldPaint {
+    line: ShapedLine,
+    origin: Point<Pixels>,
+    selection: Option<Bounds<Pixels>>,
+    caret: Option<Bounds<Pixels>>,
 }
 
 impl EventEmitter<TextFieldEvent> for TextField {}
@@ -406,6 +422,8 @@ impl TextField {
             secret: false,
             line: None,
             text_bounds: Bounds::default(),
+            scroll: px(0.),
+            pending_x: None,
             dragging: false,
             caret_on: true,
             blink: None,
@@ -425,6 +443,108 @@ impl TextField {
         self.edit.select_all();
         self.restart_blink();
         cx.notify();
+    }
+
+    /// Setzt den Cursor an die Fensterkoordinate `x`; Ziehen wählt von dort aus.
+    pub fn press_at(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        self.pending_x = Some(x);
+        self.dragging = true;
+        cx.notify();
+    }
+
+    /// Byte-Offset im gezeigten Text (bei Tokens sind das Punkte).
+    fn shown_offset(&self, at: usize) -> usize {
+        if self.secret {
+            self.edit.text()[..at].chars().count() * '•'.len_utf8()
+        } else {
+            at
+        }
+    }
+
+    /// Setzt die Zeile am Stück (der Cursor ändert nie den Abstand der Zeichen)
+    /// und schiebt sie so, dass der Cursor im Feld bleibt.
+    fn layout(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) -> FieldPaint {
+        let theme = cx.theme();
+        let style = window.text_style();
+        let size = style.font_size.to_pixels(window.rem_size());
+        let shown: SharedString = if self.secret {
+            "•".repeat(self.edit.text().chars().count()).into()
+        } else {
+            self.edit.text().to_string().into()
+        };
+        let run = |len, color, underline| TextRun {
+            len,
+            font: style.font(),
+            color,
+            background_color: None,
+            underline,
+            strikethrough: None,
+        };
+        let text_system = window.text_system().clone();
+        self.text_bounds = bounds;
+        if let Some(x) = self.pending_x.take() {
+            let plain = [run(shown.len(), style.color, None)];
+            self.line = Some(text_system.shape_line(shown.clone(), size, &plain, None));
+            if let Some(at) = self.index_at(x) {
+                self.edit.set_caret(at, false);
+            }
+        }
+        let shown_range = |r: Range<usize>| self.shown_offset(r.start)..self.shown_offset(r.end);
+        let sel = shown_range(self.edit.selection());
+        let mark = self.marked.clone().map_or(0..0, shown_range);
+        let mut cuts = [0, sel.start, sel.end, mark.start, mark.end, shown.len()];
+        cuts.sort_unstable();
+        let runs: Vec<TextRun> = cuts
+            .windows(2)
+            .filter(|w| w[0] < w[1])
+            .map(|w| {
+                let color = if sel.contains(&w[0]) {
+                    theme.fg_default
+                } else {
+                    style.color
+                };
+                let underline = mark.contains(&w[0]).then(|| UnderlineStyle {
+                    thickness: px(1.),
+                    ..Default::default()
+                });
+                run(w[1] - w[0], color, underline)
+            })
+            .collect();
+        let line = text_system.shape_line(shown, size, &runs, None);
+        self.line = Some(line.clone());
+        let font = text_system.resolve_font(&style.font());
+        let ascent = text_system.ascent(font, size);
+        let height = ascent + text_system.descent(font, size).abs();
+        let caret = line.x_for_index(self.shown_offset(self.edit.caret()));
+        let focused = self.focus.is_focused(window);
+        let room = (bounds.size.width - px(CARET_W)).max(px(0.));
+        self.scroll = if focused {
+            self.scroll
+                .min(caret)
+                .max(caret - room)
+                .min((line.width() - room).max(px(0.)))
+        } else {
+            px(0.)
+        };
+        let origin = point(bounds.left() - self.scroll, bounds.top());
+        self.text_bounds.origin.x = origin.x;
+        let top = bounds.center().y - height / 2.;
+        let bar = |x: Pixels, w: Pixels| Bounds::new(point(x, top), gpui::size(w, height));
+        let (a, b) = (line.x_for_index(sel.start), line.x_for_index(sel.end));
+        FieldPaint {
+            selection: (!sel.is_empty()).then(|| bar(origin.x + a, b - a)),
+            // Auf der Lücke zwischen zwei Zeichen, am Rand ganz im Feld.
+            caret: (focused && window.is_window_active()).then(|| {
+                let x = (caret - self.scroll - px(CARET_W / 2.)).clamp(px(0.), room);
+                // So hoch wie die Buchstaben (samt Unterlänge), nicht wie die Zeile.
+                Bounds::from_corners(
+                    point(bounds.left() + x, top + ascent - size * 0.85),
+                    point(bounds.left() + x + px(CARET_W), top + ascent + size * 0.2),
+                )
+            }),
+            line,
+            origin,
+        }
     }
 
     /// Cursor als „an“ und Takt neu starten (nach Eingabe oder Bewegung).
@@ -661,26 +781,8 @@ impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let focused = self.focus.is_focused(window);
-        // Ohne aktives Fenster zeigt kein Feld einen Cursor.
-        let caret_visible = focused && window.is_window_active();
         let me: Entity<TextField> = cx.entity();
         let focus = self.focus.clone();
-        let text = self.edit.text();
-        let sel = self.edit.selection();
-        let caret = self.edit.caret();
-        let secret = self.secret;
-        let piece = |s: &str| {
-            let shown = if secret {
-                "•".repeat(s.chars().count())
-            } else {
-                s.to_string()
-            };
-            div().child(SharedString::from(shown))
-        };
-        let mark = self.marked.clone();
-        let underlined = |d: gpui::Div, on: bool| if on { d.underline() } else { d };
-        let in_mark =
-            |a: usize, b: usize| mark.as_ref().is_some_and(|m| m.start <= a && m.end >= b);
         // Blinktakt: läuft nur, solange das Feld den Fokus hat.
         if focused && !self.blinking_focus {
             self.blinking_focus = true;
@@ -706,115 +808,74 @@ impl Render for TextField {
             self.blink = None;
             self.caret_on = true;
         }
-        let shown_text: SharedString = if secret {
-            "•".repeat(text.chars().count()).into()
+        let caret_color = if self.caret_on {
+            theme.accent
         } else {
-            text.to_string().into()
+            gpui::transparent_black()
         };
-        let measure = me.clone();
-        let mut row = div()
+        let selection_color = theme.selection;
+        let text = self.edit.text();
+        // Der Text selbst ist unsichtbar und gibt nur Höhe und Breite vor; gezeichnet
+        // wird er darüber am Stück. Der Hinweis bleibt auch mit Fokus stehen, bis getippt
+        // wird, und wird abgeschnitten, statt über Nachbarn (Knöpfe) zu ragen.
+        let content = if text.is_empty() {
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .text_color(theme.fg_muted)
+                .child(self.placeholder.clone())
+        } else {
+            let shown = if self.secret {
+                "•".repeat(text.chars().count())
+            } else {
+                text.to_string()
+            };
+            div().whitespace_nowrap().invisible().child(shown)
+        };
+        let (measure, painter) = (me.clone(), me.clone());
+        let row = div()
             .relative()
             .flex()
             .items_center()
             .flex_1()
             .min_w_0()
             .overflow_hidden()
+            .child(content)
             .child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, cx| {
-                        let style = window.text_style();
-                        let size = style.font_size.to_pixels(window.rem_size());
-                        let run = TextRun {
-                            len: shown_text.len(),
-                            font: style.font(),
-                            color: style.color,
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        };
-                        let line =
-                            window
-                                .text_system()
-                                .shape_line(shown_text.clone(), size, &[run], None);
-                        measure.update(cx, |t, _| {
-                            t.line = Some(line);
-                            t.text_bounds = bounds;
-                        });
+                        let p = measure.update(cx, |t, cx| t.layout(bounds, window, cx));
+                        if let Some(b) = p.selection {
+                            window.paint_quad(gpui::fill(b, selection_color));
+                        }
+                        p.line
+                            .paint(
+                                p.origin,
+                                bounds.size.height,
+                                gpui::TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            )
+                            .ok();
+                        if let Some(b) = p.caret {
+                            window.paint_quad(gpui::fill(b, caret_color));
+                        }
                         // Ziehen und Loslassen auch außerhalb des Feldes verfolgen.
-                        let moved = measure.clone();
+                        let moved = painter.clone();
                         window.on_mouse_event(move |ev: &MouseMoveEvent, _, _, cx| {
                             moved.update(cx, |t, cx| t.mouse_move(ev, cx));
                         });
-                        let released = measure.clone();
                         window.on_mouse_event(move |_: &MouseUpEvent, _, _, cx| {
-                            released.update(cx, |t, _| t.dragging = false);
+                            painter.update(cx, |t, _| t.dragging = false);
                         });
                     },
                 )
                 .absolute()
                 .size_full(),
             );
-        let caret_color = if self.caret_on {
-            theme.accent
-        } else {
-            gpui::transparent_black()
-        };
-        // So hoch wie die Textzeile daneben, nicht wie die Fensterschrift.
-        let caret_bar = || {
-            div()
-                .w(px(2.))
-                .self_stretch()
-                .min_h(px(12.))
-                .bg(caret_color)
-        };
-        if text.is_empty() {
-            // Der Hinweis bleibt auch mit Fokus stehen, bis getippt wird; der Cursor steht
-            // davor, ohne ihn zu verschieben.
-            if caret_visible {
-                row = row.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .h_full()
-                        .flex()
-                        .child(caret_bar()),
-                );
-            }
-            // Der Hinweis wird abgeschnitten, statt über Nachbarn (Knöpfe) zu ragen.
-            row = row.child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(theme.fg_muted)
-                    .child(self.placeholder.clone()),
-            );
-        } else {
-            let (a, b) = (&text[..sel.start], &text[sel.end..]);
-            row = row.child(underlined(piece(a), in_mark(0, sel.start)));
-            if sel.is_empty() {
-                if caret_visible {
-                    row = row.child(caret_bar());
-                }
-            } else {
-                if focused && caret == sel.start {
-                    row = row.child(caret_bar());
-                }
-                row = row.child(
-                    piece(&text[sel.clone()])
-                        .bg(theme.selection)
-                        .text_color(theme.fg_default),
-                );
-                if caret_visible && caret == sel.end {
-                    row = row.child(caret_bar());
-                }
-            }
-            row = row.child(underlined(piece(b), in_mark(sel.end, text.len())));
-        }
         let handler_bounds = me.clone();
         let base = if self.bare {
             div()
@@ -1077,6 +1138,61 @@ mod tests {
             click_count: 2,
         });
         assert_eq!(f.read_with(&vcx, |f, _| f.selection()), 6..len);
+    }
+
+    #[gpui::test]
+    fn the_caret_never_moves_the_text_and_is_as_tall_as_the_letters(cx: &mut gpui::TestAppContext) {
+        let (w, f) = host(cx);
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        vcx.update(|window, _| window.activate_window());
+        f.update(&mut vcx, |f, cx| f.set_text("AVAVA Probe", cx));
+        vcx.run_until_parked();
+        let bounds = f.read_with(&vcx, |f, _| f.text_bounds);
+        let mut paint = |anchor: usize, caret: usize| {
+            let (out, f) = (std::rc::Rc::new(std::cell::Cell::new(None)), f.clone());
+            let result = out.clone();
+            // `layout` darf nur beim Zeichnen laufen.
+            vcx.draw(point(px(0.), px(0.)), bounds.size, move |_, _| {
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, cx| {
+                        out.set(Some(f.update(cx, |f, cx| {
+                            f.edit.set_caret(anchor, false);
+                            f.edit.set_caret(caret, true);
+                            f.layout(bounds, window, cx)
+                        })))
+                    },
+                )
+                .size_full()
+            });
+            result.take().expect("gezeichnet")
+        };
+        let ends: Vec<_> = [(11, 11), (3, 3), (2, 8)]
+            .map(|(a, c)| {
+                let p = paint(a, c);
+                (p.origin, p.line.x_for_index(1), p.line.x_for_index(11))
+            })
+            .to_vec();
+        assert!(ends.windows(2).all(|w| w[0] == w[1]), "{ends:?}");
+        let p = paint(3, 3);
+        let caret = p.caret.expect("Feld hat den Fokus");
+        assert!(caret.size.height < p.line.font_size * 1.1);
+        assert!((caret.center().x - p.origin.x - p.line.x_for_index(3)).abs() < px(0.5));
+    }
+
+    #[gpui::test]
+    fn long_text_scrolls_with_the_caret(cx: &mut gpui::TestAppContext) {
+        let (w, f) = host(cx);
+        let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+        f.update(&mut vcx, |f, cx| f.set_text(&"langer text ".repeat(20), cx));
+        vcx.run_until_parked();
+        assert!(
+            f.read_with(&vcx, |f, _| f.scroll) > px(100.),
+            "Ende im Bild"
+        );
+        vcx.simulate_keystrokes("home");
+        vcx.run_until_parked();
+        assert_eq!(f.read_with(&vcx, |f, _| f.scroll), px(0.));
     }
 
     #[gpui::test]

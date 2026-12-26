@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use gpui::{
     canvas, div, prelude::*, px, Bounds, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, KeyDownEvent, Pixels, Render, SharedString, Window,
+    Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Render, SharedString, Window,
 };
 
 use crate::icon_color;
@@ -270,11 +270,20 @@ impl Render for NoteHeader {
                     .font_family(display_font)
                     .font_weight(display_weight)
                     .text_size(title_size)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        if !this.is_editing() {
-                            this.begin_edit(window, cx)
-                        }
-                    }))
+                    // Wie in jedem Textfeld: der Cursor steht dort, wo man hinklickt.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            // Sonst nähme die Hülle dem Feld den Fokus wieder weg.
+                            window.prevent_default();
+                            if !this.is_editing() {
+                                this.begin_edit(window, cx);
+                                if let Some(f) = &this.edit {
+                                    f.update(cx, |f, cx| f.press_at(ev.position.x, cx));
+                                }
+                            }
+                        }),
+                    )
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                         if this.edit.is_none() {
                             if matches!(ev.keystroke.key.as_str(), "enter" | "f2")

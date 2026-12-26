@@ -9014,7 +9014,7 @@ mod tests {
         click_note(cx, w, "Eins", 2);
         let mut vcx = VisualTestContext::from_window(w.into(), cx);
         vcx.run_until_parked();
-        // Klick auf den Titel: Eingabe, Tippen ersetzt den markierten Namen.
+        // Klick auf den Titel: der Cursor steht dort, Tippen fügt ein.
         let title = vcx.debug_bounds("note-header-title").expect("Titel");
         vcx.simulate_click(title.center(), Modifiers::none());
         vcx.simulate_input("Neu");
@@ -9024,6 +9024,13 @@ mod tests {
         assert!(d.path().join("Eins.md").exists());
         // Eingabe benennt Datei und Baum um.
         vcx.simulate_click(title.center(), Modifiers::none());
+        vcx.simulate_input("Neu");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert!(d.path().join("EinsNeu.md").exists(), "hinten angefügt");
+        let title = vcx.debug_bounds("note-header-title").expect("Titel");
+        vcx.simulate_click(title.center(), Modifiers::none());
+        vcx.simulate_keystrokes(&crate::test_keys::keys("ctrl-a"));
         vcx.simulate_input("Neu");
         vcx.simulate_keystrokes("enter");
         vcx.run_until_parked();
@@ -9095,7 +9102,7 @@ mod tests {
         let icon = vcx.debug_bounds("note-header-icon").expect("Icon");
         vcx.simulate_click(icon.center(), Modifiers::none());
         vcx.run_until_parked();
-        assert!(d.path().join("Zwei.md").exists());
+        assert!(d.path().join("EinsZwei.md").exists());
     }
 
     #[gpui::test]
