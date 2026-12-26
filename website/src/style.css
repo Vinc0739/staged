@@ -1,0 +1,191 @@
+@font-face{font-family:Geist;src:url(fonts/Geist-Regular.woff2) format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:Geist;src:url(fonts/Geist-Medium.woff2) format("woff2");font-weight:500;font-display:swap}
+@font-face{font-family:"Geist Mono";src:url(fonts/GeistMono-Regular.woff2) format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:"Geist Mono";src:url(fonts/GeistMono-Medium.woff2) format("woff2");font-weight:500;font-display:swap}
+@font-face{font-family:"Geist Mono";src:url(fonts/GeistMono-Bold.woff2) format("woff2");font-weight:700;font-display:swap}
+
+/* Farben wie in src/theme.rs; ein gewähltes Theme überschreibt sie am <html>. */
+:root{
+  color-scheme:light;
+  --canvas:#fff;--side:#f6f8fa;--active:#dde4eb;--line:#d1d9e0;--strong:#818b98;
+  --fg:#1f2328;--muted:#59636e;--accent:#0969da;--link:#0969da;--on:#fff;
+  --mono:"Geist Mono",ui-monospace,Consolas,monospace;--sans:Geist,system-ui,sans-serif;
+  --rail:clamp(16px,4vw,56px);--pad:clamp(18px,5vw,80px)
+}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){
+  color-scheme:dark;
+  --canvas:#121212;--side:#181818;--active:#2e2e2e;--line:#333;--strong:#808080;
+  --fg:#e6e6e6;--muted:#9a9a9a;--accent:#4493f8;--link:#4493f8;--on:#121212}}
+:root[data-theme=dark]{
+  color-scheme:dark;
+  --canvas:#121212;--side:#181818;--active:#2e2e2e;--line:#333;--strong:#808080;
+  --fg:#e6e6e6;--muted:#9a9a9a;--accent:#4493f8;--link:#4493f8;--on:#121212}
+
+*,::before,::after{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth;scroll-padding-top:72px}
+body{margin:0;background:var(--canvas);color:var(--fg);font:400 16px/1.6 var(--mono);overflow-x:clip}
+a{color:var(--link);text-underline-offset:.25em}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+h1,h2{font-family:var(--sans);font-weight:400;letter-spacing:-.025em;text-wrap:balance;margin:0}
+h1{font-size:clamp(38px,6.6vw,92px);line-height:1.02;max-width:15ch}
+h2{font-size:clamp(30px,3.8vw,50px);line-height:1.08;max-width:18ch}
+h3{font-size:16px;font-weight:700;margin:0 0 4px}
+p{margin:0;max-width:62ch;text-wrap:pretty}
+.soft{color:var(--muted)}
+img{display:block;max-width:100%;height:auto}
+code,kbd{font-family:var(--mono)}
+code{white-space:nowrap;color:var(--fg)}
+
+/* Titelleiste */
+.bar{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:26px;height:56px;padding:0 var(--rail);background:var(--side);border-bottom:1px solid var(--line);font-size:15px}
+.bar a{color:var(--fg);text-decoration:none;display:flex;align-items:center;min-height:44px}
+.bar a:hover{color:var(--link)}
+.bar .home{gap:10px;font-weight:500}
+.bar svg{width:26px;height:26px}
+.bar .end{margin-left:auto;display:flex;gap:22px}
+.bar .end a[lang]{color:var(--muted)}
+
+/* Knöpfe: eckig, wie in der App */
+.btn{display:inline-flex;align-items:center;min-height:48px;padding:0 20px;border:1px solid var(--strong);color:var(--fg);text-decoration:none;font-weight:500}
+.btn:hover{background:var(--active)}
+.btn.main{background:var(--accent);border-color:var(--accent);color:var(--on)}
+.btn.main:hover{filter:brightness(1.1)}
+.acts{display:flex;flex-wrap:wrap;gap:12px;margin-top:32px}
+.acts+p{margin-top:14px;font-size:14px;color:var(--muted)}
+
+/* Der S-Pfad aus dem Logo: Die Linie wechselt an jeder Abschnittsgrenze die Seite. */
+main{padding:0 var(--rail)}
+section{--w:3px;position:relative;padding:clamp(64px,9vw,136px) var(--pad);border:0 solid var(--fg);border-bottom-width:var(--w)}
+section:nth-of-type(odd){border-left-width:var(--w)}
+section:nth-of-type(even){border-right-width:var(--w)}
+.first{padding-top:clamp(56px,7vw,104px);margin-top:44px}
+.first::before,.last::after{content:"";position:absolute;width:20px;height:20px;border:var(--w) solid var(--fg);border-radius:50%;background:var(--canvas)}
+.first::before{top:-19px;left:-11.5px}
+.last::after{bottom:-10px;background:var(--fg)}
+.last{border-bottom:0;margin-bottom:64px}
+.last:nth-of-type(odd)::after{left:-11.5px}
+.last:nth-of-type(even)::after{right:-11.5px}
+.in{max-width:1280px;margin:auto}
+
+.first .lead{margin-top:26px;font-size:clamp(17px,1.5vw,20px);max-width:54ch}
+.shot{border:1px solid var(--line);background:var(--side)}
+
+/* Bewegte Muster (patterns.js) */
+.pattern{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+section>.in{position:relative}
+.rail{position:absolute;left:0;top:0;pointer-events:none;overflow:visible}
+main{position:relative}
+.rail path{stroke:var(--accent);stroke-width:3}
+.rail circle{fill:var(--accent)}
+#motion{width:44px;height:44px;margin:0 -8px;padding:0;border:0;background:none;color:var(--muted);cursor:pointer;display:grid;place-items:center}
+#motion[hidden]{display:none}
+#motion:hover{color:var(--link)}
+#motion i{width:13px;height:15px;border:solid currentColor;border-width:0 4px}
+#motion[aria-pressed=true] i{width:0;border-width:8px 0 8px 14px;border-color:transparent transparent transparent currentColor}
+.hint{display:none}
+@media(hover:hover) and (pointer:fine){[data-motion=on] .hint{display:block;margin-top:14px}}
+
+/* Startbereich: Wofür Staged da ist */
+h1{max-width:11ch}
+.window{margin-top:clamp(48px,7vw,104px)}
+.first .window .shot{margin-top:0}
+.roles{display:flex;border:1px solid var(--line);border-bottom:0;background:var(--side)}
+.roles button{flex:1;min-height:54px;padding:0 12px;border:0;border-right:1px solid var(--line);background:none;color:var(--muted);font:500 16px var(--mono);cursor:pointer}
+.roles button:last-child{border-right:0}
+.roles button:hover{color:var(--fg);background:var(--active)}
+.roles button[aria-pressed=true]{color:var(--fg);background:var(--canvas);box-shadow:inset 0 3px var(--accent)}
+.caps{padding:16px 20px;border:1px solid var(--line);border-bottom:0;background:var(--canvas);display:grid}
+.caps p{grid-area:1/1;max-width:none}
+.caps p[hidden]{display:block;visibility:hidden}
+
+/* Ein Tag: Jeder Abschnitt trägt ein Theme aus der App (Werte aus themes.json). */
+.day{background:none;color:var(--fg);isolation:isolate}
+.day::before{content:"";position:absolute;z-index:-1;inset:0 calc(-1*var(--rail)) -3px calc(-1*var(--rail) - 3px);background:var(--canvas)}
+.day:nth-of-type(even)::before{inset:0 calc(-1*var(--rail) - 3px) -3px calc(-1*var(--rail))}
+.latte{color-scheme:light;--canvas:#eff1f5;--side:#e6e9ef;--active:#ccd0da;--line:#ccd0da;--strong:#bcc0cc;--fg:#4c4f69;--muted:#5f627a;--accent:#1e66f5;--link:#2364e7}
+.solarized{color-scheme:light;--canvas:#fdf6e3;--side:#eee8d5;--active:#dddccf;--line:#dddccf;--strong:#839496;--fg:#586e75;--muted:#586e75;--accent:#268bd2;--link:#4c758c}
+.gruvbox{color-scheme:dark;--canvas:#282828;--side:#3c3836;--active:#504945;--line:#504945;--strong:#665c54;--fg:#d5c4a1;--muted:#bdae93;--accent:#83a598;--link:#83a598}
+.tokyo{color-scheme:dark;--canvas:#24283b;--side:#16161e;--active:#343a52;--line:#343a52;--strong:#444b6a;--fg:#a9b1d6;--muted:#8c91b1;--accent:#2ac3de;--link:#2ac3de}
+.day h2,.day h3{color:var(--fg)}
+/* 25 mal 7 Zeichen: Darin schreibt patterns.js die Uhrzeit aus Kreuzen, Zellen, Punkten und Strichen. */
+.clock{width:min(100%,900px);aspect-ratio:25/7;margin-bottom:clamp(36px,5vw,72px)}
+.day{padding-top:clamp(56px,6vw,88px)}
+.when{margin-bottom:14px;color:var(--muted)}
+.when time{color:var(--fg);font-weight:700;margin-right:.6em}
+.when+h2+p{margin-top:22px}
+.tell{max-width:720px;margin-bottom:clamp(32px,4.5vw,60px)}
+.tokyo .trio{margin-top:clamp(32px,4vw,52px)}
+kbd{font-weight:500;white-space:nowrap}
+
+/* Ein Jahr aus Punkten */
+.year{aspect-ratio:33/12;touch-action:pan-y}
+.told{min-height:3.2em;max-width:none;font:400 clamp(19px,2.1vw,28px)/1.35 var(--sans);letter-spacing:-.01em}
+.told b{font-weight:500;color:var(--link);margin-right:.7em}
+[data-motion] .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+
+/* Bilder je Modus */
+.only-dark{display:none}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]) .only-dark{display:block}:root:not([data-theme=light]) .only-light{display:none}}
+:root[data-theme=dark] .only-dark{display:block}
+:root[data-theme=dark] .only-light{display:none}
+
+.head{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px clamp(28px,5vw,80px);align-items:end;margin-bottom:clamp(32px,4.5vw,60px)}
+.pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(28px,5vw,80px);align-items:center}
+.pair.wide-r{grid-template-columns:minmax(0,5fr) minmax(0,7fr)}
+.pair.wide-l{grid-template-columns:minmax(0,7fr) minmax(0,5fr)}
+@media(min-width:901px){.pair.wide-l .shot{order:-1}}
+.pair h2+p,.stack>*+*{margin-top:22px}
+
+dl{margin:32px 0 0;border-top:1px solid var(--line)}
+dl div{padding:16px 0;border-bottom:1px solid var(--line)}
+dt{font-weight:700}
+dd{margin:0;color:var(--muted)}
+
+.trio{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 clamp(20px,3vw,44px);border:0}
+.trio div{border:0;border-top:1px solid var(--line)}
+.note{margin-top:44px;font-size:15px}
+.shot{overflow:hidden}
+.shot img{width:100%}
+
+/* Theme-Auswahl */
+.picker{display:grid;grid-template-columns:minmax(0,300px) minmax(0,1fr);gap:clamp(24px,3vw,44px);align-items:start}
+.list{border:1px solid var(--line);background:var(--side)}
+.list button{display:flex;align-items:center;gap:12px;width:100%;min-height:46px;padding:0 14px;border:0;background:none;color:var(--fg);font:inherit;font-size:15px;text-align:left;cursor:pointer}
+.list button:hover{background:var(--active)}
+.list button[aria-pressed=true]{background:var(--active);font-weight:500;box-shadow:inset 3px 0 var(--accent)}
+.list i{flex:none;display:flex;margin-left:auto;border:1px solid var(--strong)}
+.list b{width:14px;height:18px}
+
+pre{margin:0;padding:22px;overflow-x:auto;background:var(--side);border:1px solid var(--line);font:400 15px/1.65 var(--mono)}
+pre .m{color:var(--muted)}pre .a{color:var(--link)}
+
+ol{margin:36px 0 0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(20px,3vw,44px)}
+li{border-top:1px solid var(--strong);padding-top:16px}
+li p{font-size:15px;color:var(--muted)}
+
+/* Statusleiste */
+footer{display:flex;flex-wrap:wrap;align-items:center;gap:4px 26px;padding:8px var(--rail);background:var(--side);border-top:1px solid var(--line);font-size:14px;color:var(--muted)}
+footer a{color:var(--fg);text-decoration:none;display:flex;align-items:center;min-height:44px}
+footer a:hover{color:var(--link)}
+footer span{margin-left:auto}
+
+@media(max-width:900px){
+  .first{padding-top:310px}
+  .bar .nav{display:none}
+  .head,.pair,.pair.wide-r,.pair.wide-l,.picker{grid-template-columns:minmax(0,1fr)}
+  .list{display:flex;overflow-x:auto}
+  .list button{width:auto;flex:none;white-space:nowrap}
+  .list button[aria-pressed=true]{box-shadow:inset 0 -3px var(--accent)}
+}
+@media(max-width:640px){
+  .trio,ol{grid-template-columns:minmax(0,1fr)}
+  .bar{gap:14px}.bar .end{gap:16px}
+  /* Ganze Fenster wären hier unlesbar klein: näher an den Text heran. */
+  .app img{max-width:none;width:240%;margin-left:-80%}
+  .tag_nacht img{max-width:none;width:230%;margin-left:-74%}
+  .roles{overflow-x:auto}.roles button{flex:1 0 auto}
+  .year{aspect-ratio:16/23}
+  .btn{flex:1 1 100%;justify-content:center}
+  footer span{margin-left:0;flex-basis:100%}
+}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}

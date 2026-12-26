@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="{{de|en}}">
+<head>
+<meta charset="utf-8">
+<title>{{Staged: Notizen für deinen Alltag|Staged: notes for everyday life}}</title>
+<meta name="claude:search" content="{{Produktseite für Staged, eine Notiz-App für Windows. Das Logo steht als bewegtes Punktmuster am Anfang, vier Abschnitte zeigen einen Tag von morgens bis nachts, ein Punktfeld zeigt ein ganzes Jahr. Mit echten Screenshots und Theme-Auswahl.|Product page for Staged, a note-taking app for Windows. The logo opens the page as a moving dot pattern, four sections follow one day from morning to night, and a field of dots shows a whole year. With real screenshots and a theme picker.}}">
+<meta name="description" content="{{Schnelle Notiz-App für Windows, für Studium, Küche, Reisen und Projekte. Jede Notiz ist eine Markdown-Datei, frühere Fassungen bleiben mit Git erhalten. Kostenlos und Open Source.|Fast note-taking app for Windows, for study, cooking, travel and projects. Every note is a Markdown file, and Git keeps earlier versions. Free and open source.}}">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<!--head-->
+<link rel="icon" href="@/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="@/style.css">
+</head>
+<body>
+<header class="bar">
+  <a class="home" href="#top"><svg viewBox="0 0 40 40" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M30 10H14V20H26V30H10"/><circle cx="30" cy="10" r="3.5" fill="var(--side)"/><circle cx="10" cy="30" r="3.5" fill="currentColor"/></svg>Staged</a>
+  <a class="nav" href="#{{tag|day}}">{{Ein Tag|One day}}</a>
+  <a class="nav" href="#{{jahr|year}}">{{Ein Jahr|One year}}</a>
+  <a class="nav" href="#themes">Themes</a>
+  <a class="nav" href="#{{dateien|files}}">{{Dateien|Files}}</a>
+  <div class="end"><button type="button" id="motion" hidden aria-label="{{Bewegung anhalten|Pause motion}}" title="{{Bewegung anhalten|Pause motion}}"><i></i></button><a href="{{en/index.html|../index.html}}" lang="{{en|de}}" hreflang="{{en|de}}">{{English|Deutsch}}</a><a href="#download">Download</a></div>
+</header>
+
+<main id="top">
+<section class="first" data-pattern="logo"><div class="in">
+  <h1>{{Dein Alltag, Punkt für Punkt|Your everyday life, dot by dot}}</h1>
+  <p class="lead">{{Vorlesung, Linsensuppe, Lissabon, Lötkolben: Staged ist die schnelle Notiz-App für alles, was dein Tag bringt. Sie vergisst keine gesicherte Fassung, und jede Notiz gehört dir als Datei.|Lectures, lentil soup, Lisbon, soldering irons: Staged is the fast note-taking app for whatever your day brings. It keeps every saved version, and every note is a file you own.}}</p>
+  <div class="acts"><a class="btn main" data-download href="https://github.com/Vinc0739/staged/releases/latest">{{Für Windows herunterladen|Download for Windows}}</a><a class="btn" href="https://github.com/Vinc0739/staged">{{Quellcode auf GitHub|Source on GitHub}}</a></div>
+  <p data-version>{{Neueste Version von GitHub, für Windows 10 und 11. Kostenlos und Open Source.|Latest version from GitHub, for Windows 10 and 11. Free and open source.}}</p>
+  <div class="window">
+    <div class="roles" role="group" aria-label="{{Wofür du Staged nutzt|What you use Staged for}}"><button type="button" aria-pressed="true">{{Studium|Study}}</button><button type="button" aria-pressed="false">{{Küche|Kitchen}}</button><button type="button" aria-pressed="false">{{Reise|Travel}}</button><button type="button" aria-pressed="false">{{Werkstatt|Workshop}}</button><button type="button" aria-pressed="false">{{Bücher|Books}}</button></div>
+    <div class="caps"><p>{{Formeln stehen fertig gesetzt im Text. Raum und Klausurtermin kommen vom Ordner.|Formulas sit typeset in the text. Room and exam date come from the folder.}}</p><p hidden>{{Das Rezept rechnet die Einkaufsliste aus, egal wie viele kommen.|The recipe works out the shopping list, however many people come.}}</p><p hidden>{{Kosten, Packliste und der Platz für den Sonnenuntergang, alles verlinkt.|Costs, packing list and the best sunset spot, all linked.}}</p><p hidden>{{Was die Teile kosten, was noch fehlt und wo die Ideen dazu liegen.|What the parts cost, what is left to do and where the ideas are.}}</p><p hidden>{{Was du gelesen hast, was davon geblieben ist und was als Nächstes kommt.|What you read, what stayed with you and what comes next.}}</p></div>
+    <div class="role">[[role_studium|Staged: Physiknotiz mit gesetzten Formeln|Staged: Physics note with typeset formulas]]</div>
+<div class="role" hidden>[[role_kueche|Staged: Rezept für Linsensuppe mit berechneter Einkaufstabelle|Staged: Lentil soup recipe with a calculated shopping table]]</div>
+<div class="role" hidden>[[role_reise|Staged: Reisenotiz für Lissabon mit Kosten und Aufgaben|Staged: Travel note for Lisbon with costs and tasks]]</div>
+<div class="role" hidden>[[role_werkstatt|Staged: Projektnotiz für eine Wetterstation mit Einkauf und Aufgaben|Staged: Project note for a weather station with parts and tasks]]</div>
+<div class="role" hidden>[[role_buecher|Staged: Leseliste mit Tabelle und Gedanken zu Momo|Staged: Reading list with a table and thoughts on Momo]]</div>
+  </div>
+</div></section>
+
+<section id="{{tag|day}}" class="day latte" data-pattern="crosses"><div class="in">
+  <div class="clock" data-from="00:00" data-time="08:12"></div>
+  <div class="pair wide-r"><div><p class="when"><time>08:12</time> {{Vorlesung|Lecture}}</p><h2>{{Der Raum steht schon in der Notiz|The room is already in your note}}</h2><p>{{Raum, Dozent und Klausurtermin hast du einmal am Ordner eingetragen. Jede Notiz im Fach bringt sie mit. Du klappst den Laptop auf und schreibst einfach weiter, auch die Formel von der Tafel.|You entered room, lecturer and exam date once, on the folder. Every note for the subject brings them along. You open your laptop and just keep writing, including the formula on the board.}}</p></div>[[tag_morgen|Physiknotiz: Raum 204, Dr. Weber und der Klausurtermin kommen vom Ordner, darunter gesetzte Formeln|Physics note: room 204, Dr. Weber and the exam date come from the folder, typeset formulas below]]</div>
+</div></section>
+
+<section class="day solarized" data-pattern="cells"><div class="in">
+  <div class="clock" data-from="08:12" data-time="12:40"></div>
+  <div class="pair wide-l"><div><p class="when"><time>12:40</time> {{Einkauf|Groceries}}</p><h2>{{Sechs statt vier Gäste? Ändere eine Zahl|Six guests, not four? Change one number}}</h2><p>{{In diesem Rezept steckt eine Tabelle, die rechnet. Du tippst die 6 ein, und die Einkaufsliste stimmt. Was der Suppe beim letzten Mal gefehlt hat, steht gleich darunter.|There is a table in this recipe that calculates. Type 6 and the shopping list is right. What the soup was missing last time is noted just below.}}</p></div>[[tag_mittag|Rezept für Linsensuppe: Die Mengen in der Spalte Kaufen werden aus der Personenzahl berechnet|Lentil soup recipe: the amounts to buy are calculated from the number of people]]</div>
+</div></section>
+
+<section class="day gruvbox" data-pattern="keys"><div class="in">
+  <div class="clock" data-from="12:40" data-time="18:05"></div>
+  <div class="pair wide-r"><div><p class="when"><time>18:05</time> {{Vor der Haustür|At the front door}}</p><h2>{{Jule. Irgendwas war mit Jule|Jule. Something about Jule}}</h2><p>{{Vier Buchstaben, und du weißt es wieder: Bei Jule liegt der Ersatzschlüssel. Die Katze ist im April auch dort, und den Buchtipp hattest du fast vergessen. <kbd>Strg Umschalt F</kbd> durchsucht alle Notizen auf einmal.|Four letters and it comes back to you: Jule has the spare key. The cat is staying there in April too, and you had nearly forgotten that book tip. <kbd>Ctrl Shift F</kbd> searches all your notes at once.}}</p><p class="soft hint">{{Drück eine Taste: Der Hintergrund antwortet.|Press any key: the background answers.}}</p></div>[[tag_abend|Suche nach „jule“ mit drei Treffern: Buchtipp, Ersatzschlüssel und Katze|Search for “jule” with three results: book tip, spare key and cat]]</div>
+</div></section>
+
+<section class="day tokyo" data-pattern="branches"><div class="in">
+  <div class="clock" data-from="18:05" data-time="23:47"></div>
+  <div class="tell"><div><p class="when"><time>23:47</time> {{Bewerbung|Job application}}</p><h2>{{Die erste Fassung war besser|The first draft was better}}</h2><p>{{Beim Umschreiben ist der eine gute Satz verschwunden. Im Verlauf steht er noch, und du holst ihn mit einem Klick zurück. Gesichert hat Staged ihn nebenbei, mit Git.|The one good sentence got lost in the rewrite. It is still in the history, and one click brings it back. Staged had saved it along the way, using Git.}}</p></div></div>
+  [[tag_nacht|Verlauf: Der alte Satz über die Wetterstation ist noch da, darunter der neue, schwächere|History: the old sentence about the weather station is still there, above the newer, weaker one]]
+  <dl class="facts trio">
+    <div><dt>{{Auch auf GitHub, wenn du willst|On GitHub too, if you like}}</dt><dd>{{Anmelden, Namen wählen, fertig. Ohne Konto bleibt alles auf deinem Rechner.|Sign in, pick a name, done. Without an account, everything stays on your computer.}}</dd></div>
+    <div><dt>{{Etwas ausprobieren|Try something out}}</dt><dd>{{Schreib auf einem Branch eine zweite Fassung, ohne die erste anzufassen.|Write a second version on a branch without touching the first.}}</dd></div>
+    <div><dt>{{Kein Text geht verloren|No text gets lost}}</dt><dd>{{Widersprechen sich zwei Fassungen, kannst du beide behalten.|When two versions disagree, you can keep both.}}</dd></div>
+  </dl>
+</div></section>
+
+<section id="{{jahr|year}}" data-pattern="year"><div class="in">
+  <div class="head">
+    <h2>{{Nach einem Jahr weiß dein Ordner mehr als du|After a year, your folder remembers more than you do}}</h2>
+    <p>{{Jeder Punkt ist ein Tag. Je größer er ist, desto mehr hast du notiert, und die farbigen Tage erzählen eine Geschichte. Dieses Jahr ist ausgedacht. Deins schreibt sich nebenbei, und im Verlauf von Staged kannst du es nachlesen.|Every dot is a day. The bigger it is, the more you wrote down, and the coloured days tell a story. This year is made up. Yours writes itself along the way, and you can read it back in the history in Staged.}}</p>
+  </div>
+  <p class="told" aria-hidden="true"></p>
+  <div class="year"></div>
+  <ul class="vh"><li data-day="01-06">{{Neues Semester, vier neue Ordner|New term, four new folders}}</li><li data-day="02-12">{{Physikklausur, alle Formeln in einer Notiz|Physics exam, every formula in one note}}</li><li data-day="03-01">{{Die Wetterstation misst zum ersten Mal|The weather station takes its first reading}}</li><li data-day="04-09">{{Lissabon, Tram 28 um halb acht|Lisbon, tram 28 at half past seven}}</li><li data-day="05-17">{{Omas Apfelkuchen, endlich aufgeschrieben|Grandma’s apple cake, written down at last}}</li><li data-day="06-21">{{Zählerstand beim Umzug: 48213|Meter reading on moving day: 48213}}</li><li data-day="07-30">{{Der Dübel fürs Regal war ein Achter|The shelf needed an 8 mm wall plug}}</li><li data-day="08-14">{{Momo ausgelesen|Finished reading Momo}}</li><li data-day="09-25">{{Bewerbung, dritte Fassung|Job application, third draft}}</li><li data-day="10-11">{{Neue Fahrradkette, 114 Glieder|New bike chain, 114 links}}</li><li data-day="11-08">{{Der Sauerteig lebt|The sourdough is alive}}</li><li data-day="12-23">{{Geschenkideen fürs nächste Jahr|Gift ideas for next year}}</li></ul>
+</div></section>
+
+<section id="themes" data-pattern="morph"><div class="in">
+  <div class="head">
+    <h2>{{Vier Themes hast du gerade gesehen. Es gibt über 370|You have just seen four themes. There are over 370}}</h2>
+    <p>{{Morgen, Mittag, Abend und Nacht trugen je ein Theme aus der App. Wähle eins, und diese Seite zieht es an. In der App stellst du Hell und Dunkel getrennt ein und baust dir auf Wunsch ein eigenes.|Morning, noon, evening and night each wore a theme from the app. Pick one and this page puts it on. In the app you set light and dark separately, and you can build your own.}}</p>
+  </div>
+  <div class="picker"><div class="list" role="group" aria-label="Themes"><!--themes--></div><div id="theme-shot">[[editor|Staged im gewählten Theme|Staged in the selected theme]]</div></div>
+</div></section>
+
+<section id="{{dateien|files}}" data-pattern="text"><div class="in">
+  <div class="pair">
+    <div>
+      <h2>{{Lesbar, auch ohne Staged|Readable without Staged}}</h2>
+      <p>{{Ein normaler Ordner mit normalen Markdown-Dateien. Du kannst jederzeit mit einem anderen Editor weiterschreiben.|An ordinary folder of ordinary Markdown files. You can carry on in another editor whenever you like.}}</p>
+      <dl class="facts">
+        <div><dt>{{Keine Telemetrie, kein Staged-Konto|No telemetry, no Staged account}}</dt><dd>{{Notizen verlassen den Rechner nur über dein eigenes Git-Repository.|Notes only leave your computer through your own Git repository.}}</dd></div>
+        <div><dt>{{Eine Anfrage am Tag|One request a day}}</dt><dd>{{Staged fragt bei GitHub nach einer neuen Version. Das lässt sich abschalten.|Staged asks GitHub whether there is a new version. You can turn that off.}}</dd></div>
+      </dl>
+    </div>
+<pre tabindex="0" aria-label="{{Inhalt einer Notizdatei|Contents of a note file}}"><span class="m">Notizen/Informatik/Laufzeiten.md</span>
+
+<span class="m">---
+icon: "timer"
+---</span>
+<span class="a">##</span> Vergleich
+
+| Verfahren  | Mittel  | Schlecht |
+| ---------- | ------- | -------- |
+| Quicksort  | n log n | n^2      |
+| Merge Sort | n log n | n log n  |
+
+Mehr dazu in <span class="a">[​[Sortieralgorithmen]]</span>.</pre>
+  </div>
+</div></section>
+
+<section class="last" id="download" data-pattern="arrive"><div class="in">
+  <h2>{{Staged installieren|Install Staged}}</h2>
+  <div class="acts"><a class="btn main" data-download href="https://github.com/Vinc0739/staged/releases/latest">{{Für Windows herunterladen|Download for Windows}}</a><a class="btn" href="https://github.com/Vinc0739/staged/releases">{{Alle Versionen|All versions}}</a></div>
+  <p data-version>{{Neueste Version von GitHub, für Windows 10 und 11. Kostenlos und Open Source.|Latest version from GitHub, for Windows 10 and 11. Free and open source.}}</p>
+  <ol>
+    <li><h3>{{Git installieren|Install Git}}</h3><p>{{Staged nutzt das Git auf deinem Rechner, ab Version 2.25. Falls es fehlt: <a href="https://git-scm.com/download/win">Git für Windows</a>.|Staged uses the Git on your computer, version 2.25 or newer. If you don’t have it: <a href="https://git-scm.com/download/win">Git for Windows</a>.}}</p></li>
+    <li><h3>{{Installer starten|Run the installer}}</h3><p>{{Er braucht keine Administratorrechte. Noch ist er nicht signiert, deshalb warnt Windows: „Weitere Informationen“, dann „Trotzdem ausführen“.|It needs no administrator rights. It isn’t signed yet, so Windows will warn you: choose “More info”, then “Run anyway”.}}</p></li>
+    <li><h3>{{Ordner wählen|Choose a folder}}</h3><p>{{Ein leerer Ordner oder einer mit vorhandenen Markdown-Dateien. Sie bleiben, wie sie sind.|An empty folder, or one that already holds Markdown files. They stay as they are.}}</p></li>
+  </ol>
+  <p class="soft note">{{Staged steht vor Version 1.0. macOS und Linux sind geplant, ebenso eine englische Oberfläche.|Staged is not at version 1.0 yet, and its interface is German only for now. English, macOS and Linux are planned.}}</p>
+</div></section>
+</main>
+
+<footer>
+  <a href="https://github.com/Vinc0739/staged">GitHub</a>
+  <a href="https://github.com/Vinc0739/staged/blob/main/docs/roadmap.md">Roadmap</a>
+  <a href="https://github.com/Vinc0739/staged/issues">{{Fehler melden|Report a bug}}</a>
+  <span>{{Apache-Lizenz 2.0|Apache License 2.0}}</span>
+</footer>
+<script src="@/site.js"></script>
+<script src="@/vendor/anime-4.5.0.umd.min.js"></script>
+<script src="@/patterns.js"></script>
+</body>
+</html>
