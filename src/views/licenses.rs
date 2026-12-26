@@ -87,7 +87,7 @@ impl Render for LicenseSheet {
             .text_color(theme.fg_default)
             .child(
                 div()
-                    .h(px(40.))
+                    .h(px(crate::ui::overlay::HEAD_H))
                     .pl_3()
                     .pr(px(crate::ui::overlay::CLOSE_RESERVE))
                     .flex()

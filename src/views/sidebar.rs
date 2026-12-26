@@ -99,6 +99,8 @@ impl SidebarOptions {
 pub enum SidebarEvent {
     /// Eine Notiz soll als Seite geöffnet werden.
     Open(EntryId),
+    /// Eine neue Notiz ist benannt und offen: jetzt wird geschrieben.
+    Write,
     /// Die Notiz soll als fester Tab bleiben (Doppelklick, Eingabetaste,
     /// geänderter Titel, Icon oder Eigenschaft).
     Pin(EntryId),
@@ -1128,7 +1130,15 @@ impl SidebarView {
     fn on_edit_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         // Eingabe, Cursor und Auswahl gehören dem Textfeld; hier nur Ende.
         match ev.keystroke.key.as_str() {
-            "enter" => self.commit_edit(cx),
+            "enter" => {
+                let new = self.editing.as_ref().filter(|e| e.creating).map(|e| e.id);
+                self.commit_edit(cx);
+                let node =
+                    |id: &EntryId| self.tree.get(*id).is_some_and(|e| e.kind == NodeKind::Node);
+                if new.is_some_and(|id| node(&id)) {
+                    cx.emit(SidebarEvent::Write);
+                }
+            }
             "escape" => self.cancel_edit(cx),
             _ => return,
         }
@@ -3013,7 +3023,11 @@ mod tests {
         // Der Standardname wurde zu „plan“: der Pfad wird gemeldet, dann öffnet sich die Notiz.
         assert!(matches!(
             f.events.borrow()[..],
-            [SidebarEvent::PathsMoved(_), SidebarEvent::Open(_)]
+            [
+                SidebarEvent::PathsMoved(_),
+                SidebarEvent::Open(_),
+                SidebarEvent::Write
+            ]
         ));
     }
 

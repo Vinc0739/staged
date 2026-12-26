@@ -738,7 +738,7 @@ impl Render for Palette {
                     .border_color(theme.border_default)
                     .text_size(small)
                     .text_color(theme.fg_muted)
-                    .child("↑↓ wählen · Eingabe ausführen · Tab Filter · Esc schließen"),
+                    .child("↑↓: wählen · Eingabe: ausführen · Tab: Filter · Esc: schließen"),
             )
     }
 }

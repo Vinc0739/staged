@@ -1049,6 +1049,7 @@ impl Workspace {
                         Ok(path) => this.on_open(*id, &path, window, cx),
                         Err(e) => this.say(Notice::info(format!("{e:#}"), vec![]), cx),
                     },
+                    SidebarEvent::Write => this.focus_editor(window, cx),
                     SidebarEvent::Pin(id) => {
                         let path = sidebar.read(cx).tree().page_path(*id);
                         if let Some(path) = path {
@@ -1749,12 +1750,14 @@ impl Workspace {
             NoteHeaderEvent::PickIcon(id, bounds) => sb.update(cx, |s, cx| {
                 s.pick_icon_for(*id, MenuAnchor::Below(*bounds), window, cx)
             }),
-            NoteHeaderEvent::Done => {
-                if let Some(editor) = &self.editor {
-                    let focus = editor.read(cx).focus_handle(cx);
-                    window.focus(&focus, cx);
-                }
-            }
+            NoteHeaderEvent::Done => self.focus_editor(window, cx),
+        }
+    }
+
+    fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.editor {
+            let focus = editor.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
         }
     }
 
@@ -5331,6 +5334,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn after_naming_a_new_note_typing_goes_into_its_text(cx: &mut TestAppContext) {
+        init(cx);
+        let d = crate::test_keys::tempdir();
+        std::fs::write(d.path().join("Eins.md"), "Hallo").unwrap();
+        let w = open_window(cx, d.path());
+        cx.run_until_parked();
+        cx.simulate_keystrokes(
+            w.into(),
+            &crate::test_keys::keys("ctrl-n p l a n enter m i l c h"),
+        );
+        let text = w
+            .read_with(cx, |s, cx| {
+                let editor = s.editor.as_ref().expect("Notiz ist offen").read(cx);
+                editor.note().read(cx).buffer().text().to_string()
+            })
+            .unwrap();
+        assert!(text.ends_with("milch"), "{text:?}");
+    }
+
+    #[gpui::test]
     fn a_pdf_opens_as_a_tab_without_an_editor_and_renders_its_page(cx: &mut TestAppContext) {
         init(cx);
         let d = crate::test_keys::tempdir();
@@ -5352,6 +5375,7 @@ mod tests {
             None
         );
         assert_eq!(pdf.read_with(cx, |p, _| p.page_count()), 1);
+        assert_eq!(pdf.read_with(cx, |p, _| p.rendered()), [0]);
         pdf.update(cx, |p, cx| p.zoom_by(3., cx));
         assert!((pdf.read_with(cx, |p, _| p.zoom()) - 1.3).abs() < 1e-4);
         pdf.update(cx, |p, cx| p.zoom_by(100., cx));

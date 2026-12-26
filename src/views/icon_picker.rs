@@ -1051,7 +1051,7 @@ impl Render for IconPicker {
                     .children(self.width.at_least(520.).then(|| {
                         div()
                             .flex_none()
-                            .child("Pfeile · Eingabe · Tab Kategorie · Strg+E Emoji · Esc")
+                            .child("Tab: Kategorie · Strg E: Emoji · Esc: schließen")
                     })),
             )
             .child(self.width.element())

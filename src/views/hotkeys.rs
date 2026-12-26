@@ -386,7 +386,7 @@ impl Render for HotkeySheet {
                     .border_color(theme.border_default)
                     .text_size(small)
                     .text_color(theme.fg_muted)
-                    .child("↑↓ wählen · Eingabe zur Einstellung · Esc schließen"),
+                    .child("↑↓: wählen · Eingabe: zur Einstellung · Esc: schließen"),
             )
     }
 }

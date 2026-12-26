@@ -43,7 +43,9 @@ const NAV_W: f32 = 208.;
 const FONT_ROW_H: f32 = 28.;
 /// Vorschauzeile hinter jedem Eintrag der Schriftliste, in der Schrift des Eintrags.
 const FONT_PREVIEW: &str = "Aa Gg 0123";
-const KEY_CELL_W: f32 = 200.;
+/// So breit bleibt der Name der Aktion mindestens; vorher schrumpfen die Felder.
+const KEY_LABEL_MIN_W: f32 = 150.;
+const KEY_CELL_W: f32 = 180.;
 const KEY_RESET_W: f32 = 96.;
 /// Feste Zeilenhöhe der Kürzel-Tabelle (Voraussetzung der virtuellen Liste).
 const KEY_ROW_H: f32 = 40.;
@@ -3305,9 +3307,9 @@ impl SettingsView {
             .border_color(theme.border_strong)
             .text_size(small)
             .text_color(theme.fg_muted)
-            .child(div().flex_1().min_w_0().child("Aktion"))
-            .child(div().w(px(KEY_CELL_W)).flex_none().child("Primär"))
-            .child(div().w(px(KEY_CELL_W)).flex_none().child("Sekundär"))
+            .child(div().flex_1().min_w(px(KEY_LABEL_MIN_W)).child("Aktion"))
+            .child(div().w(px(KEY_CELL_W)).min_w_0().child("Primär"))
+            .child(div().w(px(KEY_CELL_W)).min_w_0().child("Sekundär"))
             .child(div().w(px(KEY_RESET_W)).flex_none().child("Zurücksetzen"));
         let body: AnyElement = if self.key_rows.is_empty() {
             div()
@@ -3447,26 +3449,29 @@ impl SettingsView {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(KEY_LABEL_MIN_W))
                     .flex()
-                    .items_baseline()
-                    .gap_2()
-                    .child(div().truncate().child(action.label))
+                    .flex_col()
+                    .id(SharedString::from(format!("keylabel-{id}")))
+                    .debug_selector(move || format!("keylabel-{primary}"))
+                    .tooltip(crate::ui::controls::text_tooltip(action.label))
+                    // Untereinander, damit der Name die ganze Spalte bekommt.
+                    .child(div().truncate().line_height(px(18.)).child(action.label))
                     .child(
                         div()
-                            .flex_none()
+                            .flex()
+                            .gap_2()
                             .text_size(small)
+                            .line_height(px(16.))
                             .text_color(theme.fg_muted)
-                            .child(action.category),
-                    )
-                    .children(row.conflict.then(|| {
-                        div()
-                            .flex_none()
-                            .debug_selector(move || format!("conflict-{primary}"))
-                            .text_size(small)
-                            .text_color(theme.git_modified)
-                            .child("Konflikt")
-                    })),
+                            .child(action.category)
+                            .children(row.conflict.then(|| {
+                                div()
+                                    .debug_selector(move || format!("conflict-{primary}"))
+                                    .text_color(theme.git_modified)
+                                    .child("Konflikt")
+                            })),
+                    ),
             )
             .children(cells)
             .child(
@@ -3554,14 +3559,15 @@ impl SettingsView {
                     cx.stop_propagation();
                 }
             }))
-            .child(shown);
+            .tooltip(crate::ui::controls::text_tooltip(shown.clone()))
+            .child(div().truncate().child(shown));
         let boxed = match mono {
             Some(f) => boxed.font_family(f),
             None => boxed,
         };
         div()
             .w(px(KEY_CELL_W))
-            .flex_none()
+            .min_w_0()
             .flex()
             .items_center()
             .gap_1()
@@ -4264,7 +4270,7 @@ impl Render for SettingsView {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .h(px(52.))
+                    .h(px(crate::ui::overlay::HEAD_H))
                     .flex_none()
                     .pl_3()
                     .pr(px(crate::ui::overlay::CLOSE_RESERVE))
@@ -4334,7 +4340,7 @@ impl Render for SettingsView {
                     .text_size(small)
                     .text_color(theme.fg_muted)
                     .child(div().min_w_0().truncate().child(
-                        "Änderungen wirken sofort · ↑↓ Zeilen · ←→ ändern · Eingabe wählt · Esc schließt",
+                        "Änderungen wirken sofort · ↑↓: Zeilen · ←→: ändern · Eingabe: wählen · Esc: schließen",
                     )),
             )
     }
@@ -5779,6 +5785,17 @@ mod tests {
         let c1 = vcx.debug_bounds("keys-keymap.NewNote").expect("Primär");
         let c2 = vcx.debug_bounds("keys-keymap.NewTree").expect("Primär 2");
         assert_eq!(c1.left(), c2.left());
+        // Auch in einem schmalen Fenster steht da, was die Zeile tut.
+        let wide = vcx.debug_bounds("key-table-head").unwrap().size.width;
+        let tall = vcx.update(|window, _| window.viewport_size().height);
+        vcx.simulate_resize(size(px(700.), tall));
+        vcx.run_until_parked();
+        let head = vcx.debug_bounds("key-table-head").unwrap();
+        assert!(head.size.width < wide);
+        let label = vcx.debug_bounds("keylabel-keymap.NewNote").unwrap();
+        assert!(label.size.width >= px(KEY_LABEL_MIN_W), "{label:?}");
+        let cell = vcx.debug_bounds("keys-keymap.NewNote").unwrap();
+        assert!(cell.left() >= label.right() && cell.size.width > px(40.));
         // Ein Bild später rechnet nichts neu: gleicher Stand, gleiche Zeilen.
         let stamp = view.read_with(&vcx, |v, _| v.table_stamp);
         let rows = view.read_with(&vcx, |v, _| v.key_rows.clone());

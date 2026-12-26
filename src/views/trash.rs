@@ -16,11 +16,13 @@ use gpui::{
     div, point, prelude::*, px, size, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
     Focusable, KeyDownEvent, MouseMoveEvent, Render, ScrollHandle, Window,
 };
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 const VIEW_W: f32 = 640.;
 const ROW_H: f32 = 44.;
-const HEADER_H: f32 = 40.;
+const HEADER_H: f32 = crate::ui::overlay::HEAD_H;
 const FOOTER_H: f32 = 28.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +45,8 @@ pub enum Confirm {
 pub struct TrashView {
     trash: InternalTrash,
     items: Vec<TrashListing>,
+    /// Zahl der Einträge, nach der sich die Höhe des Fensters richtet.
+    count: Rc<Cell<usize>>,
     selected: usize,
     confirm: Option<Confirm>,
     focus: FocusHandle,
@@ -70,9 +74,16 @@ impl TrashView {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<TrashView> {
-        let place = |vp: gpui::Size<gpui::Pixels>| {
+        let count = Rc::new(Cell::new(0));
+        let rows = count.clone();
+        let place = move |vp: gpui::Size<gpui::Pixels>| {
             let width = px(VIEW_W).min(vp.width - px(16.));
-            let height = (vp.height - px(120.)).max(px(200.)).min(px(520.));
+            // So hoch wie der Inhalt, mindestens eine Zeile (auch für „ist leer“).
+            let content = HEADER_H + FOOTER_H + 2. + rows.get().max(1) as f32 * ROW_H;
+            let height = (vp.height - px(120.))
+                .max(px(200.))
+                .min(px(520.))
+                .min(px(content));
             Placement {
                 origin: point((vp.width - width) / 2., px(56.).min(vp.height / 8.)),
                 size: size(width, height),
@@ -85,6 +96,7 @@ impl TrashView {
             let mut v = TrashView {
                 trash: InternalTrash::new(root),
                 items: Vec::new(),
+                count,
                 selected: 0,
                 confirm: None,
                 focus: cx.focus_handle(),
@@ -119,6 +131,7 @@ impl TrashView {
 
     fn reload(&mut self) {
         self.items = self.trash.list();
+        self.count.set(self.items.len());
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
     }
 
@@ -333,6 +346,7 @@ impl Render for TrashView {
             .collect::<Vec<_>>();
         div()
             .id("trash-view")
+            .debug_selector(|| "trash-view".into())
             .track_focus(&self.focus)
             .size_full()
             .flex()
@@ -407,11 +421,11 @@ impl Render for TrashView {
                     .text_color(theme.fg_muted)
                     // Der Hinweis passt sich an: kürzer bei wenig Platz, ganz weg bei sehr wenig.
                     .child(if self.items.is_empty() {
-                        "Esc schließen"
+                        "Esc: schließen"
                     } else if self.width.at_least(700.) {
-                        "↑↓ wählen · Eingabe wiederherstellen · Entf endgültig löschen · Strg Entf leeren · Esc schließen"
+                        "↑↓: wählen · Eingabe: wiederherstellen · Entf: endgültig löschen · Strg Entf: leeren · Esc: schließen"
                     } else if self.width.at_least(300.) {
-                        "Eingabe wiederherstellen · Entf löschen · Esc"
+                        "Eingabe: wiederherstellen · Entf: löschen"
                     } else {
                         ""
                     })
@@ -503,6 +517,20 @@ mod tests {
         let events = w.read_with(cx, |h, _| h.events.clone()).unwrap();
         assert!(matches!(&events[0], TrashEvent::Restored { path, .. } if path.starts_with(&root)));
         assert!(root.join("a.md").exists() ^ root.join("b.md").exists());
+    }
+
+    #[gpui::test]
+    fn the_window_is_as_tall_as_its_entries(cx: &mut TestAppContext) {
+        let mut height = |files: &[&str]| {
+            let (_d, _root, w) = setup(cx, files);
+            cx.simulate_keystrokes(w.into(), &crate::test_keys::keys("ctrl-shift-delete"));
+            let mut vcx = gpui::VisualTestContext::from_window(w.into(), cx);
+            vcx.run_until_parked();
+            vcx.debug_bounds("trash-view").unwrap().size.height
+        };
+        let one = height(&["a.md"]);
+        assert_eq!(height(&[]), one, "leer: Platz für den Hinweis");
+        assert_eq!(height(&["a.md", "b.md", "c.md"]), one + px(2. * ROW_H));
     }
 
     #[gpui::test]

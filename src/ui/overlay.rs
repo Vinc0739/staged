@@ -582,6 +582,8 @@ pub fn panel_surface(theme: &crate::theme::Theme, strong: bool) -> gpui::Div {
         .shadow(theme.popover_shadow())
 }
 
+/// Höhe des Kopfbereichs; der Schließen-Knopf steht mittig darin.
+pub const HEAD_H: f32 = 44.;
 /// Größe des Schließen-Knopfs.
 pub const CLOSE_SIZE: f32 = 24.;
 /// Platz, den ein Kopfbereich rechts für den Schließen-Knopf freihält.
@@ -617,8 +619,8 @@ fn close_button(
         .id(("overlay-close", ix))
         .debug_selector(move || format!("overlay-close-{ix}"))
         .absolute()
-        .top(px(4.))
-        .right(px(4.))
+        .top(px((HEAD_H - CLOSE_SIZE) / 2.))
+        .right(px(6.))
         .size(px(CLOSE_SIZE))
         .flex()
         .items_center()

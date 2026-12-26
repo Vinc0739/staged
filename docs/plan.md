@@ -54,7 +54,7 @@ Terminal-Block (```` ```terminal powershell ````):
 
 ## Dokumente und Eigenschaften
 
-- PDF: Seiten beim Scrollen rendern, Text markieren und kopieren, Suche.
+- PDF: Text markieren und kopieren, Suche.
 - PowerPoint-Dateien (`.pptx`) anzeigen; heute lassen sie sich nur importieren.
 - Rechtschreibprüfung (die Einstellung `editor.spellcheck` gibt es schon, die Funktion nicht).
 
